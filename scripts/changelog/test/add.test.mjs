@@ -118,6 +118,7 @@ test("released sections are never touched, and an unreleased version is required
   assert.equal(res.status, 1);
   assert.match(res.stderr, /is released/);
   assert.equal(read(r), released);
+  assert.equal(run(r, "--check").status, 0);
 });
 
 test("two concurrent runs both land", async () => {

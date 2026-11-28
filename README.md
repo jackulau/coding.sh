@@ -252,7 +252,7 @@ that UTC day has passed. `coding.sh gc` deletes ingested spool files after 7 day
 
 ## Status
 
-coding.sh is pre-1.0 (latest: 0.1.7), so expect rough edges. What isn't done yet:
+coding.sh is pre-1.0 (latest: 0.1.8), so expect rough edges. What isn't done yet:
 
 - **Windows.** CI runs on Linux and Windows. On Windows, CI runs the test suite, the installer (from
   Git Bash) and real OpenCode, Pi, Goose, Factory Droid, GitHub Copilot CLI and Aider sessions
