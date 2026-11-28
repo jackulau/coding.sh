@@ -1413,11 +1413,12 @@ the status, which `monitor list` shows.
 
 ### Review queues
 
-A review queue is a list of sessions to score by hand, one at a time, with one config. `review
+A review queue is a list of sessions to score by hand, one at a time, with one or more configs. `review
 create` keeps the sessions a [query](../reference/query.md) matches when you run it. It checks the
-query first (exit 2 with the parser's message), then the config (exit 1 naming the configs that
-exist), and refuses a name that is taken. `--sample 20` keeps 20 of the matches, picked at random.
-`--assign alice` gives every item to one person.
+query first (exit 2 with the parser's message), then each config (exit 1 naming the configs that
+exist), and refuses a name that is taken. Pass multiple configs via `--config a,b` or repeated
+`--config` flags, and score multi-config items with `<config>=<value>` pairs. `--sample 20` keeps 20
+matches at random; `--assign alice` assigns every item to one person.
 
 ```sh
 coding.sh score config correct --type boolean

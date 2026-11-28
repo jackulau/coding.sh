@@ -73,7 +73,7 @@ Every command accepts these.
 | [`prompt`](#codingsh-prompt) | Evaluate | Store, version, label, render and diff local prompt templates |
 | [`exp`](#codingsh-exp) | Evaluate | Run a task over a dataset, compare experiments and sweep configs |
 | [`score`](#codingsh-score) | Evaluate | Add and list typed scores on sessions, events, cases and runs |
-| [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one score config |
+| [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
 | [`monitor`](#codingsh-monitor) | Evaluate | Score new sessions automatically with an LLM judge rubric, a command or an HTTP evaluator |
 | [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, or check an LLM judge or a test verifier against human labels |
 | [`toolevals`](#codingsh-toolevals) | Evaluate | Measure how well agents use a CLI, MCP server or API |
@@ -2760,7 +2760,7 @@ coding.sh score configs
 
 ## `coding.sh review`
 
-Queues of sessions to score by hand, one at a time, with one score config.
+Queues of sessions to score by hand, one at a time, with one or more score configs.
 
 ```text
 coding.sh review <action>
@@ -2772,7 +2772,7 @@ coding.sh review <action>
 | [`list`](#codingsh-review-list) | List the queues with their done, skipped and total counts |
 | [`status`](#codingsh-review-status) | A queue's counts: done, skipped and total |
 | [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags, and the command that scores it |
-| [`done`](#codingsh-review-done) | Score an item with the queue's config and mark it done (doing it again replaces the score) |
+| [`done`](#codingsh-review-done) | Score an item with the queue's config(s) and mark it done (doing it again replaces the score) |
 | [`skip`](#codingsh-review-skip) | Skip an item; it is counted as skipped and never comes up again |
 
 ```sh
@@ -2800,13 +2800,13 @@ coding.sh review create <QUEUE> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--where <QUERY>` |  | The sessions to review, in the --where language (keys: coding.sh sessions --help). A query that does not parse is refused (exit 2) |
-| `--config <NAME>` |  | The score config every item is scored with (coding.sh score configs); it must exist. |
+| `--config <NAMES>` |  | Score config(s) every item is scored with (repeatable or comma list, e.g. correct,stars; coding.sh score configs); each must exist. |
 | `--sample <N>` |  | Pick N of the matching sessions at random (default: all of them) |
 | `--assign <NAME>` |  | Every item is for this person or serve read key name: on serve, only the key with that name sees it, while the CLI sees every item. |
 
 ```sh
 coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20
-coding.sh review create week --where 'since:7d' --config helpfulness --assign alice
+coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice
 ```
 
 ### `coding.sh review list`
@@ -2856,17 +2856,17 @@ coding.sh review next codex-flagged
 
 ### `coding.sh review done`
 
-Score an item with the queue's config and mark it done (doing it again replaces the score).
+Score an item with the queue's config(s) and mark it done (doing it again replaces the score).
 
 ```text
-coding.sh review done <QUEUE> <ITEM> <VALUE> [options]
+coding.sh review done <QUEUE> <ITEM> <VALUE>... [options]
 ```
 
 | Argument | Required | Description |
 |---|---|---|
 | `queue` | yes | The queue's name. |
 | `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. |
-| `value` | yes | The score: true or false, a number or a category, as the config allows. |
+| `value` | yes | The score value for a single-config queue, or &lt;config&gt;=&lt;value&gt; pairs for a multi-config queue. Takes the rest of the arguments. |
 
 | Option | Default | Description |
 |---|---|---|
@@ -2874,6 +2874,7 @@ coding.sh review done <QUEUE> <ITEM> <VALUE> [options]
 
 ```sh
 coding.sh review done codex-flagged 1 false --comment 'claimed tests passed; they did not run'
+coding.sh review done audit 1 correct=true stars=5
 ```
 
 ### `coding.sh review skip`

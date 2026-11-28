@@ -1746,7 +1746,7 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "review",
     group: "Evaluate",
-    summary: "Queues of sessions to score by hand, one at a time, with one score config",
+    summary: "Queues of sessions to score by hand, one at a time, with one or more score configs",
     actions: [
       {
         name: "create",
@@ -1754,11 +1754,14 @@ export const COMMANDS: CommandSpec[] = [
         args: [{ name: "queue", desc: "The queue's name: 1 to 64 letters, digits, '-', '_' and '.'", required: true }],
         flags: [
           { name: "where", type: "string", dashValue: true, value: "<QUERY>", desc: "The sessions to review, in the --where language (keys: coding.sh sessions --help). A query that does not parse is refused (exit 2)" },
-          { name: "config", type: "string", value: "<NAME>", desc: "The score config every item is scored with (coding.sh score configs); it must exist" },
+          { name: "config", type: "list", commas: true, value: "<NAMES>", desc: "Score config(s) every item is scored with (repeatable or comma list, e.g. correct,stars; coding.sh score configs); each must exist" },
           { name: "sample", type: "number", value: "<N>", desc: "Pick N of the matching sessions at random (default: all of them)" },
           { name: "assign", type: "string", value: "<NAME>", desc: "Every item is for this person or serve read key name: on serve, only the key with that name sees it, while the CLI sees every item" },
         ],
-        examples: ["coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20", "coding.sh review create week --where 'since:7d' --config helpfulness --assign alice"],
+        examples: [
+          "coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20",
+          "coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice",
+        ],
       },
       { name: "list", summary: "List the queues with their done, skipped and total counts", examples: ["coding.sh review list", "coding.sh review list --json"] },
       {
@@ -1775,14 +1778,17 @@ export const COMMANDS: CommandSpec[] = [
       },
       {
         name: "done",
-        summary: "Score an item with the queue's config and mark it done (doing it again replaces the score)",
+        summary: "Score an item with the queue's config(s) and mark it done (doing it again replaces the score)",
         args: [
           { name: "queue", desc: "The queue's name", required: true },
           { name: "item", desc: "The item's number (review next), or its session: its id or the reference review next prints", required: true },
-          { name: "value", desc: "The score: true or false, a number or a category, as the config allows", required: true },
+          { name: "value", desc: "The score value for a single-config queue, or <config>=<value> pairs for a multi-config queue", required: true, variadic: true },
         ],
         flags: [{ name: "comment", type: "string", value: "<TEXT>", desc: "Why this score" }],
-        examples: ["coding.sh review done codex-flagged 1 false --comment 'claimed tests passed; they did not run'"],
+        examples: [
+          "coding.sh review done codex-flagged 1 false --comment 'claimed tests passed; they did not run'",
+          "coding.sh review done audit 1 correct=true stars=5",
+        ],
       },
       {
         name: "skip",

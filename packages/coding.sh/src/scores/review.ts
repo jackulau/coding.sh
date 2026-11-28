@@ -9,7 +9,7 @@ import type { IndexStore, ReviewItem, ReviewQueue, Score, ScoreConfig, SessionFi
 import { findSessions } from "../query/run.ts";
 import { parseWhere, scopesSubagents } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
-import { listScoreConfigs } from "./scores.ts";
+import { listScoreConfigs, parseScore } from "./scores.ts";
 
 export const QUEUE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const NO_REVIEW = "review queues need the local index (this store has no review queues)";
@@ -58,11 +58,18 @@ function configsText(configs: readonly ScoreConfig[]): string {
   return configs.length ? `Score configs: ${configs.map((c) => c.name).join(", ")}.` : "No score configs yet.";
 }
 
+/** Every score config name on a queue, in order (always at least one). */
+export function queueConfigs(q: Pick<ReviewQueue, "config" | "configs">): string[] {
+  return q.configs && q.configs.length > 0 ? [...q.configs] : [q.config];
+}
+
 export interface CreateQueueOptions {
   name: string;
   where: string;
-  /** A score config's name. */
-  config: string;
+  /** A score config's name (use `configs` for multiple rubrics). */
+  config?: string;
+  /** One or more score config names, in order (duplicates removed). */
+  configs?: readonly string[];
   /** Pick this many of the matches at random. */
   sample?: number;
   /** Every item is for this person or API key name. */
@@ -75,7 +82,7 @@ export interface CreateQueueOptions {
 /**
  * Makes a queue of the sessions the query matches (as `sessions --where` lists them: root
  * sessions unless the query names subagents, empty sessions left out), or `sample` of them
- * at random. The query is checked first (a QueryError), then the config, then the name.
+ * at random. The query is checked first (a QueryError), then the config(s), then the name.
  */
 export async function createQueue(index: IndexStore, o: CreateQueueOptions): Promise<{ queue: ReviewQueue; items: ReviewItem[]; matched: number }> {
   const store = reviewStore(index);
@@ -84,9 +91,20 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
   const where = o.where.trim();
   if (!where) throw new ReviewError("bad_value", "a review queue needs a query, e.g. --where 'is:flagged agent:codex'");
   const q = parseWhere(where, { now });
-  const configs = await listScoreConfigs(index);
-  const config = configs.find((c) => c.name === o.config);
-  if (!config) throw new ReviewError("unknown_config", `No score config named ${JSON.stringify(o.config)}. ${configsText(configs)}`);
+  const rawNames = o.configs !== undefined ? [...o.configs] : o.config !== undefined ? [o.config] : [];
+  const requested: string[] = [];
+  for (const raw of rawNames) {
+    const n = raw.trim();
+    if (n && !requested.includes(n)) requested.push(n);
+  }
+  if (!requested.length) throw new ReviewError("bad_value", "a review queue needs at least one score config");
+  const allConfigs = await listScoreConfigs(index);
+  const resolved: ScoreConfig[] = [];
+  for (const cfgName of requested) {
+    const foundCfg = allConfigs.find((c) => c.name === cfgName);
+    if (!foundCfg) throw new ReviewError("unknown_config", `No score config named ${JSON.stringify(cfgName)}. ${configsText(allConfigs)}`);
+    resolved.push(foundCfg);
+  }
   if ((await store.listReviewQueues()).some((x) => x.name === o.name)) throw new ReviewError("queue_exists", `A review queue named ${JSON.stringify(o.name)} exists already: pick another name`);
   const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
   const findOpts: { filter: SessionFilter; limit?: number } = { filter };
@@ -99,7 +117,13 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
     if (o.assign) it.assignee = o.assign;
     return it;
   });
-  const queue: ReviewQueue = { name: o.name, where, config: config.name, createdAt: now };
+  const queue: ReviewQueue = {
+    name: o.name,
+    where,
+    config: resolved[0]!.name,
+    createdAt: now,
+  };
+  if (resolved.length > 1) queue.configs = resolved.map((c) => c.name);
   if (!(await store.createReviewQueue(queue, items))) throw new ReviewError("queue_exists", `A review queue named ${JSON.stringify(o.name)} exists already: pick another name`);
   return { queue, items, matched: found.length };
 }
@@ -126,6 +150,8 @@ export async function getQueue(index: IndexStore, name: string): Promise<ReviewQ
 export interface QueueStatus {
   queue: string;
   config: string;
+  /** Present when the queue has more than one score config. */
+  configs?: string[];
   done: number;
   skipped: number;
   total: number;
@@ -138,7 +164,15 @@ function counts(q: ReviewQueue, items: readonly ReviewItem[]): QueueStatus {
     if (it.status === "done") done++;
     else if (it.status === "skipped") skipped++;
   }
-  return { queue: q.name, config: q.config, done, skipped, total: items.length };
+  const out: QueueStatus = {
+    queue: q.name,
+    config: q.config,
+    done,
+    skipped,
+    total: items.length,
+  };
+  if (q.configs && q.configs.length > 1) out.configs = [...q.configs];
+  return out;
 }
 
 export interface QueueScopeOptions {
@@ -186,6 +220,11 @@ export async function listQueues(index: IndexStore, o: QueueScopeOptions = {}): 
   return out;
 }
 
+export interface NextItemConfig {
+  name: string;
+  values: string;
+}
+
 /** What `review next` and GET /api/review/<queue>/next show of an item. */
 export interface NextItem {
   queue: string;
@@ -198,6 +237,8 @@ export interface NextItem {
   agent?: string;
   flags: string[];
   config: string;
+  /** All score configs and their value hints when the queue has more than one config. */
+  configs?: NextItemConfig[];
   /** What values fit the config: "true|false", "0..5", "a|b|c" or "text". */
   values: string;
   /** The command that completes it, with a placeholder value. */
@@ -229,14 +270,23 @@ export async function nextItem(index: IndexStore, name: string, o: NextOptions =
   const it = pending[0];
   if (!it) return undefined;
   const s: Session | undefined = it.sessionId !== undefined ? await index.getSession(it.sessionId) : undefined;
-  const config = (await listScoreConfigs(index)).find((c) => c.name === q.config);
-  const values = configValues(config);
+  const allConfigs = await listScoreConfigs(index);
+  const names = queueConfigs(q);
+  const multi = names.length > 1;
+  const configSpecs: NextItemConfig[] = names.map((cfgName) => ({
+    name: cfgName,
+    values: configValues(allConfigs.find((c) => c.name === cfgName)),
+  }));
+  const values = multi ? configSpecs.map((c) => `${c.name}=<${c.values}>`).join(" ") : configSpecs[0]!.values;
+  const command = multi
+    ? `coding.sh review done ${q.name} ${it.id} ${values}`
+    : `coding.sh review done ${q.name} ${it.id} <${values}>`;
   const about: Pick<NextItem, "sessionId" | "assignee" | "title" | "agent"> = {};
   if (it.sessionId !== undefined) about.sessionId = it.sessionId;
   if (it.assignee !== undefined) about.assignee = it.assignee;
   if (s?.title !== undefined) about.title = s.title;
   if (s) about.agent = s.agent;
-  return {
+  const out: NextItem = {
     queue: q.name,
     item: it.id,
     target: it.target,
@@ -245,9 +295,11 @@ export async function nextItem(index: IndexStore, name: string, o: NextOptions =
     flags: s?.flags ?? [],
     config: q.config,
     values,
-    command: `coding.sh review done ${q.name} ${it.id} <${values}>`,
+    command,
     pending: pending.length,
   };
+  if (multi) out.configs = configSpecs;
+  return out;
 }
 
 /**
@@ -305,6 +357,10 @@ export async function completeItem(
   o: CompleteOptions & { comment?: string } = {},
 ): Promise<{ item: ReviewItem; score: Score }> {
   const q = await getQueue(index, name);
+  const names = queueConfigs(q);
+  if (names.length > 1) {
+    throw new ReviewError("bad_value", `Review queue ${q.name} requires scores for all configs (${names.join(", ")}): pass scores by config name`);
+  }
   const it = await getItem(index, q, itemId);
   checkTaker(it, o.assignee);
   const configs = await listScoreConfigs(index);
@@ -312,8 +368,61 @@ export async function completeItem(
   if (!config) throw new ReviewError("unknown_config", `Review queue ${q.name} scores with config ${JSON.stringify(q.config)}, which is gone. ${configsText(configs)}`);
   const score = await write(itemScoreBody(q, config, it, value, o.comment));
   const done: ReviewItem = { ...it, status: "done", completedAt: o.now ?? Date.now(), scoreId: score.id };
+  delete done.scoreIds;
   await reviewStore(index).putReviewItem(done);
   return { item: done, score };
+}
+
+/**
+ * Scores an item across every config on the queue (works for both single- and multi-config queues).
+ * All config names and values are validated before any score is written so an invalid score never
+ * leaves partial writes on the item.
+ */
+export async function completeItemMulti(
+  index: IndexStore,
+  name: string,
+  itemId: string | number,
+  values: Record<string, unknown>,
+  write: (body: Record<string, unknown>) => Promise<Score>,
+  o: CompleteOptions & { comment?: string } = {},
+): Promise<{ item: ReviewItem; score: Score; scores: Score[] }> {
+  const q = await getQueue(index, name);
+  const it = await getItem(index, q, itemId);
+  checkTaker(it, o.assignee);
+  const names = queueConfigs(q);
+  const nameSet = new Set(names);
+  for (const k of Object.keys(values)) {
+    if (!nameSet.has(k)) {
+      throw new ReviewError("bad_value", `Review queue ${q.name} does not include score config ${JSON.stringify(k)} (expected: ${names.join(", ")})`);
+    }
+  }
+  const missing = names.filter((n) => values[n] === undefined);
+  if (missing.length) {
+    throw new ReviewError("bad_value", `Missing score for ${missing.join(", ")} in review queue ${q.name}`);
+  }
+  const allConfigs = await listScoreConfigs(index);
+  const resolved: ScoreConfig[] = [];
+  for (const cfgName of names) {
+    const cfg = allConfigs.find((c) => c.name === cfgName);
+    if (!cfg) throw new ReviewError("unknown_config", `Review queue ${q.name} scores with config ${JSON.stringify(cfgName)}, which is gone. ${configsText(allConfigs)}`);
+    resolved.push(cfg);
+  }
+  const now = o.now ?? Date.now();
+  const bodies = resolved.map((cfg) => itemScoreBody(q, cfg, it, values[cfg.name], o.comment));
+  // Pre-validate every score body before writing any of them so a bad second score leaves nothing written.
+  for (const body of bodies) parseScore(body, { by: "validate", source: "human", now }, allConfigs);
+  const scores: Score[] = [];
+  for (const body of bodies) scores.push(await write(body));
+  const done: ReviewItem = {
+    ...it,
+    status: "done",
+    completedAt: now,
+    scoreId: scores[0]!.id,
+  };
+  if (scores.length > 1) done.scoreIds = Object.fromEntries(scores.map((s) => [s.name, s.id]));
+  else delete done.scoreIds;
+  await reviewStore(index).putReviewItem(done);
+  return { item: done, score: scores[0]!, scores };
 }
 
 /** Marks a pending or skipped item skipped. A done item keeps its score and stays done. */
@@ -324,6 +433,7 @@ export async function skipItem(index: IndexStore, name: string, itemId: string |
   if (it.status === "done") throw new ReviewError("bad_value", `item ${it.id} is done already (score ${it.scoreId ?? "?"}): review done scores it again`);
   const skipped: ReviewItem = { ...it, status: "skipped", completedAt: o.now ?? Date.now() };
   delete skipped.scoreId;
+  delete skipped.scoreIds;
   await reviewStore(index).putReviewItem(skipped);
   return skipped;
 }

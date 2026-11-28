@@ -2017,18 +2017,19 @@ Review queues: the sessions a query matched, scored by hand one at a time with o
 ([evals guide](../guides/evals.md#review-queues)). The viewer's Review page (`#/review`) is built on
 them.
 
-- `GET /api/review` answers `{"items": [{queue, config, done, skipped, total, where, createdAt}]}`.
-- `GET /api/review/{queue}` answers `{queue, config, done, skipped, total}`.
+- `GET /api/review` answers `{"items": [{queue, config, configs?, done, skipped, total, where, createdAt}]}` (`configs` is set on multi-config queues).
+- `GET /api/review/{queue}` answers `{queue, config, configs?, done, skipped, total}`.
 - `GET /api/review/{queue}/next` answers the next pending item, or 204 when none is left:
-  `{queue, item, target, targetId, sessionId, assignee, title, agent, flags, config, values, command, pending}`.
+  `{queue, item, target, targetId, sessionId, assignee, title, agent, flags, config, configs?, values, command, pending}`.
 - In an item, `values` describes what the config takes and `command` is the `coding.sh review done`
   line that scores it.
-- `POST /api/review/{queue}/{item}` takes `{"value": …, "comment": "…"}`. It writes the score
-  through the path `POST /api/scores` takes, with the queue's config name and source `human`, then
-  marks the item done with that score's id.
-- A value that does not fit the config is a 400. `{"skip": true}` skips the item instead.
-- Both answer `{item, score, next}`, where `next` is the next pending item or `null` (a skip has
-  no `score`). `{item}` is the item's number or its session id.
+- `POST /api/review/{queue}/{item}` takes `{"value": …, "comment": "…"}` (single-config) or
+  `{"scores": {"<config>": …}, "comment": "…"}` (multi-config or single). All values are checked
+  through `POST /api/scores` before writing, then the item is marked done (`scoreId`, plus `scoreIds`
+  for multi-config queues).
+- A value that does not fit its config is a 400. `{"skip": true}` skips the item instead.
+- Both answer `{item, score, scores?, next}`, where `next` is the next pending item or `null`
+  (`scores` is set for multi-config completions; a skip has no `score`). `{item}` is the item's number or its session id.
 - On `coding.sh serve` with auth, the caller is the basic-auth user or read key (`name` or
   `reader:<hash>`): it is the score's `by`, `next` returns only items assigned to it or no one, and
   others answer 403.

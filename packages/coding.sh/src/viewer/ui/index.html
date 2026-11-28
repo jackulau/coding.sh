@@ -9301,39 +9301,46 @@ async function showReviews(seq) {
     announce("No review queues");
     return;
   }
-  swap(slot, h("ul", { class: "review-list" }, items.map((q) => h("li", { class: "panel review-row" },
-    h("div", { class: "review-row-head" },
-      h("h2", null, h("a", { href: "#/review/" + encodeURIComponent(q.queue) }, q.queue)),
-      h("span", { class: "badge", title: "Score config" }, q.config)),
-    reviewBar(q),
-    h("p", { class: "meta" }, reviewCounts(q)),
-    q.where ? h("p", { class: "meta mono truncate", title: q.where }, q.where) : null))));
+  swap(slot, h("ul", { class: "review-list" }, items.map((q) => {
+    const qConfigs = q.configs && q.configs.length ? q.configs : [q.config];
+    return h("li", { class: "panel review-row" },
+      h("div", { class: "review-row-head" },
+        h("h2", null, h("a", { href: "#/review/" + encodeURIComponent(q.queue) }, q.queue)),
+        ...qConfigs.map((c) => h("span", { class: "badge", title: "Score config" }, c))),
+      reviewBar(q),
+      h("p", { class: "meta" }, reviewCounts(q)),
+      q.where ? h("p", { class: "meta mono truncate", title: q.where }, q.where) : null);
+  })));
   announce(plural(items.length, "review queue"));
 }
-/** The score control for a config: the value it holds (undefined while none is given), and the y, n and 1 to 9 keys. */
-function reviewControl(cfg, values) {
+/** The score control for a config: the value it holds (undefined while none is given), and the y, n and 1 to 9 keys (when single). */
+function reviewControl(cfg, values, idx, nameFallback) {
+  const multi = idx !== undefined && idx !== null;
+  const labelId = multi ? "rv-label-" + idx : "rv-label";
+  const valueId = multi ? "rv-value-" + idx : "rv-value";
+  const cfgName = cfg ? cfg.name : (nameFallback || "Score");
   const type = cfg ? cfg.dataType : "text";
   const choice = type === "boolean" || type === "categorical";
   // Buttons take their group's name from a plain heading: a <label> needs a field to point at.
-  const label = h(choice ? "p" : "label", { class: "review-label", for: choice ? null : "rv-value", id: "rv-label" }, cfg ? cfg.name : "Score", cfg && cfg.description ? h("span", { class: "meta" }, " · " + cfg.description) : null);
+  const label = h(choice ? "p" : "label", { class: "review-label", for: choice ? null : valueId, id: labelId }, cfgName, cfg && cfg.description ? h("span", { class: "meta" }, " · " + cfg.description) : null);
   if (choice) {
-    const opts = type === "boolean" ? [[true, "Yes", "y"], [false, "No", "n"]] : (cfg.categories || []).map((c, i) => [c, c, i < 9 ? String(i + 1) : ""]);
+    const opts = type === "boolean" ? [[true, "Yes", multi ? "" : "y"], [false, "No", multi ? "" : "n"]] : (cfg.categories || []).map((c, i) => [c, c, !multi && i < 9 ? String(i + 1) : ""]);
     let picked;
     const pick = (v) => { picked = v; opts.forEach(([o], i) => btns[i].setAttribute("aria-pressed", String(o === v))); };
     const btns = opts.map(([v, text, key]) => h("button", { class: type === "boolean" ? "btn btn-label " + (v ? "is-pass" : "is-fail") : "chip", type: "button", "aria-pressed": "false", "aria-keyshortcuts": key || null,
       title: key ? text + " (" + key + ")" : null, onclick: () => pick(v) }, key && type === "categorical" ? h("span", { class: "count" }, key) : null, text));
     const byKey = (k) => { const i = opts.findIndex((o) => o[2] === k); if (i < 0) return false; pick(opts[i][0]); };
-    return { type, el: [label, h("div", { class: "chips review-opts", role: "group", "aria-labelledby": "rv-label" }, btns)], value: () => picked, byKey, need: "Pick a value first" };
+    return { name: cfgName, type, el: [label, h("div", { class: "chips review-opts", role: "group", "aria-labelledby": labelId }, btns)], value: () => picked, byKey, need: "Pick a value first" };
   }
   if (type === "numeric") {
     const has = (n) => typeof n === "number";
     const range = has(cfg.min) && has(cfg.max) ? cfg.min + " to " + cfg.max : has(cfg.min) ? "at least " + cfg.min : has(cfg.max) ? "at most " + cfg.max : "";
-    const input = h("input", { class: "field review-num", type: "number", id: "rv-value", name: "value", inputmode: "decimal", step: "any", min: has(cfg.min) ? cfg.min : null, max: has(cfg.max) ? cfg.max : null, placeholder: range || "A number", autocomplete: "off" });
+    const input = h("input", { class: "field review-num", type: "number", id: valueId, name: multi ? "value-" + cfgName : "value", inputmode: "decimal", step: "any", min: has(cfg.min) ? cfg.min : null, max: has(cfg.max) ? cfg.max : null, placeholder: range || "A number", autocomplete: "off" });
     if (range) label.append(h("span", { class: "meta" }, " (" + range + ")"));
-    return { type, el: [label, input], value: () => { const t = input.value.trim(); return t === "" ? undefined : Number(t); }, byKey: () => false, need: "Enter a number" + (range ? ", " + range : "") };
+    return { name: cfgName, type, el: [label, input], value: () => { const t = input.value.trim(); return t === "" ? undefined : Number(t); }, byKey: () => false, need: "Enter a number" + (range ? ", " + range : "") };
   }
-  const input = h("textarea", { class: "cmt-input", id: "rv-value", name: "value", rows: "3", placeholder: cfg ? "Your score, in words" : values || "Your score" });
-  return { type, el: [label, input], value: () => (input.value.trim() ? input.value : undefined), byKey: () => false, need: "Write the score first" };
+  const input = h("textarea", { class: "cmt-input", id: valueId, name: multi ? "value-" + cfgName : "value", rows: "3", placeholder: cfg ? "Your score, in words" : values || "Your score" });
+  return { name: cfgName, type, el: [label, input], value: () => (input.value.trim() ? input.value : undefined), byKey: () => false, need: "Write the score first" };
 }
 async function showReviewQueue(seq, name) {
   const keys = { scope: "review", actions: {} };
@@ -9343,8 +9350,11 @@ async function showReviewQueue(seq, name) {
   setView(h("section", { class: "wrap view review", "aria-labelledby": "review-h" }, reviewHead(name, meta, true), barSlot, slot), true, keys);
   const path = "/api/review/" + encodeURIComponent(name);
   let configs = null;
-  const item = (it, s, cfg) => {
-    const ctl = reviewControl(cfg, it.values);
+  const item = (it, s, allConfigs) => {
+    const multi = Array.isArray(it.configs) && it.configs.length > 1;
+    const specs = multi ? it.configs : [{ name: it.config, values: it.values }];
+    const ctls = specs.map((spec, idx) => reviewControl(allConfigs.find((c) => c.name === spec.name), spec.values, multi ? idx : null, spec.name));
+    const single = ctls[0];
     const err = h("p", { class: "review-err", role: "alert" });
     const comment = h("textarea", { class: "cmt-input", id: "rv-comment", name: "comment", rows: "2", placeholder: "Why, for whoever reads the score later" });
     const href = it.sessionId ? sessionHref(it.sessionId, it.target === "event" ? it.targetId : undefined) : null;
@@ -9379,9 +9389,20 @@ async function showReviewQueue(seq, name) {
       await load();
     };
     const done = () => {
-      const v = ctl.value();
-      if (v === undefined || (typeof v === "number" && !Number.isFinite(v))) { err.textContent = ctl.need; return; }
-      const body = { value: v };
+      let body;
+      if (multi) {
+        const scores = {};
+        for (const ctl of ctls) {
+          const v = ctl.value();
+          if (v === undefined || (typeof v === "number" && !Number.isFinite(v))) { err.textContent = ctl.name + ": " + ctl.need; return; }
+          scores[ctl.name] = v;
+        }
+        body = { scores };
+      } else {
+        const v = single.value();
+        if (v === undefined || (typeof v === "number" && !Number.isFinite(v))) { err.textContent = single.need; return; }
+        body = { value: v };
+      }
       if (comment.value.trim()) body.comment = comment.value;
       void send(body, doneBtn);
     };
@@ -9390,13 +9411,18 @@ async function showReviewQueue(seq, name) {
     keys.actions.done = done;
     keys.actions.skip = () => { void send({ skip: true }, skipBtn); };
     keys.actions.session = () => { if (!href) return false; location.hash = href; };
-    keys.actions.yes = () => (ctl.type === "boolean" ? ctl.byKey("y") : false);
-    keys.actions.no = () => (ctl.type === "boolean" ? ctl.byKey("n") : false);
-    keys.actions.pick = (e) => (ctl.type === "categorical" ? ctl.byKey(e.key) : false);
+    if (!multi) {
+      keys.actions.yes = () => (single.type === "boolean" ? single.byKey("y") : false);
+      keys.actions.no = () => (single.type === "boolean" ? single.byKey("n") : false);
+      keys.actions.pick = (e) => (single.type === "categorical" ? single.byKey(e.key) : false);
+    }
     const u = s ? usageCost(s.stats && s.stats.usage, s.model) : null;
     const repo = s ? repoLabel(s) : "";
     const agent = it.agent || (s && s.agent);
     const flags = (it.flags && it.flags.length ? it.flags : s && s.flags) || [];
+    const scoreBlocks = multi
+      ? [...ctls.map((ctl) => h("div", { class: "review-score", "data-config": ctl.name }, ctl.el)), err]
+      : [h("div", { class: "review-score" }, single.el, err)];
     return h("article", { class: "panel review-item", "aria-labelledby": "rv-title", "data-item": String(it.item) },
       h("div", { class: "review-item-head" },
         h("h2", { id: "rv-title" }, href ? h("a", { href }, oneLine(it.title || (s && s.title)) || "Untitled session") : it.targetId),
@@ -9408,7 +9434,7 @@ async function showReviewQueue(seq, name) {
         u && !u.none ? h("span", { title: u.title }, u.text) : null,
         it.assignee ? h("span", null, "for " + it.assignee) : null),
       flags.length ? h("div", { class: "badges" }, flagBadges(flags)) : null,
-      h("div", { class: "review-score" }, ctl.el, err),
+      ...scoreBlocks,
       h("div", { class: "review-score" }, h("label", { class: "review-label", for: "rv-comment" }, "Comment ", h("span", { class: "meta" }, "(optional)")), comment),
       h("div", { class: "review-actions" }, doneBtn, skipBtn,
         href ? h("a", { class: "btn btn-ghost", href, "aria-keyshortcuts": "o", title: "Open the session (o)" }, "Open session") : null,
@@ -9430,7 +9456,8 @@ async function showReviewQueue(seq, name) {
     }
     if (!current(seq)) return;
     slot.removeAttribute("aria-busy");
-    meta.textContent = reviewCounts(st) + " · score config " + st.config;
+    const stConfigs = st.configs && st.configs.length > 1 ? st.configs : null;
+    meta.textContent = reviewCounts(st) + " · " + (stConfigs ? "score configs " + stConfigs.join(", ") : "score config " + st.config);
     swap(barSlot, reviewBar(st));
     for (const k of Object.keys(keys.actions)) delete keys.actions[k];
     // The control that had focus goes with the old item: the page takes it, so the keys go on working.
@@ -9445,7 +9472,7 @@ async function showReviewQueue(seq, name) {
       announce(note ? note : "Review queue finished");
       return;
     }
-    swap(slot, ...noted(item(it, s, configs.find((c) => c.name === it.config))));
+    swap(slot, ...noted(item(it, s, configs)));
     announce((note ? note + " " : "") + "Item " + it.item + ", " + plural(it.pending, "item") + " to go");
   }
   await load();
