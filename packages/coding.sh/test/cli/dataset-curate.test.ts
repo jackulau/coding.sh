@@ -2,7 +2,7 @@
 // Uses throwaway temp HOME / USERPROFILE / CODING_SH_HOME only.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
@@ -465,5 +465,113 @@ describe("coding.sh dataset filter", () => {
   it("rejects missing --out and inverted char bounds with exit 2", () => {
     assert.equal(runCli(["dataset", "filter", "raw-all"]).status, 2);
     assert.equal(runCli(["dataset", "filter", "raw-all", "--out", "x", "--min-chars", "100", "--max-chars", "10"]).status, 2);
+  });
+
+  it("supports --dedupe-method simhash and minhash across mine, stats, and filter", () => {
+    for (const method of ["simhash", "minhash"] as const) {
+      const dry = runJson<{ kept: number; droppedBy: Record<string, number> }>([
+        "dataset",
+        "mine",
+        `dedup-${method}`,
+        "--dedupe-near",
+        "0.75",
+        "--dedupe-method",
+        method,
+        "--dry-run",
+      ]);
+      assert.equal(dry.droppedBy["near-duplicate"], 1, method);
+      assert.equal(dry.kept, 5, method);
+
+      const st = runJson<{ nearDuplicates: { method?: string; pairs: number } }>([
+        "dataset",
+        "stats",
+        "raw-all",
+        "--near-threshold",
+        "0.75",
+        "--dedupe-method",
+        method,
+      ]);
+      assert.equal(st.nearDuplicates.method, method);
+      assert.equal(st.nearDuplicates.pairs, 1);
+
+      const flt = runJson<{ kept: number; droppedBy: Record<string, number> }>([
+        "dataset",
+        "filter",
+        "raw-all",
+        "--out",
+        `flt-${method}`,
+        "--dedupe-near",
+        "0.75",
+        "--dedupe-method",
+        method,
+        "--dry-run",
+      ]);
+      assert.equal(flt.droppedBy["near-duplicate"], 1, method);
+    }
+    assert.equal(runCli(["dataset", "mine", "bad", "--dedupe-method", "cosine"]).status, 2);
+  });
+
+  it("dataset pairs mines score-ranked preference pairs into a versioned dataset and JSONL file", async () => {
+    // sess-1000-note-flags (quality 0.92) and sess-2000-near-dup (quality 0.95) share a near-duplicate prompt!
+    const dry = runJson<{
+      outcome: string;
+      kept: number;
+      pairs: { chosenSessionId: string; rejectedSessionId: string; chosenScore: number; rejectedScore: number; margin: number }[];
+    }>(["dataset", "pairs", "dpo-dry", "--score", "quality", "--similarity", "0.85", "--dedupe-method", "simhash", "--dry-run"]);
+    assert.equal(dry.outcome, "dry-run");
+    assert.equal(dry.kept, 1);
+    assert.equal(dry.pairs[0]?.chosenSessionId, "sess-2000-near-dup");
+    assert.equal(dry.pairs[0]?.rejectedSessionId, "sess-1000-note-flags");
+    assert.equal(dry.pairs[0]?.chosenScore, 0.95);
+    assert.equal(dry.pairs[0]?.rejectedScore, 0.92);
+    assert.equal(await readDataset("dpo-dry"), undefined);
+
+    // High --min-margin filters out the 0.03 gap.
+    const strict = runJson<{ kept: number; droppedBy: Record<string, number> }>([
+      "dataset",
+      "pairs",
+      "dpo-strict",
+      "--score",
+      "quality",
+      "--min-margin",
+      "0.2",
+      "--dry-run",
+    ]);
+    assert.equal(strict.kept, 0);
+    assert.equal(strict.droppedBy["below-margin"], 1);
+
+    // Save into versioned dataset AND export DPO JSONL via --out.
+    const outFile = join(root, "dpo-pairs.jsonl");
+    const saved = runJson<{ outcome: string; kept: number; out: string; dataset: { id: string; cases: number } }>([
+      "dataset",
+      "pairs",
+      "dpo-saved",
+      "--score",
+      "quality",
+      "--similarity",
+      "0.85",
+      "--out",
+      outFile,
+    ]);
+    assert.equal(saved.outcome, "created");
+    assert.equal(saved.kept, 1);
+    assert.equal(saved.dataset.cases, 1);
+    assert.equal(saved.out, outFile);
+
+    const ds = await readDataset("dpo-saved");
+    assert.ok(ds && ds.cases.length === 1);
+    assert.ok(ds.cases[0]?.tags?.includes("preference-pair"));
+    const lines = readFileSync(outFile, "utf8").trim().split("\n");
+    assert.equal(lines.length, 1);
+    const rec = JSON.parse(lines[0]!) as { prompt: string; chosen: string; rejected: string; scoreName: string };
+    assert.equal(rec.scoreName, "quality");
+    assert.match(rec.prompt, /retry queue worker/i);
+    assert.match(rec.chosen, /dead-letter storage/i);
+    assert.match(rec.rejected, /dead-letter handling/i);
+
+    // Invalid flags exit 2.
+    assert.equal(runCli(["dataset", "pairs", "bad", "--similarity", "2"]).status, 2);
+    assert.equal(runCli(["dataset", "pairs", "bad", "--min-margin", "-1"]).status, 2);
+    assert.equal(runCli(["dataset", "pairs", "bad", "--dedupe-method", "bogus"]).status, 2);
   });
 });

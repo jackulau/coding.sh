@@ -1,21 +1,28 @@
-// coding.sh dataset add|import|list|mine|stats|filter
-import { resolve } from "node:path";
+// coding.sh dataset add|import|list|mine|pairs|stats|filter
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { scoreNumber } from "../../alerts/measure.ts";
 import { isProofLang, PROOF_LANGS, type ProofLang } from "../../core/proof.ts";
+import { createRedactor } from "../../core/redact.ts";
 import type { IndexStore, SessionFilter } from "../../core/types.ts";
 import {
   computeDatasetStats,
+  DEDUPE_METHODS,
+  DEFAULT_DEDUPE_METHOD,
   DEFAULT_NEAR_THRESHOLD,
   filterDatasetCases,
   mineDatasetSessions,
   parseMinScore,
   validateThreshold,
+  type DedupeMethod,
   type Difficulty,
   type MinScoreFilter,
 } from "../../datasets/curate.ts";
 import { addCases, assignSplits, caseFromSession, createDataset, DatasetError, loadDatasetFile, slugify } from "../../datasets/dataset.ts";
+import { DEFAULT_PAIR_SIMILARITY, minePreferencePairs, pairsToJsonl } from "../../datasets/pairs.ts";
 import { isProofStepOutcomeFilter, mineProofSteps, PROOF_STEP_OUTCOMES, type ProofStepOutcomeFilter } from "../../datasets/proof-mine.ts";
+import { isDedupeMethod } from "../../datasets/similarity.ts";
 import { FileEvalStore } from "../../datasets/store.ts";
 import type { CaseKind, Dataset, Split } from "../../datasets/types.ts";
 import { findSessions } from "../../query/run.ts";
@@ -71,6 +78,25 @@ function thresholdFlag(v: FlagValue, name: string): number | undefined {
   } catch (e) {
     throw new UsageError(e instanceof Error ? e.message : String(e), { reason: "invalid_argument" });
   }
+}
+
+function dedupeMethodFlag(v: FlagValue): DedupeMethod | undefined {
+  const raw = str(v);
+  if (raw === undefined) return undefined;
+  const norm = raw.trim().toLowerCase();
+  if (!isDedupeMethod(norm)) {
+    throw new UsageError(`--dedupe-method must be one of ${DEDUPE_METHODS.join(", ")}, got ${JSON.stringify(raw)}`, { reason: "invalid_argument" });
+  }
+  return norm;
+}
+
+function nonNegativeNumber(v: FlagValue, name: string): number | undefined {
+  const n = num(v);
+  if (n === undefined) return undefined;
+  if (!Number.isFinite(n) || n < 0) {
+    throw new UsageError(`--${name} must be a non-negative number, got ${n}`, { reason: "invalid_argument" });
+  }
+  return n;
 }
 
 function formatBreakdown(droppedBy: Record<string, number | undefined>): string {
@@ -152,6 +178,7 @@ export async function run(c: CommandContext): Promise<number> {
     positiveInt(c.flags.limit, "limit");
     nonNegativeInt(c.flags["min-turns"], "min-turns");
     thresholdFlag(c.flags["dedupe-near"], "dedupe-near");
+    dedupeMethodFlag(c.flags["dedupe-method"]);
     const proofSteps = c.flags["proof-steps"] === true;
     const rawProofLangs = list(c.flags["proof-lang"]);
     const rawProofOutcome = str(c.flags["proof-outcome"]);
@@ -176,9 +203,22 @@ export async function run(c: CommandContext): Promise<number> {
         throw new UsageError(e instanceof Error ? e.message : String(e), { reason: "invalid_argument" });
       }
     }
+  } else if (c.action === "pairs") {
+    safeSlug(c.positionals[0]!);
+    whereFlag(c);
+    if (str(c.flags.since) !== undefined) parseSinceWhen(str(c.flags.since)!);
+    positiveInt(c.flags.limit, "limit");
+    thresholdFlag(c.flags.similarity, "similarity");
+    dedupeMethodFlag(c.flags["dedupe-method"]);
+    nonNegativeNumber(c.flags["min-margin"], "min-margin");
+    const scoreName = str(c.flags.score);
+    if (scoreName !== undefined && !scoreName.trim()) {
+      throw new UsageError("--score needs a non-empty score name", { reason: "invalid_argument" });
+    }
   } else if (c.action === "stats") {
     safeSlug(c.positionals[0]!);
     thresholdFlag(c.flags["near-threshold"], "near-threshold");
+    dedupeMethodFlag(c.flags["dedupe-method"]);
   } else if (c.action === "filter") {
     safeSlug(c.positionals[0]!);
     const dst = str(c.flags.out);
@@ -190,6 +230,7 @@ export async function run(c: CommandContext): Promise<number> {
       throw new UsageError(`--min-chars (${minChars}) cannot exceed --max-chars (${maxChars})`, { reason: "invalid_argument" });
     }
     thresholdFlag(c.flags["dedupe-near"], "dedupe-near");
+    dedupeMethodFlag(c.flags["dedupe-method"]);
     positiveInt(c.flags.limit, "limit");
   }
 
@@ -295,6 +336,7 @@ export async function run(c: CommandContext): Promise<number> {
         const minScores = list(c.flags["min-score"]).map((raw) => parseMinScore(raw));
         const excludeFlagged = c.flags["exclude-flagged"] === true;
         const dedupeNear = thresholdFlag(c.flags["dedupe-near"], "dedupe-near");
+        const dedupeMethod = dedupeMethodFlag(c.flags["dedupe-method"]);
         const split = str(c.flags.split) as Split | undefined;
         const tags = list(c.flags.tag);
         const proofSteps = c.flags["proof-steps"] === true;
@@ -341,6 +383,7 @@ export async function run(c: CommandContext): Promise<number> {
             };
             if (minTurns !== undefined) proofOpts.minTurns = minTurns;
             if (dedupeNear !== undefined) proofOpts.dedupeNear = dedupeNear;
+            if (dedupeMethod !== undefined) proofOpts.dedupeMethod = dedupeMethod;
             if (split) proofOpts.split = split;
             if (tags.length) proofOpts.tags = tags;
             if (limit !== undefined) proofOpts.limit = limit;
@@ -358,6 +401,7 @@ export async function run(c: CommandContext): Promise<number> {
           };
           if (minTurns !== undefined) mineOpts.minTurns = minTurns;
           if (dedupeNear !== undefined) mineOpts.dedupeNear = dedupeNear;
+          if (dedupeMethod !== undefined) mineOpts.dedupeMethod = dedupeMethod;
           if (split) mineOpts.split = split;
           if (tags.length) mineOpts.tags = tags;
           if (limit !== undefined) mineOpts.limit = limit;
@@ -470,11 +514,194 @@ export async function run(c: CommandContext): Promise<number> {
         }
         return 0;
       }
+      case "pairs": {
+        const name = c.positionals[0]!;
+        const id = safeSlug(name);
+        const typed = whereFlag(c);
+        const sinceWhen = str(c.flags.since) !== undefined ? parseSinceWhen(str(c.flags.since)!) : undefined;
+        const agents = agentsFlag(c);
+        const repo = str(c.flags.repo);
+        const limit = positiveInt(c.flags.limit, "limit");
+        const scoreName = str(c.flags.score)?.trim() || undefined;
+        const minMargin = nonNegativeNumber(c.flags["min-margin"], "min-margin");
+        const similarity = thresholdFlag(c.flags.similarity, "similarity") ?? DEFAULT_PAIR_SIMILARITY;
+        const dedupeMethod = dedupeMethodFlag(c.flags["dedupe-method"]) ?? DEFAULT_DEDUPE_METHOD;
+        const split = str(c.flags.split) as Split | undefined;
+        const tags = list(c.flags.tag);
+        const outPath = str(c.flags.out) ? resolve(c.cwd, str(c.flags.out)!) : undefined;
+        const dryRun = c.flags["dry-run"] === true;
+        const note = str(c.flags.note);
+
+        await autoIngest(ctx, readIngest(c));
+        const scope = agentScope(agents, typed);
+        const scoped = withRepo(scope.where, repo, c);
+        const filter: SessionFilter = {};
+        if (scope.agent) filter.agent = scope.agent;
+        if (sinceWhen !== undefined) filter.since = sinceWhen.ms;
+        if (!scopesSubagents(typed?.root)) filter.parentSessionId = null;
+        if (!scopesRuns(typed?.root)) filter.runId = null;
+
+        let found;
+        try {
+          found = await findSessions(ctx.index, scoped ?? {}, { filter, limit: MINE_SCAN_CAP });
+        } catch (e) {
+          throw queryCliError(e);
+        }
+        const sessions = found.sessions;
+        const scoreMap = new Map<string, number>();
+        if (scoreName !== undefined) {
+          const allScores = await loadSessionScores(ctx.index, new Set(sessions.map((s) => s.id)), [{ name: scoreName, min: 0 }]);
+          for (const [sid, map] of allScores) {
+            const v = map.get(scoreName);
+            if (v !== undefined) scoreMap.set(sid, v);
+          }
+        }
+        const eventCache = new Map<string, AgentEvent[]>();
+        const getEvents = async (sid: string): Promise<readonly AgentEvent[]> => {
+          let evs = eventCache.get(sid);
+          if (!evs) {
+            evs = await ctx.index.listEvents(sid);
+            eventCache.set(sid, evs);
+          }
+          return evs;
+        };
+        const redact = createRedactor({
+          redact: [...new Set(["secrets", ...ctx.config.capture.redact])],
+          patterns: ctx.config.capture.redactPatterns,
+        });
+
+        const runPairs = (existing: Dataset | undefined) => {
+          const pairOpts: Parameters<typeof minePreferencePairs>[0] = {
+            sessions,
+            getEvents,
+            similarity,
+            method: dedupeMethod,
+            redact,
+          };
+          if (scoreName !== undefined) {
+            pairOpts.scoreName = scoreName;
+            pairOpts.scores = scoreMap;
+          }
+          if (minMargin !== undefined) pairOpts.minMargin = minMargin;
+          if (split) pairOpts.split = split;
+          if (tags.length) pairOpts.tags = tags;
+          if (limit !== undefined) pairOpts.limit = limit;
+          if (existing) pairOpts.existing = existing.cases;
+          return minePreferencePairs(pairOpts);
+        };
+
+        if (dryRun) {
+          const existing = await store.getDataset(id);
+          const report = await runPairs(existing);
+          if (out.json) {
+            const doc: Record<string, unknown> = {
+              outcome: "dry-run",
+              dataset: { id, name },
+              sessions: report.sessions,
+              clusters: report.clusters,
+              kept: report.kept,
+              dropped: report.dropped,
+              droppedBy: report.droppedBy,
+              pairs: report.pairs,
+            };
+            if (outPath) doc.out = outPath;
+            out.data(doc);
+          } else {
+            out.print(`Scanned ${plural(report.sessions, "session")} (${plural(report.clusters, "prompt cluster")}): ${plural(report.kept, "pair")} mined, ${report.dropped} dropped`);
+            const detail = formatBreakdown(report.droppedBy);
+            if (detail) out.note(`Dropped: ${detail}`);
+            out.note("Dry run: nothing written");
+          }
+          return 0;
+        }
+
+        let lastReport: Awaited<ReturnType<typeof runPairs>> | undefined;
+        let saved: { ds: Dataset; version: string; created: boolean } | undefined;
+        let existingWhenEmpty: Dataset | undefined;
+        for (let attempt = 1; ; attempt++) {
+          const existing = await store.getDataset(id);
+          const report = await runPairs(existing);
+          lastReport = report;
+          if (report.kept === 0) {
+            existingWhenEmpty = existing;
+            break;
+          }
+          let built: Dataset;
+          try {
+            built = existing ? addCases(existing, report.cases) : createDataset({ name, cases: report.cases });
+          } catch (e) {
+            if (e instanceof DatasetError) throw new UsageError(e.message, { reason: "invalid_case" });
+            throw e;
+          }
+          const ds = assignSplits(built);
+          try {
+            const putOpts: { note?: string; parent: string | null } = { parent: existing?.version ?? null };
+            if (note) putOpts.note = note;
+            const put = await store.putDataset(ds, putOpts);
+            saved = { ds, version: put.version, created: put.created };
+            break;
+          } catch (e) {
+            if (!(e instanceof DatasetConflict)) throw e;
+            if (attempt >= SAVE_ATTEMPTS) {
+              throw new CliError(`${name} kept changing while saving (${SAVE_ATTEMPTS} tries). Run the command again`, { reason: "conflict" });
+            }
+            await delay(10 + Math.random() * 40 * attempt);
+          }
+        }
+
+        const report = lastReport!;
+        if (outPath && report.pairs.length > 0) {
+          mkdirSync(dirname(outPath), { recursive: true });
+          writeFileSync(outPath, pairsToJsonl(report.pairs), "utf8");
+        }
+        if (!saved) {
+          const outcome = existingWhenEmpty ? "unchanged" : "empty";
+          if (out.json) {
+            const doc: Record<string, unknown> = {
+              outcome,
+              dataset: existingWhenEmpty ? summary(existingWhenEmpty) : null,
+              sessions: report.sessions,
+              clusters: report.clusters,
+              kept: 0,
+              dropped: report.dropped,
+              droppedBy: report.droppedBy,
+            };
+            out.data(doc);
+          } else {
+            out.note(`Scanned ${plural(report.sessions, "session")}: 0 pairs mined, ${report.dropped} dropped`);
+            const detail = formatBreakdown(report.droppedBy);
+            if (detail) out.note(`Dropped: ${detail}`);
+            if (existingWhenEmpty) out.ok(`${existingWhenEmpty.name} is unchanged`);
+          }
+          return 0;
+        }
+        if (out.json) {
+          const doc: Record<string, unknown> = {
+            outcome: saved.created ? "created" : "unchanged",
+            dataset: { ...summary(saved.ds), version: saved.version },
+            sessions: report.sessions,
+            clusters: report.clusters,
+            kept: report.kept,
+            dropped: report.dropped,
+            droppedBy: report.droppedBy,
+          };
+          if (outPath) doc.out = outPath;
+          out.data(doc);
+        } else {
+          const detail = formatBreakdown(report.droppedBy);
+          if (detail) out.note(`Dropped ${report.dropped} (${detail})`);
+          out.ok(saved.created ? `${saved.ds.name}: ${plural(saved.ds.cases.length, "case")} (+${plural(report.kept, "pair")})` : `${saved.ds.name} is unchanged`);
+          out.print(`${saved.ds.id}@${saved.version}`);
+          if (outPath) out.note(`Wrote ${plural(report.pairs.length, "pair")} to ${outPath}`);
+        }
+        return 0;
+      }
       case "stats": {
         const name = c.positionals[0]!;
         const id = safeSlug(name);
         const version = str(c.flags.version) ?? "latest";
         const nearThreshold = thresholdFlag(c.flags["near-threshold"], "near-threshold") ?? DEFAULT_NEAR_THRESHOLD;
+        const dedupeMethod = dedupeMethodFlag(c.flags["dedupe-method"]);
         const ds = await store.getDataset(id, version);
         if (!ds) {
           throw new CliError(`Can't find dataset ${JSON.stringify(name)}${version !== "latest" ? `@${version}` : ""}`, {
@@ -482,7 +709,9 @@ export async function run(c: CommandContext): Promise<number> {
             next: ["List datasets:", "coding.sh dataset list"],
           });
         }
-        const stats = computeDatasetStats(ds, { nearThreshold });
+        const statsOpts: Parameters<typeof computeDatasetStats>[1] = { nearThreshold };
+        if (dedupeMethod) statsOpts.dedupeMethod = dedupeMethod;
+        const stats = computeDatasetStats(ds, statsOpts);
         if (out.json) {
           out.data(stats);
           return 0;
@@ -528,6 +757,7 @@ export async function run(c: CommandContext): Promise<number> {
         const minChars = nonNegativeInt(c.flags["min-chars"], "min-chars");
         const maxChars = nonNegativeInt(c.flags["max-chars"], "max-chars");
         const dedupeNear = thresholdFlag(c.flags["dedupe-near"], "dedupe-near");
+        const dedupeMethod = dedupeMethodFlag(c.flags["dedupe-method"]);
         const limit = positiveInt(c.flags.limit, "limit");
         const dryRun = c.flags["dry-run"] === true;
         const note = str(c.flags.note);
@@ -547,6 +777,7 @@ export async function run(c: CommandContext): Promise<number> {
         if (minChars !== undefined) filterOpts.minChars = minChars;
         if (maxChars !== undefined) filterOpts.maxChars = maxChars;
         if (dedupeNear !== undefined) filterOpts.dedupeNear = dedupeNear;
+        if (dedupeMethod !== undefined) filterOpts.dedupeMethod = dedupeMethod;
         if (limit !== undefined) filterOpts.limit = limit;
 
         const report = filterDatasetCases(source.cases, filterOpts);

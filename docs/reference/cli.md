@@ -1929,6 +1929,7 @@ coding.sh dataset <action>
 | [`import`](#codingsh-dataset-import) | Import cases from a JSONL, JSON or CSV file |
 | [`list`](#codingsh-dataset-list) | List datasets |
 | [`mine`](#codingsh-dataset-mine) | Mine captured sessions into a versioned dataset with quality and near-duplicate filters |
+| [`pairs`](#codingsh-dataset-pairs) | Mine DPO/RLHF preference pairs (prompt, chosen, rejected) from sessions sharing a prompt |
 | [`stats`](#codingsh-dataset-stats) | Inspect a dataset's composition, input lengths and near-duplicate pairs |
 | [`filter`](#codingsh-dataset-filter) | Materialize a filtered child dataset from an existing dataset |
 
@@ -2005,7 +2006,8 @@ coding.sh dataset mine <NAME> [options]
 | `--min-turns <N>` |  | Only sessions with at least this many turns. |
 | `--min-score <NAME=VAL>` |  | Only sessions whose numeric or boolean score meets this minimum, e.g. quality=0.8 or quality&gt;=0.8 (repeatable) |
 | `--exclude-flagged` |  | Exclude sessions with a failure flag (notes compaction, step-retried and resumed, and colon tags are kept) |
-| `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this 5-shingle Jaccard similarity, e.g. 0.8 (in addition to exact dedup) |
+| `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this similarity threshold, e.g. 0.8 (in addition to exact dedup) |
+| `--dedupe-method <METHOD>` | `jaccard` | Near-duplicate similarity algorithm: 5-shingle jaccard, 64-bit simhash, or 64-perm minhash. One of: `jaccard`, `simhash`, `minhash`. |
 | `--split <SPLIT>` |  | Split for the mined cases (default: stable hash of the case id, 60/20/20) One of: `train`, `dev`, `test`. |
 | `--tag <TAG>` |  | Extra tag for every mined case (repeatable, or a comma list: a,b) |
 | `--proof-steps` |  | Mine formal-verification proof-step cases (failing proof goals with winning diffs or stuck goals) instead of whole-session cases. |
@@ -2020,6 +2022,41 @@ coding.sh dataset mine clean --where 'agent:claude-code' --min-turns 2 --exclude
 coding.sh dataset mine high-score --min-score quality>=0.8 --limit 50 --dry-run
 coding.sh dataset mine proof-bench --proof-steps --proof-lang lean,rocq
 coding.sh dataset mine stuck-proofs --proof-steps --proof-outcome stuck --dry-run
+```
+
+### `coding.sh dataset pairs`
+
+Mine DPO/RLHF preference pairs (prompt, chosen, rejected) from sessions sharing a prompt.
+
+```text
+coding.sh dataset pairs <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | Dataset name. |
+
+| Option | Default | Description |
+|---|---|---|
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--since <WHEN>` |  | Only at or after this time: 7d, 12h, 30m, today, yesterday or a date. A date without a zone is local time: 2026-11-09 is local midnight. |
+| `-a, --agent <AGENT>` |  | Only sessions from this agent (repeatable, or a comma list: a,b) |
+| `-r, --repo <DIR|NAME>` |  | Only sessions in this repo or under this directory. |
+| `--score <NAME>` |  | Rank pairs by this numeric or boolean session score instead of session outcome (tests passed / clean vs failed / flagged) |
+| `--min-margin <N>` |  | Minimum score or rank margin between chosen and rejected (default: strictly greater) |
+| `--similarity <0..1>` | `0.85` | Prompt similarity threshold for clustering sessions onto one prompt. |
+| `--dedupe-method <METHOD>` | `jaccard` | Similarity algorithm for prompt clustering: jaccard, simhash, or minhash. One of: `jaccard`, `simhash`, `minhash`. |
+| `--split <SPLIT>` |  | Split for the mined pair cases (default: stable hash of the pair id, 60/20/20) One of: `train`, `dev`, `test`. |
+| `--tag <TAG>` |  | Extra tag for every mined pair case (repeatable, or a comma list: a,b) |
+| `-n, --limit <N>` |  | Maximum preference pairs to keep. |
+| `-o, --out <FILE>` |  | Also write standard DPO JSONL ({prompt, chosen, rejected, ...}) to this file. |
+| `--note <TEXT>` |  | Version note. |
+| `--dry-run` |  | Show the exact changes without writing anything. |
+| `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
+
+```sh
+coding.sh dataset pairs dpo-v1 --where 'agent:claude-code' --score quality --min-margin 0.2
+coding.sh dataset pairs dpo-outcomes --similarity 0.85 --dedupe-method simhash --out pairs.jsonl
 ```
 
 ### `coding.sh dataset stats`
@@ -2037,11 +2074,12 @@ coding.sh dataset stats <NAME> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--version <VER>` |  | Dataset version (default: latest) |
-| `--near-threshold <0..1>` | `0.8` | 5-shingle Jaccard threshold for near-duplicate pair count. |
+| `--near-threshold <0..1>` | `0.8` | Similarity threshold for near-duplicate pair count. |
+| `--dedupe-method <METHOD>` | `jaccard` | Near-duplicate similarity algorithm: jaccard, simhash, or minhash. One of: `jaccard`, `simhash`, `minhash`. |
 
 ```sh
 coding.sh dataset stats clean
-coding.sh dataset stats clean --near-threshold 0.7 --json
+coding.sh dataset stats clean --near-threshold 0.7 --dedupe-method minhash --json
 ```
 
 ### `coding.sh dataset filter`
@@ -2065,7 +2103,8 @@ coding.sh dataset filter <SRC> [options]
 | `--difficulty <LEVEL>` |  | Keep only cases at these difficulty levels (repeatable, or a comma list: medium,hard) One of: `easy`, `medium`, `hard`. |
 | `--min-chars <N>` |  | Minimum input character length. |
 | `--max-chars <N>` |  | Maximum input character length. |
-| `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this 5-shingle Jaccard similarity, e.g. 0.8. |
+| `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this similarity threshold, e.g. 0.8. |
+| `--dedupe-method <METHOD>` | `jaccard` | Near-duplicate similarity algorithm: jaccard, simhash, or minhash. One of: `jaccard`, `simhash`, `minhash`. |
 | `-n, --limit <N>` |  | Maximum cases to keep. |
 | `--note <TEXT>` |  | Version note. |
 | `--dry-run` |  | Show the exact changes without writing anything. |
