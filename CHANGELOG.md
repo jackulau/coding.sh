@@ -12,6 +12,7 @@ grouped by area, with links to the docs for the details.
 ### Added
 
 - **Scores.** Scorer identity (`by` on scores, labels, comments and review completions) can be configured via `CODING_SH_USER` or `[user] name` (`coding.sh config set user.name <name>`) before falling back to the OS username. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#user))
+- **Work.** Added `coding.sh work --mode hitl|autonomous` filtering, `--by repo|branch|stage` grouping across CLI and `/api/work`, and MCP `work` filter parity (`agent`, `repo`, `stage`, `mode`, `by`). ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#surfaces))
 
 ### Fixed
 

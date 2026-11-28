@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { buildSession, FLAGS } from "../../src/core/sessions.ts";
-import { BUCKETS, buildWorkQueue, changedPaths, countsLine, groupWorkItems, INFERRED_RUNNING_MS, needYou, PROBABLY_CLOSED_MS, resumeCommand, selectBatchAckTargets, settleWorkFiles, STAGE_WHY_MAX, STAGES, stagesLine, STALL_MS, SUPERVISION_RISKS, WORK_KINDS, workFiles, workItemId, workItemJson, workJson, workStage } from "../../src/core/work.ts";
+import { BUCKETS, buildWorkQueue, changedPaths, countsLine, groupWorkBy, groupWorkItems, INFERRED_RUNNING_MS, needYou, PROBABLY_CLOSED_MS, resumeCommand, selectBatchAckTargets, settleWorkFiles, STAGE_WHY_MAX, STAGES, stagesLine, STALL_MS, SUPERVISION_RISKS, WORK_GROUP_BY, WORK_KINDS, WORK_MODES, workFiles, workItemId, workItemJson, workJson, workStage } from "../../src/core/work.ts";
 import { addAck, addSnooze, emptyOverlay, readOverlay, writeOverlay } from "../../src/core/work-overlay.ts";
 import type { AgentEvent, Session, Waiting } from "../../src/schema/index.ts";
 import { mkSession } from "../cli/_cmd.ts";
@@ -818,5 +818,60 @@ describe("supervision risk and proof status", () => {
     // With all: true, doneHigh is also included.
     const highAll = queue(all, { risks: ["high"], all: true });
     assert.deepEqual(highAll.items.map((i) => i.primaryId).sort(), ["done-high", "rev-high", "run-high"]);
+  });
+
+  test("workMode classifies hitl vs autonomous, omits unknown, and modes filter narrows queue", () => {
+    const interactive = sess("hitl-launch", 10 * MIN, { stats: { launch: "interactive", filesChanged: 1 } });
+    const hostRoot = sess("hitl-host", 11 * MIN, { host: "t3code", stats: { filesChanged: 1 } });
+    const multiTurn = sess("hitl-turns", 12 * MIN, { stats: { turns: 3, filesChanged: 1 } });
+    const waiting = open("hitl-wait", 2 * MIN, { stats: { waiting: wait("permission", ago(2 * MIN), "t1") } });
+    const headless = sess("auto-headless", 13 * MIN, { stats: { launch: "headless", filesChanged: 1 } });
+    const harness = sess("auto-harness", 14 * MIN, { parent: { sessionId: "orch", type: "harness" }, stats: { filesChanged: 1 } });
+    const wf = sess("auto-wf", 15 * MIN, { parent: { sessionId: "orch", workflowId: "w1", workflowName: "nightly" }, stats: { filesChanged: 1 } });
+    const hostChild = sess("auto-delegated", 16 * MIN, { host: "t3code", parent: { sessionId: "hitl-host", type: "delegate" }, stats: { filesChanged: 1 } });
+    const unknown = sess("no-signal", 17 * MIN, { stats: { filesChanged: 1 } });
+    const all = [interactive, hostRoot, multiTurn, waiting, headless, harness, wf, hostChild, unknown];
+
+    const full = queue(all, { all: true });
+    const byPrimary = new Map(full.items.map((i) => [i.primaryId, i]));
+    assert.equal(byPrimary.get("hitl-launch")!.mode, "hitl");
+    assert.equal(byPrimary.get("hitl-host")!.mode, "hitl");
+    assert.equal(byPrimary.get("hitl-turns")!.mode, "hitl");
+    assert.equal(byPrimary.get("hitl-wait")!.mode, "hitl");
+    assert.equal(byPrimary.get("auto-headless")!.mode, "autonomous");
+    assert.equal(byPrimary.get("auto-harness")!.mode, "autonomous");
+    assert.equal(byPrimary.get("auto-wf")!.mode, "autonomous");
+    assert.equal(byPrimary.get("auto-delegated")!.mode, "autonomous");
+    assert.equal(byPrimary.get("no-signal")!.mode, undefined);
+    assert.equal("mode" in workItemJson(byPrimary.get("no-signal")!), false);
+
+    assert.deepEqual(WORK_MODES, ["hitl", "autonomous"]);
+    const hitlOnly = queue(all, { modes: ["hitl"] });
+    assert.deepEqual(hitlOnly.items.map((i) => i.primaryId).sort(), ["hitl-host", "hitl-launch", "hitl-turns", "hitl-wait"]);
+    const autoOnly = queue(all, { modes: ["autonomous"] });
+    assert.deepEqual(autoOnly.items.map((i) => i.primaryId).sort(), ["auto-delegated", "auto-harness", "auto-headless", "auto-wf"]);
+  });
+
+  test("groupWorkBy groups by repo (using repoMain), branch, and stage in STAGES order", () => {
+    const a = sess("a", 5 * MIN, { cwd: "/work/demo", repo: { root: "/work/demo", head: "", branch: "feat/a" }, stats: { filesChanged: 1 } });
+    const b = sess("b", 6 * MIN, { cwd: "/work/demo-wt", repo: { root: "/work/demo-wt", main: "/work/demo", head: "", branch: "feat/b" }, stats: { filesChanged: 1 } });
+    const c = open("c", 2 * MIN, { cwd: "/work/api", repo: { root: "/work/api", head: "", branch: "feat/a" }, stats: { waiting: wait("question", ago(2 * MIN)) } });
+    const d = sess("d", 10 * MIN, { cwd: undefined, stats: { testsFailed: 1 } });
+    const q = queue([a, b, c, d], { all: true });
+
+    assert.deepEqual(WORK_GROUP_BY, ["repo", "branch", "stage"]);
+    const byRepo = groupWorkBy(q.items, "repo");
+    assert.deepEqual(byRepo.map((g) => [g.key, g.count]), [["/work/api", 1], ["(no repo)", 1], ["/work/demo", 2]]);
+    const byBranch = groupWorkBy(q.items, "branch");
+    assert.deepEqual(byBranch.map((g) => [g.key, g.count]), [["feat/a", 2], ["(no branch)", 1], ["feat/b", 1]]);
+    const byStage = groupWorkBy(q.items, "stage");
+    assert.deepEqual(byStage.map((g) => [g.key, g.label, g.count]), [["review", "Review", 3], ["approval", "Approval", 1]]);
+
+    const doc = workJson(q, { since: ago(60 * MIN), limit: 10, by: "stage" });
+    assert.equal(doc.by, "stage");
+    assert.equal((doc.grouped as unknown[]).length, 2);
+    const plainDoc = workJson(q, { since: ago(60 * MIN), limit: 10 });
+    assert.equal("by" in plainDoc, false);
+    assert.equal("grouped" in plainDoc, false);
   });
 });

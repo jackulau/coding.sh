@@ -1485,8 +1485,10 @@ coding.sh work [action] [options]
 | `--all` |  | Also list hidden items: running, done, acknowledged or snoozed. |
 | `--stage <STAGES>` |  | Only items in these stages, hidden ones too (repeatable, or a comma list: review,approval) One of: `planning`, `executing`, `review`, `approval`, `done`. |
 | `--kind <KINDS>` |  | Only items of these kinds: research or change (repeatable, or a comma list) One of: `research`, `change`. |
+| `--mode <MODES>` |  | Only items in these execution modes: hitl or autonomous (repeatable, or a comma list) One of: `hitl`, `autonomous`. |
 | `--bucket <BUCKETS>` |  | Only active items in these buckets (repeatable, or a comma list: blocked,failed) One of: `blocked`, `failed`, `stalled`, `turn`, `review`. |
 | `--risk <LEVELS>` |  | Only items with this supervision risk (medium or high, including running items; repeatable, or a comma list) One of: `medium`, `high`. |
+| `--by <FIELD>` |  | Group listed items by repo, branch or stage instead of bucket. One of: `repo`, `branch`, `stage`. |
 | `--q <TEXT>` |  | Only items matching this text in title, repo, branch, id, workflow name or reason. |
 | `-r, --repo <PATH>` |  | Only items whose root session ran under this directory, or in a repo with this name (default: every repo) |
 | `-a, --agent <AGENT>` |  | Only sessions from this agent (repeatable, or a comma list: a,b) |
@@ -1499,6 +1501,7 @@ coding.sh work
 coding.sh work --agent claude-code --since 24h
 coding.sh work --repo . --json
 coding.sh work --stage approval
+coding.sh work --mode autonomous --by repo
 coding.sh work --risk high
 coding.sh work show w3f9a1c
 coding.sh work ack w3f9a1c
@@ -1552,6 +1555,7 @@ coding.sh work ack [id] [options]
 | `--bucket <BUCKET>` |  | Acknowledge active items in this bucket. One of: `blocked`, `failed`, `stalled`, `turn`, `review`. |
 | `--dry-run` |  | List the items that would be acknowledged without writing work.json. |
 | `--kind <KINDS>` |  | Narrow a batch ack to these kinds: research or change. One of: `research`, `change`. Repeatable. Takes a comma list too (a,b). |
+| `--mode <MODES>` |  | Narrow a batch ack to these execution modes: hitl or autonomous. One of: `hitl`, `autonomous`. Repeatable. Takes a comma list too (a,b). |
 | `--risk <LEVELS>` |  | Narrow a batch ack to items with this supervision risk (medium or high; repeatable, or a comma list) One of: `medium`, `high`. |
 | `--q <TEXT>` |  | Narrow a batch ack to items matching this text. |
 | `-r, --repo <PATH>` |  | Narrow a batch ack to items in this directory or repo. |

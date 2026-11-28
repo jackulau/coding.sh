@@ -767,5 +767,18 @@ describe("viewer /api/work supervisionRisk and proof status", () => {
     const bad = await get("/api/work?risk=bogus");
     assert.equal(bad.status, 400);
     assert.match(bad.json().error, /--risk must be one of medium, high/);
+
+    const byRepo = await get("/api/work?by=repo");
+    assert.equal(byRepo.status, 200, byRepo.body);
+    assert.equal(byRepo.json().by, "repo");
+    assert.ok(Array.isArray(byRepo.json().grouped));
+
+    const badMode = await get("/api/work?mode=bogus");
+    assert.equal(badMode.status, 400);
+    assert.match(badMode.json().error, /--mode must be one of hitl, autonomous/);
+
+    const badBy = await get("/api/work?by=bogus");
+    assert.equal(badBy.status, 400);
+    assert.match(badBy.json().error, /--by must be one of repo, branch, stage/);
   });
 });
