@@ -141,16 +141,48 @@ function counts(q: ReviewQueue, items: readonly ReviewItem[]): QueueStatus {
   return { queue: q.name, config: q.config, done, skipped, total: items.length };
 }
 
-export async function queueStatus(index: IndexStore, name: string): Promise<QueueStatus> {
+export interface QueueScopeOptions {
+  /** Whether the caller may see this session (a project-scoped key). Default: every session. */
+  visible?: (sessionId: string) => Promise<boolean>;
+}
+
+async function visibleItems(
+  items: readonly ReviewItem[],
+  visible: ((sessionId: string) => Promise<boolean>) | undefined,
+  cache?: Map<string, boolean>,
+): Promise<ReviewItem[]> {
+  if (!visible) return [...items];
+  const seen = cache ?? new Map<string, boolean>();
+  const out: ReviewItem[] = [];
+  for (const it of items) {
+    if (it.sessionId !== undefined) {
+      let ok = seen.get(it.sessionId);
+      if (ok === undefined) {
+        ok = await visible(it.sessionId);
+        seen.set(it.sessionId, ok);
+      }
+      if (!ok) continue;
+    }
+    out.push(it);
+  }
+  return out;
+}
+
+export async function queueStatus(index: IndexStore, name: string, o: QueueScopeOptions = {}): Promise<QueueStatus> {
   const q = await getQueue(index, name);
-  return counts(q, await reviewStore(index).listReviewItems(q.name));
+  const items = await visibleItems(await reviewStore(index).listReviewItems(q.name), o.visible);
+  return counts(q, items);
 }
 
 /** Every queue with its counts and query, by name. */
-export async function listQueues(index: IndexStore): Promise<(QueueStatus & { where: string; createdAt: number })[]> {
+export async function listQueues(index: IndexStore, o: QueueScopeOptions = {}): Promise<(QueueStatus & { where: string; createdAt: number })[]> {
   const store = reviewStore(index);
+  const seen = o.visible ? new Map<string, boolean>() : undefined;
   const out = [];
-  for (const q of await store.listReviewQueues()) out.push({ ...counts(q, await store.listReviewItems(q.name)), where: q.where, createdAt: q.createdAt });
+  for (const q of await store.listReviewQueues()) {
+    const items = await visibleItems(await store.listReviewItems(q.name), o.visible, seen);
+    out.push({ ...counts(q, items), where: q.where, createdAt: q.createdAt });
+  }
   return out;
 }
 
@@ -183,42 +215,39 @@ export function configValues(c: ScoreConfig | undefined): string {
   return "text";
 }
 
-export interface NextOptions {
+export interface NextOptions extends QueueScopeOptions {
   /** Only items for this person or key, or for no one. Undefined: every item. */
   assignee?: string;
-  /** Whether the caller may see this session (a project-scoped key). Default: every session. */
-  visible?: (sessionId: string) => Promise<boolean>;
 }
 
 /** The first pending item the caller may take, or undefined when there is none. */
 export async function nextItem(index: IndexStore, name: string, o: NextOptions = {}): Promise<NextItem | undefined> {
   const q = await getQueue(index, name);
   const items = await reviewStore(index).listReviewItems(q.name);
-  const pending = items.filter((it) => it.status === "pending" && (o.assignee === undefined || it.assignee === undefined || it.assignee === o.assignee));
-  for (const it of pending) {
-    if (o.visible && it.sessionId !== undefined && !(await o.visible(it.sessionId))) continue;
-    const s: Session | undefined = it.sessionId !== undefined ? await index.getSession(it.sessionId) : undefined;
-    const config = (await listScoreConfigs(index)).find((c) => c.name === q.config);
-    const values = configValues(config);
-    const about: Pick<NextItem, "sessionId" | "assignee" | "title" | "agent"> = {};
-    if (it.sessionId !== undefined) about.sessionId = it.sessionId;
-    if (it.assignee !== undefined) about.assignee = it.assignee;
-    if (s?.title !== undefined) about.title = s.title;
-    if (s) about.agent = s.agent;
-    return {
-      queue: q.name,
-      item: it.id,
-      target: it.target,
-      targetId: it.targetId,
-      ...about,
-      flags: s?.flags ?? [],
-      config: q.config,
-      values,
-      command: `coding.sh review done ${q.name} ${it.id} <${values}>`,
-      pending: pending.length,
-    };
-  }
-  return undefined;
+  const candidates = items.filter((it) => it.status === "pending" && (o.assignee === undefined || it.assignee === undefined || it.assignee === o.assignee));
+  const pending = await visibleItems(candidates, o.visible);
+  const it = pending[0];
+  if (!it) return undefined;
+  const s: Session | undefined = it.sessionId !== undefined ? await index.getSession(it.sessionId) : undefined;
+  const config = (await listScoreConfigs(index)).find((c) => c.name === q.config);
+  const values = configValues(config);
+  const about: Pick<NextItem, "sessionId" | "assignee" | "title" | "agent"> = {};
+  if (it.sessionId !== undefined) about.sessionId = it.sessionId;
+  if (it.assignee !== undefined) about.assignee = it.assignee;
+  if (s?.title !== undefined) about.title = s.title;
+  if (s) about.agent = s.agent;
+  return {
+    queue: q.name,
+    item: it.id,
+    target: it.target,
+    targetId: it.targetId,
+    ...about,
+    flags: s?.flags ?? [],
+    config: q.config,
+    values,
+    command: `coding.sh review done ${q.name} ${it.id} <${values}>`,
+    pending: pending.length,
+  };
 }
 
 /**

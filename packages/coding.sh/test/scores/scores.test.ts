@@ -1,11 +1,15 @@
 // Score checks that the API and CLI tests don't reach: bounds, coercions, ids, and stores without scores.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { describe, it } from "node:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir, userInfo } from "node:os";
+import { join } from "node:path";
+import { after, describe, it } from "node:test";
 import type { ScoreConfig } from "../../src/core/types.ts";
-import { addScore, addScoreConfig, checkValue, defaultScoreId, parseScore, parseScoreConfig, ScoreError, scoreFilter } from "../../src/scores/scores.ts";
+import { addScore, addScoreConfig, checkValue, defaultScoreId, parseScore, parseScoreConfig, ScoreError, scoreFilter, whoami } from "../../src/scores/scores.ts";
 import { fixtureSession } from "../../src/store/conformance.ts";
-import { MemoryIndexStore } from "../../src/store/memory.ts";
+import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
+import { startViewer } from "../../src/viewer/server.ts";
 
 const d = { by: "me", source: "api" as const, now: 1000 };
 const range: ScoreConfig = { id: "r", name: "r", dataType: "numeric", min: 0, max: 1, ts: 0 };
@@ -97,5 +101,70 @@ describe("scores", () => {
     const index = new MemoryIndexStore() as unknown as Record<string, unknown>;
     const bare = Object.assign(Object.create(Object.getPrototypeOf(index)), index, { putScore: undefined, listScores: undefined });
     await assert.rejects(addScore(bare, { target: "run", targetId: "r", name: "x", value: 1 }, d), (e) => e instanceof ScoreError && e.status === 501);
+  });
+
+  describe("scorer identity (whoami & viewer)", () => {
+    const dirs: string[] = [];
+    after(() => {
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+    });
+    const mkHome = (toml?: string): NodeJS.ProcessEnv => {
+      const dir = mkdtempSync(join(tmpdir(), "csh-whoami-"));
+      dirs.push(dir);
+      const home = join(dir, "data");
+      mkdirSync(home, { recursive: true });
+      if (toml !== undefined) writeFileSync(join(home, "config.toml"), toml);
+      return { CODING_SH_HOME: home, HOME: join(dir, "u"), USERPROFILE: join(dir, "u") };
+    };
+
+    it("resolves CODING_SH_USER > [user] name > OS username fallback", () => {
+      const envCfg = mkHome('[user]\nname = "cfg-reviewer"\n');
+      assert.equal(whoami({ ...envCfg, CODING_SH_USER: "  env-reviewer  " }), "env-reviewer");
+      assert.equal(whoami({ ...envCfg, CODING_SH_USER: "   " }), "cfg-reviewer");
+      assert.equal(whoami({ ...envCfg, CODING_SH_USER: "bad\nname" }), "cfg-reviewer");
+      assert.equal(whoami(envCfg), "cfg-reviewer");
+
+      const envEmpty = mkHome("");
+      const expectedOs = (() => {
+        try {
+          return userInfo().username || "local";
+        } catch {
+          return "local";
+        }
+      })();
+      assert.equal(whoami(envEmpty), expectedOs);
+      assert.equal(whoami(mkHome('[user]\nname = "   "\n')), expectedOs);
+    });
+
+    it("viewer uses CODING_SH_USER and [user] name for scores and labels", async () => {
+      const index = new MemoryIndexStore();
+      await index.upsertSession(fixtureSession({ id: "s1" }));
+      const envCfg = mkHome('[user]\nname = "alice-cfg"\n');
+      const v1 = await startViewer({ index, blobs: new MemoryBlobStore(), port: 0, env: envCfg });
+      try {
+        const res = await fetch(`http://127.0.0.1:${v1.port}/api/scores`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${v1.token}`, "content-type": "application/json", connection: "close" },
+          body: JSON.stringify({ sessionId: "s1", name: "quality", value: 4 }),
+        });
+        assert.equal(res.status, 201);
+        assert.equal(((await res.json()) as { by: string }).by, "alice-cfg");
+      } finally {
+        await v1.close();
+      }
+
+      const v2 = await startViewer({ index, blobs: new MemoryBlobStore(), port: 0, env: { ...envCfg, CODING_SH_USER: "bob-env" } });
+      try {
+        const res = await fetch(`http://127.0.0.1:${v2.port}/api/labels`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${v2.token}`, "content-type": "application/json", connection: "close" },
+          body: JSON.stringify({ sessionId: "s1", value: "pass" }),
+        });
+        assert.equal(res.status, 201);
+        assert.equal(((await res.json()) as { by: string }).by, "bob-env");
+      } finally {
+        await v2.close();
+      }
+    });
   });
 });

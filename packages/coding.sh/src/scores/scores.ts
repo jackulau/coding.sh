@@ -6,6 +6,7 @@
 // values of one score name: a value outside its range or categories is refused.
 import { createHash } from "node:crypto";
 import { userInfo } from "node:os";
+import { readConfiguredUser } from "../core/config.ts";
 import type { IndexStore, Score, ScoreConfig, ScoreDataType, ScoreFilter, ScoreSource, ScoreTarget } from "../core/types.ts";
 
 export const SCORE_TARGETS: readonly ScoreTarget[] = ["session", "event", "case", "run"];
@@ -334,8 +335,15 @@ export function scoreNumber(s: Pick<Score, "dataType" | "value">): number | unde
   return undefined;
 }
 
-/** Who is scoring from the CLI or MCP: the OS user, as the viewer records labels. */
-export function whoami(): string {
+/**
+ * Who is scoring from the CLI, MCP, or local viewer:
+ * CODING_SH_USER > `[user] name` in config.toml > OS username > "local".
+ */
+export function whoami(env: NodeJS.ProcessEnv = process.env, configFile?: string): string {
+  const fromEnv = env.CODING_SH_USER?.trim();
+  if (fromEnv && fromEnv.length <= 100 && !/[\u0000-\u001f]/.test(fromEnv)) return fromEnv;
+  const fromConfig = readConfiguredUser(env, configFile);
+  if (fromConfig) return fromConfig;
   try {
     return userInfo().username || "local";
   } catch {

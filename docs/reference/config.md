@@ -38,7 +38,7 @@ arrays, and keeps the rest of the file as it is. It also sets `refine.maxCostRis
 `refine.canary_model`, `serve.forward.endpoint` and the `[proxy]` keys. Edit the file by hand for sinks, prices, gateway
 and the other serve settings.
 
-`config get <key>` reads the single keys on this page, the `[refine]`, `[proxy]` and `[serve]` ones
+`config get <key>` reads the single keys on this page, the `[user]`, `[refine]`, `[proxy]` and `[serve]` ones
 too, and says "is not set" for one the file leaves out. It does not read the `[prices]` table or
 `[[serve.projects]]` by key; plain `config get` prints them.
 
@@ -97,6 +97,12 @@ Applied by `coding.sh gc`.
 | Key | Default | Settable | What |
 |---|---|---|---|
 | `update.check` | `true` | yes | Check for a new release in the background, at most once a day. `coding.sh serve` never checks. |
+
+## `[user]`
+
+| Key | Default | Settable | What |
+|---|---|---|---|
+| `user.name` | OS username (or `"local"`) | yes | Author recorded in `by` on scores, labels, viewer comments and review completions when no `coding.sh serve` read key or basic-auth user applies. `CODING_SH_USER` overrides it; repo configs are ignored. |
 
 ## `[[sinks]]`
 
@@ -328,6 +334,7 @@ Read only by `coding.sh serve`. Every key has an environment variable, which win
 | Variable | What |
 |---|---|
 | `CODING_SH_HOME` | Data directory. Default `~/.coding.sh`. Use a temp dir in tests and CI to keep runs out of your history. |
+| `CODING_SH_USER` | Author recorded in `by` on scores, labels, viewer comments and review completions across CLI, MCP, `coding.sh ui` and unauthenticated loopback `coding.sh serve`. Overrides `[user] name` and the OS username; authenticated `serve` read keys and basic auth still win. |
 | `CODING_SH_STORE_URL` | Index store for every command; same as `--store`. Skips the automatic ingest of the local spool. |
 | `CODING_SH_BLOB_URL` | Blob store; same as `--blobs`. |
 | `CODING_SH_DEV_REAL_STORE=1` | Lets coding.sh run from a source checkout open the default home. Without it, or `CODING_SH_HOME` or a store URL, such a run stops before it opens anything. Migrations still wait for the install that owns the store ([Store version errors](https://coding.sh/docs/troubleshooting#store-version-errors)). |

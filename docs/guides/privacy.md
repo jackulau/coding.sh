@@ -54,9 +54,9 @@ tool calls with their input and output, file changes, errors, model names, token
   your sessions anywhere.
 - **A repo's `redactPatterns` are literal text.** Regular expressions count only from your own
   config.
-- **Scorer names.** Scores, labels, viewer comments and review items store the local OS username
-  (`os.userInfo().username`, or `"local"`) in `by` across CLI, MCP, `coding.sh ui` and
-  unauthenticated loopback `coding.sh serve`; `export labels` and `scores` include `by`.
+- **Scorer names.** Scores, labels, comments and review items store `CODING_SH_USER`, `[user] name`,
+  or the OS username (`"local"` fallback) in `by`; authenticated `serve` uses its key or basic-auth
+  name. `export labels` and `scores` include `by`.
 
 ## Redaction
 

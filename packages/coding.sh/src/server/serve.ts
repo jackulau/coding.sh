@@ -356,6 +356,8 @@ export async function startServe(cfg: ServeConfig, o: ServeOptions = {}): Promis
     // Configured projects plus those in the data (a viewer replica, or keys since removed).
     projects: async () => [...new Set([...cfg.projects, ...(await storeProjects(index))])],
     updateStatus: noUpdates,
+    env: cfg.env,
+    configFile: cfg.configFile,
   });
 
   let storeOk = true;

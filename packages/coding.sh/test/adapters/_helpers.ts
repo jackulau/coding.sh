@@ -92,7 +92,7 @@ export function tmpEnv(): TmpEnv {
   const home = join(root, "home");
   const dataHome = join(root, "coding.sh");
   mkdirSync(home, { recursive: true });
-  const keys = ["HOME", "USERPROFILE", "CODING_SH_HOME", ...AGENT_HOME_KEYS, "PATH"];
+  const keys = ["HOME", "USERPROFILE", "CODING_SH_HOME", "CODING_SH_USER", ...AGENT_HOME_KEYS, "PATH"];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   for (const k of keys) if (k !== "PATH") delete process.env[k];
   process.env.HOME = home;

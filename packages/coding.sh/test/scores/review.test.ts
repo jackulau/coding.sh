@@ -10,7 +10,7 @@ import { after, before, describe, test } from "node:test";
 import type { IndexStore, ReviewItem } from "../../src/core/types.ts";
 import { reviewCliError } from "../../src/cli/commands/review.ts";
 import { CliError } from "../../src/cli/output.ts";
-import { completeItem, createQueue, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
+import { completeItem, createQueue, listQueues, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
 import { addScore, addScoreConfig } from "../../src/scores/scores.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
@@ -142,6 +142,11 @@ describe("createQueue, nextItem, completeItem, skipItem", () => {
     assert.equal((await nextItem(index, "bobs"))?.item, 1);
     const hidden = await nextItem(index, "bobs", { visible: async (sid) => sid !== "c3" });
     assert.equal(hidden?.targetId, "c2");
+    assert.equal(hidden?.pending, 2, "pending counts only visible items");
+    assert.deepEqual(await queueStatus(index, "bobs", { visible: async (sid) => sid === "c1" }), { queue: "bobs", config: "correct", done: 0, skipped: 0, total: 1 });
+    assert.deepEqual((await listQueues(index, { visible: async (sid) => sid === "c1" })).map(({ createdAt: _c, ...q }) => q), [
+      { queue: "bobs", config: "correct", done: 0, skipped: 0, total: 1, where: "agent:codex" },
+    ]);
     await assert.rejects(completeItem(index, "bobs", 1, true, humanWrite(index), { assignee: "alice" }), (e: unknown) => e instanceof ReviewError && e.status === 403);
   });
 
@@ -249,7 +254,7 @@ describe("review on the CLI and /api/review on the local ui", () => {
     ok(["review", "create", "cli", "--where", "agent:codex", "--config", "correct", "--sample", "2"]);
     const next = ok(["review", "next", "cli"]);
     assert.match(next.stdout, /Item 1 of cli \(2 pending items\)/);
-    assert.match(next.stderr + next.stdout, /coding\.sh review done cli 1 <true\|false>/);
+    assert.match(next.stderr + next.stdout, /(?:coding\.sh|codingsh) review done cli 1 <true\|false>/);
     const bad = cli(["review", "done", "cli", "1", "maybe"]);
     assert.equal(bad.status, 2, bad.stderr);
     assert.match(bad.stderr, /true or false/);
@@ -345,15 +350,50 @@ describe("/api/review through the viewer handler (as serve mounts it)", () => {
     assert.equal((alice.json.score as Record<string, unknown>).by, "alice");
   });
 
-  test("a project-scoped key sees none of another project's items", async () => {
-    const index = await seeded(new MemoryIndexStore());
+  test("a project-scoped key sees none of another project's items or counts", async () => {
+    const index = new MemoryIndexStore();
+    await index.upsertSession(session("a1", { agent: "codex", project: "alpha", startedAt: T0 + 1000 }));
+    await index.upsertSession(session("a2", { agent: "codex", project: "alpha", startedAt: T0 + 2000 }));
+    await index.upsertSession(session("a3", { agent: "codex", project: "alpha", startedAt: T0 + 3000 }));
+    await index.upsertSession(session("b1", { agent: "codex", project: "beta", startedAt: T0 + 4000 }));
+    await index.upsertSession(session("b2", { agent: "codex", project: "beta", startedAt: T0 + 5000 }));
+    await addScoreConfig(index, { name: "correct", dataType: "boolean" }, T0);
     await createQueue(index, { name: "q", where: "agent:codex", config: "correct" });
+    // Order (newest first): 1=b2, 2=b1, 3=a3, 4=a2, 5=a1. Complete b2 (done) and skip a3 (skipped).
+    await completeItem(index, "q", 1, true, humanWrite(index));
+    await skipItem(index, "q", 3);
     const http = await mount(index);
-    const scoped = { "x-project": "elsewhere" };
-    assert.equal((await http("GET", "/api/review/q/next", undefined, scoped)).status, 204);
-    assert.equal((await http("POST", "/api/review/q/1", { value: true }, scoped)).status, 404);
-    assert.equal((await http("POST", "/api/review/q/1", { skip: true }, scoped)).status, 404);
-    assert.equal((await queueStatus(index, "q")).done, 0);
+
+    const elsewhere = { "x-project": "elsewhere" };
+    assert.equal((await http("GET", "/api/review/q/next", undefined, elsewhere)).status, 204);
+    const elsewhereList = (await http("GET", "/api/review", undefined, elsewhere)).json.items as Record<string, unknown>[];
+    assert.deepEqual(elsewhereList.map(({ createdAt: _c, ...q }) => q), [{ queue: "q", config: "correct", done: 0, skipped: 0, total: 0, where: "agent:codex" }]);
+    assert.deepEqual((await http("GET", "/api/review/q", undefined, elsewhere)).json, { queue: "q", config: "correct", done: 0, skipped: 0, total: 0 });
+    const missing = await http("POST", "/api/review/q/999", { value: true }, elsewhere);
+    assert.equal(missing.status, 404);
+    assert.doesNotMatch(String(missing.json.error), /its items are 1 to/);
+    assert.equal((await http("POST", "/api/review/q/1", { value: true }, elsewhere)).status, 404);
+    assert.equal((await http("POST", "/api/review/q/1", { skip: true }, elsewhere)).status, 404);
+
+    const alpha = { "x-project": "alpha" };
+    assert.deepEqual((await http("GET", "/api/review/q", undefined, alpha)).json, { queue: "q", config: "correct", done: 0, skipped: 1, total: 3 });
+    const alphaList = (await http("GET", "/api/review", undefined, alpha)).json.items as Record<string, unknown>[];
+    assert.deepEqual(alphaList.map(({ createdAt: _c, ...q }) => q), [{ queue: "q", config: "correct", done: 0, skipped: 1, total: 3, where: "agent:codex" }]);
+    const alphaNext = await http("GET", "/api/review/q/next", undefined, alpha);
+    assert.equal(alphaNext.status, 200);
+    assert.equal(alphaNext.json.targetId, "a2");
+    assert.equal(alphaNext.json.pending, 2, "alpha sees only alpha's 2 pending items, not beta's");
+
+    const beta = { "x-project": "beta" };
+    assert.deepEqual((await http("GET", "/api/review/q", undefined, beta)).json, { queue: "q", config: "correct", done: 1, skipped: 0, total: 2 });
+    const betaNext = await http("GET", "/api/review/q/next", undefined, beta);
+    assert.equal(betaNext.status, 200);
+    assert.equal(betaNext.json.targetId, "b1");
+    assert.equal(betaNext.json.pending, 1);
+
+    // Unscoped caller still sees every project's totals.
+    assert.deepEqual((await http("GET", "/api/review/q")).json, { queue: "q", config: "correct", done: 1, skipped: 1, total: 5 });
+    assert.equal((await queueStatus(index, "q")).done, 1);
   });
 
   test("a store without review queues answers 501", async () => {

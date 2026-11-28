@@ -110,6 +110,37 @@ export function readUserConfigTable(env: NodeJS.ProcessEnv = process.env, file?:
   return { table: existsSync(path) ? readToml(path) : {}, file: path };
 }
 
+const MAX_USER_NAME = 100;
+
+/** Validates a `[user] name` value; throws ConfigError when invalid. */
+export function validateUserName(v: unknown, file?: string): string {
+  if (typeof v !== "string") throw new ConfigError(`user.name must be a string, got ${JSON.stringify(v)}`, file);
+  const s = v.trim();
+  if (!s || s.length > MAX_USER_NAME || /[\u0000-\u001f]/.test(s)) {
+    throw new ConfigError(`user.name must be 1-${MAX_USER_NAME} non-whitespace characters with no control characters`, file);
+  }
+  return s;
+}
+
+/**
+ * Reads `[user] name` from the user's config.toml (never a repo config).
+ * Returns undefined when absent, invalid, or unreadable.
+ */
+export function readConfiguredUser(env: NodeJS.ProcessEnv = process.env, file?: string): string | undefined {
+  try {
+    const { table } = readUserConfigTable(env, file);
+    const user = table.user;
+    if (!user || typeof user !== "object" || Array.isArray(user)) return undefined;
+    const raw = (user as TomlTable).name;
+    if (typeof raw !== "string") return undefined;
+    const s = raw.trim();
+    if (!s || s.length > MAX_USER_NAME || /[\u0000-\u001f]/.test(s)) return undefined;
+    return s;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Applies the nearest `.coding.sh/config.toml` above `cwd` (if any) onto `base`. */
 export function resolveRepoConfig(base: Config, cwd: string, env: NodeJS.ProcessEnv = process.env): Config {
   const file = findRepoConfig(cwd, env);

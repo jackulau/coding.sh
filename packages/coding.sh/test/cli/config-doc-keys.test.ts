@@ -84,8 +84,8 @@ test("config get knows every documented key; an unset one says so instead of 'un
   assert.match(bad.error?.message, /Unknown config key/);
 });
 
-test("config set takes refine.maxCostRise, refine.canary_model and serve.forward.endpoint, and get reads them back", async () => {
-  for (const [key, raw, want] of [["refine.maxCostRise", "100%", "100%"], ["refine.canary_model", "claude-haiku-4-5", "claude-haiku-4-5"], ["serve.forward.endpoint", "http://localhost:4318", "http://localhost:4318"]] as const) {
+test("config set takes refine.maxCostRise, refine.canary_model, serve.forward.endpoint and user.name, and get reads them back", async () => {
+  for (const [key, raw, want] of [["refine.maxCostRise", "100%", "100%"], ["refine.canary_model", "claude-haiku-4-5", "claude-haiku-4-5"], ["serve.forward.endpoint", "http://localhost:4318", "http://localhost:4318"], ["user.name", "alice-reviewer", "alice-reviewer"]] as const) {
     assert.ok((SETTABLE as readonly string[]).includes(key));
     const s = await runCmd(config, sb, { action: "set", positionals: [key, raw], json: true });
     assert.equal(s.error, undefined, `${key}: ${s.error?.message}`);
@@ -96,6 +96,9 @@ test("config set takes refine.maxCostRise, refine.canary_model and serve.forward
   const text = readFileSync(join(sb.env.CODING_SH_HOME!, "config.toml"), "utf8");
   assert.match(text, /\[refine\]\nmaxCostRise = "100%"/);
   assert.match(text, /\[serve\.forward\]\nendpoint = /);
+  assert.match(text, /\[user\]\nname = "alice-reviewer"/);
+  const badUser = await runCmd(config, sb, { action: "set", positionals: ["user.name", "   "] });
+  assert.equal(badUser.error?.reason, "invalid_value");
 });
 
 test("config set refuses a refine.maxCostRise that is not a rise", async () => {

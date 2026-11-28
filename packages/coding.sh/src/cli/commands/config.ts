@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ConfigError, defaultConfigToml, loadConfig, readUserConfigTable } from "../../core/config.ts";
+import { ConfigError, defaultConfigToml, loadConfig, readUserConfigTable, validateUserName } from "../../core/config.ts";
 import { paths } from "../../core/paths.ts";
 import { parseToml, stringifyToml, TomlError } from "../../core/toml.ts";
 import { upstreamProblem } from "../../proxy/state.ts";
@@ -32,6 +32,7 @@ export const SETTABLE = [
   "retention.keepSpoolDays",
   "retention.toolOutputDays",
   "update.check",
+  "user.name",
   "refine.maxCostRise",
   "refine.canary_model",
   "serve.forward.endpoint",
@@ -47,6 +48,7 @@ export const SETTABLE = [
  * that use them read them there. `config get` answers them from the file, and says "not set" when absent.
  */
 export const FILE_KEYS = [
+  "user.name",
   "refine.protect", "refine.autoProtect", "refine.maxCostRise", "refine.canary_model",
   "serve.host", "serve.port", "serve.retention_days", "serve.log", "serve.queue_max_events", "serve.queue_max_bytes",
   "serve.insecure", "serve.trust_proxy", "serve.cors_origins", "serve.allowed_hosts",
@@ -293,6 +295,10 @@ export async function run(c: CommandContext): Promise<number> {
     if (key.startsWith("refine.")) {
       refineSection(parseToml(after, probe), probe);
       if (key === "refine.canary_model" && !raw.trim()) throw new ConfigError("refine.canary_model must be a model name", probe);
+    }
+    if (key === "user.name") {
+      const user = parseToml(after, probe).user as Record<string, unknown> | undefined;
+      validateUserName(user?.name, probe);
     }
     if (was !== undefined && !onlyKeyChanged(was, now, key)) {
       throw new CliError(`Can't set ${key}: the edit would change other settings too`, {
