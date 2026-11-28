@@ -170,7 +170,12 @@ export function lineProblems(line, ranges, root = ROOT) {
 export function unreleased(lines) {
   const start = lines.findIndex((l) => l.startsWith("## "));
   if (start === -1) return { error: "no version heading (## [x.y.z] - Unreleased)" };
-  if (!/^## \[\d+\.\d+\.\d+\] - Unreleased$/.test(lines[start])) return { error: `the first version, "${lines[start]}", is released; add a "## [x.y.z] - Unreleased" heading first` };
+  if (/^## \[\d+\.\d+\.\d+\] - \d{4}-\d{2}-\d{2}$/.test(lines[start])) {
+    return { released: true, error: `the first version, "${lines[start]}", is released; add a "## [x.y.z] - Unreleased" heading first` };
+  }
+  if (!/^## \[\d+\.\d+\.\d+\] - Unreleased$/.test(lines[start])) {
+    return { error: `the first version, "${lines[start]}", is not "## [x.y.z] - Unreleased"` };
+  }
   let end = lines.findIndex((l, i) => i > start && l.startsWith("## "));
   if (end === -1) end = lines.length;
   return { start, end };
@@ -195,6 +200,7 @@ function bullets(lines, block) {
 export function check(md, { root = ROOT, name = "CHANGELOG.md" } = {}) {
   const lines = md.split(/\r?\n/);
   const block = unreleased(lines);
+  if (block.released) return [];
   if (block.error) return [`${name}: ${block.error}`];
   const ranges = fontRanges(root);
   const problems = [];
