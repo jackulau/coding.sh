@@ -3,6 +3,8 @@ export * from "./curate.ts";
 export * from "./dataset.ts";
 export * from "./hash.ts";
 export * from "./kinds.ts";
+export * from "./pairs.ts";
 export * from "./proof-mine.ts";
+export * from "./similarity.ts";
 export * from "./store.ts";
 export * from "./types.ts";

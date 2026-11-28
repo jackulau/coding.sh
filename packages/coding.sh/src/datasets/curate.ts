@@ -5,7 +5,22 @@ import { jaccardSets, shingles } from "../refine/mine.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { caseContentHash, caseFromSession, DatasetError, type CaseFromSessionOpts } from "./dataset.ts";
 import { canonicalJson } from "./hash.ts";
+import {
+  DEDUPE_METHODS,
+  DEFAULT_DEDUPE_METHOD,
+  DEFAULT_MINHASH_PERMS,
+  MinHashIndex,
+  minhashSignature,
+  minhashSimilarity,
+  SimHashIndex,
+  simhash64,
+  simhashSimilarity,
+  validateDedupeMethod,
+  type DedupeMethod,
+} from "./similarity.ts";
 import { CASE_KINDS, SPLITS, type Case, type CaseKind, type Dataset, type Split } from "./types.ts";
+
+export { DEDUPE_METHODS, DEFAULT_DEDUPE_METHOD, type DedupeMethod };
 
 export const DIFFICULTIES = ["easy", "medium", "hard"] as const;
 export type Difficulty = (typeof DIFFICULTIES)[number];
@@ -127,36 +142,50 @@ export interface NearDedupeOpts {
   existing?: readonly Case[];
   /** Character shingle width (default 5). */
   shingleSize?: number;
+  /** Near-duplicate similarity method: exact 5-shingle `jaccard` (default), `simhash`, or `minhash`. */
+  method?: DedupeMethod;
 }
 
 interface KeptEntry {
   case: Case;
   mutable: boolean;
   norm: string;
-  sh: Set<string>;
+  sh?: Set<string>;
 }
 
 export class CaseDeduper {
   private readonly threshold: number | undefined;
   private readonly shingleSize: number;
+  private readonly method: DedupeMethod;
   private readonly byHash = new Map<string, KeptEntry>();
   private readonly byNorm = new Map<string, KeptEntry>();
   private readonly kept: KeptEntry[] = [];
+  private readonly simhashIndex: SimHashIndex<KeptEntry> | undefined;
+  private readonly minhashIndex: MinHashIndex<KeptEntry> | undefined;
 
-  constructor(threshold: number | undefined, shingleSize: number, existing: readonly Case[] = []) {
+  constructor(threshold: number | undefined, shingleSize: number, existing: readonly Case[] = [], method: DedupeMethod = DEFAULT_DEDUPE_METHOD) {
     if (threshold !== undefined) validateThreshold(threshold, "near-duplicate threshold");
     this.threshold = threshold;
     this.shingleSize = shingleSize;
+    this.method = validateDedupeMethod(method, "near-duplicate method");
+    if (threshold !== undefined && this.method === "simhash") this.simhashIndex = new SimHashIndex<KeptEntry>(threshold);
+    if (threshold !== undefined && this.method === "minhash") this.minhashIndex = new MinHashIndex<KeptEntry>(threshold, DEFAULT_MINHASH_PERMS);
     for (const c of existing) this.register(c, false);
   }
 
   private register(c: Case, mutable: boolean): KeptEntry {
     const hash = caseContentHash(c);
     const norm = this.threshold !== undefined ? normalizeForSimilarity(caseInputText(c.input)) : "";
-    const sh = this.threshold !== undefined ? shingles(norm, this.shingleSize) : new Set<string>();
-    const entry: KeptEntry = { case: c, mutable, norm, sh };
+    const entry: KeptEntry = { case: c, mutable, norm };
+    if (this.threshold !== undefined && this.method === "jaccard") {
+      entry.sh = shingles(norm, this.shingleSize);
+    }
     if (!this.byHash.has(hash)) this.byHash.set(hash, entry);
-    if (this.threshold !== undefined && !this.byNorm.has(norm)) this.byNorm.set(norm, entry);
+    if (this.threshold !== undefined && !this.byNorm.has(norm)) {
+      this.byNorm.set(norm, entry);
+      if (this.simhashIndex) this.simhashIndex.add(simhash64(norm, this.shingleSize), entry);
+      if (this.minhashIndex) this.minhashIndex.add(minhashSignature(norm, { shingleSize: this.shingleSize }), entry);
+    }
     this.kept.push(entry);
     return entry;
   }
@@ -180,15 +209,46 @@ export class CaseDeduper {
       if (sameNorm) {
         return { dropped: c.id, kept: sameNorm.case.id, similarity: 1, kind: "near" };
       }
+      if (this.simhashIndex) {
+        const fp = simhash64(norm, this.shingleSize);
+        const hit = this.simhashIndex.findMatch(fp);
+        if (hit) {
+          return { dropped: c.id, kept: hit.value.case.id, similarity: roundSim(hit.similarity), kind: "near" };
+        }
+        const copy: Case = { ...c };
+        if (c.tags) copy.tags = [...c.tags];
+        const entry: KeptEntry = { case: copy, mutable: true, norm };
+        this.byHash.set(hash, entry);
+        this.byNorm.set(norm, entry);
+        this.simhashIndex.add(fp, entry);
+        this.kept.push(entry);
+        return undefined;
+      }
+      if (this.minhashIndex) {
+        const sig = minhashSignature(norm, { shingleSize: this.shingleSize });
+        const hit = this.minhashIndex.findMatch(sig);
+        if (hit) {
+          return { dropped: c.id, kept: hit.value.case.id, similarity: roundSim(hit.similarity), kind: "near" };
+        }
+        const copy: Case = { ...c };
+        if (c.tags) copy.tags = [...c.tags];
+        const entry: KeptEntry = { case: copy, mutable: true, norm };
+        this.byHash.set(hash, entry);
+        this.byNorm.set(norm, entry);
+        this.minhashIndex.add(sig, entry);
+        this.kept.push(entry);
+        return undefined;
+      }
       const sh = shingles(norm, this.shingleSize);
       for (const prev of this.kept) {
-        const minSize = Math.min(sh.size, prev.sh.size);
-        const maxSize = Math.max(sh.size, prev.sh.size);
+        const prevSh = prev.sh!;
+        const minSize = Math.min(sh.size, prevSh.size);
+        const maxSize = Math.max(sh.size, prevSh.size);
         if (maxSize === 0) {
           return { dropped: c.id, kept: prev.case.id, similarity: 1, kind: "near" };
         }
         if (minSize / maxSize < this.threshold) continue;
-        const sim = jaccardSets(sh, prev.sh);
+        const sim = jaccardSets(sh, prevSh);
         if (sim >= this.threshold) {
           return { dropped: c.id, kept: prev.case.id, similarity: roundSim(sim), kind: "near" };
         }
@@ -212,10 +272,10 @@ export class CaseDeduper {
   }
 }
 
-/** Drops exact duplicates and near-duplicate inputs at or above `threshold` (5-shingle Jaccard). */
+/** Drops exact duplicates and near-duplicate inputs at or above `threshold` (Jaccard, SimHash, or MinHash). */
 export function dedupeNearCases(cases: readonly Case[], threshold: number, opts: NearDedupeOpts = {}): NearDedupeReport {
   validateThreshold(threshold, "near-duplicate threshold");
-  const deduper = new CaseDeduper(threshold, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, opts.existing);
+  const deduper = new CaseDeduper(threshold, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, opts.existing, opts.method ?? DEFAULT_DEDUPE_METHOD);
   const duplicates: NearDedupeDrop[] = [];
   let exactDropped = 0;
   let nearDropped = 0;
@@ -270,6 +330,7 @@ export interface MineSessionsOpts {
   minScores?: readonly MinScoreFilter[];
   excludeFlagged?: boolean;
   dedupeNear?: number;
+  dedupeMethod?: DedupeMethod;
   split?: Split;
   tags?: string[];
   limit?: number;
@@ -303,7 +364,7 @@ export async function mineDatasetSessions(opts: MineSessionsOpts): Promise<MineS
     throw new DatasetError(`--limit must be a whole number of at least 1, got ${opts.limit}`);
   }
 
-  const deduper = new CaseDeduper(opts.dedupeNear, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, opts.existing);
+  const deduper = new CaseDeduper(opts.dedupeNear, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, opts.existing, opts.dedupeMethod ?? DEFAULT_DEDUPE_METHOD);
   const droppedBy: Partial<Record<MineDropReason, number>> = {};
   const duplicates: NearDedupeDrop[] = [];
   let kept = 0;
@@ -381,13 +442,20 @@ export interface DatasetStats {
   inputChars: LengthSummary | null;
   nearDuplicates: {
     threshold: number;
+    method?: DedupeMethod;
     pairs: number;
   };
 }
 
-/** Counts unordered case pairs whose normalized input 5-shingle Jaccard similarity meets `threshold`. */
-export function countNearDuplicatePairs(cases: readonly Case[], threshold = DEFAULT_NEAR_THRESHOLD, shingleSize = DEFAULT_SHINGLE_SIZE): number {
+/** Counts unordered case pairs whose normalized input similarity meets `threshold` (Jaccard, SimHash, or MinHash). */
+export function countNearDuplicatePairs(
+  cases: readonly Case[],
+  threshold = DEFAULT_NEAR_THRESHOLD,
+  shingleSize = DEFAULT_SHINGLE_SIZE,
+  method: DedupeMethod = DEFAULT_DEDUPE_METHOD,
+): number {
   validateThreshold(threshold, "--near-threshold");
+  validateDedupeMethod(method, "--dedupe-method");
   if (cases.length < 2) return 0;
   // Bucket identical normalized texts so repeated inputs count in O(1).
   const buckets = new Map<string, number>();
@@ -395,11 +463,34 @@ export function countNearDuplicatePairs(cases: readonly Case[], threshold = DEFA
     const norm = normalizeForSimilarity(caseInputText(c.input));
     buckets.set(norm, (buckets.get(norm) ?? 0) + 1);
   }
-  const unique = [...buckets.entries()].map(([norm, count]) => ({ count, sh: shingles(norm, shingleSize) }));
   let pairs = 0;
-  for (const u of unique) {
-    if (u.count > 1) pairs += (u.count * (u.count - 1)) / 2;
+  for (const count of buckets.values()) {
+    if (count > 1) pairs += (count * (count - 1)) / 2;
   }
+  const entries = [...buckets.entries()];
+  if (method === "simhash") {
+    const fps = entries.map(([norm, count]) => ({ count, fp: simhash64(norm, shingleSize) }));
+    for (let i = 0; i < fps.length; i++) {
+      const a = fps[i]!;
+      for (let j = i + 1; j < fps.length; j++) {
+        const b = fps[j]!;
+        if (simhashSimilarity(a.fp, b.fp) >= threshold) pairs += a.count * b.count;
+      }
+    }
+    return pairs;
+  }
+  if (method === "minhash") {
+    const sigs = entries.map(([norm, count]) => ({ count, sig: minhashSignature(norm, { shingleSize }) }));
+    for (let i = 0; i < sigs.length; i++) {
+      const a = sigs[i]!;
+      for (let j = i + 1; j < sigs.length; j++) {
+        const b = sigs[j]!;
+        if (minhashSimilarity(a.sig, b.sig) >= threshold) pairs += a.count * b.count;
+      }
+    }
+    return pairs;
+  }
+  const unique = entries.map(([norm, count]) => ({ count, sh: shingles(norm, shingleSize) }));
   for (let i = 0; i < unique.length; i++) {
     const a = unique[i]!;
     for (let j = i + 1; j < unique.length; j++) {
@@ -418,9 +509,10 @@ export function countNearDuplicatePairs(cases: readonly Case[], threshold = DEFA
 }
 
 /** Computes composition, input-length summary, and near-duplicate pair count for a dataset. */
-export function computeDatasetStats(ds: Dataset, opts: { nearThreshold?: number; shingleSize?: number } = {}): DatasetStats {
+export function computeDatasetStats(ds: Dataset, opts: { nearThreshold?: number; shingleSize?: number; dedupeMethod?: DedupeMethod } = {}): DatasetStats {
   const threshold = opts.nearThreshold ?? DEFAULT_NEAR_THRESHOLD;
   validateThreshold(threshold, "--near-threshold");
+  const method = opts.dedupeMethod ? validateDedupeMethod(opts.dedupeMethod, "--dedupe-method") : undefined;
 
   const splits: Record<Split, number> & { unassigned?: number } = { train: 0, dev: 0, test: 0 };
   let unassigned = 0;
@@ -456,7 +548,9 @@ export function computeDatasetStats(ds: Dataset, opts: { nearThreshold?: number;
     inputChars = { min: lengths[0]!, median, max: lengths[lengths.length - 1]! };
   }
 
-  const pairs = countNearDuplicatePairs(ds.cases, threshold, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE);
+  const pairs = countNearDuplicatePairs(ds.cases, threshold, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, method ?? DEFAULT_DEDUPE_METHOD);
+  const nearDuplicates: DatasetStats["nearDuplicates"] = { threshold, pairs };
+  if (method && method !== DEFAULT_DEDUPE_METHOD) nearDuplicates.method = method;
   const stats: DatasetStats = {
     id: ds.id,
     name: ds.name,
@@ -465,7 +559,7 @@ export function computeDatasetStats(ds: Dataset, opts: { nearThreshold?: number;
     splits,
     tags,
     inputChars,
-    nearDuplicates: { threshold, pairs },
+    nearDuplicates,
   };
   if (Object.keys(kinds).length > 0) stats.kinds = kinds;
   if (Object.keys(difficulty).length > 0) stats.difficulty = difficulty;
@@ -491,6 +585,7 @@ export interface FilterCasesOpts {
   minChars?: number;
   maxChars?: number;
   dedupeNear?: number;
+  dedupeMethod?: DedupeMethod;
   limit?: number;
   shingleSize?: number;
 }
@@ -523,7 +618,10 @@ export function filterDatasetCases(cases: readonly Case[], opts: FilterCasesOpts
   const splitSet = opts.splits?.length ? new Set<Split>(opts.splits) : undefined;
   const tagSet = opts.tags?.length ? new Set<string>(opts.tags) : undefined;
   const diffSet = opts.difficulties?.length ? new Set<Difficulty>(opts.difficulties) : undefined;
-  const deduper = opts.dedupeNear !== undefined ? new CaseDeduper(opts.dedupeNear, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE) : undefined;
+  const deduper =
+    opts.dedupeNear !== undefined
+      ? new CaseDeduper(opts.dedupeNear, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, [], opts.dedupeMethod ?? DEFAULT_DEDUPE_METHOD)
+      : undefined;
 
   const droppedBy: Partial<Record<FilterDropReason, number>> = {};
   const duplicates: NearDedupeDrop[] = [];

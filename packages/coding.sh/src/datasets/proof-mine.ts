@@ -28,7 +28,7 @@ import { createRedactor, type Redactor } from "../core/redact.ts";
 import { normalizeTracePath, shellCommand, shellDiffOrigin, shellWrites } from "../core/shell-diff.ts";
 import { isShellCall } from "../core/shell-tools.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
-import { CaseDeduper, DEFAULT_SHINGLE_SIZE, validateThreshold, type MinScoreFilter, type NearDedupeDrop } from "./curate.ts";
+import { CaseDeduper, DEFAULT_DEDUPE_METHOD, DEFAULT_SHINGLE_SIZE, validateThreshold, type DedupeMethod, type MinScoreFilter, type NearDedupeDrop } from "./curate.ts";
 import { caseContentHash, DatasetError, normalizeCase } from "./dataset.ts";
 import type { Case, Split } from "./types.ts";
 
@@ -88,6 +88,7 @@ export interface MineProofStepsOpts {
   /** Keep solved transitions, stuck goals, or both (default "all"). */
   outcome?: ProofStepOutcomeFilter;
   dedupeNear?: number;
+  dedupeMethod?: DedupeMethod;
   split?: Split;
   tags?: string[];
   limit?: number;
@@ -583,7 +584,7 @@ export async function mineProofSteps(opts: MineProofStepsOpts): Promise<MineProo
   }
 
   const langSet = opts.proofLangs?.length ? new Set<ProofLang>(opts.proofLangs) : undefined;
-  const deduper = new CaseDeduper(opts.dedupeNear, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, opts.existing);
+  const deduper = new CaseDeduper(opts.dedupeNear, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, opts.existing, opts.dedupeMethod ?? DEFAULT_DEDUPE_METHOD);
   const redactor = createRedactor();
   const droppedBy: Partial<Record<ProofMineDropReason, number>> = {};
   const duplicates: NearDedupeDrop[] = [];
