@@ -52,7 +52,7 @@ import { indexDoc, WORK_ITEM_ID, WorkApiError, workAck, workAckBatch, workList, 
 import { indexAge } from "../core/ingest-health.ts";
 import { ScoreError, whoami } from "../scores/scores.ts";
 import { checkViewName, removeView, saveView, viewStore, ViewError } from "../query/views.ts";
-import { completeItem, getItem, getQueue, listQueues, nextItem, queueStatus, ReviewError, skipItem } from "../scores/review.ts";
+import { completeItem, completeItemMulti, getItem, getQueue, listQueues, nextItem, queueStatus, ReviewError, skipItem } from "../scores/review.ts";
 
 /** Where /api/star keeps its state: this machine's coding.sh home. `now` is for tests. */
 export interface StarSource {
@@ -1287,11 +1287,20 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
           const { queue: _q, ...item } = await skipItem(ctx.index, id, await visibleItem(ctx, id, sub), taker);
           return sendJson(res, 200, { item, next: (await nextFor(id)) ?? null });
         }
-        if (b.value === undefined) throw new HttpError(400, "body needs value (the score) or skip: true");
         if (b.comment !== undefined && typeof b.comment !== "string") throw new HttpError(400, "comment must be a string");
-        // The score goes through POST /api/scores' own path: checked against the config, by this caller.
+        // Scores go through POST /api/scores' own path: checked against each config, by this caller.
         const write = async (scoreBody: Record<string, unknown>) => (await postScore(scoresCtx(ctx), scoreBody)).body as Score;
-        const r = await completeItem(ctx.index, id, await visibleItem(ctx, id, sub), b.value, write, { ...taker, comment: typeof b.comment === "string" ? b.comment : undefined });
+        const comment = typeof b.comment === "string" ? b.comment : undefined;
+        if (b.scores !== undefined) {
+          if (!b.scores || typeof b.scores !== "object" || Array.isArray(b.scores)) throw new HttpError(400, "scores must be a JSON object mapping config names to values");
+          const r = await completeItemMulti(ctx.index, id, await visibleItem(ctx, id, sub), b.scores as Record<string, unknown>, write, { ...taker, comment });
+          const { queue: _q, ...item } = r.item;
+          const reply: Record<string, unknown> = { item, score: r.score, next: (await nextFor(id)) ?? null };
+          if (r.scores.length > 1) reply.scores = r.scores;
+          return sendJson(res, 200, reply);
+        }
+        if (b.value === undefined) throw new HttpError(400, "body needs value, scores, or skip: true");
+        const r = await completeItem(ctx.index, id, await visibleItem(ctx, id, sub), b.value, write, { ...taker, comment });
         const { queue: _q, ...item } = r.item;
         return sendJson(res, 200, { item, score: r.score, next: (await nextFor(id)) ?? null });
       } catch (e) {

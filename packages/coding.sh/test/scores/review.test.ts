@@ -10,8 +10,8 @@ import { after, before, describe, test } from "node:test";
 import type { IndexStore, ReviewItem } from "../../src/core/types.ts";
 import { reviewCliError } from "../../src/cli/commands/review.ts";
 import { CliError } from "../../src/cli/output.ts";
-import { completeItem, createQueue, listQueues, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
-import { addScore, addScoreConfig } from "../../src/scores/scores.ts";
+import { completeItem, completeItemMulti, createQueue, listQueues, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
+import { addScore, addScoreConfig, listScores } from "../../src/scores/scores.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -403,6 +403,117 @@ describe("/api/review through the viewer handler (as serve mounts it)", () => {
     const r = await http("GET", "/api/review");
     assert.equal(r.status, 501);
     assert.equal(r.json.error, NO_REVIEW);
+  });
+});
+
+describe("multi-score review queues (store, core, CLI, and /api/review)", () => {
+  for (const [kind, open] of [
+    ["memory", async () => new MemoryIndexStore()],
+    ["sqlite", async () => SqliteIndexStore.open(":memory:")],
+  ] as [string, () => Promise<IndexStore>][]) {
+    test(`${kind}: persists multi-config queues and multi-score items and validates atomically`, async () => {
+      const index = await seeded(await open());
+      try {
+        await addScoreConfig(index, { name: "tone", dataType: "categorical", categories: ["good", "ok", "bad"] }, T0);
+        const created = await createQueue(index, { name: "audit", where: "agent:codex", configs: ["correct", "stars", "correct"], now: T0 });
+        assert.deepEqual(created.queue, { name: "audit", where: "agent:codex", config: "correct", configs: ["correct", "stars"], createdAt: T0 });
+        assert.deepEqual(await queueStatus(index, "audit"), { queue: "audit", config: "correct", configs: ["correct", "stars"], done: 0, skipped: 0, total: 3 });
+
+        const first = await nextItem(index, "audit");
+        assert.deepEqual(first?.configs, [{ name: "correct", values: "true|false" }, { name: "stars", values: "1..5" }]);
+        assert.equal(first?.command, "coding.sh review done audit 1 correct=<true|false> stars=<1..5>");
+
+        // Scalar completeItem refuses a multi-config queue.
+        await assert.rejects(completeItem(index, "audit", 1, true, humanWrite(index)), (e: unknown) => e instanceof ReviewError && e.reason === "bad_value");
+        // Missing or unknown rubric keys are rejected.
+        await assert.rejects(completeItemMulti(index, "audit", 1, { correct: true }, humanWrite(index)), /Missing score for stars/);
+        await assert.rejects(completeItemMulti(index, "audit", 1, { correct: true, stars: 4, tone: "good" }, humanWrite(index)), /does not include score config "tone"/);
+        // Invalid second rubric fails before writing the first rubric (zero partial writes).
+        await assert.rejects(completeItemMulti(index, "audit", 1, { correct: true, stars: 9 }, humanWrite(index)), { name: "ScoreError" });
+        assert.deepEqual(await listScores(index, { targetId: "c3" }), []);
+        assert.equal((await queueStatus(index, "audit")).done, 0);
+
+        const done = await completeItemMulti(index, "audit", 1, { correct: true, stars: 5 }, humanWrite(index), { comment: "great", now: T0 + 10 });
+        assert.equal(done.scores.length, 2);
+        assert.equal(done.score.name, "correct");
+        assert.equal(done.item.scoreId, done.scores[0]!.id);
+        assert.deepEqual(done.item.scoreIds, { correct: done.scores[0]!.id, stars: done.scores[1]!.id });
+
+        const reloaded = await index.listReviewItems!("audit");
+        assert.deepEqual(reloaded[0]!.scoreIds, { correct: done.scores[0]!.id, stars: done.scores[1]!.id });
+        const written = await listScores(index, { targetId: "c3" });
+        assert.deepEqual(written.map((s) => [s.name, s.value, s.comment]).sort(), [["correct", true, "great"], ["stars", 5, "great"]]);
+      } finally {
+        await index.close();
+      }
+    });
+  }
+
+  test("CLI and HTTP /api/review create, list, inspect and complete multi-score queues", async () => {
+    const env = tmpEnv();
+    let index: SqliteIndexStore | undefined;
+    let viewer: Viewer | undefined;
+    try {
+      await seed(env.dataHome, { sessions: SESSIONS });
+      index = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
+      viewer = await startViewer({ index, blobs: new FsBlobStore(join(env.dataHome, "blobs")), port: 0 });
+      ok(["score", "config", "correct", "--type", "boolean"]);
+      ok(["score", "config", "stars", "--type", "numeric", "--min", "1", "--max", "5"]);
+
+      const made = JSON.parse(ok(["review", "create", "multi", "--where", "agent:codex", "--config", "correct,stars", "--json"]).stdout);
+      assert.deepEqual(made.queue.configs, ["correct", "stars"]);
+      assert.match(ok(["review", "list"]).stdout, /multi\s+correct, stars\s+0\s+0\s+3/);
+      assert.match(ok(["review", "status", "multi"]).stdout, /\(configs correct, stars\)/);
+
+      const nextOut = ok(["review", "next", "multi"]);
+      assert.match(nextOut.stderr + nextOut.stdout, /(?:coding\.sh|codingsh) review done multi 1 correct=<true\|false> stars=<1\.\.5>/);
+
+      // Invalid second score exits 2 and writes neither score.
+      const badCli = cli(["review", "done", "multi", "1", "correct=true", "stars=99"]);
+      assert.equal(badCli.status, 2, badCli.stderr);
+      assert.deepEqual(JSON.parse(ok(["score", "list", "--session", "c3", "--json"]).stdout).items, []);
+
+      // Valid CLI completion writes both scores.
+      const doneCli = JSON.parse(ok(["review", "done", "multi", "1", "correct=true", "stars=4", "--comment", "solid", "--json"]).stdout);
+      assert.equal(doneCli.scores.length, 2);
+      assert.deepEqual(doneCli.scores.map((s: { name: string; value: unknown }) => [s.name, s.value]), [["correct", true], ["stars", 4]]);
+      assert.deepEqual(Object.keys(doneCli.item.scoreIds).sort(), ["correct", "stars"]);
+
+      // HTTP API: bad score in {scores} is 400 and leaves c2 unscored; valid {scores} writes both.
+      const http = async (method: string, path: string, body?: unknown) => {
+        const r = await fetch(`http://127.0.0.1:${viewer!.port}${path}`, {
+          method,
+          headers: { authorization: `Bearer ${viewer!.token}`, connection: "close", ...(body === undefined ? undefined : { "content-type": "application/json" }) },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        const text = await r.text();
+        return { status: r.status, json: (text ? JSON.parse(text) : undefined) as Record<string, unknown> };
+      };
+      const badHttp = await http("POST", "/api/review/multi/2", { scores: { correct: false, stars: 99 } });
+      assert.equal(badHttp.status, 400);
+      assert.deepEqual(JSON.parse(ok(["score", "list", "--session", "c2", "--json"]).stdout).items, []);
+
+      const scalarHttp = await http("POST", "/api/review/multi/2", { value: true });
+      assert.equal(scalarHttp.status, 400);
+
+      const goodHttp = await http("POST", "/api/review/multi/2", { scores: { correct: false, stars: 2 }, comment: "needs tests" });
+      assert.equal(goodHttp.status, 200, JSON.stringify(goodHttp.json));
+      assert.equal((goodHttp.json.scores as unknown[]).length, 2);
+      assert.deepEqual(
+        (goodHttp.json.scores as { name: string; value: unknown; comment?: string }[]).map((s) => [s.name, s.value, s.comment]),
+        [["correct", false, "needs tests"], ["stars", 2, "needs tests"]],
+      );
+      const statusHttp = await http("GET", "/api/review/multi");
+      assert.deepEqual(statusHttp.json, { queue: "multi", config: "correct", configs: ["correct", "stars"], done: 2, skipped: 0, total: 3 });
+
+      // Repeatable --config flag creates a multi-config queue too.
+      const rep = JSON.parse(ok(["review", "create", "rep", "--where", "agent:codex", "--config", "stars", "--config", "correct", "--json"]).stdout);
+      assert.deepEqual(rep.queue.configs, ["stars", "correct"]);
+    } finally {
+      await viewer?.close();
+      await index?.close();
+      env.restore();
+    }
   });
 });
 

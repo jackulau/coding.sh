@@ -24,7 +24,7 @@ interface Stub {
   /** GET /api/review: the queues, or an error status. */
   queues?: unknown[] | number;
   /** The one queue the stub serves under /api/review/q1. */
-  queue?: { config: string; items: Record<string, unknown>[]; postError?: { status: number; error: string } };
+  queue?: { config: string; configs?: { name: string; values: string }[]; items: Record<string, unknown>[]; postError?: { status: number; error: string } };
   configs?: unknown[];
   work?: unknown;
 }
@@ -51,8 +51,8 @@ function stub(o: Stub): string {
           at++;
           return json({ item: { id: at }, next: q.items[at] || null });
         }
-        if (url === "/api/review/q1/next") return at < total ? json({ queue: "q1", config: q.config, flags: [], values: "", command: "coding.sh review done q1 " + (at + 1) + " <value>", pending: total - at, ...q.items[at] }) : new Response(null, { status: 204 });
-        if (url === "/api/review/q1") return json({ queue: "q1", config: q.config, done: at - skipped, skipped, total });
+        if (url === "/api/review/q1/next") return at < total ? json({ queue: "q1", config: q.config, ...(q.configs ? { configs: q.configs } : {}), flags: [], values: "", command: "coding.sh review done q1 " + (at + 1) + " <value>", pending: total - at, ...q.items[at] }) : new Response(null, { status: 204 });
+        if (url === "/api/review/q1") return json({ queue: "q1", config: q.config, ...(q.configs ? { configs: q.configs.map((c) => c.name) } : {}), done: at - skipped, skipped, total });
       }
       if (url === "/api/score-configs" && o.configs) return json({ items: o.configs });
       if (url.startsWith("/api/sessions/sess-")) {
@@ -248,6 +248,46 @@ describe("Review page in a browser", { skip: chrome ? false : "no Chrome/Chromiu
     const p = await open("#/review/q1", queue("tone"), "document.querySelector('.review-item')");
     await p.viewport(390, 844, true);
     assert.deepEqual(await p.eval("[innerWidth, document.documentElement.scrollWidth]"), [390, 390]);
+    assert.deepEqual(p.errors, []);
+  });
+
+  test("multi-config queue renders badges, validates all rubrics, and posts {scores, comment}", async () => {
+    const listPage = await open("#/review", {
+      queues: [{ queue: "audit", config: "correct", configs: ["correct", "quality"], done: 1, skipped: 0, total: 2, where: "agent:codex", createdAt: 1 }],
+    }, "document.querySelector('.review-list')");
+    assert.deepEqual(
+      await listPage.eval("[...document.querySelectorAll('.review-row .badge')].map((b) => b.textContent)"),
+      ["correct", "quality"],
+    );
+    assert.deepEqual(listPage.errors, []);
+
+    const p = await open("#/review/q1", {
+      queues: [],
+      configs: CONFIGS,
+      queue: {
+        config: "correct",
+        configs: [{ name: "correct", values: "true|false" }, { name: "quality", values: "0..5" }],
+        items: ITEMS,
+      },
+    }, "document.querySelector('.review-item')");
+    assert.equal(await p.eval("document.querySelector('.page-head .meta').textContent"), "0 done · 0 skipped · 2 in all · score configs correct, quality");
+    assert.deepEqual(
+      await p.eval("[...document.querySelectorAll('.review-score[data-config]')].map((el) => el.dataset.config)"),
+      ["correct", "quality"],
+    );
+    // Missing second rubric blocks submission and names the missing config.
+    await p.eval("document.querySelector('.review-score[data-config=correct] button.is-pass').click()");
+    await p.eval("document.querySelector('.review-actions .btn-primary').click()");
+    assert.equal(await p.eval("document.querySelector('.review-err').textContent"), "quality: Enter a number, 0 to 5");
+    assert.equal(await p.eval(`${posts}.length`), 0);
+
+    await p.eval("document.querySelector('#rv-value-1').value = '4'");
+    await p.eval("document.querySelector('#rv-comment').value = 'clean patch'");
+    await p.eval("document.querySelector('.review-actions .btn-primary').click()");
+    await p.waitFor(`${item} === "2"`, "the next item");
+    assert.deepEqual(await p.eval(posts), [
+      { url: "/api/review/q1/1", method: "POST", body: { scores: { correct: true, quality: 4 }, comment: "clean patch" } },
+    ]);
     assert.deepEqual(p.errors, []);
   });
 });

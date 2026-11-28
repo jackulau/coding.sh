@@ -581,6 +581,14 @@ CREATE TABLE review_items (
 CREATE INDEX review_items_session ON review_items(session_id);
 `,
   },
+  {
+    // Multi-score review queues: optional JSON list of config names on a queue and score id map on a done item.
+    version: 16,
+    sql: `
+ALTER TABLE review_queues ADD COLUMN configs_json TEXT;
+ALTER TABLE review_items ADD COLUMN score_ids_json TEXT;
+`,
+  },
 ];
 
 /** session_facets rows of one session, rebuilt from its events (SESSION_FACET_KEYS). */
@@ -1836,22 +1844,37 @@ export class SqliteIndexStore implements IndexStore {
   // ------------------------------------------------------------ review queues
 
   async createReviewQueue(q: ReviewQueue, items: ReviewItem[]): Promise<boolean> {
+    const configsJson = q.configs && q.configs.length > 1 ? JSON.stringify(q.configs) : null;
     return this.tx(() => {
-      if (Number(this.stmt("INSERT OR IGNORE INTO review_queues (name, where_q, config, created_at) VALUES (?, ?, ?, ?)").run(q.name, q.where, q.config, q.createdAt).changes) === 0) return false;
-      const ins = this.stmt(`INSERT INTO review_items (queue, item_id, target, target_id, session_id, status, assignee, completed_at, score_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-      for (const it of items) ins.run(q.name, it.id, it.target, it.targetId, it.sessionId ?? null, it.status, it.assignee ?? null, it.completedAt ?? null, it.scoreId ?? null);
+      if (Number(this.stmt("INSERT OR IGNORE INTO review_queues (name, where_q, config, configs_json, created_at) VALUES (?, ?, ?, ?, ?)").run(q.name, q.where, q.config, configsJson, q.createdAt).changes) === 0) return false;
+      const ins = this.stmt(`INSERT INTO review_items (queue, item_id, target, target_id, session_id, status, assignee, completed_at, score_id, score_ids_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+      for (const it of items) {
+        const scoreIdsJson = it.scoreIds && Object.keys(it.scoreIds).length > 0 ? JSON.stringify(it.scoreIds) : null;
+        ins.run(q.name, it.id, it.target, it.targetId, it.sessionId ?? null, it.status, it.assignee ?? null, it.completedAt ?? null, it.scoreId ?? null, scoreIdsJson);
+      }
       return true;
     });
   }
 
   async listReviewQueues(): Promise<ReviewQueue[]> {
-    return (this.stmt("SELECT name, where_q, config, created_at FROM review_queues ORDER BY name").all() as Row[]).map((r) => ({
-      name: String(r.name),
-      where: String(r.where_q),
-      config: String(r.config),
-      createdAt: Number(r.created_at),
-    }));
+    return (this.stmt("SELECT name, where_q, config, configs_json, created_at FROM review_queues ORDER BY name").all() as Row[]).map((r) => {
+      const q: ReviewQueue = {
+        name: String(r.name),
+        where: String(r.where_q),
+        config: String(r.config),
+        createdAt: Number(r.created_at),
+      };
+      if (r.configs_json != null) {
+        try {
+          const parsed = JSON.parse(String(r.configs_json));
+          if (Array.isArray(parsed) && parsed.length > 1 && parsed.every((x) => typeof x === "string")) q.configs = parsed;
+        } catch {
+          // Malformed JSON: fall back to single `config`.
+        }
+      }
+      return q;
+    });
   }
 
   async listReviewItems(queue: string): Promise<ReviewItem[]> {
@@ -1862,13 +1885,24 @@ export class SqliteIndexStore implements IndexStore {
       if (r.assignee != null) it.assignee = String(r.assignee);
       if (r.completed_at != null) it.completedAt = Number(r.completed_at);
       if (r.score_id != null) it.scoreId = String(r.score_id);
+      if (r.score_ids_json != null) {
+        try {
+          const parsed = JSON.parse(String(r.score_ids_json));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+            it.scoreIds = parsed as Record<string, string>;
+          }
+        } catch {
+          // Malformed JSON: leave scoreIds unset.
+        }
+      }
       return it;
     });
   }
 
   async putReviewItem(it: ReviewItem): Promise<void> {
-    this.stmt(`UPDATE review_items SET target = ?, target_id = ?, session_id = ?, status = ?, assignee = ?, completed_at = ?, score_id = ?
-      WHERE queue = ? AND item_id = ?`).run(it.target, it.targetId, it.sessionId ?? null, it.status, it.assignee ?? null, it.completedAt ?? null, it.scoreId ?? null, it.queue, it.id);
+    const scoreIdsJson = it.scoreIds && Object.keys(it.scoreIds).length > 0 ? JSON.stringify(it.scoreIds) : null;
+    this.stmt(`UPDATE review_items SET target = ?, target_id = ?, session_id = ?, status = ?, assignee = ?, completed_at = ?, score_id = ?, score_ids_json = ?
+      WHERE queue = ? AND item_id = ?`).run(it.target, it.targetId, it.sessionId ?? null, it.status, it.assignee ?? null, it.completedAt ?? null, it.scoreId ?? null, scoreIdsJson, it.queue, it.id);
   }
 
   // ------------------------------------------------------------ kv
