@@ -257,17 +257,18 @@ drops expired snoozes and keeps at most 20 acks per session and 5,000 sessions.
 
 ## Surfaces
 
-- `coding.sh work [--all] [--stage <list>] [--kind <list>] [--bucket <list>] [--q <text>] [--repo <path>] [--agent <name>] [--since 7d] [--limit 20] [--json]`.
+- `coding.sh work [--all] [--stage <list>] [--kind <list>] [--mode <list>] [--bucket <list>] [--risk <list>] [--by repo|branch|stage] [--q <text>] [--repo <path>] [--agent <name>] [--since 7d] [--limit 20] [--json]`.
   It runs the same automatic ingest as other reads first, so a fresh prompt shows up. The header
   gives the count of items per stage, and each row its stage and kind. A run item gets a phase
   line: each phase's name and its agents by state ("build: 2 running, 1 failed"). `--json` gives
-  each item's `stage`, `kind` (when known) and `stageWhy`, a run's `workflow`, a failed item's
+  each item's `stage`, `kind` (when known), `mode` (`hitl` or `autonomous`, when known) and `stageWhy`, a run's `workflow`, a failed item's
   `supersededBy`, and `stages`, the count per stage over every item in the window, hidden ones
   included. `--stage review,approval` lists only the items in those stages,
   hidden ones too, so `--stage done` lists the done items the queue hides. `--kind` narrows to
-  `research` or `change`, `--bucket` narrows to active items in those buckets, and `--q` matches
-  substring text across title, repo, branch, id, workflow name and reason. An unknown stage, kind
-  or bucket exits 2 and suggests the closest name.
+  `research` or `change`, `--mode` narrows to `hitl` (interactive, root host thread, human wait or
+  multi-turn) or `autonomous` (headless, workflow, harness or durable), `--bucket` narrows to active items in those buckets, `--by repo|branch|stage` groups listed items by repo, branch or stage (adding `by` and `grouped` in `--json`), and `--q` matches
+  substring text across title, repo, branch, id, workflow name and reason. An unknown stage, kind,
+  mode, bucket or group field exits 2 and suggests the closest name.
 - `coding.sh work show <id>`: the decision packet. What the item is doing, what it waits on (the
   redacted prompt text), for how long, its cost, the files it changed, its child sessions, and the
   next step: the agent and folder to answer in while it runs, or the resume command once it ended.
@@ -341,8 +342,8 @@ drops expired snoozes and keeps at most 20 acks per session and 5,000 sessions.
   `status` tool's `rest` names that bin too. Under npx they name the npx form. The agent's own
   resume command stays as it is. The viewer's `GET /api/work` and `GET /api/work/<id>` leave
   `coding.sh` as it is on every platform.
-- The MCP `work` tool pages the queue as `work --json` gives it, with `limit`, `cursor`, `kind`,
-  `bucket`, `q` and the index's age; with `all`, the hidden items too. With `id` it reads one item, found as
+- The MCP `work` tool pages the queue as `work --json` gives it, with `limit`, `cursor`, `agent`,
+  `repo`, `stage`, `mode`, `kind`, `bucket`, `risk`, `by`, `q` and the index's age; with `all` (or `stage`), the hidden items too. With `id` it reads one item, found as
   `work show` finds it (an item id, a prefix of one, or the id of a session in the item, hidden or
   not), shaped as an item of a page. An unknown id is a tool error, and so is a prefix several
   items share, which lists them newest first.

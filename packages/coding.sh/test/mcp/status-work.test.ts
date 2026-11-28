@@ -71,10 +71,11 @@ describe("MCP status work parity", () => {
       // Review item whose only changed file is outside its repo.
       mkSession("outside", lastIngest - 30 * MIN, {
         endedAt: lastIngest - 25 * MIN,
-        cwd: "/work/demo",
-        repo,
+        agent: "codex",
+        cwd: "/work/other",
+        repo: { root: "/work/other", head: "", branch: "feat/outside" } as Extra["repo"],
         title: "outside repo edit",
-        stats: { filesChanged: 1 },
+        stats: { filesChanged: 1, launch: "headless" } as Extra["stats"],
       }),
       // Running high-risk session with proof telemetry (active 5 min before lastIngest).
       mkSession("drift", lastIngest - 12 * MIN, {
@@ -151,11 +152,43 @@ describe("MCP status work parity", () => {
 
     const outSt = stItems.find((i) => i.id === workItemId("outside"))!;
     const outWk = wkItems.find((i) => i.id === workItemId("outside"))!;
-    assert.match(String(outSt.next), /^review: `\/tmp\/out\.txt` \(outside \/work\/demo\), then `(?:coding\.sh|codingsh) work ack /);
+    assert.match(String(outSt.next), /^review: `\/tmp\/out\.txt` \(outside \/work\/other\), then `(?:coding\.sh|codingsh) work ack /);
     assert.deepEqual(outSt, outWk);
   });
 
-  test("MCP work tool filters by kind, bucket and q and rejects invalid filter values", async () => {
+  test("MCP work tool filters by agent, repo, stage, mode, kind, bucket, risk, by and q and rejects invalid values", async () => {
+    const byAgent = await callTool(mcp, "work", { agent: "codex", limit: 20 });
+    assert.deepEqual((byAgent.items as { id: string }[]).map((i) => i.id), [workItemId("outside")]);
+
+    const byRepo = await callTool(mcp, "work", { repo: "demo", limit: 20 });
+    assert.deepEqual((byRepo.items as { id: string }[]).map((i) => i.id), [workItemId("multi")]);
+
+    const byOtherRepo = await callTool(mcp, "work", { repo: "other", limit: 20 });
+    assert.deepEqual((byOtherRepo.items as { id: string }[]).map((i) => i.id), [workItemId("outside")]);
+
+    const byStage = await callTool(mcp, "work", { stage: "planning", limit: 20 });
+    assert.deepEqual((byStage.items as { id: string }[]).map((i) => i.id), [workItemId("busy")]);
+
+    const byMode = await callTool(mcp, "work", { mode: "autonomous", limit: 20 });
+    assert.deepEqual((byMode.items as { id: string }[]).map((i) => i.id), [workItemId("outside")]);
+    assert.equal((byMode.items as { mode?: string }[])[0]!.mode, "autonomous");
+
+    const byRepoGroup = await callTool(mcp, "work", { by: "repo", limit: 20 });
+    assert.equal(byRepoGroup.by, "repo");
+    assert.deepEqual(
+      (byRepoGroup.grouped as { key: string; count: number }[]).map((g) => [g.key, g.count]),
+      [["/work/demo", 1], ["/work/other", 1]],
+    );
+
+    const badStage = await mcp.server.handle({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "work", arguments: { stage: "invalid" } } });
+    assert.equal((badStage!.result as { isError?: boolean }).isError, true);
+
+    const badMode = await mcp.server.handle({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "work", arguments: { mode: "invalid" } } });
+    assert.equal((badMode!.result as { isError?: boolean }).isError, true);
+
+    const badBy = await mcp.server.handle({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "work", arguments: { by: "invalid" } } });
+    assert.equal((badBy!.result as { isError?: boolean }).isError, true);
+
     const byKind = await callTool(mcp, "work", { kind: "change", limit: 20 });
     assert.deepEqual((byKind.items as { id: string }[]).map((i) => i.id).sort(), [workItemId("multi"), workItemId("outside")].sort());
 

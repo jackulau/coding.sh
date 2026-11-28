@@ -1,4 +1,4 @@
-// coding.sh work [--all] [--stage <list>] [--kind <list>] [--bucket <list>] [--risk <list>] [--q <text>] [--repo <path>] [--agent <name>] [--since 7d] [--limit 20]
+// coding.sh work [--all] [--stage <list>] [--kind <list>] [--mode <list>] [--bucket <list>] [--risk <list>] [--by repo|branch|stage] [--q <text>] [--repo <path>] [--agent <name>] [--since 7d] [--limit 20]
 // coding.sh work show|ack|snooze <id>: what needs you across every agent's sessions
 // (core/work.ts), with acks and snoozes in work.json (core/work-overlay.ts).
 import { parsePlace, type Place } from "../../mcp/data.ts";
@@ -15,6 +15,7 @@ import {
   BUCKETS,
   buildWorkQueue,
   countsLine,
+  groupWorkBy,
   itemWorkflowAgents,
   loadWorkSessions,
   selectBatchAckTargets,
@@ -22,7 +23,9 @@ import {
   STAGES,
   stagesLine,
   SUPERVISION_RISKS,
+  WORK_GROUP_BY,
   WORK_KINDS,
+  WORK_MODES,
   workAsOf,
   workFiles,
   workItemJson,
@@ -30,8 +33,10 @@ import {
   type Bucket,
   type Stage,
   type SupervisionRisk,
+  type WorkGroupBy,
   type WorkItem,
   type WorkKind,
+  type WorkMode,
   type WorkPhase,
   type WorkProof,
   type WorkQueue,
@@ -123,6 +128,33 @@ export function risksFlag(c: Pick<CommandContext, "flags">): SupervisionRisk[] {
   return out;
 }
 
+/** `--mode`: execution modes named, repeated or as a comma list, each once. An unknown one is a usage error (exit 2). */
+export function modesFlag(c: Pick<CommandContext, "flags">): WorkMode[] {
+  const out: WorkMode[] = [];
+  for (const raw of listFlag(c.flags.mode).flatMap((v) => v.split(","))) {
+    const v = raw.trim().toLowerCase();
+    if (!v) continue;
+    if (!(WORK_MODES as readonly string[]).includes(v)) {
+      const near = suggest(v, WORK_MODES);
+      throw new UsageError(`--mode must be one of ${WORK_MODES.join(", ")}, got ${JSON.stringify(raw.trim())}`, { reason: "invalid_argument", suggestion: near ? `--mode ${near}` : undefined });
+    }
+    if (!out.includes(v as WorkMode)) out.push(v as WorkMode);
+  }
+  return out;
+}
+
+/** `--by`: grouping field (`repo`, `branch`, or `stage`). An unknown one is a usage error (exit 2). */
+export function byFlag(c: Pick<CommandContext, "flags">): WorkGroupBy | undefined {
+  const raw = str(c.flags.by)?.trim();
+  if (!raw) return undefined;
+  const v = raw.toLowerCase();
+  if (!(WORK_GROUP_BY as readonly string[]).includes(v)) {
+    const near = suggest(v, WORK_GROUP_BY);
+    throw new UsageError(`--by must be one of ${WORK_GROUP_BY.join(", ")}, got ${JSON.stringify(raw)}`, { reason: "invalid_argument", suggestion: near ? `--by ${near}` : undefined });
+  }
+  return v as WorkGroupBy;
+}
+
 async function list(c: CommandContext): Promise<number> {
   const { out } = c;
   const limit = positiveInt(c.flags.limit, "limit") ?? num(c.flags.limit) ?? 20;
@@ -132,8 +164,10 @@ async function list(c: CommandContext): Promise<number> {
   const place = repo ? parsePlace(repo, c.cwd, c.env.HOME || c.env.USERPROFILE || "/") : undefined;
   const stages = stagesFlag(c);
   const kinds = kindsFlag(c);
+  const modes = modesFlag(c);
   const buckets = bucketsFlag(c);
   const risks = risksFlag(c);
+  const by = byFlag(c);
   const qText = str(c.flags.q)?.trim() || undefined;
   // A stage filter lists hidden items too: --stage done lists what the queue hides.
   const all = c.flags.all === true || stages.length > 0;
@@ -145,16 +179,16 @@ async function list(c: CommandContext): Promise<number> {
     const overlay = readOverlay(ctx.paths.work);
     const { sessions, truncated } = await loadWorkSessions(ctx.index, { since: w.since });
     // Next steps name sessions by the shortest id that resolves (core/session-ref.ts).
-    const q = buildWorkQueue(sessions, { all, overlay, agents, place, stages, kinds, buckets, risks, q: qText, now: asOf, shortId: await shortener(ctx.index) });
+    const q = buildWorkQueue(sessions, { all, overlay, agents, place, stages, kinds, modes, buckets, risks, q: qText, now: asOf, shortId: await shortener(ctx.index) });
     if (!q.items.length && agents.length) await rejectAgentTypos(ctx.index, agents);
     // The shown items count and name their files as `work show` does (core/work.ts settleWorkFiles).
     await settleWorkFiles(ctx.index, q.items.slice(0, limit), sessions, asOf);
     const shown: WorkQueue = { ...q, items: q.items.map((i) => forShell(out, i)) };
     if (out.json) {
-      out.data({ ...workJson(shown, { since: w.since, limit, truncated }), ...staleIndexField(stale), ...pendingField(backlog) });
+      out.data({ ...workJson(shown, { since: w.since, limit, truncated, by }), ...staleIndexField(stale), ...pendingField(backlog) });
       return 0;
     }
-    await printQueue(c, ctx.index, shown, { limit, all, stages, kinds, buckets, risks, q: qText, window: w, place, truncated, backlog, stale });
+    await printQueue(c, ctx.index, shown, { limit, all, stages, kinds, modes, buckets, risks, by, q: qText, window: w, place, truncated, backlog, stale });
     return 0;
   });
 }
@@ -187,7 +221,7 @@ async function printQueue(
   c: CommandContext,
   index: IndexStore,
   q: WorkQueue,
-  o: { limit: number; all: boolean; stages: readonly Stage[]; kinds: readonly WorkKind[]; buckets: readonly Bucket[]; risks: readonly SupervisionRisk[]; q?: string; window: Window; place?: Place; truncated: boolean; backlog: IngestBacklog; stale?: IndexAge },
+  o: { limit: number; all: boolean; stages: readonly Stage[]; kinds: readonly WorkKind[]; modes: readonly WorkMode[]; buckets: readonly Bucket[]; risks: readonly SupervisionRisk[]; by?: WorkGroupBy; q?: string; window: Window; place?: Place; truncated: boolean; backlog: IngestBacklog; stale?: IndexAge },
 ): Promise<void> {
   const { out } = c;
   out.print(`${out.style("Work", "bold")}  ${countsLine(q.counts)}  ${out.style(`(since ${o.window.sinceText})`, "faint")}`);
@@ -197,19 +231,27 @@ async function printQueue(
   if (o.truncated) out.note(`Read the newest sessions only: narrow --since.`);
   if (o.backlog.pendingFiles) out.note(`${plural(o.backlog.pendingFiles, "capture")} not yet ingested; --fresh waits for them.`);
   const shown = q.items.slice(0, o.limit);
-  let bucket: string | undefined | null = null;
-  for (const i of shown) {
-    const head = i.bucket ? BUCKET_LABELS[i.bucket] : !o.all && o.risks.length > 0 && i.hidden === "running" ? "Running" : "Hidden";
-    if (head !== bucket) {
+  if (o.by) {
+    for (const g of groupWorkBy(shown, o.by)) {
       out.print("");
-      out.print(out.style(head, "bold"));
-      bucket = head;
+      out.print(out.style(`${g.label} (${g.count})`, "bold"));
+      for (const i of g.items) printRow(c, i);
     }
-    printRow(c, i);
+  } else {
+    let bucket: string | undefined | null = null;
+    for (const i of shown) {
+      const head = i.bucket ? BUCKET_LABELS[i.bucket] : !o.all && o.risks.length > 0 && i.hidden === "running" ? "Running" : "Hidden";
+      if (head !== bucket) {
+        out.print("");
+        out.print(out.style(head, "bold"));
+        bucket = head;
+      }
+      printRow(c, i);
+    }
   }
   for (const g of q.groups) out.print(out.style(`  ${g.cause} x${g.count}: ${g.items.join(", ")}`, "faint"));
   if (q.items.length > o.limit) out.note(`${q.items.length - o.limit} more: --limit ${q.items.length}`);
-  if (!shown.length && o.stages.length && !o.buckets.length && !o.kinds.length && !o.risks.length && !o.q) {
+  if (!shown.length && o.stages.length && !o.buckets.length && !o.kinds.length && !o.modes.length && !o.risks.length && !o.q) {
     out.print("");
     out.print(`No items in ${o.stages.join(" or ")} since ${o.window.sinceText}.`);
     return;
@@ -230,7 +272,9 @@ async function printQueue(
     const filters = [...repoFlag];
     if (agents.length) filters.push("--agent", agents.join(","));
     if (o.kinds.length) filters.push("--kind", o.kinds.join(","));
+    if (o.modes.length) filters.push("--mode", o.modes.join(","));
     if (o.risks.length) filters.push("--risk", o.risks.join(","));
+    if (o.by) filters.push("--by", o.by);
     if (o.q) filters.push("--q", o.q);
     if (q.hidden) {
       out.print(`Nothing needs you. ${plural(q.hidden, "item")} running, done, acknowledged or snoozed.`);
@@ -240,7 +284,7 @@ async function printQueue(
     // An --agent with no session at all emptied it, not the window: drop it rather than look further back.
     const noneAtAll = agents.length > 0 && (await agentsWithoutSessions(index, agents)).length === agents.length;
     const where = `${agents.length ? ` from ${agents.join(" or ")}` : ""}${o.place ? ` in ${o.place.path ?? o.place.name ?? repo}` : ""}`;
-    const narrowed = o.stages.length || o.kinds.length || o.risks.length || o.q;
+    const narrowed = o.stages.length || o.kinds.length || o.modes.length || o.risks.length || o.q;
     out.print(noneAtAll ? `No sessions from ${agents.join(" or ")} in the store.` : narrowed ? `No work items match the filters since ${o.window.sinceText}.` : where ? `No work items${where} since ${o.window.sinceText}.` : `No agent sessions since ${o.window.sinceText}.`);
     const next = noneAtAll
       ? { label: "See every agent's items", command: cliCommand(c.env, ["work", ...typedSince, ...repoFlag]) }
@@ -496,6 +540,7 @@ async function show(c: CommandContext): Promise<number> {
     out.row("State", item.bucket ? BUCKET_LABELS[item.bucket] : `hidden (${item.hidden})`, item.bucket === "blocked" || item.bucket === "failed" ? "warn" : "none", true);
     out.row("Why", `${item.probablyClosed ? "probably closed: " : ""}${item.reason}`, "none", true);
     out.row("Stage", `${stageTag(item)}: ${item.stageWhy}`, "none", true);
+    if (item.mode) out.row("Mode", item.mode, "none", true);
     if (item.supervisionRisk) {
       const reasons = item.riskReasons?.length ? ` (${item.riskReasons.join(", ")})` : "";
       out.row("Risk", `${item.supervisionRisk}${reasons}`, item.supervisionRisk === "high" ? "fail" : "warn", true);
@@ -612,10 +657,11 @@ async function ack(c: CommandContext): Promise<number> {
   const agents = agentsFlag(c);
   const repo = str(c.flags.repo);
   const kinds = kindsFlag(c);
+  const modes = modesFlag(c);
   const risks = risksFlag(c);
   const qText = str(c.flags.q)?.trim() || undefined;
   const hasBatchSelector = probablyClosed || group !== undefined || bucket !== undefined;
-  const hasNarrowing = agents.length > 0 || repo !== undefined || kinds.length > 0 || risks.length > 0 || qText !== undefined;
+  const hasNarrowing = agents.length > 0 || repo !== undefined || kinds.length > 0 || modes.length > 0 || risks.length > 0 || qText !== undefined;
   if (ref && (hasBatchSelector || hasNarrowing || dryRun)) {
     throw new UsageError("Pass either <id> or batch flags (--probably-closed, --group, --bucket), not both", { reason: "invalid_argument" });
   }
@@ -631,7 +677,7 @@ async function ack(c: CommandContext): Promise<number> {
       const w = windowOf(c, asOf);
       const overlay = readOverlay(ctx.paths.work);
       const { sessions } = await loadWorkSessions(ctx.index, { since: w.since });
-      const queue = buildWorkQueue(sessions, { overlay, agents, place, kinds, risks, q: qText, now: asOf });
+      const queue = buildWorkQueue(sessions, { overlay, agents, place, kinds, modes, risks, q: qText, now: asOf });
       if (!queue.items.length && agents.length) await rejectAgentTypos(ctx.index, agents);
       const targets = selectBatchAckTargets(queue.items, { probablyClosed: probablyClosed || undefined, group, bucket });
       if (!dryRun && targets.length) {

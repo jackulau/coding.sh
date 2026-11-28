@@ -13,7 +13,7 @@ import { CliError } from "../../src/cli/output.ts";
 import { findCommand } from "../../src/cli/registry.ts";
 import { recordLastIngest } from "../../src/core/ingest-health.ts";
 import { readOverlay } from "../../src/core/work-overlay.ts";
-import { BUCKETS, STAGES, SUPERVISION_RISKS, WORK_KINDS, workItemId } from "../../src/core/work.ts";
+import { BUCKETS, STAGES, SUPERVISION_RISKS, WORK_GROUP_BY, WORK_KINDS, WORK_MODES, workItemId } from "../../src/core/work.ts";
 import { FLAGS } from "../../src/core/sessions.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { CLI } from "../_cli.ts";
@@ -715,5 +715,114 @@ describe("work --risk and proof status", () => {
     assert.equal(cleanShown.error, undefined, cleanShown.error?.stack);
     assert.doesNotMatch(cleanShown.stdout, /\bRisk\b|\bProof\b/);
     assert.doesNotMatch(cleanShown.stderr, /proof |handoff /);
+  });
+});
+
+describe("work --mode and --by grouping", () => {
+  let sb: Sandbox;
+  before(async () => {
+    sb = sandbox();
+    const hitlMain = sess("hitl-main", 10 * MIN, {
+      title: "interactive feature work",
+      cwd: "/work/app",
+      repo: { root: "/work/app", head: "", branch: "feat/ui" } as Extra["repo"],
+      stats: { launch: "interactive", filesChanged: 2 } as Extra["stats"],
+    });
+    const autoHeadless = sess("auto-headless", 15 * MIN, {
+      title: "nightly codex exec",
+      cwd: "/work/app",
+      repo: { root: "/work/app", head: "", branch: "main" } as Extra["repo"],
+      stats: { launch: "headless", filesChanged: 1 } as Extra["stats"],
+    });
+    const autoWorkflow = sess("auto-wf-1", 20 * MIN, {
+      title: "workflow agent",
+      cwd: "/work/api",
+      repo: { root: "/work/api", head: "", branch: "main" } as Extra["repo"],
+      parent: { sessionId: "orch", workflowId: "wf-1", workflowName: "Nightly sweep", phase: "build" },
+      stats: { testsFailed: 1 } as Extra["stats"],
+    });
+    const plain = sess("plain-unknown", 25 * MIN, {
+      title: "no launch metadata",
+      cwd: "/work/misc",
+      stats: { filesChanged: 1 },
+    });
+    await sb.seed([hitlMain, autoHeadless, autoWorkflow, plain]);
+  });
+  after(() => sb.cleanup());
+
+  test("--mode filters hitl and autonomous, rejects typos with suggestions, and work show prints Mode", async () => {
+    const hitl = await runCmd(work, sb, { json: true, flags: { mode: ["hitl"] } });
+    assert.equal(hitl.error, undefined, hitl.error?.stack);
+    assert.deepEqual(hitl.json.items.map((i: { id: string }) => i.id), [workItemId("hitl-main")]);
+    assert.equal(hitl.json.items[0].mode, "hitl");
+
+    const auto = await runCmd(work, sb, { json: true, flags: { mode: "autonomous" } });
+    assert.equal(auto.error, undefined, auto.error?.stack);
+    assert.deepEqual(
+      auto.json.items.map((i: { id: string }) => i.id).sort(),
+      [workItemId("auto-headless"), workItemId("orch/workflow/wf-1")].sort(),
+    );
+    assert.ok(auto.json.items.every((i: { mode?: string }) => i.mode === "autonomous"));
+
+    const all = await runCmd(work, sb, { json: true });
+    const plainItem = all.json.items.find((i: { id: string }) => i.id === workItemId("plain-unknown"));
+    assert.equal("mode" in plainItem, false, "unknown mode is omitted from JSON");
+
+    const bad = await runCmd(work, sb, { json: true, flags: { mode: "autonomus" } });
+    assert.ok(bad.error instanceof UsageError);
+    assert.equal(bad.error.suggestion, "--mode autonomous");
+
+    const showHitl = await runCmd(work, sb, { action: "show", positionals: [workItemId("hitl-main")] });
+    assert.match(showHitl.stdout, /Mode +hitl/);
+    const showPlain = await runCmd(work, sb, { action: "show", positionals: [workItemId("plain-unknown")] });
+    assert.doesNotMatch(showPlain.stdout, /\bMode\b/);
+
+    const cmd = findCommand("work")!;
+    assert.deepEqual(cmd.flags!.find((f) => f.name === "mode")?.choices, [...WORK_MODES]);
+    assert.deepEqual(cmd.flags!.find((f) => f.name === "by")?.choices, [...WORK_GROUP_BY]);
+    const ackAction = cmd.actions!.find((a) => a.name === "ack")!;
+    assert.deepEqual(ackAction.flags!.find((f) => f.name === "mode")?.choices, [...WORK_MODES]);
+  });
+
+  test("--by repo|branch|stage groups text headings and adds grouped structure in --json", async () => {
+    const byRepo = await runCmd(work, sb, { json: true, flags: { by: "repo" } });
+    assert.equal(byRepo.error, undefined, byRepo.error?.stack);
+    assert.equal(byRepo.json.by, "repo");
+    assert.deepEqual(
+      byRepo.json.grouped.map((g: { key: string; count: number }) => [g.key, g.count]),
+      [["/work/api", 1], ["/work/app", 2], ["/work/misc", 1]],
+    );
+
+    const byRepoText = await runCmd(work, sb, { flags: { by: "repo" } });
+    assert.match(byRepoText.stdout, /\/work\/api \(1\)/);
+    assert.match(byRepoText.stdout, /\/work\/app \(2\)/);
+    assert.match(byRepoText.stdout, /\/work\/misc \(1\)/);
+
+    const byBranch = await runCmd(work, sb, { json: true, flags: { by: "branch" } });
+    assert.equal(byBranch.error, undefined, byBranch.error?.stack);
+    assert.equal(byBranch.json.by, "branch");
+    assert.deepEqual(
+      byBranch.json.grouped.map((g: { key: string; count: number }) => [g.key, g.count]),
+      [["main", 2], ["feat/ui", 1], ["(no branch)", 1]],
+    );
+
+    const byStage = await runCmd(work, sb, { json: true, flags: { by: "stage" } });
+    assert.equal(byStage.error, undefined, byStage.error?.stack);
+    assert.equal(byStage.json.by, "stage");
+    assert.deepEqual(
+      byStage.json.grouped.map((g: { key: string; label: string; count: number }) => [g.key, g.label, g.count]),
+      [["review", "Review", 4]],
+    );
+
+    const badBy = await runCmd(work, sb, { json: true, flags: { by: "brnach" } });
+    assert.ok(badBy.error instanceof UsageError);
+    assert.equal(badBy.error.suggestion, "--by branch");
+  });
+
+  test("work ack --bucket review --mode autonomous narrows batch acks to autonomous items", async () => {
+    const dry = await runCmd(work, sb, { action: "ack", flags: { bucket: "review", mode: "autonomous", "dry-run": true }, json: true });
+    assert.equal(dry.error, undefined, dry.error?.stack);
+    assert.equal(dry.json.acked, 1);
+    assert.deepEqual(dry.json.items.map((i: { id: string }) => i.id), [workItemId("auto-headless")]);
   });
 });

@@ -3,7 +3,7 @@
 // workFiles) so the items match `work --json` for the same store and filters. Ack and snooze
 // write the same work.json overlay the CLI writes (core/work-overlay.ts), with the CLI's rules.
 import { parseAge, parseSinceWhen, UsageError } from "../cli/args.ts";
-import { bucketsFlag, kindsFlag, mainFilesChanged, risksFlag, stagesFlag } from "../cli/commands/work.ts";
+import { bucketsFlag, byFlag, kindsFlag, mainFilesChanged, modesFlag, risksFlag, stagesFlag } from "../cli/commands/work.ts";
 import { parsePlace } from "../mcp/data.ts";
 import { dateMs, isoMs } from "../core/dates.ts";
 import type { IndexStore } from "../core/types.ts";
@@ -29,8 +29,10 @@ import {
   type HiddenReason,
   type Stage,
   type SupervisionRisk,
+  type WorkGroupBy,
   type WorkItem,
   type WorkKind,
+  type WorkMode,
 } from "../core/work.ts";
 
 /** Where acks and snoozes live: <CODING_SH_HOME>/work.json (`paths(env).work`). `now` is for tests. */
@@ -75,8 +77,10 @@ interface Filters {
   place?: ReturnType<typeof parsePlace>;
   stages: Stage[];
   kinds: WorkKind[];
+  modes: WorkMode[];
   buckets: Bucket[];
   risks: SupervisionRisk[];
+  by?: WorkGroupBy;
   q?: string;
 }
 
@@ -94,22 +98,26 @@ function filtersOf(src: WorkSource, q: URLSearchParams, now: number): Filters {
   const repo = q.get("repo")?.trim();
   const home = src.home ?? process.env.HOME ?? process.env.USERPROFILE ?? "/";
   const place = repo ? parsePlace(repo, src.cwd ?? process.cwd(), home) : undefined;
-  // `stage`, `kind`, `bucket` and `risk` accept repeated or comma-separated values, parsed as the CLI flags parse them.
+  // `stage`, `kind`, `mode`, `bucket`, `risk` and `by` parse as the CLI flags parse them.
   let stages: Stage[];
   let kinds: WorkKind[];
+  let modes: WorkMode[];
   let buckets: Bucket[];
   let risks: SupervisionRisk[];
+  let by: WorkGroupBy | undefined;
   try {
     stages = stagesFlag({ flags: { stage: q.getAll("stage") } });
     kinds = kindsFlag({ flags: { kind: q.getAll("kind") } });
+    modes = modesFlag({ flags: { mode: q.getAll("mode") } });
     buckets = bucketsFlag({ flags: { bucket: q.getAll("bucket") } });
     risks = risksFlag({ flags: { risk: q.getAll("risk") } });
+    by = byFlag({ flags: { by: q.get("by") ?? undefined } });
   } catch (e) {
     if (e instanceof UsageError) throw new WorkApiError(400, e.message);
     throw e;
   }
   const search = q.get("q")?.trim() || undefined;
-  return { since, sinceText, agents, place, stages, kinds, buckets, risks, q: search };
+  return { since, sinceText, agents, place, stages, kinds, modes, buckets, risks, by, q: search };
 }
 
 function limitOf(q: URLSearchParams): number {
@@ -155,7 +163,7 @@ export async function workList(index: IndexStore, src: WorkSource, q: URLSearchP
   const all = q.get("all") === "1" || q.get("all") === "true" || f.stages.length > 0;
   const overlay = readOverlay(src.overlay);
   // Next steps name sessions by the shortest id that resolves, as `work --json` does.
-  const read = { since: f.since, agents: f.agents, place: f.place, kinds: f.kinds, risks: f.risks, q: f.q, overlay, now, shortId: await shortener(index) };
+  const read = { since: f.since, agents: f.agents, place: f.place, kinds: f.kinds, modes: f.modes, risks: f.risks, q: f.q, overlay, now, shortId: await shortener(index) };
   const { queue, sessions, truncated } = await readWorkQueue(index, { ...read, all, stages: f.stages, buckets: f.buckets });
   // Without `all` (or with a stage or bucket filter) the queue lacks hidden items; the page still says why each one is hidden.
   const every = all && !f.stages.length && !f.buckets.length ? queue : buildWorkQueue(sessions, { ...read, all: true });
@@ -180,7 +188,7 @@ export async function workList(index: IndexStore, src: WorkSource, q: URLSearchP
     for (const it of known) if (wanted.has(it.id)) sessionOf[it.id] = it.primaryId;
   }
   const doc: Record<string, unknown> = {
-    ...workJson(queue, { since: f.since, limit, truncated }),
+    ...workJson(queue, { since: f.since, limit, truncated, by: f.by }),
     // The moment the reasons' ages ("ended 2h ago") were worked out, so the page's own ages count from it too.
     now: new Date(now).toISOString(),
     members: Object.fromEntries(shown.map((i) => [i.id, i.sessionIds.slice(0, MEMBERS_MAX)])),
@@ -342,6 +350,7 @@ export async function workAckBatch(index: IndexStore, src: WorkSource, q: URLSea
     place: f.place,
     stages: f.stages,
     kinds: f.kinds,
+    modes: f.modes,
     buckets: f.buckets,
     risks: f.risks,
     q: f.q,
