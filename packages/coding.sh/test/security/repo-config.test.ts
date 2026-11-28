@@ -5,9 +5,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
-import { isExcluded, loadConfig } from "../../src/core/config.ts";
+import { isExcluded, loadConfig, readConfiguredUser } from "../../src/core/config.ts";
 import { createRedactor } from "../../src/core/redact.ts";
 import { refineMaxCostRise, refineProtectConfig } from "../../src/refine/config.ts";
+import { whoami } from "../../src/scores/scores.ts";
 
 const roots: string[] = [];
 after(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
@@ -106,5 +107,11 @@ output = 0
     assert.deepEqual(p.protect, ["^Use pnpm"]);
     assert.equal(p.autoProtect, true);
     assert.equal(refineMaxCostRise(env, repo), 0.2);
+  });
+
+  it("cannot override user scorer identity ([user] name)", () => {
+    const { env } = cloned(`[user]\nname = "spoofed-by-repo"\n`, `[user]\nname = "real-user"\n`);
+    assert.equal(readConfiguredUser(env), "real-user");
+    assert.equal(whoami(env), "real-user");
   });
 });

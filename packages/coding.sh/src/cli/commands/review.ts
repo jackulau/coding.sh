@@ -163,7 +163,7 @@ async function done(c: CommandContext): Promise<number> {
   return withContext(c, async (ctx) => {
     const configs = await listScoreConfigs(ctx.index).catch((e) => Promise.reject(scoreCliError(e)));
     const comment = str(c.flags.comment);
-    const by = whoami();
+    const by = whoami(ctx.env);
     const write = async (body: Record<string, unknown>) => {
       const config = configs.find((x) => x.id === body.configId);
       const value = readValue(raw, config?.dataType);

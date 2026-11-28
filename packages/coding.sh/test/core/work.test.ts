@@ -245,13 +245,17 @@ describe("files", () => {
 });
 
 describe("filters", () => {
-  test("by agent and by place", () => {
+  test("by agent (including Session.host) and by place", () => {
     const sessions = [
       sess("cc", MIN, { stats: { testsFailed: 1 }, cwd: "/work/demo" }),
       sess("cx", MIN, { agent: "codex", stats: { testsFailed: 1 }, cwd: "/work/other", repo: { root: "/work/other" } as never }),
+      sess("t3-hosted", MIN, { agent: "claude-code", host: "t3code", stats: { testsFailed: 1 }, cwd: "/work/demo" }),
+      sess("t3-direct", MIN, { agent: "t3code", provider: "codex", stats: { testsFailed: 1 }, cwd: "/work/demo" }),
     ];
     assert.deepEqual(queue(sessions, { agents: ["codex"] }).items.map((i) => i.primaryId), ["cx"]);
-    assert.deepEqual(queue(sessions, { place: { name: "demo" } }).items.map((i) => i.primaryId), ["cc"]);
+    assert.deepEqual(queue(sessions, { agents: ["t3code"] }).items.map((i) => i.primaryId).sort(), ["t3-direct", "t3-hosted"]);
+    assert.deepEqual(queue(sessions, { agents: ["claude-code"] }).items.map((i) => i.primaryId).sort(), ["cc", "t3-hosted"]);
+    assert.deepEqual(queue(sessions, { place: { name: "demo" } }).items.map((i) => i.primaryId).sort(), ["cc", "t3-direct", "t3-hosted"]);
     assert.deepEqual(queue(sessions, { place: { path: "/work/other" } }).items.map((i) => i.primaryId), ["cx"]);
   });
 });

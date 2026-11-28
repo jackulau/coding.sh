@@ -12,7 +12,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { userInfo } from "node:os";
 import { promisify } from "node:util";
 import { gzip } from "node:zlib";
 import { benchHome, loadDefinition, NAME_RE } from "../bench/define.ts";
@@ -51,7 +50,7 @@ import { getScoreConfigs, getScores, postScore, postScoreConfig, type ApiReply, 
 import { paths } from "../core/paths.ts";
 import { indexDoc, WORK_ITEM_ID, WorkApiError, workAck, workAckBatch, workList, workShow, workSnooze, type WorkSource } from "./work.ts";
 import { indexAge } from "../core/ingest-health.ts";
-import { ScoreError } from "../scores/scores.ts";
+import { ScoreError, whoami } from "../scores/scores.ts";
 import { checkViewName, removeView, saveView, viewStore, ViewError } from "../query/views.ts";
 import { completeItem, getItem, getQueue, listQueues, nextItem, queueStatus, ReviewError, skipItem } from "../scores/review.ts";
 
@@ -289,6 +288,10 @@ export interface ViewerHandlerOptions {
    * For a viewer of the CLI's own store (startViewer). Default: none; the commands use the id.
    */
   shortIds?: boolean;
+  /** Environment for default scorer identity (CODING_SH_USER, `[user] name`). Default: process.env. */
+  env?: NodeJS.ProcessEnv;
+  /** Explicit user config file for `[user] name` (default: paths(env).config). */
+  configFile?: string;
 }
 
 export type ViewerHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>;
@@ -296,7 +299,7 @@ export type ViewerHandler = (req: IncomingMessage, res: ServerResponse) => Promi
 /** The viewer page and /api routes as a request handler (used by `coding.sh ui` and `coding.sh serve`). Never throws. */
 export async function createViewerHandler(opts: ViewerHandlerOptions): Promise<ViewerHandler> {
   const page = await loadPage();
-  const labeller = currentUser();
+  const labeller = currentUser(opts.env, opts.configFile);
   const experiments = opts.experiments ?? indexExperiments(opts.index);
   const shortIds = opts.shortIds ? cachedShortener(opts.index) : undefined;
 
@@ -453,6 +456,7 @@ export async function startViewer(opts: ViewerOptions): Promise<Viewer> {
     ...(opts.serverRender !== undefined ? { serverRender: opts.serverRender } : {}),
     // By default this viewer reads the CLI's own store, so the shortest reference that opens a session here opens it from the CLI.
     shortIds: opts.shortIds ?? true,
+    env: opts.env ?? opts.star?.env,
   });
 
   const server = createServer((req, res) => {
@@ -536,12 +540,8 @@ function openBrowser(url: string): void {
   });
 }
 
-function currentUser(): string {
-  try {
-    return userInfo().username || "local";
-  } catch {
-    return "local";
-  }
+function currentUser(env: NodeJS.ProcessEnv = process.env, configFile?: string): string {
+  return whoami(env, configFile);
 }
 
 // ---------------------------------------------------------------- api
@@ -1254,15 +1254,16 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       // A signed-in caller (a serve read key) gets the items assigned to its name or to no one, and scores as that name.
       const assignee = ctx.reader;
       const visible = (sid: string) => scoresCtx(ctx).sessionVisible(sid);
+      const scope = ctx.project !== undefined ? { visible } : {};
       const nextFor = (queue: string) => nextItem(ctx.index, queue, { assignee, visible });
       try {
         if (id === undefined || id === "") {
           get();
-          return sendJsonCompressed(req, res, { items: await listQueues(ctx.index) });
+          return sendJsonCompressed(req, res, { items: await listQueues(ctx.index, scope) });
         }
         if (sub === undefined) {
           get();
-          return sendJsonCompressed(req, res, await queueStatus(ctx.index, id));
+          return sendJsonCompressed(req, res, await queueStatus(ctx.index, id, scope));
         }
         if (sub === "next") {
           get();
@@ -1954,7 +1955,15 @@ function scoresCtx(ctx: ApiCtx): ScoresApiCtx {
 /** The id of the queue's item `raw` (a number or a session id) when the caller may see its session; else the missing item's 404. */
 async function visibleItem(ctx: ApiCtx, queue: string, raw: string): Promise<number> {
   const q = await getQueue(ctx.index, queue);
-  const it = await getItem(ctx.index, q, raw);
+  let it;
+  try {
+    it = await getItem(ctx.index, q, raw);
+  } catch (e) {
+    if (ctx.project !== undefined && e instanceof ReviewError && e.reason === "unknown_item") {
+      throw new ReviewError("unknown_item", `Review queue ${q.name} has no item ${raw}`);
+    }
+    throw e;
+  }
   if (it.sessionId !== undefined && !(await scoresCtx(ctx).sessionVisible(it.sessionId))) throw new ReviewError("unknown_item", `Review queue ${q.name} has no item ${raw}`);
   return it.id;
 }

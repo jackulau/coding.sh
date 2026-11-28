@@ -187,7 +187,7 @@ export interface WorkOptions {
   /** Also return hidden items. */
   all?: boolean;
   overlay?: WorkOverlay;
-  /** Only items with a session from one of these agents. */
+  /** Only items with a session from one of these agents (or hosted by one, via Session.host). */
   agents?: readonly string[];
   /** Only items whose root (or first session) ran under this place. */
   place?: Place;
@@ -1039,7 +1039,7 @@ export function buildWorkQueue(sessions: readonly Session[], opts: WorkOptions =
   const risks = opts.risks?.length ? new Set(opts.risks) : undefined;
   const needle = opts.q?.trim().toLowerCase() || undefined;
   const keep = (raw: RawItem, item: WorkItem): boolean => {
-    if (agents && !raw.members.some((s) => agents.has(s.agent))) return false;
+    if (agents && !raw.members.some((s) => agents.has(s.agent) || (s.host !== undefined && agents.has(s.host)))) return false;
     if (place) {
       const primary = raw.members.find((s) => s.id === raw.rootId) ?? raw.members.reduce((a, b) => (b.startedAt < a.startedAt ? b : a));
       if (!matchesPlace(primary, place)) return false;

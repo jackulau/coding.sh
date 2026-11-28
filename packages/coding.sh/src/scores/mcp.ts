@@ -131,7 +131,7 @@ export function scoreTools(): ToolDef<ToolCtx>[] {
         const ctx = await c.store();
         const body: Obj = { ...a };
         await readSessionRefs(ctx, body);
-        const r = await addScore(ctx.index, body, { by: whoami(), source: "api", now: c.now() }).catch((e) => Promise.reject(toolError(e)));
+        const r = await addScore(ctx.index, body, { by: whoami(ctx.env), source: "api", now: c.now() }).catch((e) => Promise.reject(toolError(e)));
         return { score: r.score, created: r.created, changed: r.changed };
       },
     },
@@ -152,7 +152,7 @@ export function scoreTools(): ToolDef<ToolCtx>[] {
         const pending = new Map<string, Score>();
         const view = stagedIndex(ctx.index, pending);
         const now = c.now();
-        const by = whoami();
+        const by = whoami(ctx.env);
         const items: { score: Score; created: boolean; changed: boolean }[] = [];
         const seen = new Map<string, string>();
         for (const [i, raw] of list.entries()) {
