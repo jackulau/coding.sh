@@ -291,6 +291,9 @@ export interface MetricRow {
   model?: string;
   /** The main worktree's root for a session in a linked worktree (RepoState.main), else the repo root, else the working directory. */
   dir?: string;
+  /** Prompt template attributed to the session (Session.stats.prompt). */
+  promptName?: string;
+  promptVersion?: string;
   flags: string[];
   inputTokens?: number;
   outputTokens?: number;

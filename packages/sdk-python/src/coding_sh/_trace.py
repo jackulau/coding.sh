@@ -384,7 +384,14 @@ class Scope:
 
 class _Trace(Scope):
     def __init__(
-        self, name: str, session_id: Optional[str], user_id: Optional[str], metadata: Optional[Dict[str, Any]], input: Any
+        self,
+        name: str,
+        session_id: Optional[str],
+        user_id: Optional[str],
+        metadata: Optional[Dict[str, Any]],
+        input: Any,
+        prompt_name: Optional[str] = None,
+        prompt_version: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.name = name
@@ -392,6 +399,8 @@ class _Trace(Scope):
         self.user_id = user_id
         self.metadata = metadata
         self.input = input
+        self.prompt_name = prompt_name
+        self.prompt_version = prompt_version
         self._sess_token: "Optional[contextvars.Token[Optional[str]]]" = None
         self._input_sent = False
 
@@ -424,6 +433,10 @@ class _Trace(Scope):
         m: Dict[str, Any] = {}
         if self.user_id is not None:
             m["userId"] = str(self.user_id)
+        if self.prompt_name is not None:
+            m["promptName"] = str(self.prompt_name)
+        if self.prompt_version is not None:
+            m["promptVersion"] = str(self.prompt_version)
         if self.metadata:
             m["metadata"] = jsonable(self.metadata)
         return m
@@ -596,16 +609,23 @@ def trace(
     user_id: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
     input: Any = None,
+    prompt_name: Optional[str] = None,
+    prompt_version: Optional[str] = None,
 ) -> _ScopeCM[_Trace]:
     """A unit of work: `with coding_sh.trace("checkout", session_id=conv_id, input=prompt) as t:`.
 
     user_id and metadata are recorded on the trace's session.start event.
+    prompt_name and prompt_version attribute the trace to a prompt template.
 
     Also a decorator (sync or async). The yielded object has set_input(), set_output(),
     session_id and trace_id. A decorated function's return value becomes the output, and its
     arguments the input (a single argument as it is, several by name) unless input= is given.
     """
-    return _ScopeCM(lambda: _Trace(name, session_id, user_id, metadata, input), capture_args=True, unwrap_single=True)
+    return _ScopeCM(
+        lambda: _Trace(name, session_id, user_id, metadata, input, prompt_name, prompt_version),
+        capture_args=True,
+        unwrap_single=True,
+    )
 
 
 def span(kind: str, name: str, input: Any = None) -> _ScopeCM[_Span]:

@@ -873,10 +873,10 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "stats",
     group: "Explore",
-    summary: "Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo or flag, or a scorecard per model",
+    summary: "Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag or prompt, or a scorecard per model",
     flags: [
       { name: "measure", short: "m", type: "string", value: "<MEASURE>", desc: "What the trend shows: sessions, failures, failure-rate, cost, tokens, tool-calls, tool-errors, tool-error-rate, llm-calls, llm-p95, ttft-p50, or score:<NAME> (mean of that numeric or boolean session score)", default: "sessions" },
-      { name: "by", type: "string", value: "<GROUP>", choices: ["agent", "model", "repo", "flag"], desc: "One row per group, with its trend (default: one row per day or week). With --scorecard: one column per model (the default) or agent" },
+      { name: "by", type: "string", value: "<GROUP>", choices: ["agent", "model", "repo", "flag", "prompt"], desc: "One row per group, with its trend (default: one row per day or week). With --scorecard: one column per model (the default) or agent" },
       { name: "scorecard", type: "boolean", desc: "Compare models side by side: turns, and counts with a 95% interval for pushback and its kinds, cancelled turns, the median turn, failed file edits and failed shell commands" },
       { name: "per", type: "string", value: "<BUCKET>", choices: ["day", "week"], desc: "Bucket size", default: "day" },
       { ...SINCE, default: "30d" },
@@ -889,7 +889,7 @@ export const COMMANDS: CommandSpec[] = [
       "coding.sh stats",
       "coding.sh stats --measure cost --by model --since 30d",
       "coding.sh stats --measure failure-rate --by agent --per week --since 90d",
-      "coding.sh stats --measure score:helpfulness --by model --since 30d",
+      "coding.sh stats --measure score:helpfulness --by prompt --since 30d",
       "coding.sh stats --by flag --where 'agent:codex' --json",
       "coding.sh stats --scorecard --since 90d",
       "coding.sh stats --scorecard --by agent --where 'repo:coding.sh' --json",
@@ -1347,7 +1347,7 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "prompt",
     group: "Evaluate",
-    summary: "Store, version, label, render and diff local prompt templates",
+    summary: "Store, version, label, render, diff and measure local prompt templates",
     actions: [
       {
         name: "set",
@@ -1415,11 +1415,30 @@ export const COMMANDS: CommandSpec[] = [
           "coding.sh prompt diff triage v1 v2 --json",
         ],
       },
+      {
+        name: "metrics",
+        summary: "Compare session metrics (failures, cost, tokens, latency and scores) across versions of a prompt",
+        args: [{ name: "name", desc: "Prompt name", required: true }],
+        flags: [
+          { name: "measure", short: "m", type: "string", value: "<MEASURE>", desc: "Optional measure to include, such as score:<NAME> (mean of that numeric or boolean session score)" },
+          { ...SINCE, default: "30d" },
+          { name: "until", type: "string", value: "<WHEN>", desc: "Only before this time (exclusive): 7d, 12h, today or a date in local time (default: now)" },
+          { name: "all", type: "boolean", desc: "Count subagent sessions as their own rows (default: top-level sessions only, rolling subagent spend up)" },
+          WHERE("sessions"),
+          FRESH,
+        ],
+        examples: [
+          "coding.sh prompt metrics triage",
+          "coding.sh prompt metrics triage --since 14d --measure score:accuracy",
+          "coding.sh prompt metrics triage --where 'env:production' --json",
+        ],
+      },
     ],
     notes: [
       "Prompts live locally under ~/.coding.sh/prompts/<name>/ as immutable content-hashed JSON versions (v1, v2, ...) plus mutable label pointers in labels.json.",
       "Identical consecutive saves reuse the latest version without bumping the version number, while moving any given labels.",
       "Variable substitution runs in a single pass, so a variable value containing {{other}} is never expanded again. Prompts are stored without redaction: keep secrets out of templates and pass them at runtime.",
+      "Attribute traces to prompt versions by setting coding_sh.prompt.name / coding_sh.prompt.version (or gen_ai.prompt.*, prompt.name / prompt.version, prompt_name / prompt_version) on OTel spans or passing promptName / promptVersion to SDK trace(). Filter sessions with --where 'prompt:<name> prompt.version:<ver>' or group across prompts with coding.sh stats --by prompt.",
     ],
     load: () => import("./commands/prompt.ts"),
   },

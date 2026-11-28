@@ -1615,7 +1615,7 @@ export class SqliteIndexStore implements IndexStore {
     const x = (path: string) => `json_extract(s.stats, '$.${path}')`;
     const cols = ["usage.inputTokens", "usage.outputTokens", "usage.cacheReadTokens", "usage.cacheWriteTokens", "usage.costUsd", "usage.estimatedCostUsd", "toolCalls", "toolErrors", "latency.llmCalls", "llmErrors.count", "latency.llmP95Ms", "latency.ttftP50Ms"];
     // stats.waits comes as its JSON text (a small object, absent in most sessions).
-    const sql = `SELECT s.id, s.parent_session_id, s.started_at, s.agent, s.model, coalesce(json_extract(s.repo, '$.main'), s.repo_root, s.cwd) AS dir, s.flags, ${cols.map((c, i) => `${x(c)} AS c${i}`).join(", ")}, ${x("waits")} AS waits
+    const sql = `SELECT s.id, s.parent_session_id, s.started_at, s.agent, s.model, coalesce(json_extract(s.repo, '$.main'), s.repo_root, s.cwd) AS dir, s.flags, ${cols.map((c, i) => `${x(c)} AS c${i}`).join(", ")}, ${x("waits")} AS waits, ${x("prompt.name")} AS prompt_name, ${x("prompt.version")} AS prompt_version
       FROM sessions s ${where.length ? `WHERE ${where.join(" AND ")}` : ""}`;
     const keys = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "costUsd", "estimatedCostUsd", "toolCalls", "toolErrors", "llmCalls", "llmErrors", "llmP95Ms", "ttftP50Ms"] as const;
     // SQLite gives an integer past 2^53, such as a token count of 1e17, only as a BigInt: read as a
@@ -1627,6 +1627,10 @@ export class SqliteIndexStore implements IndexStore {
       if (typeof r.parent_session_id === "string") m.parentSessionId = r.parent_session_id;
       if (typeof r.model === "string") m.model = r.model;
       if (typeof r.dir === "string") m.dir = r.dir;
+      if (typeof r.prompt_name === "string" && r.prompt_name) {
+        m.promptName = r.prompt_name;
+        if (typeof r.prompt_version === "string" && r.prompt_version) m.promptVersion = r.prompt_version;
+      }
       keys.forEach((k, i) => {
         const v = num(r[`c${i}`]);
         if (v !== undefined) m[k] = v;

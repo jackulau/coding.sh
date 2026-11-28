@@ -3438,11 +3438,13 @@ coding.sh prompt set triage --file triage-v2.txt --config '{"model":"claude-sonn
 coding.sh prompt get triage --label production --var ticket='login timeout' --raw
 coding.sh prompt diff triage production staging
 coding.sh prompt label triage production v2
+coding.sh prompt metrics triage --since 14d --measure score:accuracy
 ```
 
 - **Immutable versions.** Identical consecutive saves reuse the latest version without bumping the number while moving any given `--label`.
 - **Single-pass rendering.** `{{var}}` placeholders substitute in one pass, so a value containing `{{other}}` stays literal. Missing variables fail cleanly.
 - **Chat and text.** Pass `--text`, `--file`, stdin or `--messages <JSON|FILE>` for `system`, `user` and `assistant` message arrays.
+- **Trace attribution.** Tag traces with `coding_sh.prompt.name` and `coding_sh.prompt.version` (or `promptName` and `promptVersion` in `trace()`). Filter with `--where 'prompt:triage prompt.version:v2'`, compare versions with `prompt metrics`, or group with `stats --by prompt`.
 - **Local storage.** Templates are saved without redaction so prompt wording stays exact; keep secrets out of templates and pass them at runtime.
 
 ## Tool evals

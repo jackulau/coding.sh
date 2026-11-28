@@ -57,6 +57,8 @@ test each hit.
 | `provider` | session | Model provider | `provider:anthropic` |
 | `repo` | session | Repo root path, or its name (else the working directory's name). A session in a worktree also matches its main repo's path and name. On Windows a typed path gets an upper-case drive letter and backslashes (`c:/w/demo` is `C:\w\demo`), the spelling stored roots have; type the long name, not an 8.3 short name | `repo:coding-sh` |
 | `launch` | session | `headless` (`claude -p`, an SDK, `codex exec`) or `interactive` | `launch:headless` |
+| `prompt` | session | Prompt name attributed to the session (`prompt_name` / `coding_sh.prompt.name`) | `prompt:triage` |
+| `prompt.version` | session | Prompt version attributed to the session (`prompt_version` / `coding_sh.prompt.version`) | `prompt.version:v2` |
 | `branch` | session | Git branch | `branch:main` |
 | `dir` | session | Working directory | `dir:/work/*` |
 | `title` | session | Title contains (case-insensitive) | `title:deploy` |
