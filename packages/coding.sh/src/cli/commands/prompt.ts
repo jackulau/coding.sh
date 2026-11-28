@@ -1,6 +1,7 @@
-// coding.sh prompt set|get|list|label|diff
+// coding.sh prompt set|get|list|label|diff|metrics
 import { resolve } from "node:path";
 import { readTextFile, readTextFileSync } from "../../core/text-file.ts";
+import { computePromptMetrics } from "../../prompts/metrics.ts";
 import {
   diffPrompts,
   FilePromptStore,
@@ -15,10 +16,21 @@ import {
   validatePromptSlug,
 } from "../../prompts/store.ts";
 import type { PromptConfig, PromptLabels, PromptVersion } from "../../prompts/types.ts";
-import { UsageError } from "../args.ts";
-import { jsonArg, list, str } from "../common.ts";
-import { ago, CliError } from "../output.ts";
+import { cliError as scoreCliError } from "../../scores/cli.ts";
+import { ScoreError } from "../../scores/scores.ts";
+import {
+  METRIC_MEASURES,
+  MetricsError,
+  parseMetricMeasure,
+  scoreMeasureName,
+  type MetricMeasure,
+  type MetricTotals,
+} from "../../viewer/metrics.ts";
+import { parseSinceWhen, UsageError } from "../args.ts";
+import { autoIngest, jsonArg, list, pendingField, queryCliError, readIngest, str, timeWindow, whereFlag, windowJson, windowNote, withContext } from "../common.ts";
+import { ago, CliError, duration, plural, tokens, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
+import { emptyWindow } from "./stats.ts";
 
 function toCliError(e: unknown): never {
   if (e instanceof PromptValidationError || e instanceof PromptRenderError) {
@@ -393,6 +405,129 @@ async function handleDiff(c: CommandContext, store: FilePromptStore): Promise<nu
   return 0;
 }
 
+const pct = (x: number | undefined | null): string => (x === undefined || x === null ? "-" : `${(x * 100).toFixed(x < 0.1 && x > 0 ? 1 : 0)}%`);
+const ms = (x: number | undefined | null): string => (x === undefined || x === null ? "-" : duration(x));
+const fmtScore = (x: number | undefined | null): string => {
+  if (x === undefined || x === null) return "-";
+  return Number.isInteger(x) ? String(x) : String(Math.round(x * 1000) / 1000);
+};
+
+function totalsRowCells(t: MetricTotals, scoreName: string | undefined): string[] {
+  const row = [
+    String(t.sessions),
+    pct(t.failureRate),
+    t.pricedSessions ? `${t.estimatedCostUsd ? "~" : ""}${usd(t.costUsd)}` : "-",
+    tokens(t.tokens),
+    pct(t.toolErrorRate),
+    ms(t.llmP95Ms),
+    ms(t.ttftP50Ms),
+  ];
+  if (scoreName !== undefined) row.push(fmtScore(t.scoreMean));
+  return row;
+}
+
+function dayLabel(t: number): string {
+  const d = new Date(t);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+async function handleMetrics(c: CommandContext, store: FilePromptStore): Promise<number> {
+  const { out } = c;
+  const name = c.positionals[0]!;
+  let slug: string;
+  try {
+    slug = validatePromptSlug(name);
+  } catch (e) {
+    toCliError(e);
+  }
+
+  const rawMeasure = str(c.flags.measure);
+  let measure: MetricMeasure | undefined;
+  if (rawMeasure !== undefined) {
+    try {
+      measure = parseMetricMeasure(rawMeasure);
+    } catch (e) {
+      const msg = rawMeasure.startsWith("score:")
+        ? `--measure: ${e instanceof Error ? e.message : String(e)}`
+        : `--measure must be one of ${METRIC_MEASURES.join(", ")}, or score:<name>, got ${JSON.stringify(rawMeasure)}`;
+      throw new UsageError(msg);
+    }
+  }
+  const scoreName = measure !== undefined ? scoreMeasureName(measure) : undefined;
+
+  const now = Date.now();
+  const untilWhen = str(c.flags.until) !== undefined ? parseSinceWhen(str(c.flags.until)!, now, "until") : { ms: now, zoned: false };
+  const sinceWhen = parseSinceWhen(str(c.flags.since) ?? "30d", now);
+  const until = untilWhen.ms;
+  const since = sinceWhen.ms;
+  if (!(since < until)) throw emptyWindow(str(c.flags.since) ?? "30d", since, str(c.flags.until), until);
+  const where = whereFlag(c);
+  const window = timeWindow({ since: sinceWhen, until: untilWhen }, where);
+
+  return withContext(
+    c,
+    async (ctx) => {
+      const backlog = await autoIngest(ctx, readIngest(c));
+      let report;
+      try {
+        const opts: Parameters<typeof computePromptMetrics>[3] = {
+          since,
+          until,
+          filter: c.flags.all === true ? {} : { parentSessionId: null },
+        };
+        if (where !== undefined) opts.where = where;
+        if (measure !== undefined) opts.measure = measure;
+        report = await computePromptMetrics(ctx.index, store, slug, opts);
+      } catch (e) {
+        if (e instanceof MetricsError) throw new UsageError(e.message, { reason: e.reason });
+        if (e instanceof ScoreError) throw scoreCliError(e);
+        throw queryCliError(e);
+      }
+
+      if (out.json) {
+        const data: Record<string, unknown> = { ...report, window: windowJson(window) };
+        const pending = pendingField(backlog);
+        if (pending.pending !== undefined) data.pending = pending.pending;
+        out.data(data);
+        return 0;
+      }
+
+      windowNote(out, window);
+      if (!report.totals.sessions && !report.registered) {
+        out.note(`No sessions attributed to prompt ${JSON.stringify(slug)} from ${dayLabel(since)} to ${dayLabel(until)}${where ? " matching the query" : ""}`);
+        out.next(
+          "Attach prompt_name / prompt_version to traces (OTel coding_sh.prompt.name or SDK trace({ promptName, promptVersion }))",
+          `coding.sh prompt set ${slug} --text "Your template" --label production`,
+        );
+        return 0;
+      }
+
+      const cols = ["VERSION", "LABELS", "SESSIONS", "FAIL%", "COST", "TOKENS", "TOOL ERR%", "P95 LLM", "TTFT"];
+      if (scoreName !== undefined) cols.push(`SCORE:${scoreName.toUpperCase()}`);
+      const rows = report.versions.map((v) => [
+        v.version,
+        v.labels.length ? v.labels.join(", ") : "-",
+        ...totalsRowCells(v.totals, scoreName),
+      ]);
+      rows.push(["total", "-", ...totalsRowCells(report.totals, scoreName)]);
+      out.table(cols, rows);
+
+      if (!report.totals.sessions) {
+        out.note(`No sessions attributed to ${slug} in this window yet. Set coding_sh.prompt.name=${slug} (and coding_sh.prompt.version) on traces or pass promptName/promptVersion to trace().`);
+      }
+      if (report.totals.pricedSessions && report.totals.pricedSessions < report.totals.sessions) {
+        out.note(`COST covers the ${report.totals.pricedSessions} of ${plural(report.totals.sessions, "session")} with a price.`);
+      }
+      if (scoreName !== undefined) {
+        out.note(`SCORE:${scoreName} covers ${plural(report.totals.scoreCount ?? 0, "score")}.`);
+      }
+      if (report.truncated) out.warn("Stopped after 100,000 sessions: narrow --since or --where.");
+      return 0;
+    },
+    { create: false },
+  );
+}
+
 export async function run(c: CommandContext): Promise<number> {
   const store = new FilePromptStore({ env: c.env });
   switch (c.action) {
@@ -406,6 +541,8 @@ export async function run(c: CommandContext): Promise<number> {
       return handleLabel(c, store);
     case "diff":
       return handleDiff(c, store);
+    case "metrics":
+      return handleMetrics(c, store);
     default:
       throw new UsageError(`Unknown prompt command ${c.action}`, { reason: "unknown_command" });
   }

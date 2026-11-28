@@ -49,6 +49,15 @@ test("a trace is a session: session.start, user.message, turn.end, session.end",
   assert.equal(s.stats.turns, 1);
 });
 
+test("trace records promptName and promptVersion on session.start and folds into stats.prompt", async () => {
+  const sid = trace("triage", (t) => t.sessionId, { input: "login timeout", promptName: "triage", promptVersion: "v2" });
+  await flush();
+  const start = serve.events().find((e) => e.sessionId === sid && e.kind === "session.start")!;
+  assert.equal(start.payload.promptName, "triage");
+  assert.equal(start.payload.promptVersion, "v2");
+  assert.deepEqual(serve.session(sid)!.stats.prompt, { name: "triage", version: "v2" });
+});
+
 test("sessionId groups turns into one conversation (no session.end per turn)", async () => {
   await trace("t1", async () => 1, { sessionId: "conv", input: "first" });
   await trace("t2", async () => 2, { sessionId: "conv", input: "second" });

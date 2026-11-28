@@ -62,7 +62,7 @@ Every command accepts these.
 | [`budget`](#codingsh-budget) | Explore | Spend budgets per day, week or month, for every session, one agent or repo, or the sessions a query matches |
 | [`usage`](#codingsh-usage) | Explore | Tokens, cost, turns and cache hits by agent, model or day; cost by MCP server, skill or subagent type |
 | [`cache`](#codingsh-cache) | Explore | Score prompt-cache health and name what breaks the cached prefix |
-| [`stats`](#codingsh-stats) | Explore | Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo or flag, or a scorecard per model |
+| [`stats`](#codingsh-stats) | Explore | Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag or prompt, or a scorecard per model |
 | [`sql`](#codingsh-sql) | Explore | Run one read-only SQL query against the SQLite index |
 | [`export`](#codingsh-export) | Explore | Stream sessions, events, labels or scores as JSONL or CSV, or write raw traces to a directory |
 | [`ui`](#codingsh-ui) | Explore | Open the local session viewer |
@@ -70,7 +70,7 @@ Every command accepts these.
 | [`work`](#codingsh-work) | Explore | What needs you across every agent's sessions: blocked, failed, stalled, your turn, ready for review |
 | [`eval`](#codingsh-eval) | Evaluate | Build eval suites from sessions, skills or cases, and run them |
 | [`dataset`](#codingsh-dataset) | Evaluate | Manage versioned datasets of cases |
-| [`prompt`](#codingsh-prompt) | Evaluate | Store, version, label, render and diff local prompt templates |
+| [`prompt`](#codingsh-prompt) | Evaluate | Store, version, label, render, diff and measure local prompt templates |
 | [`exp`](#codingsh-exp) | Evaluate | Run a task over a dataset, compare experiments and sweep configs |
 | [`score`](#codingsh-score) | Evaluate | Add and list typed scores on sessions, events, cases and runs |
 | [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
@@ -562,7 +562,7 @@ coding.sh sessions [options]
 | `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
 | `--view <NAME>` |  | Only sessions matching this saved view's query (coding.sh views list); with --where, both must hold. |
 | `--fields <PATHS>` |  | With --json: print only these fields, as a comma list of dotted paths (id,title,stats.usage.costUsd). A path through a list picks from each item. Repeatable. |
-| `--facets [<KEYS>]` |  | Count sessions per value instead of listing them: agent, model, provider, repo, launch, branch, flag, skill, hook, risk, risk.reason, proof.lang, kind, tool, mcp (default: agent, model, repo, flag, skill, tool) |
+| `--facets [<KEYS>]` |  | Count sessions per value instead of listing them: agent, model, provider, repo, launch, prompt, prompt.version, branch, flag, skill, hook, risk, risk.reason, proof.lang, kind, tool, mcp (default: agent, model, repo, flag, skill, tool) |
 | `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
 ```sh
@@ -574,7 +574,7 @@ coding.sh sessions --agent codex --since 7d
 ```
 
 - --where: key:value clauses, AND by default; OR between clauses; ( ) to group; - to negate; a,b for either value; \* as a wildcard in text; &gt; &gt;= &lt; &lt;= and a..b on numbers. Bare words search prompts, replies, tool calls and errors (every word in one event).
-- Session keys: agent, model, provider, repo, launch, branch, dir, title, id, run, parent, flag, skill, hook, hook.tokens, weights.edits, weights.changed, weights.checkpoint, since, until, duration, turns, tools, tool.errors, llm.errors, files, events, tests.passed, tests.failed, risk, risk.reason, proof.lang, proof.escapes, proof.oscillating, unverified.edits, tokens, tokens.in, tokens.out, cost, cache.breaks, cache.lost, cache.cost, unapproved, has, is. Event keys (the session has a matching event; event keys in one group match the same event): kind, tool, ok, mcp, error, event.duration, user, env, release (user, env and release read the session's start event and match on their own). Also sort:-cost and limit:N. Full list with examples: https://coding.sh/docs/query.
+- Session keys: agent, model, provider, repo, launch, prompt, prompt.version, branch, dir, title, id, run, parent, flag, skill, hook, hook.tokens, weights.edits, weights.changed, weights.checkpoint, since, until, duration, turns, tools, tool.errors, llm.errors, files, events, tests.passed, tests.failed, risk, risk.reason, proof.lang, proof.escapes, proof.oscillating, unverified.edits, tokens, tokens.in, tokens.out, cost, cache.breaks, cache.lost, cache.cost, unapproved, has, is. Event keys (the session has a matching event; event keys in one group match the same event): kind, tool, ok, mcp, error, event.duration, user, env, release (user, env and release read the session's start event and match on their own). Also sort:-cost and limit:N. Full list with examples: https://coding.sh/docs/query.
 - --facets counts each key over the query without that key's own clauses, so every value of a picked key still shows. --limit sets the values per key (default 10).
 - With --json each session is a digest: no stats.phases, no turn times in stats.turnsByModel, and each derail without the event it started at (eventId, index). show &lt;id&gt; --json has them all; --fields stats.phases, stats.turnsByModel or stats.derails prints them here.
 - In --json, repo is the root of the checkout the session ran in. A session in a linked worktree also has repoMain, the main checkout's root.
@@ -1311,7 +1311,7 @@ coding.sh cache doctor --json
 
 ## `coding.sh stats`
 
-Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo or flag, or a scorecard per model.
+Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag or prompt, or a scorecard per model.
 
 ```text
 coding.sh stats [options]
@@ -1320,7 +1320,7 @@ coding.sh stats [options]
 | Option | Default | Description |
 |---|---|---|
 | `-m, --measure <MEASURE>` | `sessions` | What the trend shows: sessions, failures, failure-rate, cost, tokens, tool-calls, tool-errors, tool-error-rate, llm-calls, llm-p95, ttft-p50, or score:&lt;NAME&gt; (mean of that numeric or boolean session score) |
-| `--by <GROUP>` |  | One row per group, with its trend (default: one row per day or week). With --scorecard: one column per model (the default) or agent. One of: `agent`, `model`, `repo`, `flag`. |
+| `--by <GROUP>` |  | One row per group, with its trend (default: one row per day or week). With --scorecard: one column per model (the default) or agent. One of: `agent`, `model`, `repo`, `flag`, `prompt`. |
 | `--scorecard` |  | Compare models side by side: turns, and counts with a 95% interval for pushback and its kinds, cancelled turns, the median turn, failed file edits and failed shell commands. |
 | `--per <BUCKET>` | `day` | Bucket size. One of: `day`, `week`. |
 | `--since <WHEN>` | `30d` | Only at or after this time: 7d, 12h, 30m, today, yesterday or a date. A date without a zone is local time: 2026-11-09 is local midnight. |
@@ -1333,7 +1333,7 @@ coding.sh stats [options]
 coding.sh stats
 coding.sh stats --measure cost --by model --since 30d
 coding.sh stats --measure failure-rate --by agent --per week --since 90d
-coding.sh stats --measure score:helpfulness --by model --since 30d
+coding.sh stats --measure score:helpfulness --by prompt --since 30d
 coding.sh stats --by flag --where 'agent:codex' --json
 coding.sh stats --scorecard --since 90d
 coding.sh stats --scorecard --by agent --where 'repo:coding.sh' --json
@@ -2116,7 +2116,7 @@ coding.sh dataset filter raw --out short --min-chars 20 --max-chars 500 --dry-ru
 
 ## `coding.sh prompt`
 
-Store, version, label, render and diff local prompt templates.
+Store, version, label, render, diff and measure local prompt templates.
 
 ```text
 coding.sh prompt <action>
@@ -2129,10 +2129,12 @@ coding.sh prompt <action>
 | [`list`](#codingsh-prompt-list) | List stored prompts with latest version, count, active labels and updated time |
 | [`label`](#codingsh-prompt-label) | Move or delete a mutable label pointer on a prompt |
 | [`diff`](#codingsh-prompt-diff) | Show a line-by-line unified diff between two versions or labels of a prompt |
+| [`metrics`](#codingsh-prompt-metrics) | Compare session metrics (failures, cost, tokens, latency and scores) across versions of a prompt |
 
 - Prompts live locally under ~/.coding.sh/prompts/&lt;name&gt;/ as immutable content-hashed JSON versions (v1, v2, ...) plus mutable label pointers in labels.json.
 - Identical consecutive saves reuse the latest version without bumping the version number, while moving any given labels.
 - Variable substitution runs in a single pass, so a variable value containing {{other}} is never expanded again. Prompts are stored without redaction: keep secrets out of templates and pass them at runtime.
+- Attribute traces to prompt versions by setting coding_sh.prompt.name / coding_sh.prompt.version (or gen_ai.prompt.\*, prompt.name / prompt.version, prompt_name / prompt_version) on OTel spans or passing promptName / promptVersion to SDK trace(). Filter sessions with --where 'prompt:&lt;name&gt; prompt.version:&lt;ver&gt;' or group across prompts with coding.sh stats --by prompt.
 
 ### `coding.sh prompt set`
 
@@ -2239,6 +2241,33 @@ coding.sh prompt diff <NAME> <A> <B>
 ```sh
 coding.sh prompt diff triage production staging
 coding.sh prompt diff triage v1 v2 --json
+```
+
+### `coding.sh prompt metrics`
+
+Compare session metrics (failures, cost, tokens, latency and scores) across versions of a prompt.
+
+```text
+coding.sh prompt metrics <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | Prompt name. |
+
+| Option | Default | Description |
+|---|---|---|
+| `-m, --measure <MEASURE>` |  | Optional measure to include, such as score:&lt;NAME&gt; (mean of that numeric or boolean session score) |
+| `--since <WHEN>` | `30d` | Only at or after this time: 7d, 12h, 30m, today, yesterday or a date. A date without a zone is local time: 2026-11-09 is local midnight. |
+| `--until <WHEN>` |  | Only before this time (exclusive): 7d, 12h, today or a date in local time (default: now) |
+| `--all` |  | Count subagent sessions as their own rows (default: top-level sessions only, rolling subagent spend up) |
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
+
+```sh
+coding.sh prompt metrics triage
+coding.sh prompt metrics triage --since 14d --measure score:accuracy
+coding.sh prompt metrics triage --where 'env:production' --json
 ```
 
 ## `coding.sh exp`

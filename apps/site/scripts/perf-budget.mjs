@@ -52,6 +52,11 @@ const BUDGET = {
     // without the proof part of the test-tamper row, right at the 26KB other pages get, and 26,699
     // with it. About 10% over.
     "/docs/query/": 28.6 * KB,
+    // The SDK reference is generated from both TypeScript and Python SDK sources and gains rows
+    // with each trace/client option. Adding promptName/promptVersion (TS) and prompt_name/
+    // prompt_version (Python) moves it just over the 26KB default with the GitHub star pill.
+    // About 10% over.
+    "/docs/sdk/": 28.6 * KB,
     // The front page in another language (/de, /ja, ...) is 24.5-24.8KB in the 2026-11-14
     // build: the same page as /, with longer words or wider characters. About 10% over.
     translated: 27.3 * KB,

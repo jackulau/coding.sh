@@ -1256,6 +1256,22 @@
               "description": "Long-horizon context degradation and supervision risk signals (core/context-hygiene.ts). Unset when no signal fired and risk is low.",
               "$ref": "#/$defs/ContextHygieneStats"
             },
+            "prompt": {
+              "description": "Prompt template attributed to this session (`prompt_name` / `prompt_version` from trace, SDK or OTel attributes). Unset when none.",
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "additionalProperties": false
+            },
             "foldError": {
               "description": "Why coding.sh could not fold this session's stored events into its stats (a coding.sh bug, not\nthe agent's): the row then holds only what the events say directly (agent, start, end, cwd,\nevent count), and the session is tagged `fold:error`. `coding.sh ingest` folds it again. Unset\nwhen the fold worked.",
               "type": "string"

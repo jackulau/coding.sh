@@ -202,7 +202,7 @@ describe("GET /api/metrics", () => {
   test("bad params are 400s that say why", async () => {
     const cases: [string, RegExp][] = [
       ["bucket=hour", /bucket must be day or week/],
-      ["by=tool", /by must be one of agent, model, repo, flag/],
+      ["by=tool", /by must be one of agent, model, repo, flag, prompt/],
       ["since=someday", /since must be/],
       [`since=${T0}&until=${T0}`, /since must be before until/],
       [`since=${T0 - 900 * DAY_MS}&until=${T0}`, /more than 400 day buckets; use bucket=week/],

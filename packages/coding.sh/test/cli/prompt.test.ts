@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { CLI as MAIN } from "../_cli.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
+import type { Session } from "../../src/schema/index.ts";
 
 let root = "";
 let env: Record<string, string> = {};
@@ -326,5 +328,92 @@ describe("coding.sh prompt CLI", () => {
 
     const missingLabel = runCli(["prompt", "label", "triage", "nonexistent", "--delete"]);
     assert.equal(missingLabel.status, 1);
+  });
+
+  it("reports per-version metrics and score averages via `prompt metrics` and `stats --by prompt`", async () => {
+    const dbPath = join(env.CODING_SH_HOME!, "index.db");
+    const now = Date.now();
+    const index = await SqliteIndexStore.open(dbPath);
+    try {
+      const mk = (id: string, version: string | undefined, opts: { cost: number; failed?: boolean }): Session => {
+        const s: Session = {
+          id,
+          agent: "support-bot",
+          startedAt: now - 3_600_000,
+          endedAt: now - 3_500_000,
+          model: "claude-sonnet-4-5",
+          stats: {
+            events: 3,
+            turns: 1,
+            toolCalls: 1,
+            toolErrors: opts.failed ? 1 : 0,
+            filesChanged: 0,
+            usage: { inputTokens: 500, outputTokens: 100, costUsd: opts.cost },
+            latency: { llmCalls: 1, llmP95Ms: 900, ttftP50Ms: 200 },
+            prompt: version ? { name: "triage", version } : { name: "triage" },
+          },
+          flags: opts.failed ? ["no-verification"] : [],
+        };
+        return s;
+      };
+      await index.upsertSession(mk("pm-v1-a", "v1", { cost: 0.1, failed: true }));
+      await index.upsertSession(mk("pm-v2-a", "v2", { cost: 0.04 }));
+      await index.upsertSession(mk("pm-v2-b", "2", { cost: 0.06 }));
+      await index.putScore({ id: "pms-1", target: "session", targetId: "pm-v1-a", name: "accuracy", dataType: "numeric", value: 0.4, source: "code", by: "eval", ts: now - 1000 });
+      await index.putScore({ id: "pms-2", target: "session", targetId: "pm-v2-a", name: "accuracy", dataType: "numeric", value: 0.9, source: "code", by: "eval", ts: now - 1000 });
+      await index.putScore({ id: "pms-3", target: "session", targetId: "pm-v2-b", name: "accuracy", dataType: "numeric", value: 1.0, source: "code", by: "eval", ts: now - 1000 });
+    } finally {
+      await index.close();
+    }
+
+    const metricsJson = runJson<{
+      prompt: string;
+      registered: boolean;
+      totals: { sessions: number; failures: number; scoreMean: number; scoreCount: number };
+      versions: { version: string; labels: string[]; totals: { sessions: number; scoreMean?: number } }[];
+    }>(["prompt", "metrics", "triage", "--since", "7d", "--measure", "score:accuracy"]);
+
+    assert.equal(metricsJson.prompt, "triage");
+    assert.equal(metricsJson.registered, true);
+    assert.equal(metricsJson.totals.sessions, 3);
+    assert.equal(metricsJson.totals.failures, 1);
+    assert.equal(metricsJson.totals.scoreCount, 3);
+
+    const v2 = metricsJson.versions.find((v) => v.version === "v2")!;
+    assert.equal(v2.totals.sessions, 2);
+    assert.equal(v2.totals.scoreMean, 0.95);
+    assert.ok(v2.labels.includes("production"));
+
+    const v1 = metricsJson.versions.find((v) => v.version === "v1")!;
+    assert.equal(v1.totals.sessions, 1);
+    assert.equal(v1.totals.scoreMean, 0.4);
+
+    // Human table includes labels and score column
+    const table = runCli(["prompt", "metrics", "triage", "--since", "7d", "--measure", "score:accuracy"]);
+    assert.equal(table.status, 0, table.stderr);
+    assert.match(table.stdout, /^VERSION\s+LABELS\s+SESSIONS\s+FAIL%.*SCORE:ACCURACY/m);
+    assert.match(table.stdout, /^v2\s+.*production.*2\s/m);
+    assert.match(table.stdout, /^total\s+-\s+3\s/m);
+
+    // Unregistered prompt with no sessions shows a clean note
+    const empty = runCli(["prompt", "metrics", "never-used", "--since", "7d"]);
+    assert.equal(empty.status, 0, empty.stderr);
+    assert.match(empty.stderr, /No sessions attributed to prompt "never-used"/);
+
+    // `coding.sh stats --by prompt` groups by prompt@version
+    const statsPrompt = runJson<{ by: string; series: { key: string; totals: { sessions: number } }[] }>([
+      "stats",
+      "--since",
+      "7d",
+      "--by",
+      "prompt",
+    ]);
+    assert.equal(statsPrompt.by, "prompt");
+    assert.ok(statsPrompt.series.some((s) => s.key === "triage@v1" && s.totals.sessions === 1));
+    assert.ok(statsPrompt.series.some((s) => s.key === "triage@v2" && s.totals.sessions === 1));
+
+    // Invalid measure exits 2
+    const badMeasure = runCli(["prompt", "metrics", "triage", "--measure", "bogus"]);
+    assert.equal(badMeasure.status, 2);
   });
 });

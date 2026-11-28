@@ -340,6 +340,8 @@ type CaptureMode = "full" | "metadata";
 interface TraceOptions {
   sessionId?: string;
   userId?: string;
+  promptName?: string;
+  promptVersion?: string;
   metadata?: Record<string, unknown>;
   input?: unknown;
 }
@@ -349,6 +351,8 @@ interface TraceOptions {
 |---|---|---|
 | `sessionId` | `string` | Groups the turns of one conversation into one session. Default: the trace is its own session. |
 | `userId` | `string` | Your user's id, recorded on the turn's session.start event. |
+| `promptName` | `string` | Prompt template name (matches `coding.sh prompt` and `--where prompt:<name>`). |
+| `promptVersion` | `string` | Prompt template version (e.g. `"v2"`, matches `--where prompt.version:<ver>`). |
 | `metadata` | `Record<string, unknown>` | Any JSON object, recorded on the turn's session.start event. |
 | `input` | `unknown` | The turn's input (a prompt string, or any JSON value); becomes the session's user.message. |
 
@@ -619,7 +623,7 @@ def observe(client: Any) -> Any
 
 A unit of work: `with coding_sh.trace("checkout", session_id=conv_id, input=prompt) as t:`.
 
-user_id and metadata are recorded on the trace's session.start event.
+user_id and metadata are recorded on the trace's session.start event. prompt_name and prompt_version attribute the trace to a prompt template.
 
 Also a decorator (sync or async). The yielded object has set_input(), set_output(), session_id and trace_id. A decorated function's return value becomes the output, and its arguments the input (a single argument as it is, several by name) unless input= is given.
 
@@ -630,6 +634,8 @@ def trace(
     user_id: Optional[str] = None,
     metadata: Optional[Dict[str, Any]] = None,
     input: Any = None,
+    prompt_name: Optional[str] = None,
+    prompt_version: Optional[str] = None,
 ) -> _ScopeCM[_Trace]
 ```
 
@@ -640,6 +646,8 @@ def trace(
 | `user_id` | `Optional[str]` | `None` |
 | `metadata` | `Optional[Dict[str, Any]]` | `None` |
 | `input` | `Any` | `None` |
+| `prompt_name` | `Optional[str]` | `None` |
+| `prompt_version` | `Optional[str]` | `None` |
 
 ### `coding_sh.span(kind, name, ...)`
 

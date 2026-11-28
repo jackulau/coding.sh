@@ -48,6 +48,14 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(by_kind(events, "session.end")[0]["payload"], {"reason": "completed"})
         self.assertNotIn("turnId", start)
 
+    def test_trace_prompt_attribution(self) -> None:
+        with coding_sh.trace("triage", input="ticket", prompt_name="triage", prompt_version="v2") as t:
+            t.set_output("billing")
+        events = collect(self.server)
+        start = by_kind(events, "session.start")[0]
+        self.assertEqual(start["payload"]["promptName"], "triage")
+        self.assertEqual(start["payload"]["promptVersion"], "v2")
+
     def test_session_id_groups_turns_and_has_no_session_end(self) -> None:
         for i in range(2):
             with coding_sh.trace("turn", session_id="chat-1", input="q%d" % i):
