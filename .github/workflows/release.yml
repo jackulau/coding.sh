@@ -250,6 +250,16 @@ jobs:
             on && /^\[[^]]+\]: / { next }
             on { print }
           ' CHANGELOG.md > notes.md
+          # GitHub refuses release notes over 125,000 characters. Keep the
+          # first lines that fit and link the full section.
+          if [ "$(wc -m < notes.md)" -gt 120000 ]; then
+            awk '{ n += length($0) + 1; if (n > 119000) exit; print }' notes.md > short.md
+            {
+              echo
+              echo "The notes are cut short here. The full list is in [CHANGELOG.md](https://github.com/$GH_REPO/blob/v$VERSION/CHANGELOG.md)."
+            } >> short.md
+            mv short.md notes.md
+          fi
           gh release create "v$VERSION" "npm/$asset" \
             --title "coding.sh $VERSION" --notes-file notes.md --verify-tag
 
