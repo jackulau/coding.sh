@@ -13,7 +13,7 @@ import { repoGroup, type Query } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
 import { NAME_RE, ScoreError, scoreNumber } from "../scores/scores.ts";
 
-export const METRIC_GROUPS = ["agent", "model", "repo", "flag"] as const;
+export const METRIC_GROUPS = ["agent", "model", "repo", "flag", "prompt"] as const;
 export type MetricGroup = (typeof METRIC_GROUPS)[number];
 export const METRIC_BUCKETS = ["day", "week"] as const;
 export type MetricBucket = (typeof METRIC_BUCKETS)[number];
@@ -192,6 +192,10 @@ export function metricRow(s: Session): MetricRow {
   if (s.model !== undefined) m.model = s.model;
   const dir = s.repo?.main ?? s.repo?.root ?? s.cwd;
   if (dir !== undefined) m.dir = dir;
+  if (s.stats.prompt?.name) {
+    m.promptName = s.stats.prompt.name;
+    if (s.stats.prompt.version) m.promptVersion = s.stats.prompt.version;
+  }
   const u = s.stats.usage;
   const put = (k: keyof MetricRow, v: unknown) => {
     if (typeof v === "number" && Number.isFinite(v)) (m as unknown as Record<string, number>)[k] = v;
@@ -410,6 +414,7 @@ export function groupKeys(r: MetricRow, by: MetricGroup): string[] {
   if (by === "model") return [r.model || NONE];
   // A worktree's dir is its main repo's root (RepoState.main), or a path repoGroup reads the repo from.
   if (by === "repo") return [repoGroup({ cwd: r.dir }).name || NONE];
+  if (by === "prompt") return [r.promptName ? (r.promptVersion ? `${r.promptName}@${r.promptVersion}` : r.promptName) : NONE];
   return r.flags.length ? [...new Set(r.flags)] : [NONE];
 }
 

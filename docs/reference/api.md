@@ -1090,6 +1090,8 @@ supervision risk is low.
 | `failedOutputChars` | Total characters of real failing tool output injected into context. Absent when zero |
 | `supervisionRisk`, `riskReasons` | `medium` or `high` supervision risk with machine-readable reasons (`unverified-edits`, `tactic-oscillation`, `post-compaction-repeats`, `dead-end-loop`, `compaction-churn`). Both absent when risk is low |
 
+**Prompt attribution.** `stats.prompt` (`{name, version?}`) holds the prompt template attributed to the session from `session.start` or `llm.call` (`promptName`/`prompt_name`, `promptVersion`/`prompt_version`, or OTel `coding_sh.prompt.*`, `langfuse.observation.prompt.*`, `gen_ai.prompt.*`). Absent when unset.
+
 **Tool errors and fold errors.**
 
 | Field | Meaning |
@@ -1694,7 +1696,7 @@ viewer's Explore page and `coding.sh stats --json`. Parameters:
 |---|---|---|
 | `since`, `until` | 30 days before `until`; now | epoch ms, a date, or an age such as `7d`. A date without a zone (`2026-11-09`, `yesterday`) is midnight in `tz`, so `until=2026-11-10` keeps the whole of the 9th there |
 | `bucket` | `day` | `day` or `week` (weeks start on Monday); at most 400 buckets |
-| `by` | none | `agent`, `model`, `repo` or `flag`: one series per group |
+| `by` | none | `agent`, `model`, `repo`, `flag` or `prompt`: one series per group |
 | `groups` | 6 | how many groups get their own series (1 to 50); the rest add up in `other` |
 | `tz` | 0 | minutes behind UTC, as `Date#getTimezoneOffset` gives (360 for UTC-6); buckets start at local midnight. Without `tz` the buckets are UTC days and a date is read in the server's zone, so send `tz` with a date |
 | `scope` | `all` | `top` counts top-level sessions only, and adds each subagent's cost, tokens, tool calls and model calls to the session it ran under |
@@ -2017,18 +2019,19 @@ Review queues: the sessions a query matched, scored by hand one at a time with o
 ([evals guide](../guides/evals.md#review-queues)). The viewer's Review page (`#/review`) is built on
 them.
 
-- `GET /api/review` answers `{"items": [{queue, config, done, skipped, total, where, createdAt}]}`.
-- `GET /api/review/{queue}` answers `{queue, config, done, skipped, total}`.
+- `GET /api/review` answers `{"items": [{queue, config, configs?, done, skipped, total, where, createdAt}]}` (`configs` is set on multi-config queues).
+- `GET /api/review/{queue}` answers `{queue, config, configs?, done, skipped, total}`.
 - `GET /api/review/{queue}/next` answers the next pending item, or 204 when none is left:
-  `{queue, item, target, targetId, sessionId, assignee, title, agent, flags, config, values, command, pending}`.
+  `{queue, item, target, targetId, sessionId, assignee, title, agent, flags, config, configs?, values, command, pending}`.
 - In an item, `values` describes what the config takes and `command` is the `coding.sh review done`
   line that scores it.
-- `POST /api/review/{queue}/{item}` takes `{"value": …, "comment": "…"}`. It writes the score
-  through the path `POST /api/scores` takes, with the queue's config name and source `human`, then
-  marks the item done with that score's id.
-- A value that does not fit the config is a 400. `{"skip": true}` skips the item instead.
-- Both answer `{item, score, next}`, where `next` is the next pending item or `null` (a skip has
-  no `score`). `{item}` is the item's number or its session id.
+- `POST /api/review/{queue}/{item}` takes `{"value": …, "comment": "…"}` (single-config) or
+  `{"scores": {"<config>": …}, "comment": "…"}` (multi-config or single). All values are checked
+  through `POST /api/scores` before writing, then the item is marked done (`scoreId`, plus `scoreIds`
+  for multi-config queues).
+- A value that does not fit its config is a 400. `{"skip": true}` skips the item instead.
+- Both answer `{item, score, scores?, next}`, where `next` is the next pending item or `null`
+  (`scores` is set for multi-config completions; a skip has no `score`). `{item}` is the item's number or its session id.
 - On `coding.sh serve` with auth, the caller is the basic-auth user or read key (`name` or
   `reader:<hash>`): it is the score's `by`, `next` returns only items assigned to it or no one, and
   others answer 403.

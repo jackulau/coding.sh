@@ -10,8 +10,8 @@ import { after, before, describe, test } from "node:test";
 import type { IndexStore, ReviewItem } from "../../src/core/types.ts";
 import { reviewCliError } from "../../src/cli/commands/review.ts";
 import { CliError } from "../../src/cli/output.ts";
-import { completeItem, createQueue, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
-import { addScore, addScoreConfig } from "../../src/scores/scores.ts";
+import { completeItem, completeItemMulti, createQueue, listQueues, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
+import { addScore, addScoreConfig, listScores } from "../../src/scores/scores.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -142,6 +142,11 @@ describe("createQueue, nextItem, completeItem, skipItem", () => {
     assert.equal((await nextItem(index, "bobs"))?.item, 1);
     const hidden = await nextItem(index, "bobs", { visible: async (sid) => sid !== "c3" });
     assert.equal(hidden?.targetId, "c2");
+    assert.equal(hidden?.pending, 2, "pending counts only visible items");
+    assert.deepEqual(await queueStatus(index, "bobs", { visible: async (sid) => sid === "c1" }), { queue: "bobs", config: "correct", done: 0, skipped: 0, total: 1 });
+    assert.deepEqual((await listQueues(index, { visible: async (sid) => sid === "c1" })).map(({ createdAt: _c, ...q }) => q), [
+      { queue: "bobs", config: "correct", done: 0, skipped: 0, total: 1, where: "agent:codex" },
+    ]);
     await assert.rejects(completeItem(index, "bobs", 1, true, humanWrite(index), { assignee: "alice" }), (e: unknown) => e instanceof ReviewError && e.status === 403);
   });
 
@@ -249,7 +254,7 @@ describe("review on the CLI and /api/review on the local ui", () => {
     ok(["review", "create", "cli", "--where", "agent:codex", "--config", "correct", "--sample", "2"]);
     const next = ok(["review", "next", "cli"]);
     assert.match(next.stdout, /Item 1 of cli \(2 pending items\)/);
-    assert.match(next.stderr + next.stdout, /coding\.sh review done cli 1 <true\|false>/);
+    assert.match(next.stderr + next.stdout, /(?:coding\.sh|codingsh) review done cli 1 <true\|false>/);
     const bad = cli(["review", "done", "cli", "1", "maybe"]);
     assert.equal(bad.status, 2, bad.stderr);
     assert.match(bad.stderr, /true or false/);
@@ -345,15 +350,50 @@ describe("/api/review through the viewer handler (as serve mounts it)", () => {
     assert.equal((alice.json.score as Record<string, unknown>).by, "alice");
   });
 
-  test("a project-scoped key sees none of another project's items", async () => {
-    const index = await seeded(new MemoryIndexStore());
+  test("a project-scoped key sees none of another project's items or counts", async () => {
+    const index = new MemoryIndexStore();
+    await index.upsertSession(session("a1", { agent: "codex", project: "alpha", startedAt: T0 + 1000 }));
+    await index.upsertSession(session("a2", { agent: "codex", project: "alpha", startedAt: T0 + 2000 }));
+    await index.upsertSession(session("a3", { agent: "codex", project: "alpha", startedAt: T0 + 3000 }));
+    await index.upsertSession(session("b1", { agent: "codex", project: "beta", startedAt: T0 + 4000 }));
+    await index.upsertSession(session("b2", { agent: "codex", project: "beta", startedAt: T0 + 5000 }));
+    await addScoreConfig(index, { name: "correct", dataType: "boolean" }, T0);
     await createQueue(index, { name: "q", where: "agent:codex", config: "correct" });
+    // Order (newest first): 1=b2, 2=b1, 3=a3, 4=a2, 5=a1. Complete b2 (done) and skip a3 (skipped).
+    await completeItem(index, "q", 1, true, humanWrite(index));
+    await skipItem(index, "q", 3);
     const http = await mount(index);
-    const scoped = { "x-project": "elsewhere" };
-    assert.equal((await http("GET", "/api/review/q/next", undefined, scoped)).status, 204);
-    assert.equal((await http("POST", "/api/review/q/1", { value: true }, scoped)).status, 404);
-    assert.equal((await http("POST", "/api/review/q/1", { skip: true }, scoped)).status, 404);
-    assert.equal((await queueStatus(index, "q")).done, 0);
+
+    const elsewhere = { "x-project": "elsewhere" };
+    assert.equal((await http("GET", "/api/review/q/next", undefined, elsewhere)).status, 204);
+    const elsewhereList = (await http("GET", "/api/review", undefined, elsewhere)).json.items as Record<string, unknown>[];
+    assert.deepEqual(elsewhereList.map(({ createdAt: _c, ...q }) => q), [{ queue: "q", config: "correct", done: 0, skipped: 0, total: 0, where: "agent:codex" }]);
+    assert.deepEqual((await http("GET", "/api/review/q", undefined, elsewhere)).json, { queue: "q", config: "correct", done: 0, skipped: 0, total: 0 });
+    const missing = await http("POST", "/api/review/q/999", { value: true }, elsewhere);
+    assert.equal(missing.status, 404);
+    assert.doesNotMatch(String(missing.json.error), /its items are 1 to/);
+    assert.equal((await http("POST", "/api/review/q/1", { value: true }, elsewhere)).status, 404);
+    assert.equal((await http("POST", "/api/review/q/1", { skip: true }, elsewhere)).status, 404);
+
+    const alpha = { "x-project": "alpha" };
+    assert.deepEqual((await http("GET", "/api/review/q", undefined, alpha)).json, { queue: "q", config: "correct", done: 0, skipped: 1, total: 3 });
+    const alphaList = (await http("GET", "/api/review", undefined, alpha)).json.items as Record<string, unknown>[];
+    assert.deepEqual(alphaList.map(({ createdAt: _c, ...q }) => q), [{ queue: "q", config: "correct", done: 0, skipped: 1, total: 3, where: "agent:codex" }]);
+    const alphaNext = await http("GET", "/api/review/q/next", undefined, alpha);
+    assert.equal(alphaNext.status, 200);
+    assert.equal(alphaNext.json.targetId, "a2");
+    assert.equal(alphaNext.json.pending, 2, "alpha sees only alpha's 2 pending items, not beta's");
+
+    const beta = { "x-project": "beta" };
+    assert.deepEqual((await http("GET", "/api/review/q", undefined, beta)).json, { queue: "q", config: "correct", done: 1, skipped: 0, total: 2 });
+    const betaNext = await http("GET", "/api/review/q/next", undefined, beta);
+    assert.equal(betaNext.status, 200);
+    assert.equal(betaNext.json.targetId, "b1");
+    assert.equal(betaNext.json.pending, 1);
+
+    // Unscoped caller still sees every project's totals.
+    assert.deepEqual((await http("GET", "/api/review/q")).json, { queue: "q", config: "correct", done: 1, skipped: 1, total: 5 });
+    assert.equal((await queueStatus(index, "q")).done, 1);
   });
 
   test("a store without review queues answers 501", async () => {
@@ -363,6 +403,117 @@ describe("/api/review through the viewer handler (as serve mounts it)", () => {
     const r = await http("GET", "/api/review");
     assert.equal(r.status, 501);
     assert.equal(r.json.error, NO_REVIEW);
+  });
+});
+
+describe("multi-score review queues (store, core, CLI, and /api/review)", () => {
+  for (const [kind, open] of [
+    ["memory", async () => new MemoryIndexStore()],
+    ["sqlite", async () => SqliteIndexStore.open(":memory:")],
+  ] as [string, () => Promise<IndexStore>][]) {
+    test(`${kind}: persists multi-config queues and multi-score items and validates atomically`, async () => {
+      const index = await seeded(await open());
+      try {
+        await addScoreConfig(index, { name: "tone", dataType: "categorical", categories: ["good", "ok", "bad"] }, T0);
+        const created = await createQueue(index, { name: "audit", where: "agent:codex", configs: ["correct", "stars", "correct"], now: T0 });
+        assert.deepEqual(created.queue, { name: "audit", where: "agent:codex", config: "correct", configs: ["correct", "stars"], createdAt: T0 });
+        assert.deepEqual(await queueStatus(index, "audit"), { queue: "audit", config: "correct", configs: ["correct", "stars"], done: 0, skipped: 0, total: 3 });
+
+        const first = await nextItem(index, "audit");
+        assert.deepEqual(first?.configs, [{ name: "correct", values: "true|false" }, { name: "stars", values: "1..5" }]);
+        assert.equal(first?.command, "coding.sh review done audit 1 correct=<true|false> stars=<1..5>");
+
+        // Scalar completeItem refuses a multi-config queue.
+        await assert.rejects(completeItem(index, "audit", 1, true, humanWrite(index)), (e: unknown) => e instanceof ReviewError && e.reason === "bad_value");
+        // Missing or unknown rubric keys are rejected.
+        await assert.rejects(completeItemMulti(index, "audit", 1, { correct: true }, humanWrite(index)), /Missing score for stars/);
+        await assert.rejects(completeItemMulti(index, "audit", 1, { correct: true, stars: 4, tone: "good" }, humanWrite(index)), /does not include score config "tone"/);
+        // Invalid second rubric fails before writing the first rubric (zero partial writes).
+        await assert.rejects(completeItemMulti(index, "audit", 1, { correct: true, stars: 9 }, humanWrite(index)), { name: "ScoreError" });
+        assert.deepEqual(await listScores(index, { targetId: "c3" }), []);
+        assert.equal((await queueStatus(index, "audit")).done, 0);
+
+        const done = await completeItemMulti(index, "audit", 1, { correct: true, stars: 5 }, humanWrite(index), { comment: "great", now: T0 + 10 });
+        assert.equal(done.scores.length, 2);
+        assert.equal(done.score.name, "correct");
+        assert.equal(done.item.scoreId, done.scores[0]!.id);
+        assert.deepEqual(done.item.scoreIds, { correct: done.scores[0]!.id, stars: done.scores[1]!.id });
+
+        const reloaded = await index.listReviewItems!("audit");
+        assert.deepEqual(reloaded[0]!.scoreIds, { correct: done.scores[0]!.id, stars: done.scores[1]!.id });
+        const written = await listScores(index, { targetId: "c3" });
+        assert.deepEqual(written.map((s) => [s.name, s.value, s.comment]).sort(), [["correct", true, "great"], ["stars", 5, "great"]]);
+      } finally {
+        await index.close();
+      }
+    });
+  }
+
+  test("CLI and HTTP /api/review create, list, inspect and complete multi-score queues", async () => {
+    const env = tmpEnv();
+    let index: SqliteIndexStore | undefined;
+    let viewer: Viewer | undefined;
+    try {
+      await seed(env.dataHome, { sessions: SESSIONS });
+      index = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
+      viewer = await startViewer({ index, blobs: new FsBlobStore(join(env.dataHome, "blobs")), port: 0 });
+      ok(["score", "config", "correct", "--type", "boolean"]);
+      ok(["score", "config", "stars", "--type", "numeric", "--min", "1", "--max", "5"]);
+
+      const made = JSON.parse(ok(["review", "create", "multi", "--where", "agent:codex", "--config", "correct,stars", "--json"]).stdout);
+      assert.deepEqual(made.queue.configs, ["correct", "stars"]);
+      assert.match(ok(["review", "list"]).stdout, /multi\s+correct, stars\s+0\s+0\s+3/);
+      assert.match(ok(["review", "status", "multi"]).stdout, /\(configs correct, stars\)/);
+
+      const nextOut = ok(["review", "next", "multi"]);
+      assert.match(nextOut.stderr + nextOut.stdout, /(?:coding\.sh|codingsh) review done multi 1 correct=<true\|false> stars=<1\.\.5>/);
+
+      // Invalid second score exits 2 and writes neither score.
+      const badCli = cli(["review", "done", "multi", "1", "correct=true", "stars=99"]);
+      assert.equal(badCli.status, 2, badCli.stderr);
+      assert.deepEqual(JSON.parse(ok(["score", "list", "--session", "c3", "--json"]).stdout).items, []);
+
+      // Valid CLI completion writes both scores.
+      const doneCli = JSON.parse(ok(["review", "done", "multi", "1", "correct=true", "stars=4", "--comment", "solid", "--json"]).stdout);
+      assert.equal(doneCli.scores.length, 2);
+      assert.deepEqual(doneCli.scores.map((s: { name: string; value: unknown }) => [s.name, s.value]), [["correct", true], ["stars", 4]]);
+      assert.deepEqual(Object.keys(doneCli.item.scoreIds).sort(), ["correct", "stars"]);
+
+      // HTTP API: bad score in {scores} is 400 and leaves c2 unscored; valid {scores} writes both.
+      const http = async (method: string, path: string, body?: unknown) => {
+        const r = await fetch(`http://127.0.0.1:${viewer!.port}${path}`, {
+          method,
+          headers: { authorization: `Bearer ${viewer!.token}`, connection: "close", ...(body === undefined ? undefined : { "content-type": "application/json" }) },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        const text = await r.text();
+        return { status: r.status, json: (text ? JSON.parse(text) : undefined) as Record<string, unknown> };
+      };
+      const badHttp = await http("POST", "/api/review/multi/2", { scores: { correct: false, stars: 99 } });
+      assert.equal(badHttp.status, 400);
+      assert.deepEqual(JSON.parse(ok(["score", "list", "--session", "c2", "--json"]).stdout).items, []);
+
+      const scalarHttp = await http("POST", "/api/review/multi/2", { value: true });
+      assert.equal(scalarHttp.status, 400);
+
+      const goodHttp = await http("POST", "/api/review/multi/2", { scores: { correct: false, stars: 2 }, comment: "needs tests" });
+      assert.equal(goodHttp.status, 200, JSON.stringify(goodHttp.json));
+      assert.equal((goodHttp.json.scores as unknown[]).length, 2);
+      assert.deepEqual(
+        (goodHttp.json.scores as { name: string; value: unknown; comment?: string }[]).map((s) => [s.name, s.value, s.comment]),
+        [["correct", false, "needs tests"], ["stars", 2, "needs tests"]],
+      );
+      const statusHttp = await http("GET", "/api/review/multi");
+      assert.deepEqual(statusHttp.json, { queue: "multi", config: "correct", configs: ["correct", "stars"], done: 2, skipped: 0, total: 3 });
+
+      // Repeatable --config flag creates a multi-config queue too.
+      const rep = JSON.parse(ok(["review", "create", "rep", "--where", "agent:codex", "--config", "stars", "--config", "correct", "--json"]).stdout);
+      assert.deepEqual(rep.queue.configs, ["stars", "correct"]);
+    } finally {
+      await viewer?.close();
+      await index?.close();
+      env.restore();
+    }
   });
 });
 

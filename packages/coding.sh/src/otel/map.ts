@@ -1074,15 +1074,39 @@ export function mergeCallCopies(stored: AgentEvent, incoming: AgentEvent): Agent
 const conversationOf = (a: Attrs): string | undefined => str(a, ...SESSION_KEYS);
 
 /**
- * Who and where a session ran, as Langfuse's trace attributes and the OTel semconv name them:
- * payload.user, payload.environment and payload.release on its session.start (the --where keys
- * user:, env: and release:). A span attribute wins over a resource attribute. Langfuse's trace
- * tags go to payload.tags (traceTags), which the fold turns into tag:<name> flags.
+ * Who, where and with which prompt a session ran, as Langfuse's trace attributes, coding.sh's
+ * prompt attributes and the OTel semconv name them: payload.user, payload.environment,
+ * payload.release, payload.promptName and payload.promptVersion on its session.start (the --where
+ * keys user:, env:, release:, prompt: and prompt.version:). A span attribute wins over a resource
+ * attribute. Langfuse's trace tags go to payload.tags (traceTags), which the fold turns into
+ * tag:<name> flags.
  */
+const PROMPT_NAME_ATTRS: readonly string[] = [
+  "coding_sh.prompt.name",
+  "langfuse.observation.prompt.name",
+  "langfuse.prompt.name",
+  "gen_ai.prompt.name",
+  "prompt.name",
+  "prompt_name",
+  "ai.telemetry.metadata.promptName",
+  "ai.telemetry.metadata.prompt_name",
+];
+const PROMPT_VERSION_ATTRS: readonly string[] = [
+  "coding_sh.prompt.version",
+  "langfuse.observation.prompt.version",
+  "langfuse.prompt.version",
+  "gen_ai.prompt.version",
+  "prompt.version",
+  "prompt_version",
+  "ai.telemetry.metadata.promptVersion",
+  "ai.telemetry.metadata.prompt_version",
+];
 const START_META: readonly (readonly [key: string, attrs: readonly string[]])[] = [
   ["user", ["langfuse.user.id", "user.id", "enduser.id"]],
   ["environment", ["langfuse.environment", "deployment.environment.name", "deployment.environment"]],
   ["release", ["langfuse.release", "service.version"]],
+  ["promptName", PROMPT_NAME_ATTRS],
+  ["promptVersion", PROMPT_VERSION_ATTRS],
 ];
 /** Longest user, environment or release kept, in UTF-16 code units. */
 export const START_META_CHARS = 200;
@@ -1265,6 +1289,10 @@ async function mapSpan(c: SpanCtx, ctx: MapContext, store: Blobs): Promise<Agent
       .set("ok", !failed)
       .set("error", error)
       .set("replay", c.replayed || undefined);
+    const pName = str(a, ...PROMPT_NAME_ATTRS)?.trim();
+    if (pName) d.set("promptName", cutChars(pName, START_META_CHARS));
+    const pVer = str(a, ...PROMPT_VERSION_ATTRS)?.trim();
+    if (pVer) d.set("promptVersion", cutChars(pVer, START_META_CHARS));
     const outTokens = usage?.outputTokens;
     const tps = num(a, "ai.response.avgOutputTokensPerSecond", "ai.response.avgCompletionTokensPerSecond");
     if (tps !== undefined) d.set("tokensPerSec", tps);

@@ -62,7 +62,7 @@ Every command accepts these.
 | [`budget`](#codingsh-budget) | Explore | Spend budgets per day, week or month, for every session, one agent or repo, or the sessions a query matches |
 | [`usage`](#codingsh-usage) | Explore | Tokens, cost, turns and cache hits by agent, model or day; cost by MCP server, skill or subagent type |
 | [`cache`](#codingsh-cache) | Explore | Score prompt-cache health and name what breaks the cached prefix |
-| [`stats`](#codingsh-stats) | Explore | Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo or flag, or a scorecard per model |
+| [`stats`](#codingsh-stats) | Explore | Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag or prompt, or a scorecard per model |
 | [`sql`](#codingsh-sql) | Explore | Run one read-only SQL query against the SQLite index |
 | [`export`](#codingsh-export) | Explore | Stream sessions, events, labels or scores as JSONL or CSV, or write raw traces to a directory |
 | [`ui`](#codingsh-ui) | Explore | Open the local session viewer |
@@ -70,10 +70,10 @@ Every command accepts these.
 | [`work`](#codingsh-work) | Explore | What needs you across every agent's sessions: blocked, failed, stalled, your turn, ready for review |
 | [`eval`](#codingsh-eval) | Evaluate | Build eval suites from sessions, skills or cases, and run them |
 | [`dataset`](#codingsh-dataset) | Evaluate | Manage versioned datasets of cases |
-| [`prompt`](#codingsh-prompt) | Evaluate | Store, version, label, render and diff local prompt templates |
+| [`prompt`](#codingsh-prompt) | Evaluate | Store, version, label, render, diff and measure local prompt templates |
 | [`exp`](#codingsh-exp) | Evaluate | Run a task over a dataset, compare experiments and sweep configs |
 | [`score`](#codingsh-score) | Evaluate | Add and list typed scores on sessions, events, cases and runs |
-| [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one score config |
+| [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
 | [`monitor`](#codingsh-monitor) | Evaluate | Score new sessions automatically with an LLM judge rubric, a command or an HTTP evaluator |
 | [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, or check an LLM judge or a test verifier against human labels |
 | [`toolevals`](#codingsh-toolevals) | Evaluate | Measure how well agents use a CLI, MCP server or API |
@@ -562,7 +562,7 @@ coding.sh sessions [options]
 | `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
 | `--view <NAME>` |  | Only sessions matching this saved view's query (coding.sh views list); with --where, both must hold. |
 | `--fields <PATHS>` |  | With --json: print only these fields, as a comma list of dotted paths (id,title,stats.usage.costUsd). A path through a list picks from each item. Repeatable. |
-| `--facets [<KEYS>]` |  | Count sessions per value instead of listing them: agent, model, provider, repo, launch, branch, flag, skill, hook, risk, risk.reason, proof.lang, kind, tool, mcp (default: agent, model, repo, flag, skill, tool) |
+| `--facets [<KEYS>]` |  | Count sessions per value instead of listing them: agent, model, provider, repo, launch, prompt, prompt.version, branch, flag, skill, hook, risk, risk.reason, proof.lang, kind, tool, mcp (default: agent, model, repo, flag, skill, tool) |
 | `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
 ```sh
@@ -574,7 +574,7 @@ coding.sh sessions --agent codex --since 7d
 ```
 
 - --where: key:value clauses, AND by default; OR between clauses; ( ) to group; - to negate; a,b for either value; \* as a wildcard in text; &gt; &gt;= &lt; &lt;= and a..b on numbers. Bare words search prompts, replies, tool calls and errors (every word in one event).
-- Session keys: agent, model, provider, repo, launch, branch, dir, title, id, run, parent, flag, skill, hook, hook.tokens, weights.edits, weights.changed, weights.checkpoint, since, until, duration, turns, tools, tool.errors, llm.errors, files, events, tests.passed, tests.failed, risk, risk.reason, proof.lang, proof.escapes, proof.oscillating, unverified.edits, tokens, tokens.in, tokens.out, cost, cache.breaks, cache.lost, cache.cost, unapproved, has, is. Event keys (the session has a matching event; event keys in one group match the same event): kind, tool, ok, mcp, error, event.duration, user, env, release (user, env and release read the session's start event and match on their own). Also sort:-cost and limit:N. Full list with examples: https://coding.sh/docs/query.
+- Session keys: agent, model, provider, repo, launch, prompt, prompt.version, branch, dir, title, id, run, parent, flag, skill, hook, hook.tokens, weights.edits, weights.changed, weights.checkpoint, since, until, duration, turns, tools, tool.errors, llm.errors, files, events, tests.passed, tests.failed, risk, risk.reason, proof.lang, proof.escapes, proof.oscillating, unverified.edits, tokens, tokens.in, tokens.out, cost, cache.breaks, cache.lost, cache.cost, unapproved, has, is. Event keys (the session has a matching event; event keys in one group match the same event): kind, tool, ok, mcp, error, event.duration, user, env, release (user, env and release read the session's start event and match on their own). Also sort:-cost and limit:N. Full list with examples: https://coding.sh/docs/query.
 - --facets counts each key over the query without that key's own clauses, so every value of a picked key still shows. --limit sets the values per key (default 10).
 - With --json each session is a digest: no stats.phases, no turn times in stats.turnsByModel, and each derail without the event it started at (eventId, index). show &lt;id&gt; --json has them all; --fields stats.phases, stats.turnsByModel or stats.derails prints them here.
 - In --json, repo is the root of the checkout the session ran in. A session in a linked worktree also has repoMain, the main checkout's root.
@@ -1311,7 +1311,7 @@ coding.sh cache doctor --json
 
 ## `coding.sh stats`
 
-Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo or flag, or a scorecard per model.
+Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag or prompt, or a scorecard per model.
 
 ```text
 coding.sh stats [options]
@@ -1320,7 +1320,7 @@ coding.sh stats [options]
 | Option | Default | Description |
 |---|---|---|
 | `-m, --measure <MEASURE>` | `sessions` | What the trend shows: sessions, failures, failure-rate, cost, tokens, tool-calls, tool-errors, tool-error-rate, llm-calls, llm-p95, ttft-p50, or score:&lt;NAME&gt; (mean of that numeric or boolean session score) |
-| `--by <GROUP>` |  | One row per group, with its trend (default: one row per day or week). With --scorecard: one column per model (the default) or agent. One of: `agent`, `model`, `repo`, `flag`. |
+| `--by <GROUP>` |  | One row per group, with its trend (default: one row per day or week). With --scorecard: one column per model (the default) or agent. One of: `agent`, `model`, `repo`, `flag`, `prompt`. |
 | `--scorecard` |  | Compare models side by side: turns, and counts with a 95% interval for pushback and its kinds, cancelled turns, the median turn, failed file edits and failed shell commands. |
 | `--per <BUCKET>` | `day` | Bucket size. One of: `day`, `week`. |
 | `--since <WHEN>` | `30d` | Only at or after this time: 7d, 12h, 30m, today, yesterday or a date. A date without a zone is local time: 2026-11-09 is local midnight. |
@@ -1333,7 +1333,7 @@ coding.sh stats [options]
 coding.sh stats
 coding.sh stats --measure cost --by model --since 30d
 coding.sh stats --measure failure-rate --by agent --per week --since 90d
-coding.sh stats --measure score:helpfulness --by model --since 30d
+coding.sh stats --measure score:helpfulness --by prompt --since 30d
 coding.sh stats --by flag --where 'agent:codex' --json
 coding.sh stats --scorecard --since 90d
 coding.sh stats --scorecard --by agent --where 'repo:coding.sh' --json
@@ -1485,8 +1485,10 @@ coding.sh work [action] [options]
 | `--all` |  | Also list hidden items: running, done, acknowledged or snoozed. |
 | `--stage <STAGES>` |  | Only items in these stages, hidden ones too (repeatable, or a comma list: review,approval) One of: `planning`, `executing`, `review`, `approval`, `done`. |
 | `--kind <KINDS>` |  | Only items of these kinds: research or change (repeatable, or a comma list) One of: `research`, `change`. |
+| `--mode <MODES>` |  | Only items in these execution modes: hitl or autonomous (repeatable, or a comma list) One of: `hitl`, `autonomous`. |
 | `--bucket <BUCKETS>` |  | Only active items in these buckets (repeatable, or a comma list: blocked,failed) One of: `blocked`, `failed`, `stalled`, `turn`, `review`. |
 | `--risk <LEVELS>` |  | Only items with this supervision risk (medium or high, including running items; repeatable, or a comma list) One of: `medium`, `high`. |
+| `--by <FIELD>` |  | Group listed items by repo, branch or stage instead of bucket. One of: `repo`, `branch`, `stage`. |
 | `--q <TEXT>` |  | Only items matching this text in title, repo, branch, id, workflow name or reason. |
 | `-r, --repo <PATH>` |  | Only items whose root session ran under this directory, or in a repo with this name (default: every repo) |
 | `-a, --agent <AGENT>` |  | Only sessions from this agent (repeatable, or a comma list: a,b) |
@@ -1499,6 +1501,7 @@ coding.sh work
 coding.sh work --agent claude-code --since 24h
 coding.sh work --repo . --json
 coding.sh work --stage approval
+coding.sh work --mode autonomous --by repo
 coding.sh work --risk high
 coding.sh work show w3f9a1c
 coding.sh work ack w3f9a1c
@@ -1552,6 +1555,7 @@ coding.sh work ack [id] [options]
 | `--bucket <BUCKET>` |  | Acknowledge active items in this bucket. One of: `blocked`, `failed`, `stalled`, `turn`, `review`. |
 | `--dry-run` |  | List the items that would be acknowledged without writing work.json. |
 | `--kind <KINDS>` |  | Narrow a batch ack to these kinds: research or change. One of: `research`, `change`. Repeatable. Takes a comma list too (a,b). |
+| `--mode <MODES>` |  | Narrow a batch ack to these execution modes: hitl or autonomous. One of: `hitl`, `autonomous`. Repeatable. Takes a comma list too (a,b). |
 | `--risk <LEVELS>` |  | Narrow a batch ack to items with this supervision risk (medium or high; repeatable, or a comma list) One of: `medium`, `high`. |
 | `--q <TEXT>` |  | Narrow a batch ack to items matching this text. |
 | `-r, --repo <PATH>` |  | Narrow a batch ack to items in this directory or repo. |
@@ -1925,6 +1929,7 @@ coding.sh dataset <action>
 | [`import`](#codingsh-dataset-import) | Import cases from a JSONL, JSON or CSV file |
 | [`list`](#codingsh-dataset-list) | List datasets |
 | [`mine`](#codingsh-dataset-mine) | Mine captured sessions into a versioned dataset with quality and near-duplicate filters |
+| [`pairs`](#codingsh-dataset-pairs) | Mine DPO/RLHF preference pairs (prompt, chosen, rejected) from sessions sharing a prompt |
 | [`stats`](#codingsh-dataset-stats) | Inspect a dataset's composition, input lengths and near-duplicate pairs |
 | [`filter`](#codingsh-dataset-filter) | Materialize a filtered child dataset from an existing dataset |
 
@@ -2001,7 +2006,8 @@ coding.sh dataset mine <NAME> [options]
 | `--min-turns <N>` |  | Only sessions with at least this many turns. |
 | `--min-score <NAME=VAL>` |  | Only sessions whose numeric or boolean score meets this minimum, e.g. quality=0.8 or quality&gt;=0.8 (repeatable) |
 | `--exclude-flagged` |  | Exclude sessions with a failure flag (notes compaction, step-retried and resumed, and colon tags are kept) |
-| `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this 5-shingle Jaccard similarity, e.g. 0.8 (in addition to exact dedup) |
+| `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this similarity threshold, e.g. 0.8 (in addition to exact dedup) |
+| `--dedupe-method <METHOD>` | `jaccard` | Near-duplicate similarity algorithm: 5-shingle jaccard, 64-bit simhash, or 64-perm minhash. One of: `jaccard`, `simhash`, `minhash`. |
 | `--split <SPLIT>` |  | Split for the mined cases (default: stable hash of the case id, 60/20/20) One of: `train`, `dev`, `test`. |
 | `--tag <TAG>` |  | Extra tag for every mined case (repeatable, or a comma list: a,b) |
 | `--proof-steps` |  | Mine formal-verification proof-step cases (failing proof goals with winning diffs or stuck goals) instead of whole-session cases. |
@@ -2016,6 +2022,41 @@ coding.sh dataset mine clean --where 'agent:claude-code' --min-turns 2 --exclude
 coding.sh dataset mine high-score --min-score quality>=0.8 --limit 50 --dry-run
 coding.sh dataset mine proof-bench --proof-steps --proof-lang lean,rocq
 coding.sh dataset mine stuck-proofs --proof-steps --proof-outcome stuck --dry-run
+```
+
+### `coding.sh dataset pairs`
+
+Mine DPO/RLHF preference pairs (prompt, chosen, rejected) from sessions sharing a prompt.
+
+```text
+coding.sh dataset pairs <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | Dataset name. |
+
+| Option | Default | Description |
+|---|---|---|
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--since <WHEN>` |  | Only at or after this time: 7d, 12h, 30m, today, yesterday or a date. A date without a zone is local time: 2026-11-09 is local midnight. |
+| `-a, --agent <AGENT>` |  | Only sessions from this agent (repeatable, or a comma list: a,b) |
+| `-r, --repo <DIR|NAME>` |  | Only sessions in this repo or under this directory. |
+| `--score <NAME>` |  | Rank pairs by this numeric or boolean session score instead of session outcome (tests passed / clean vs failed / flagged) |
+| `--min-margin <N>` |  | Minimum score or rank margin between chosen and rejected (default: strictly greater) |
+| `--similarity <0..1>` | `0.85` | Prompt similarity threshold for clustering sessions onto one prompt. |
+| `--dedupe-method <METHOD>` | `jaccard` | Similarity algorithm for prompt clustering: jaccard, simhash, or minhash. One of: `jaccard`, `simhash`, `minhash`. |
+| `--split <SPLIT>` |  | Split for the mined pair cases (default: stable hash of the pair id, 60/20/20) One of: `train`, `dev`, `test`. |
+| `--tag <TAG>` |  | Extra tag for every mined pair case (repeatable, or a comma list: a,b) |
+| `-n, --limit <N>` |  | Maximum preference pairs to keep. |
+| `-o, --out <FILE>` |  | Also write standard DPO JSONL ({prompt, chosen, rejected, ...}) to this file. |
+| `--note <TEXT>` |  | Version note. |
+| `--dry-run` |  | Show the exact changes without writing anything. |
+| `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
+
+```sh
+coding.sh dataset pairs dpo-v1 --where 'agent:claude-code' --score quality --min-margin 0.2
+coding.sh dataset pairs dpo-outcomes --similarity 0.85 --dedupe-method simhash --out pairs.jsonl
 ```
 
 ### `coding.sh dataset stats`
@@ -2033,11 +2074,12 @@ coding.sh dataset stats <NAME> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--version <VER>` |  | Dataset version (default: latest) |
-| `--near-threshold <0..1>` | `0.8` | 5-shingle Jaccard threshold for near-duplicate pair count. |
+| `--near-threshold <0..1>` | `0.8` | Similarity threshold for near-duplicate pair count. |
+| `--dedupe-method <METHOD>` | `jaccard` | Near-duplicate similarity algorithm: jaccard, simhash, or minhash. One of: `jaccard`, `simhash`, `minhash`. |
 
 ```sh
 coding.sh dataset stats clean
-coding.sh dataset stats clean --near-threshold 0.7 --json
+coding.sh dataset stats clean --near-threshold 0.7 --dedupe-method minhash --json
 ```
 
 ### `coding.sh dataset filter`
@@ -2061,7 +2103,8 @@ coding.sh dataset filter <SRC> [options]
 | `--difficulty <LEVEL>` |  | Keep only cases at these difficulty levels (repeatable, or a comma list: medium,hard) One of: `easy`, `medium`, `hard`. |
 | `--min-chars <N>` |  | Minimum input character length. |
 | `--max-chars <N>` |  | Maximum input character length. |
-| `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this 5-shingle Jaccard similarity, e.g. 0.8. |
+| `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this similarity threshold, e.g. 0.8. |
+| `--dedupe-method <METHOD>` | `jaccard` | Near-duplicate similarity algorithm: jaccard, simhash, or minhash. One of: `jaccard`, `simhash`, `minhash`. |
 | `-n, --limit <N>` |  | Maximum cases to keep. |
 | `--note <TEXT>` |  | Version note. |
 | `--dry-run` |  | Show the exact changes without writing anything. |
@@ -2073,7 +2116,7 @@ coding.sh dataset filter raw --out short --min-chars 20 --max-chars 500 --dry-ru
 
 ## `coding.sh prompt`
 
-Store, version, label, render and diff local prompt templates.
+Store, version, label, render, diff and measure local prompt templates.
 
 ```text
 coding.sh prompt <action>
@@ -2086,10 +2129,12 @@ coding.sh prompt <action>
 | [`list`](#codingsh-prompt-list) | List stored prompts with latest version, count, active labels and updated time |
 | [`label`](#codingsh-prompt-label) | Move or delete a mutable label pointer on a prompt |
 | [`diff`](#codingsh-prompt-diff) | Show a line-by-line unified diff between two versions or labels of a prompt |
+| [`metrics`](#codingsh-prompt-metrics) | Compare session metrics (failures, cost, tokens, latency and scores) across versions of a prompt |
 
 - Prompts live locally under ~/.coding.sh/prompts/&lt;name&gt;/ as immutable content-hashed JSON versions (v1, v2, ...) plus mutable label pointers in labels.json.
 - Identical consecutive saves reuse the latest version without bumping the version number, while moving any given labels.
 - Variable substitution runs in a single pass, so a variable value containing {{other}} is never expanded again. Prompts are stored without redaction: keep secrets out of templates and pass them at runtime.
+- Attribute traces to prompt versions by setting coding_sh.prompt.name / coding_sh.prompt.version (or gen_ai.prompt.\*, prompt.name / prompt.version, prompt_name / prompt_version) on OTel spans or passing promptName / promptVersion to SDK trace(). Filter sessions with --where 'prompt:&lt;name&gt; prompt.version:&lt;ver&gt;' or group across prompts with coding.sh stats --by prompt.
 
 ### `coding.sh prompt set`
 
@@ -2196,6 +2241,33 @@ coding.sh prompt diff <NAME> <A> <B>
 ```sh
 coding.sh prompt diff triage production staging
 coding.sh prompt diff triage v1 v2 --json
+```
+
+### `coding.sh prompt metrics`
+
+Compare session metrics (failures, cost, tokens, latency and scores) across versions of a prompt.
+
+```text
+coding.sh prompt metrics <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | Prompt name. |
+
+| Option | Default | Description |
+|---|---|---|
+| `-m, --measure <MEASURE>` |  | Optional measure to include, such as score:&lt;NAME&gt; (mean of that numeric or boolean session score) |
+| `--since <WHEN>` | `30d` | Only at or after this time: 7d, 12h, 30m, today, yesterday or a date. A date without a zone is local time: 2026-11-09 is local midnight. |
+| `--until <WHEN>` |  | Only before this time (exclusive): 7d, 12h, today or a date in local time (default: now) |
+| `--all` |  | Count subagent sessions as their own rows (default: top-level sessions only, rolling subagent spend up) |
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
+
+```sh
+coding.sh prompt metrics triage
+coding.sh prompt metrics triage --since 14d --measure score:accuracy
+coding.sh prompt metrics triage --where 'env:production' --json
 ```
 
 ## `coding.sh exp`
@@ -2756,7 +2828,7 @@ coding.sh score configs
 
 ## `coding.sh review`
 
-Queues of sessions to score by hand, one at a time, with one score config.
+Queues of sessions to score by hand, one at a time, with one or more score configs.
 
 ```text
 coding.sh review <action>
@@ -2768,7 +2840,7 @@ coding.sh review <action>
 | [`list`](#codingsh-review-list) | List the queues with their done, skipped and total counts |
 | [`status`](#codingsh-review-status) | A queue's counts: done, skipped and total |
 | [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags, and the command that scores it |
-| [`done`](#codingsh-review-done) | Score an item with the queue's config and mark it done (doing it again replaces the score) |
+| [`done`](#codingsh-review-done) | Score an item with the queue's config(s) and mark it done (doing it again replaces the score) |
 | [`skip`](#codingsh-review-skip) | Skip an item; it is counted as skipped and never comes up again |
 
 ```sh
@@ -2796,13 +2868,13 @@ coding.sh review create <QUEUE> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--where <QUERY>` |  | The sessions to review, in the --where language (keys: coding.sh sessions --help). A query that does not parse is refused (exit 2) |
-| `--config <NAME>` |  | The score config every item is scored with (coding.sh score configs); it must exist. |
+| `--config <NAMES>` |  | Score config(s) every item is scored with (repeatable or comma list, e.g. correct,stars; coding.sh score configs); each must exist. |
 | `--sample <N>` |  | Pick N of the matching sessions at random (default: all of them) |
 | `--assign <NAME>` |  | Every item is for this person or serve read key name: on serve, only the key with that name sees it, while the CLI sees every item. |
 
 ```sh
 coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20
-coding.sh review create week --where 'since:7d' --config helpfulness --assign alice
+coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice
 ```
 
 ### `coding.sh review list`
@@ -2852,17 +2924,17 @@ coding.sh review next codex-flagged
 
 ### `coding.sh review done`
 
-Score an item with the queue's config and mark it done (doing it again replaces the score).
+Score an item with the queue's config(s) and mark it done (doing it again replaces the score).
 
 ```text
-coding.sh review done <QUEUE> <ITEM> <VALUE> [options]
+coding.sh review done <QUEUE> <ITEM> <VALUE>... [options]
 ```
 
 | Argument | Required | Description |
 |---|---|---|
 | `queue` | yes | The queue's name. |
 | `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. |
-| `value` | yes | The score: true or false, a number or a category, as the config allows. |
+| `value` | yes | The score value for a single-config queue, or &lt;config&gt;=&lt;value&gt; pairs for a multi-config queue. Takes the rest of the arguments. |
 
 | Option | Default | Description |
 |---|---|---|
@@ -2870,6 +2942,7 @@ coding.sh review done <QUEUE> <ITEM> <VALUE> [options]
 
 ```sh
 coding.sh review done codex-flagged 1 false --comment 'claimed tests passed; they did not run'
+coding.sh review done audit 1 correct=true stars=5
 ```
 
 ### `coding.sh review skip`

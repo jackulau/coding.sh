@@ -201,8 +201,10 @@ export interface ReviewQueue {
   name: string;
   /** The query as typed when the queue was made. */
   where: string;
-  /** The score config's name: every item is scored with it. */
+  /** The score config's name (or the first config in a multi-config queue). */
   config: string;
+  /** All score config names when the queue scores with more than one rubric (in order, distinct). Absent for single-config queues. */
+  configs?: string[];
   /** Epoch ms. */
   createdAt: number;
 }
@@ -222,8 +224,10 @@ export interface ReviewItem {
   assignee?: string;
   /** Epoch ms, when it was done or skipped. */
   completedAt?: number;
-  /** The score `done` wrote. */
+  /** The score `done` wrote (or the first score in a multi-config queue). */
   scoreId?: string;
+  /** Written score ids by config name for multi-config queues. Absent for single-config items. */
+  scoreIds?: Record<string, string>;
 }
 
 /** The type and allowed values of one score name (src/scores). */
@@ -287,6 +291,9 @@ export interface MetricRow {
   model?: string;
   /** The main worktree's root for a session in a linked worktree (RepoState.main), else the repo root, else the working directory. */
   dir?: string;
+  /** Prompt template attributed to the session (Session.stats.prompt). */
+  promptName?: string;
+  promptVersion?: string;
   flags: string[];
   inputTokens?: number;
   outputTokens?: number;

@@ -41,9 +41,23 @@ export type Stage = (typeof STAGES)[number];
 /** A change touched files; research stopped without changing one. */
 export const WORK_KINDS = ["research", "change"] as const;
 export type WorkKind = (typeof WORK_KINDS)[number];
+/** Execution mode of a work item: interactive human-in-the-loop vs autonomous run. */
+export const WORK_MODES = ["hitl", "autonomous"] as const;
+export type WorkMode = (typeof WORK_MODES)[number];
+/** Grouping dimensions for `coding.sh work --by`. */
+export const WORK_GROUP_BY = ["repo", "branch", "stage"] as const;
+export type WorkGroupBy = (typeof WORK_GROUP_BY)[number];
 /** Deterministic supervision risk levels surfaced on work items (`medium` or `high`). */
 export const SUPERVISION_RISKS = ["medium", "high"] as const satisfies readonly SupervisionRisk[];
 export type { ProofLang, SupervisionRisk };
+
+/** One named group of work items produced by `groupWorkBy`. */
+export interface WorkByGroup {
+  key: string;
+  label: string;
+  count: number;
+  items: WorkItem[];
+}
 
 /** Aggregated formal-verification proof loop telemetry across an item's member sessions. */
 export interface WorkProof {
@@ -127,6 +141,8 @@ export interface WorkItem {
   stage: Stage;
   /** Unset while an item that changed no file still plans or executes: not known yet. */
   kind?: WorkKind;
+  /** Execution mode (`hitl` or `autonomous`), absent when no launch or interaction signal is recorded. */
+  mode?: WorkMode;
   /** The evidence for the stage, one short line: "changed 3 files, last active 12m ago" (the item's last activity, over all its sessions). */
   stageWhy: string;
   /** Highest supervision risk across member sessions (`medium` or `high`). Absent when low. */
@@ -187,7 +203,7 @@ export interface WorkOptions {
   /** Also return hidden items. */
   all?: boolean;
   overlay?: WorkOverlay;
-  /** Only items with a session from one of these agents. */
+  /** Only items with a session from one of these agents (or hosted by one, via Session.host). */
   agents?: readonly string[];
   /** Only items whose root (or first session) ran under this place. */
   place?: Place;
@@ -195,6 +211,8 @@ export interface WorkOptions {
   stages?: readonly Stage[];
   /** Only items with one of these kinds (`research` or `change`). */
   kinds?: readonly WorkKind[];
+  /** Only items with one of these execution modes (`hitl` or `autonomous`). */
+  modes?: readonly WorkMode[];
   /** Only active items currently in one of these buckets. */
   buckets?: readonly Bucket[];
   /** Only items with one of these supervision risk levels (`medium` or `high`), including still-running items. */
@@ -853,6 +871,30 @@ function proofOfItem(members: readonly Session[]): WorkProof | undefined {
   return out;
 }
 
+/**
+ * Execution mode of a work item:
+ * - `autonomous`: workflow run, harness child, headless launch (`claude -p`, SDK, `codex exec`),
+ *   durable workflow run, or delegated host child without interactive signals.
+ * - `hitl`: interactive launch, root host UI thread, session waiting or having waited on a person,
+ *   or multi-turn human conversation.
+ * Undefined when no signal is present.
+ */
+export function workMode(raw: Pick<RawItem, "workflow">, primary: Session, members: readonly Session[]): WorkMode | undefined {
+  if (raw.workflow || primary.parent?.type === "harness" || primary.stats.launch === "headless" || members.some((s) => s.stats.durable !== undefined)) {
+    return "autonomous";
+  }
+  if (
+    primary.stats.launch === "interactive" ||
+    (primary.host !== undefined && !primary.parent) ||
+    members.some((s) => s.stats.waiting !== undefined || (s.stats.waits?.count ?? 0) > 0) ||
+    primary.stats.turns > 1
+  ) {
+    return "hitl";
+  }
+  if (primary.host !== undefined && primary.parent) return "autonomous";
+  return undefined;
+}
+
 /** Builds one item from its sessions. `checkouts` (rootCheckouts) tells a worktree nested in its repo from a subfolder. */
 export function workItem(raw: RawItem, now: number, overlay?: WorkOverlay, checkouts?: Checkouts, isCheckout?: (dir: string, root: string) => boolean, shortId?: (id: string) => string, prStates?: PrStates): WorkItem {
   return buildItem(raw, now, overlay, checkouts, isCheckout, shortId, prStates).item;
@@ -912,6 +954,8 @@ function buildItem(raw: RawItem, now: number, overlay?: WorkOverlay, checkouts?:
   const st = workStage(members, primary, now, causes, isAcked);
   item.stage = st.stage;
   if (st.kind) item.kind = st.kind;
+  const mode = workMode(raw, primary, members);
+  if (mode) item.mode = mode;
   item.stageWhy = st.why;
   const snooze = overlay ? snoozeOf(overlay, ids, now) : undefined;
   if (cause && snooze && rank(cause.bucket) >= rank(snooze.bucket)) item.hidden = "snoozed";
@@ -1036,15 +1080,17 @@ export function buildWorkQueue(sessions: readonly Session[], opts: WorkOptions =
   const agents = opts.agents?.length ? new Set(opts.agents) : undefined;
   const place = opts.place;
   const kinds = opts.kinds?.length ? new Set(opts.kinds) : undefined;
+  const modes = opts.modes?.length ? new Set(opts.modes) : undefined;
   const risks = opts.risks?.length ? new Set(opts.risks) : undefined;
   const needle = opts.q?.trim().toLowerCase() || undefined;
   const keep = (raw: RawItem, item: WorkItem): boolean => {
-    if (agents && !raw.members.some((s) => agents.has(s.agent))) return false;
+    if (agents && !raw.members.some((s) => agents.has(s.agent) || (s.host !== undefined && agents.has(s.host)))) return false;
     if (place) {
       const primary = raw.members.find((s) => s.id === raw.rootId) ?? raw.members.reduce((a, b) => (b.startedAt < a.startedAt ? b : a));
       if (!matchesPlace(primary, place)) return false;
     }
     if (kinds && (!item.kind || !kinds.has(item.kind))) return false;
+    if (modes && (!item.mode || !modes.has(item.mode))) return false;
     if (risks && (!item.supervisionRisk || !risks.has(item.supervisionRisk))) return false;
     if (needle && !matchesWorkQuery(item, needle)) return false;
     return true;
@@ -1239,6 +1285,46 @@ function defined(o: Record<string, unknown>): Record<string, unknown> {
   return o;
 }
 
+/**
+ * Groups items by repo (`repoMain ?? repo ?? cwd`), branch, or stage.
+ * `stage` follows `STAGES` order (omitting empty stages); `repo` and `branch`
+ * keep first-seen urgency order.
+ */
+export function groupWorkBy(items: readonly WorkItem[], by: WorkGroupBy): WorkByGroup[] {
+  if (by === "stage") {
+    const map = new Map<Stage, WorkItem[]>();
+    for (const i of items) {
+      const list = map.get(i.stage);
+      if (list) list.push(i);
+      else map.set(i.stage, [i]);
+    }
+    return STAGES.filter((st) => map.has(st)).map((st) => {
+      const list = map.get(st)!;
+      return { key: st, label: st[0]!.toUpperCase() + st.slice(1), count: list.length, items: list };
+    });
+  }
+  const map = new Map<string, { key: string; label: string; items: WorkItem[] }>();
+  for (const i of items) {
+    const raw = by === "repo" ? (i.repoMain ?? i.repo ?? i.cwd) : i.branch;
+    const label = raw || (by === "repo" ? "(no repo)" : "(no branch)");
+    const id = by === "repo" && raw ? pathKey(raw) : label;
+    const existing = map.get(id);
+    if (existing) existing.items.push(i);
+    else map.set(id, { key: label, label, items: [i] });
+  }
+  return [...map.values()].map((g) => ({ key: g.key, label: g.label, count: g.items.length, items: g.items }));
+}
+
+/** Grouped items in JSON form for `work --by <field> --json` and `/api/work?by=`. */
+export function workGroupsJson(items: readonly WorkItem[], by: WorkGroupBy): Record<string, unknown>[] {
+  return groupWorkBy(items, by).map((g) => ({
+    key: g.key,
+    label: g.label,
+    count: g.count,
+    items: g.items.map(workItemJson),
+  }));
+}
+
 /** One item as `work --json` and the MCP `status` tool's `work` field give it: times as ISO strings. */
 export function workItemJson(i: WorkItem): Record<string, unknown> {
   const c = i.cause;
@@ -1265,6 +1351,7 @@ export function workItemJson(i: WorkItem): Record<string, unknown> {
     filesChanged: i.filesChanged,
     stage: i.stage,
     kind: i.kind,
+    mode: i.mode,
     stageWhy: i.stageWhy,
   });
   if (c) {
@@ -1288,7 +1375,8 @@ export function workItemJson(i: WorkItem): Record<string, unknown> {
 }
 
 /** The `work --json` document: counts, the header's agents, and the first `limit` items. */
-export function workJson(q: WorkQueue, opts: { since: number; limit: number; truncated?: boolean }): Record<string, unknown> {
+export function workJson(q: WorkQueue, opts: { since: number; limit: number; truncated?: boolean; by?: WorkGroupBy }): Record<string, unknown> {
+  const shown = q.items.slice(0, opts.limit);
   return defined({
     since: iso(opts.since),
     counts: q.counts,
@@ -1296,7 +1384,9 @@ export function workJson(q: WorkQueue, opts: { since: number; limit: number; tru
     needYou: q.needYou,
     hidden: q.hidden,
     noPromptSignal: q.noPromptSignal,
-    items: q.items.slice(0, opts.limit).map(workItemJson),
+    items: shown.map(workItemJson),
+    by: opts.by,
+    grouped: opts.by ? workGroupsJson(shown, opts.by) : undefined,
     more: q.items.length > opts.limit ? q.items.length - opts.limit : undefined,
     groups: q.groups,
     truncated: opts.truncated || undefined,
@@ -1310,6 +1400,7 @@ export interface WorkRead {
   place?: Place;
   stages?: readonly Stage[];
   kinds?: readonly WorkKind[];
+  modes?: readonly WorkMode[];
   buckets?: readonly Bucket[];
   risks?: readonly SupervisionRisk[];
   q?: string;
@@ -1330,6 +1421,7 @@ export async function readWorkQueue(index: IndexStore, r: WorkRead): Promise<{ q
     place: r.place,
     stages: r.stages,
     kinds: r.kinds,
+    modes: r.modes,
     buckets: r.buckets,
     risks: r.risks,
     q: r.q,

@@ -312,6 +312,8 @@ const KEY_LIST: KeyDef[] = [
     facet: { sql: sqlGroupName(SQL_DIR, SQL_MAIN), group: { cols: [SQL_DIR, SQL_MAIN], sql: sqlGroupName("g.c0", "g.c1") }, get: (s) => [repoGroup(s).name] },
   },
   { name: "launch", level: "session", type: "text", doc: "How the agent was launched: headless (claude -p, an SDK, codex exec) or interactive", example: "launch:headless", sql: [stat("launch")], get: (s) => [s.stats?.launch], facet: {} },
+  { name: "prompt", level: "session", type: "text", doc: "Prompt name attributed to the session (prompt_name / coding_sh.prompt.name)", example: "prompt:triage", sql: [stat("prompt.name")], get: (s) => [s.stats?.prompt?.name], facet: {} },
+  { name: "prompt.version", level: "session", type: "text", doc: "Prompt version attributed to the session (prompt_version / coding_sh.prompt.version)", example: "prompt.version:v2", sql: [stat("prompt.version")], get: (s) => [s.stats?.prompt?.version], facet: {} },
   { name: "branch", level: "session", type: "text", doc: "Git branch", example: "branch:main", sql: ["json_extract(s.repo, '$.branch')"], get: (s) => [s.repo?.branch], facet: {} },
   { name: "dir", level: "session", type: "text", doc: "Working directory", example: "dir:/work/*", sql: ["s.cwd"], get: (s) => [s.cwd] },
   { name: "title", level: "session", type: "text", match: "contains", doc: "Title contains (case-insensitive)", example: "title:deploy", sql: ["s.title"], get: (s) => [s.title] },

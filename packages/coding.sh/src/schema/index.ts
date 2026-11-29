@@ -730,6 +730,8 @@ export interface Session {
     verification?: VerificationStats;
     /** Long-horizon context degradation and supervision risk signals (core/context-hygiene.ts). Unset when no signal fired and risk is low. */
     contextHygiene?: ContextHygieneStats;
+    /** Prompt template attributed to this session (`prompt_name` / `prompt_version` from trace, SDK or OTel attributes). Unset when none. */
+    prompt?: { name: string; version?: string };
     /**
      * Why coding.sh could not fold this session's stored events into its stats (a coding.sh bug, not
      * the agent's): the row then holds only what the events say directly (agent, start, end, cwd,

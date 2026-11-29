@@ -472,15 +472,17 @@ than agents working alone. Each part maps onto what coding.sh already has:
 
 ## Datasets and experiments
 
-`coding.sh dataset add|import|mine|filter|stats` keeps versioned cases with stable train/dev/test splits.
+`coding.sh dataset add|import|mine|pairs|filter|stats` keeps versioned cases with stable train/dev/test splits.
 
 ### Mining and curating datasets
 
-`coding.sh dataset mine <name>` harvests matching sessions into a versioned dataset. Pass `--where`, `--since`, `--agent`, `--repo`, and `--limit` to scope sessions, `--min-turns`, `--min-score <name>=<val>`, and `--exclude-flagged` to filter quality, and `--dedupe-near <0..1>` to drop near-duplicate inputs by 5-shingle Jaccard similarity.
+`coding.sh dataset mine <name>` harvests matching sessions into a versioned dataset. Pass `--where`, `--since`, `--agent`, `--repo`, and `--limit` to scope sessions, `--min-turns`, `--min-score <name>=<val>`, and `--exclude-flagged` to filter quality, and `--dedupe-near <0..1>` with `--dedupe-method jaccard|simhash|minhash` to drop near-duplicate inputs.
 
 Mined cases carry deterministic `difficulty` (`easy`, `medium`, or `hard`), `turns`, `toolCalls`, and `filesChanged` metadata derived from session stats, plus a `difficulty:<level>` tag. `--exclude-flagged` drops failure flags while keeping colon tags and context notes (`compaction`, `step-retried`, `resumed`).
 
-`coding.sh dataset stats <name>` reports version, case counts by split, kind, tag, and difficulty, input length min/median/max, and near-duplicate pair count at `--near-threshold` (default `0.8`). `coding.sh dataset filter <src> --out <dst>` writes a new immutable child dataset filtered by `--split`, `--tag`, `--difficulty`, `--min-chars`, `--max-chars`, `--dedupe-near`, and `--limit`.
+`coding.sh dataset stats <name>` reports version, case counts by split, kind, tag, and difficulty, input length min/median/max, and near-duplicate pair count at `--near-threshold` (default `0.8`, selectable `--dedupe-method`). `coding.sh dataset filter <src> --out <dst>` writes a new immutable child dataset filtered by `--split`, `--tag`, `--difficulty`, `--min-chars`, `--max-chars`, `--dedupe-near`, `--dedupe-method`, and `--limit`.
+
+`coding.sh dataset pairs <name>` mines redacted DPO/RLHF preference pairs (`prompt`, `chosen`, `rejected`) from sessions sharing a similar prompt (`--similarity`, `--dedupe-method`). Pairs rank by `--score <name>` (with optional `--min-margin`) or objective session outcomes (passing tests and clean finishes over failing or flagged runs), saving into a versioned dataset and optionally exporting JSONL with `--out <file>`.
 
 #### Mining formal proof steps
 
@@ -1413,11 +1415,12 @@ the status, which `monitor list` shows.
 
 ### Review queues
 
-A review queue is a list of sessions to score by hand, one at a time, with one config. `review
+A review queue is a list of sessions to score by hand, one at a time, with one or more configs. `review
 create` keeps the sessions a [query](../reference/query.md) matches when you run it. It checks the
-query first (exit 2 with the parser's message), then the config (exit 1 naming the configs that
-exist), and refuses a name that is taken. `--sample 20` keeps 20 of the matches, picked at random.
-`--assign alice` gives every item to one person.
+query first (exit 2 with the parser's message), then each config (exit 1 naming the configs that
+exist), and refuses a name that is taken. Pass multiple configs via `--config a,b` or repeated
+`--config` flags, and score multi-config items with `<config>=<value>` pairs. `--sample 20` keeps 20
+matches at random; `--assign alice` assigns every item to one person.
 
 ```sh
 coding.sh score config correct --type boolean
@@ -3435,11 +3438,13 @@ coding.sh prompt set triage --file triage-v2.txt --config '{"model":"claude-sonn
 coding.sh prompt get triage --label production --var ticket='login timeout' --raw
 coding.sh prompt diff triage production staging
 coding.sh prompt label triage production v2
+coding.sh prompt metrics triage --since 14d --measure score:accuracy
 ```
 
 - **Immutable versions.** Identical consecutive saves reuse the latest version without bumping the number while moving any given `--label`.
 - **Single-pass rendering.** `{{var}}` placeholders substitute in one pass, so a value containing `{{other}}` stays literal. Missing variables fail cleanly.
 - **Chat and text.** Pass `--text`, `--file`, stdin or `--messages <JSON|FILE>` for `system`, `user` and `assistant` message arrays.
+- **Trace attribution.** Tag traces with `coding_sh.prompt.name` and `coding_sh.prompt.version` (or `promptName` and `promptVersion` in `trace()`). Filter with `--where 'prompt:triage prompt.version:v2'`, compare versions with `prompt metrics`, or group with `stats --by prompt`.
 - **Local storage.** Templates are saved without redaction so prompt wording stays exact; keep secrets out of templates and pass them at runtime.
 
 ## Tool evals

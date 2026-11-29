@@ -76,6 +76,8 @@ interface SpanState {
 interface Ctx {
   sessionId?: string;
   userId?: string;
+  promptName?: string;
+  promptVersion?: string;
   metadata?: Record<string, unknown>;
   span?: SpanState;
   /** Set while an observed client runs, so observeFetch doesn't record the same call twice. */
@@ -158,6 +160,10 @@ export interface TraceOptions {
   sessionId?: string;
   /** Your user's id, recorded on the turn's session.start event. */
   userId?: string;
+  /** Prompt template name (matches `coding.sh prompt` and `--where prompt:<name>`). */
+  promptName?: string;
+  /** Prompt template version (e.g. `"v2"`, matches `--where prompt.version:<ver>`). */
+  promptVersion?: string;
   /** Any JSON object, recorded on the turn's session.start event. */
   metadata?: Record<string, unknown>;
   /** The turn's input (a prompt string, or any JSON value); becomes the session's user.message. */
@@ -222,9 +228,11 @@ export function trace<T>(name: string, fn: (t: TraceHandle) => T, opts: TraceOpt
     root = openRoot(opts.sessionId ?? parent?.sessionId);
     start = nowMs();
     const userId = opts.userId ?? parent?.userId;
+    const promptName = opts.promptName ?? parent?.promptName;
+    const promptVersion = opts.promptVersion ?? parent?.promptVersion;
     const metadata = opts.metadata ?? parent?.metadata;
     safe(() => {
-      emit(root, "session.start", start, { name, traceId: root.trace.traceId, userId, metadata }, { id: root.anchorId });
+      emit(root, "session.start", start, { name, traceId: root.trace.traceId, userId, promptName, promptVersion, metadata }, { id: root.anchorId });
       if (opts.input !== undefined) {
         const p: Record<string, unknown> = {};
         text(p, "text", opts.input);
@@ -237,6 +245,8 @@ export function trace<T>(name: string, fn: (t: TraceHandle) => T, opts: TraceOpt
   const ctx: Ctx = { ...parent, span: root };
   if (opts.sessionId) ctx.sessionId = opts.sessionId;
   if (opts.userId) ctx.userId = opts.userId;
+  if (opts.promptName) ctx.promptName = opts.promptName;
+  if (opts.promptVersion) ctx.promptVersion = opts.promptVersion;
   if (opts.metadata) ctx.metadata = opts.metadata;
   return als.run(ctx, () =>
     around(

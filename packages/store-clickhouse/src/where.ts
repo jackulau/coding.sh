@@ -73,6 +73,8 @@ export const KEY_SQL: Record<string, string[]> = {
   model: ["model"],
   provider: [jstr("stats", "provider")],
   launch: [jstr("stats", "launch")],
+  prompt: [jstr("stats", "prompt.name")],
+  "prompt.version": [jstr("stats", "prompt.version")],
   // A worktree's sessions match its main repo's path and name too.
   repo: ["repo_root", groupPath, base(DIR), groupName],
   branch: [jstr("ifNull(repo, '{}')", "branch")],

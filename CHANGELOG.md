@@ -7,6 +7,21 @@ follow [Semantic Versioning](https://semver.org/) from the first npm release.
 Each release opens with a short summary. The list under it has one line per change,
 grouped by area, with links to the docs for the details.
 
+## [0.1.9] - Unreleased
+
+### Added
+
+- **Datasets.** Added `--dedupe-method jaccard|simhash|minhash` near-duplicate selection across `dataset mine|filter|stats`, and `coding.sh dataset pairs` to mine redacted DPO/RLHF preference pairs into versioned datasets or JSONL. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#mining-and-curating-datasets))
+- **Prompts.** Attribute traces to prompt versions via `prompt_name` / `prompt_version` (OTel `coding_sh.prompt.*`, `gen_ai.prompt.*`, or SDK `trace()`). Filter with `--where prompt:` and `prompt.version:`, group with `stats --by prompt` and `/api/metrics?by=prompt`, or compare versions with `coding.sh prompt metrics`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#prompt-registry))
+- **Scores.** Scorer identity (`by` on scores, labels, comments and review completions) can be configured via `CODING_SH_USER` or `[user] name` (`coding.sh config set user.name <name>`) before falling back to the OS username. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#user))
+- **Scores.** Review queues now support multiple score configs per queue (`coding.sh review create --config a,b`, `<config>=<value>` in `review done`, `{scores}` in `POST /api/review/{queue}/{item}`, and multi-rubric controls in `#/review`). ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
+- **Work.** Added `coding.sh work --mode hitl|autonomous` filtering, `--by repo|branch|stage` grouping across CLI and `/api/work`, and MCP `work` filter parity (`agent`, `repo`, `stage`, `mode`, `by`). ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#surfaces))
+
+### Fixed
+
+- **Work.** `coding.sh work --agent <name>` now matches sessions hosted by that agent (`Session.host`), so `--agent t3code` includes T3 Code hosted threads. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#surfaces))
+- **Scores.** Review queue endpoints (`/api/review`, `/api/review/<queue>`, `/api/review/<queue>/next`) now scope `done`, `skipped`, `total` and `pending` counts to the sessions visible to a project-scoped read key. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
+
 ## [0.1.8] - 2026-11-28
 
 This release adds formal-verification proof review, telemetry, and proof-step dataset mining, alongside live telemetry steering with human direction-pivot tamper awareness, multi-day work queues, and $0 handoff briefs. It also adds a local prompt registry, dataset curation, typed score metrics, workflow impact validation, and capture, store, and viewer reliability fixes.

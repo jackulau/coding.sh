@@ -46,7 +46,7 @@ import { viewQuery, ViewError } from "../query/views.ts";
 import { fitAnswer, pageIndex, pageRange, pageStep } from "./replay-page.ts";
 import { toolText, ToolError, type ToolDef } from "./protocol.ts";
 import { scoreTools } from "../scores/mcp.ts";
-import { BUCKETS, needYou, readWorkQueue, settleWorkFiles, SUPERVISION_RISKS, WORK_KINDS, WORK_WINDOW_MS, workAsOf, workFiles, workItemJson, workJson, type Bucket, type SupervisionRisk, type WorkItem, type WorkKind } from "../core/work.ts";
+import { BUCKETS, needYou, readWorkQueue, settleWorkFiles, STAGES, SUPERVISION_RISKS, WORK_GROUP_BY, WORK_KINDS, WORK_MODES, WORK_WINDOW_MS, workAsOf, workFiles, workGroupsJson, workItemJson, workJson, type Bucket, type Stage, type SupervisionRisk, type WorkGroupBy, type WorkItem, type WorkKind, type WorkMode } from "../core/work.ts";
 import { readOverlay } from "../core/work-overlay.ts";
 import { AmbiguousRef, findSessionRef, MIN_ID_PREFIX, shortener } from "../core/session-ref.ts";
 import { maskStoreUrl } from "../core/store-url.ts";
@@ -70,12 +70,12 @@ export interface ToolCtx {
 // turn, and the schema already carries defaults and bounds (LIMIT's default and maximum).
 const AGENT = { type: "string", description: "Only this agent." };
 const HEADLESS = { type: "boolean", description: "Also headless runs (claude -p, codex exec)." };
-const REPO = { type: "string", description: "Only sessions under this path or repo name." };
-const SINCE = (d: string) => ({ type: "string", description: `Start: 30m, 12h, 7d, today or a date. Default ${d}.` });
+const REPO = { type: "string", description: "Path or repo name." };
+const SINCE = (d: string) => ({ type: "string", description: `Start (30m, 7d, today, date). Default ${d}.` });
 const UNTIL = { type: "string", description: "End. Default now." };
 const LIMIT = (d: number, max: number) => ({ type: "integer", minimum: 1, maximum: max, default: d, description: "Rows." });
 const CURSOR = { type: "string", description: "From nextCursor." };
-const PROJECT = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,62}$", description: 'Only this project (its `coding.sh serve` ingest key; local is "default").' };
+const PROJECT = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,62}$", description: 'Project name (local: "default").' };
 const EXP_SESSION = { type: "string", description: "Default: the project's session." };
 const WHERE = {
   type: "string",
@@ -522,6 +522,16 @@ function parseWorkList<T extends string>(raw: string | undefined, allowed: reado
   return out.length ? out : undefined;
 }
 
+function parseWorkBy(raw: string | undefined): WorkGroupBy | undefined {
+  if (raw === undefined) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (!v) return undefined;
+  if (!(WORK_GROUP_BY as readonly string[]).includes(v)) {
+    throw new ToolError(`Invalid by ${JSON.stringify(raw.trim())}: use ${WORK_GROUP_BY.join(", ")}.`, { reason: "invalid_argument" });
+  }
+  return v as WorkGroupBy;
+}
+
 /**
  * work: the queue `coding.sh work --json` prints, read once; each page is a slice of its items.
  * A stale index judges waits and stalls as of its last ingest, as the CLI does.
@@ -533,10 +543,18 @@ async function workPages(a: Obj, c: ToolCtx): Promise<(limit: number) => Obj> {
   const stale = age?.stale ? age : undefined;
   const asOf = workAsOf(age, clock);
   const since = when(a, "since", asOf, "7d")!;
-  const all = a.all === true;
+  const agentRaw = strArg(a, "agent");
+  const agents = agentRaw ? [...new Set(agentRaw.split(",").map((x) => x.trim()).filter(Boolean))] : undefined;
+  const repo = strArg(a, "repo");
+  const place = repo ? parsePlace(repo, c.cwd, c.env.HOME || c.env.USERPROFILE || "/") : undefined;
+  const stages = parseWorkList<Stage>(strArg(a, "stage"), STAGES, "stage");
+  const modes = parseWorkList<WorkMode>(strArg(a, "mode"), WORK_MODES, "mode");
   const kinds = parseWorkList<WorkKind>(strArg(a, "kind"), WORK_KINDS, "kind");
   const buckets = parseWorkList<Bucket>(strArg(a, "bucket"), BUCKETS, "bucket");
   const risks = parseWorkList<SupervisionRisk>(strArg(a, "risk"), SUPERVISION_RISKS, "risk");
+  const by = parseWorkBy(strArg(a, "by"));
+  // A stage filter lists hidden items too, matching `coding.sh work --stage` and `GET /api/work?stage=`.
+  const all = a.all === true || Boolean(stages?.length);
   const q = strArg(a, "q");
   const offset = cursorArg(a);
   const asked = numArg(a, "limit", 20);
@@ -552,6 +570,10 @@ async function workPages(a: Obj, c: ToolCtx): Promise<(limit: number) => Obj> {
   const { queue, sessions, truncated } = await readWorkQueue(ctx.index, {
     since,
     all,
+    agents: agents?.length ? agents : undefined,
+    place,
+    stages,
+    modes,
     kinds,
     buckets,
     risks,
@@ -564,9 +586,14 @@ async function workPages(a: Obj, c: ToolCtx): Promise<(limit: number) => Obj> {
   await settleWorkFiles(ctx.index, queue.items.slice(offset, offset + asked), sessions, asOf);
   const shown = { ...queue, items: queue.items.map((i) => forShell(i, ctx.env)) };
   return (limit: number): Obj => {
+    const pageItems = shown.items.slice(offset, offset + limit);
     const doc = workJson(shown, { since, limit: offset + limit, truncated });
     const items = (doc.items as Obj[]).slice(offset);
     const page: Obj = { ...doc, items };
+    if (by) {
+      page.by = by;
+      page.grouped = workGroupsJson(pageItems, by);
+    }
     if (offset + limit < queue.items.length) page.nextCursor = String(offset + limit);
     if (stale) page.asOf = iso(stale.at);
     return { ...page, ...indexField(age) };
@@ -1673,15 +1700,20 @@ function toolDefs(): PagedTool[] {
     {
       name: "work",
       title: "What needs you",
-      description: "What needs you across agents (coding.sh work --json): reason, next, phases, PRs, supersededBy. Paged; id reads one.",
+      description: "Work queue across agents: reason, next, phases, PRs. Paged; id reads one.",
       inputSchema: input({
         since: SINCE("7d"),
-        all: { type: "boolean", default: false, description: "Include hidden items." },
+        all: { type: "boolean", default: false, description: "Include hidden." },
+        agent: { type: "string", description: "Agent(s)." },
+        repo: REPO,
+        stage: { type: "string", description: "planning|executing|review|approval|done." },
+        mode: { type: "string", description: "hitl|autonomous." },
         kind: { type: "string", description: "research|change." },
         bucket: { type: "string", description: "blocked|failed|stalled|turn|review." },
         risk: { type: "string", description: "medium|high." },
+        by: { type: "string", description: "repo|branch|stage." },
         q: { type: "string", description: "Text filter." },
-        id: { type: "string", description: "Work or session id/prefix." },
+        id: { type: "string", description: "Item/session id." },
         limit: LIMIT(20, 100),
         cursor: CURSOR,
       }),

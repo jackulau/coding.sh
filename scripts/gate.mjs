@@ -55,6 +55,7 @@ const SCRUBBED = [
   "CODING_SH_URL",
   "CODING_SH_FORWARD_URL",
   "CODING_SH_DEV_REAL_STORE",
+  "CODING_SH_USER",
   ...AGENT_HOME_KEYS.filter((k) => !(k in AGENT_HOME_DIRS)),
 ];
 

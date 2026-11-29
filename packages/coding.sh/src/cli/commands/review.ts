@@ -1,16 +1,16 @@
-// coding.sh review create <queue> --where <q> --config <name> [--sample n] [--assign <name>]
-//                  | list | status <queue> | next <queue> | done <queue> <item> <value> | skip <queue> <item>
+// coding.sh review create <queue> --where <q> --config <name>[,<name>...] [--sample n] [--assign <name>]
+//                  | list | status <queue> | next <queue> | done <queue> <item> <value>|<name>=<value>... | skip <queue> <item>
 //
 // A review queue (src/scores/review.ts): the sessions a query matched, scored by hand one at
-// a time with one score config. done writes a human score through addScore, the path
-// `coding.sh score add` takes, so a value that does not fit the config is refused (exit 2).
+// a time with one or more score configs. done writes human scores through addScore, the path
+// `coding.sh score add` takes, so a value that does not fit its config is refused (exit 2).
 import { QueryError } from "../../query/where.ts";
 import { shortener } from "../../core/session-ref.ts";
 import { cliError as scoreCliError, readValue } from "../../scores/cli.ts";
-import { completeItem, configValues, createQueue, listQueues, nextItem, queueStatus, ReviewError, skipItem, type NextItem } from "../../scores/review.ts";
+import { completeItem, completeItemMulti, configValues, createQueue, getQueue, listQueues, nextItem, queueConfigs, queueStatus, ReviewError, skipItem, type NextItem } from "../../scores/review.ts";
 import { addScore, listScoreConfigs, ScoreError, whoami } from "../../scores/scores.ts";
 import { positiveInt, shellQuote, UsageError } from "../args.ts";
-import { queryCliError, str, withContext } from "../common.ts";
+import { list as listFlag, queryCliError, str, withContext } from "../common.ts";
 import { cliCommand } from "../next-steps.ts";
 import { ago, CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
@@ -74,19 +74,22 @@ async function create(c: CommandContext): Promise<number> {
   const name = c.positionals[0]!;
   const where = str(c.flags.where);
   if (where === undefined) throw new UsageError("--where is required: the sessions to review, e.g. --where 'is:flagged agent:codex'", { reason: "missing_value" });
-  const config = str(c.flags.config);
-  if (config === undefined) throw new UsageError("--config is required: the score config every item is scored with (coding.sh score configs)", { reason: "missing_value" });
+  const rawConfigs = listFlag(c.flags.config).flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean);
+  const configs: string[] = [];
+  for (const cfg of rawConfigs) if (!configs.includes(cfg)) configs.push(cfg);
+  if (!configs.length) throw new UsageError("--config is required: one or more score configs every item is scored with (coding.sh score configs)", { reason: "missing_value" });
   const sample = positiveInt(c.flags.sample, "sample");
   const assign = str(c.flags.assign);
   if (assign !== undefined && !assign.trim()) throw new UsageError("--assign needs a name", { reason: "missing_value" });
   return withContext(c, async (ctx) => {
-    const r = await createQueue(ctx.index, { name, where, config, sample, assign: assign?.trim() }).catch(fail(where.trim(), config.trim(), c.env));
+    const r = await createQueue(ctx.index, { name, where, configs, sample, assign: assign?.trim() }).catch(fail(where.trim(), configs[0], c.env));
     if (out.json) {
       out.data({ queue: r.queue, total: r.items.length, matched: r.matched });
       return 0;
     }
     const of = r.items.length < r.matched ? ` (of ${r.matched} matching)` : "";
-    out.ok(`Made review queue ${r.queue.name}: ${plural(r.items.length, "session")}${of}, scored with ${r.queue.config}${assign ? `, for ${assign.trim()}` : ""}`);
+    const cfgLabel = r.queue.configs ? r.queue.configs.join(", ") : r.queue.config;
+    out.ok(`Made review queue ${r.queue.name}: ${plural(r.items.length, "session")}${of}, scored with ${cfgLabel}${assign ? `, for ${assign.trim()}` : ""}`);
     out.next("Review the first one", `coding.sh review next ${r.queue.name}`);
     return 0;
   });
@@ -107,7 +110,7 @@ async function list(c: CommandContext): Promise<number> {
     }
     out.table(
       ["QUEUE", "CONFIG", "DONE", "SKIPPED", "TOTAL", "CREATED", "WHERE"],
-      queues.map((q) => [q.queue, q.config, String(q.done), String(q.skipped), String(q.total), ago(q.createdAt), q.where]),
+      queues.map((q) => [q.queue, q.configs ? q.configs.join(", ") : q.config, String(q.done), String(q.skipped), String(q.total), ago(q.createdAt), q.where]),
     );
     return 0;
   }, { create: false });
@@ -123,7 +126,8 @@ async function status(c: CommandContext): Promise<number> {
       return 0;
     }
     const pending = s.total - s.done - s.skipped;
-    out.print(`${s.queue}: ${s.done} done, ${s.skipped} skipped, ${pending} pending of ${s.total} (config ${s.config})`);
+    const cfgText = s.configs ? `configs ${s.configs.join(", ")}` : `config ${s.config}`;
+    out.print(`${s.queue}: ${s.done} done, ${s.skipped} skipped, ${pending} pending of ${s.total} (${cfgText})`);
     if (pending) out.next("Review the next one", `coding.sh review next ${s.queue}`);
     return 0;
   }, { create: false });
@@ -152,33 +156,71 @@ async function next(c: CommandContext): Promise<number> {
     if (it.flags.length) out.print(`  flags    ${it.flags.join(", ")}`);
     if (it.assignee) out.print(`  for      ${it.assignee}`);
     out.next("Read it", `coding.sh show ${shellQuote(session)}`);
-    out.next(`Score it (${it.config}: ${it.values})`, it.command);
+    const scoreHint = it.configs ? it.configs.map((cfg) => `${cfg.name}: ${cfg.values}`).join("; ") : `${it.config}: ${it.values}`;
+    out.next(`Score it (${scoreHint})`, it.command);
     return 0;
   }, { create: false });
 }
 
 async function done(c: CommandContext): Promise<number> {
   const { out } = c;
-  const [name, item, raw] = c.positionals as [string, string, string];
+  const [name, item, ...rawValues] = c.positionals as [string, string, ...string[]];
   return withContext(c, async (ctx) => {
+    const q = await getQueue(ctx.index, name).catch(fail());
     const configs = await listScoreConfigs(ctx.index).catch((e) => Promise.reject(scoreCliError(e)));
+    const qConfigs = queueConfigs(q);
     const comment = str(c.flags.comment);
-    const by = whoami();
-    const write = async (body: Record<string, unknown>) => {
-      const config = configs.find((x) => x.id === body.configId);
-      const value = readValue(raw, config?.dataType);
-      return (await addScore(ctx.index, { ...body, value }, { by, source: "human", now: Date.now() })).score;
-    };
-    const r = await completeItem(ctx.index, name, item, raw, write, { comment }).catch(fail());
+    const by = whoami(ctx.env);
+    const now = Date.now();
+    if (qConfigs.length === 1 && rawValues.length === 1) {
+      const raw = rawValues[0]!;
+      const write = async (body: Record<string, unknown>) => {
+        const config = configs.find((x) => x.id === body.configId);
+        const value = readValue(raw, config?.dataType);
+        return (await addScore(ctx.index, { ...body, value }, { by, source: "human", now })).score;
+      };
+      const r = await completeItem(ctx.index, name, item, raw, write, { comment, now }).catch(fail());
+      const after = await nextItem(ctx.index, name).catch(fail());
+      if (out.json) {
+        out.data({ item: r.item, score: r.score, next: shown(c, after) });
+        return 0;
+      }
+      const session = (await shortener(ctx.index))(r.item.targetId);
+      out.ok(`Scored item ${r.item.id} of ${name}: ${r.score.name} = ${String(r.score.value)} on session ${session}`);
+      if (after) out.next(`Next: item ${after.item} (${after.config}: ${configValues(configs.find((x) => x.name === after.config))})`, `coding.sh review next ${name}`);
+      else out.note(`Review queue ${name} is done`);
+      return 0;
+    }
+    if (qConfigs.length === 1 && rawValues.length > 1) {
+      throw new UsageError(`Review queue ${name} uses one config (${qConfigs[0]}): pass a single <value>`, { reason: "invalid_argument" });
+    }
+    const parsed: Record<string, unknown> = {};
+    for (const token of rawValues) {
+      const eq = token.indexOf("=");
+      if (eq <= 0) {
+        const expected = qConfigs.map((cfgName) => `${cfgName}=<${configValues(configs.find((x) => x.name === cfgName))}>`).join(" ");
+        throw new UsageError(`Expected <config>=<value> pairs for multi-score queue ${name} (e.g. ${expected}), got ${JSON.stringify(token)}`, { reason: "invalid_value" });
+      }
+      const k = token.slice(0, eq).trim();
+      const rawVal = token.slice(eq + 1);
+      if (k in parsed) throw new UsageError(`Duplicate score for config ${JSON.stringify(k)}`, { reason: "invalid_value" });
+      const cfg = configs.find((x) => x.name === k);
+      parsed[k] = readValue(rawVal, cfg?.dataType);
+    }
+    const write = async (body: Record<string, unknown>) => (await addScore(ctx.index, body, { by, source: "human", now })).score;
+    const r = await completeItemMulti(ctx.index, name, item, parsed, write, { comment, now }).catch(fail());
     const after = await nextItem(ctx.index, name).catch(fail());
     if (out.json) {
-      out.data({ item: r.item, score: r.score, next: shown(c, after) });
+      out.data({ item: r.item, score: r.score, scores: r.scores, next: shown(c, after) });
       return 0;
     }
     const session = (await shortener(ctx.index))(r.item.targetId);
-    out.ok(`Scored item ${r.item.id} of ${name}: ${r.score.name} = ${String(r.score.value)} on session ${session}`);
-    if (after) out.next(`Next: item ${after.item} (${after.config}: ${configValues(configs.find((x) => x.name === after.config))})`, `coding.sh review next ${name}`);
-    else out.note(`Review queue ${name} is done`);
+    const summary = r.scores.map((s) => `${s.name} = ${String(s.value)}`).join(", ");
+    out.ok(`Scored item ${r.item.id} of ${name}: ${summary} on session ${session}`);
+    if (after) {
+      const afterHint = after.configs ? after.configs.map((cfg) => `${cfg.name}: ${cfg.values}`).join("; ") : `${after.config}: ${after.values}`;
+      out.next(`Next: item ${after.item} (${afterHint})`, `coding.sh review next ${name}`);
+    } else out.note(`Review queue ${name} is done`);
     return 0;
   });
 }
