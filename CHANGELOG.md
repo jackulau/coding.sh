@@ -22,6 +22,7 @@ grouped by area, with links to the docs for the details.
 - **Work.** `coding.sh work --agent <name>` now matches sessions hosted by that agent (`Session.host`), so `--agent t3code` includes T3 Code hosted threads. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#surfaces))
 - **Scores.** Review queue endpoints (`/api/review`, `/api/review/<queue>`, `/api/review/<queue>/next`) now scope `done`, `skipped`, `total` and `pending` counts to the sessions visible to a project-scoped read key. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 - **Work.** A failed agent in a fan-out is no longer marked superseded by a sibling with another title on the same branch (same parent or run id), so `needYou` counts it. A later sibling with the same title, a retry, still supersedes it. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#aging-and-superseding))
+- **Site.** The GitHub star count in the header is refreshed every six hours. Before, it changed only when a site change reached main, so it fell days behind. A deploy whose Vercel token expired now says so, instead of "Could not retrieve Project Settings". ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/RELEASE.md#deploying-the-site))
 
 ## [0.1.8] - 2026-11-28
 

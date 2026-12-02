@@ -166,6 +166,30 @@ test("site.yml deploys when the docs, the CLI reference sources or the SDK chang
   }
 });
 
+test("site.yml redeploys on a schedule to refresh the star count, and names a rejected Vercel token", () => {
+  const site = read(".github/workflows/site.yml");
+  const step = (name) => {
+    const at = site.indexOf(`\n      - name: ${name}\n`);
+    assert.ok(at > -1, `${name} step`);
+    const next = site.indexOf("\n      - ", at + 1);
+    return { at, body: site.slice(at, next < 0 ? undefined : next) };
+  };
+  // The count is built into the pages, and main can go days without a site change.
+  assert.match(site, /\n  schedule:\n    - cron: "[^"]+"\n/);
+  // With no count, a scheduled run stops: its deploy would take the count off the live nav.
+  assert.match(step("Star count").body, /elif \[ "\$GITHUB_EVENT_NAME" = schedule \]; then\n(?: +#.*\n)* +echo "::error [^\n]*\n +exit 1\n/);
+  // The token is tried on the project before the deploy. An expired one fails with what to do,
+  // not with the CLI's "Could not retrieve Project Settings".
+  const token = step("Deploy token");
+  assert.ok(token.at < step("Deploy").at, "the token check comes before the deploy");
+  assert.match(token.body, /https:\/\/api\.vercel\.com\/v9\/projects\/\$VERCEL_PROJECT_ID\?teamId=\$VERCEL_ORG_ID/);
+  assert.match(token.body, /grep -q '"invalidToken":true'/);
+  assert.match(token.body, /gh secret set VERCEL_TOKEN/);
+  assert.match(site, /\n    env:\n      VERCEL_ORG_ID: team_\w+\n      VERCEL_PROJECT_ID: prj_\w+\n/, "both steps see the project IDs");
+  // A scheduled run changes no page, so it pings no search engine.
+  assert.match(step("IndexNow").body, /\n        if: steps\.creds\.outputs\.ok == 'true' && github\.event_name != 'schedule'\n/);
+});
+
 /** The push paths of a workflow, as regexps over repo paths (GitHub's glob: ** any depth, * one segment). */
 function pushPaths(yml) {
   const block = /\n {2}push:\n(?: {4}.*\n)*? {4}paths:\n((?: {6}- .*\n)+)/.exec(yml)[1];
