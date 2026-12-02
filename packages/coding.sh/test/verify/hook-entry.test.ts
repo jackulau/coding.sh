@@ -36,6 +36,7 @@
 // - EIO at once, and after 10 bytes: no line, the error logged, the reply still printed.
 // - Stdin that is a TTY, or closed. Stdout closed.
 // - A BOM or whitespace alone.
+// - A fixture payload behind two BOMs, over 1023 bytes, with a secret: redacted, it stays text.
 // - Stdin 1 KB past the 64 MB the hook keeps: the first 64 MB go to a side file, the cut is logged, and the
 //   rest is drained. Stdin of exactly 64 MB: kept whole, nothing logged.
 // - JSON 100,000 levels deep, with and without a secret beside it.
@@ -49,10 +50,12 @@
 // CODING_SH_PROP_RUNS raises the case counts, and CODING_SH_PROP_SEED replays a seed. The default run
 // takes about 4 s; at CODING_SH_PROP_RUNS=1000, about 16 s.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { scrubRawFile } from "../../src/core/spool-scrub.ts";
 import { MAX_STDIN_BYTES } from "../../src/spool/hook-run.ts";
+import { spoolRedactor } from "../../src/spool/redact.ts";
 import { MAX_INLINE_LINE_BYTES, safeAgentId } from "../../src/spool/write.ts";
 import { forAll, gen, xoshiro128ss, type Gen } from "../_prop.ts";
 import { preview } from "./_common.ts";
@@ -456,6 +459,31 @@ test("a BOM alone reads as no payload, and whitespace as text", async () => {
     await home.call("a BOM", ["codex", "notify"], BOM);
     await home.call("whitespace", ["codex", "notify"], Buffer.from(" \r\n\t"));
     await home.call("a BOM and whitespace", ["codex", "notify"], Buffer.concat([BOM, Buffer.from(" \n")]));
+  });
+});
+
+test("a payload behind two BOMs stays text when the rules redact it in a side file", async () => {
+  // Verify deep, seed 66: the hook drops one BOM, so the text is not JSON. The rules rewrite the
+  // document behind the second BOM as plain JSON, which read back as an object.
+  const p = PAYLOADS.find((x) => x.fixture === "aider/cache.spool.jsonl" && x.lineNo === 1)!;
+  const muts: Mut[] = [
+    { kind: "pad", target: 1023, delta: 0 },
+    { kind: "secret", at: 0, vendor: 0, seed: 0, escape: 0, member: true },
+    { kind: "bom", count: 2 },
+  ];
+  const stdin = muts.reduce(mutate, p.bytes);
+  await inHome({}, async (home) => {
+    await home.call("two BOMs, a secret, over 1023 bytes", [p.agent, p.event], stdin);
+    const e = home.calls[0]!.expected!;
+    assert.equal(e.long, true);
+    assert.deepEqual(e.line.redactions, { "github-token": 1 });
+    assert.equal(typeof e.line.raw, "string");
+    // Ingest scrubs the side file again after it commits the line: the payload still reads back as text.
+    const raw = join(home.spool, safeAgentId(p.agent), "raw");
+    const [name, ...more] = readdirSync(raw);
+    assert.equal(more.length, 0);
+    assert.equal(await scrubRawFile(join(raw, name!), spoolRedactor(home.env)), false);
+    assert.equal(JSON.parse(readFileSync(join(raw, name!), "utf8")), e.line.raw);
   });
 });
 

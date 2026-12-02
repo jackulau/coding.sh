@@ -419,7 +419,9 @@ node "<~/.coding.sh/bin/hook.mjs>" <agent-id> <EventName> [flags]
 - `hook.mjs` redacts the payload before it writes it, inline or to a side file, with the redaction
   settings in your user `config.toml` ([privacy](guides/privacy.md#the-raw-spool)). The line
   records the counts in `redactions`, and ingest adds them to the event. `hook.sh` writes the payload
-  as it came; ingest redacts it.
+  as it came; ingest redacts it. `hook.mjs` drops one leading BOM, so a payload with two is text, not
+  JSON. A text payload stays text after redaction, by the hook or by ingest's scrub of the spool:
+  when the redacted text would parse as JSON, the side file holds it as a JSON string.
 - `hook.mjs` loads the rules from `hook-redact.mjs` beside it only when the payload's text may hold a
   secret or `config.toml` sets other rules. Other payloads are written as they came, since the rules
   would not change them. If `hook-redact.mjs` is missing, such a payload gets no line and the error

@@ -8,7 +8,7 @@
  */
 import { chmod, mkdir, open, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { redactBlobValue, redactForBlob, redactionTally, type RedactionTally, type Redactor } from "./redact.ts";
+import { redactBlobValue, redactForBlob, redactionTally, sideFileText, type RedactionTally, type Redactor } from "./redact.ts";
 import { readSpoolFile } from "./spool-read.ts";
 
 /**
@@ -54,7 +54,7 @@ export async function scrubSpoolFile(spoolDir: string, path: string, redactorFor
         const name = `${line.ts}-scrub-${Math.random().toString(36).slice(2, 10)}.json`;
         text = JSON.stringify({ ...rest, rawFile: `raw/${name}` });
         if (Buffer.byteLength(text) > end - offset) text = JSON.stringify({ ...rest, raw: "" });
-        else await writeSide(join(path, "..", "raw"), name, typeof clean === "string" ? clean : JSON.stringify(clean));
+        else await writeSide(join(path, "..", "raw"), name, typeof clean === "string" ? sideFileText(clean) : JSON.stringify(clean));
       }
       edits.push({ offset, end, text });
     }
@@ -117,7 +117,12 @@ export async function scrubRawFile(path: string, redactor: Redactor): Promise<bo
     } catch {
       // not JSON: redact the text
     }
-    const clean = json ? redactBlobValue(redactor, value, redactionTally()) : redactor.string(text, redactionTally());
+    // A string stays a string: a file that holds one as JSON keeps it as JSON, and text that the rules
+    // leave parsing as JSON becomes a JSON string (sideFileText).
+    let clean: string;
+    if (!json) clean = sideFileText(redactor.string(text, redactionTally()));
+    else if (typeof value === "string") clean = JSON.stringify(redactBlobValue(redactor, value, redactionTally()));
+    else clean = redactBlobValue(redactor, value, redactionTally());
     if (clean === text || (json && clean === serialized(value))) return false;
     const before = await stat(path);
     // Same name, mode and times: the file is the same payload with markers in place of secrets.

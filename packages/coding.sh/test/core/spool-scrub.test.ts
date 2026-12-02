@@ -11,7 +11,7 @@ import { ingest, spoolScrubKey } from "../../src/core/ingest.ts";
 import { createRedactor } from "../../src/core/redact.ts";
 import { reparse } from "../../src/core/reparse.ts";
 import { readSpoolFile } from "../../src/core/spool-read.ts";
-import { scrubRawFile } from "../../src/core/spool-scrub.ts";
+import { scrubRawFile, scrubSpoolFile } from "../../src/core/spool-scrub.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 
 const roots: string[] = [];
@@ -19,6 +19,7 @@ after(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
 
 // Built from parts so no secret-looking literal sits in the source.
 const SECRET = ["wJalrXUtnFEMI", "/K7MDENG/bPxRfiCYEXAMPLEKEY"].join("");
+const BOM = String.fromCharCode(0xfeff);
 
 function setup() {
   const root = mkdtempSync(join(tmpdir(), "csh-scrub-"));
@@ -105,6 +106,21 @@ describe("a spool side file after ingest", () => {
     assert.equal(await scrubRawFile(f, r), false);
     assert.equal(await scrubRawFile(join(t.raw, "missing.json"), r), false);
   });
+
+  it("scrubRawFile keeps a payload that came as text as text when the rules leave it parsing as JSON", async () => {
+    // A hook payload behind two BOMs is text; the hook wrote it as a JSON string. The rules rewrite the
+    // document behind the BOM as plain JSON, which must not read back as an object.
+    const t = setup();
+    const f = join(t.raw, "5.json");
+    const text = BOM + JSON.stringify({ hook_event_name: "PostToolUse", env: `AWS_SECRET_ACCESS_KEY=${SECRET}` });
+    writeFileSync(f, JSON.stringify(text));
+    const r = createRedactor({ redact: ["secrets"] });
+    assert.equal(await scrubRawFile(f, r), true);
+    const after: unknown = JSON.parse(readFileSync(f, "utf8"));
+    assert.equal(typeof after, "string");
+    assert.ok(!(after as string).includes(SECRET), after as string);
+    assert.equal(await scrubRawFile(f, r), false);
+  });
 });
 
 describe("a past day's spool file after ingest", () => {
@@ -184,5 +200,21 @@ describe("a past day's spool file after ingest", () => {
     await t.run();
     assert.equal(readFileSync(t.spool, "utf8"), `${first}${" ".repeat(fragment.length - 1)}\n${glued}`);
     assert.deepEqual(await kept(t), [[0, 1], [Buffer.byteLength(first + fragment), 3]]);
+  });
+  it("moves a text payload that grows past its line to a side file that reads back as text", async () => {
+    // Text behind a BOM: the email rule rewrites the document behind it as plain JSON, longer than the line.
+    const t = setup();
+    const doc: Record<string, string> = {};
+    for (let i = 0; i < 20; i++) doc[`e${i}`] = "u@example.test";
+    const raw = BOM + JSON.stringify(doc);
+    writeFileSync(t.spool, `${JSON.stringify({ v: 0, agent: "claude-code", event: "PostToolUse", ts: 1_700_000_000_001, pid: 1, raw })}\n`);
+    const spoolDir = join(t.env.CODING_SH_HOME, "spool");
+    assert.equal(await scrubSpoolFile(spoolDir, t.spool, () => createRedactor({ redact: ["secrets", "email"] })), 1);
+    const lines = [];
+    for await (const r of readSpoolFile(spoolDir, t.spool)) lines.push(r.line);
+    assert.equal(lines.length, 1);
+    assert.match(String(lines[0]!.rawFile), /^raw\//);
+    assert.equal(typeof lines[0]!.raw, "string", JSON.stringify(lines[0]!.raw));
+    assert.ok(!(lines[0]!.raw as string).includes("u@example.test"));
   });
 });
