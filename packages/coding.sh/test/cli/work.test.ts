@@ -121,6 +121,47 @@ describe("work against a seeded store", () => {
   });
 });
 
+describe("work ack of a failure joined with a subagent's", () => {
+  const SUB_AT = now - 20 * MIN;
+  const boxes: Sandbox[] = [];
+  /** A store with one item: its main session ended on 2 failing tests, and its subagent k failed. */
+  async function joined(): Promise<Sandbox> {
+    const sb = sandbox();
+    boxes.push(sb);
+    const failedSubagents = [{ subagentId: "k", at: SUB_AT, sessionId: "both:sub:k", description: "Check k" }];
+    await sb.seed([sess("both", 30 * MIN, { title: "run the checks", stats: { testsFailed: 2, failedSubagents } }), sess("both:sub:k", 25 * MIN, { title: "Check k", parent: { sessionId: "both", subagentId: "k" } })]);
+    return sb;
+  }
+  /** work.json holds the main session's part, the subagents' part and the joined cause. */
+  function assertParts(sb: Sandbox): void {
+    const acks = readOverlay(join(sb.env.CODING_SH_HOME!, "work.json")).acks;
+    assert.equal(acks.both?.length, 1, "the main session's part");
+    assert.match(acks.both![0]!, /^failed:both:[0-9]+$/);
+    const end = acks.both![0]!.slice("failed:both:".length);
+    assert.deepEqual(acks["both:sub:k"], [`failed:both:sub:k:sub${SUB_AT}x1`, `failed:both:sub:k:${end}:sub${SUB_AT}x1`]);
+  }
+  after(() => {
+    for (const sb of boxes) sb.cleanup();
+  });
+
+  test("ack keeps each part in work.json, so the subagent part holds when the main session's failure clears", async () => {
+    const sb = await joined();
+    const a = await runCmd(work, sb, { action: "ack", positionals: [workItemId("both")], json: true });
+    assert.equal(a.error, undefined, a.error?.stack);
+    assert.equal(a.json.acked, true);
+    assert.equal(a.json.now.hidden, "acked");
+    assertParts(sb);
+  });
+
+  test("a batch ack keeps each part too", async () => {
+    const sb = await joined();
+    const a = await runCmd(work, sb, { action: "ack", flags: { bucket: "failed" }, json: true });
+    assert.equal(a.error, undefined, a.error?.stack);
+    assert.equal(a.json.acked, 1);
+    assertParts(sb);
+  });
+});
+
 describe("work snooze in text", () => {
   let sb: Sandbox;
   before(async () => {

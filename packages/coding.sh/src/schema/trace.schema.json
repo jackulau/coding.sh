@@ -685,6 +685,33 @@
         "error"
       ]
     },
+    "FailedSubagent": {
+      "description": "One entry of Session.stats.failedSubagents: a subagent this session started whose run failed. Its\nend said it failed (subagent.end ok false), or the Agent or Task call that started it failed for\nreal (an error result, not a stop by the user) (core/subagent-failures.ts).",
+      "type": "object",
+      "properties": {
+        "subagentId": {
+          "description": "The subagent's id in this session (subagent.start payload.subagentId).",
+          "type": "string"
+        },
+        "sessionId": {
+          "description": "The subagent's own session (payload.childSessionId). Unset when it has none.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Its task as the call described it (payload.description), cut to 120 characters. Unset when none.",
+          "type": "string"
+        },
+        "at": {
+          "description": "When it failed (ms since the epoch): the failed call's end, or the subagent's end.",
+          "type": "number"
+        }
+      },
+      "required": [
+        "subagentId",
+        "at"
+      ],
+      "additionalProperties": false
+    },
     "HookContextStats": {
       "description": "Session.stats.hookContext: text hooks added to the model's context\n(`notification` events with `payload.kind: \"hook.context\"`), counted and\nsized (characters / 4), in all and by source: `plugin:<name>`, `plugin` (a\nplugin not installed where the session was parsed), `settings` (a hook from\na settings file) or `unknown` (the agent recorded no command).",
       "type": "object",
@@ -1246,6 +1273,13 @@
               "type": "object",
               "additionalProperties": {
                 "$ref": "#/$defs/TurnTally"
+              }
+            },
+            "failedSubagents": {
+              "description": "Subagents this session started whose run failed (core/subagent-failures.ts), in the order they\nfailed: the 20 latest. `coding.sh work` puts the item in failed and names them. Unset when none failed.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/FailedSubagent"
               }
             },
             "edits": {

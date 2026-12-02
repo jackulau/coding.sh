@@ -15,6 +15,7 @@ import type { FlagValue } from "../../src/cli/args.ts";
 import { recordLastIngest } from "../../src/core/ingest-health.ts";
 import { FLAGS } from "../../src/core/sessions.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
+import { readOverlay } from "../../src/core/work-overlay.ts";
 import { workItemId } from "../../src/core/work.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -574,6 +575,63 @@ describe("viewer /api/work: settled files and ack short ids", () => {
     assert.equal(ackJson.now.causeShortId, shortRef);
     const listed = ((await req(v.port, "/api/work?all=1", { token: v.token })).json().items as Record<string, unknown>[]).find((i) => i.id === id)!;
     assert.equal(ackJson.now.causeShortId, listed.causeShortId);
+  });
+});
+
+describe("viewer /api/work: an ack of a failure joined with a subagent's", () => {
+  const MIN = 60e3;
+  const now = Date.now();
+  const SUB_AT = now - 20 * MIN;
+  let sb: Sandbox;
+  let index: SqliteIndexStore;
+  let v: Viewer;
+  const post = (path: string, body: unknown) =>
+    req(v.port, path, { method: "POST", token: v.token, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  /** Item `id`: its main session ended on 2 failing tests, and its subagent k failed. */
+  const joined = (id: string): Session[] => [
+    mkSession(id, now - 30 * MIN, { cwd: "/work/demo", endedAt: now - 10 * MIN, title: `run the checks ${id}`, stats: { testsFailed: 2, failedSubagents: [{ subagentId: "k", at: SUB_AT, sessionId: `${id}:sub:k`, description: "Check k" }] } }),
+    mkSession(`${id}:sub:k`, now - 25 * MIN, { cwd: "/work/demo", endedAt: now - 20 * MIN, title: "Check k", parent: { sessionId: id, subagentId: "k" } }),
+  ];
+  /** work.json holds the main session's part, the subagents' part and the joined cause for item `id`. */
+  const assertParts = (id: string) => {
+    const acks = readOverlay(join(sb.env.CODING_SH_HOME!, "work.json")).acks;
+    const end = now - 10 * MIN;
+    assert.deepEqual(acks[id], [`failed:${id}:${end}`], "the main session's part");
+    assert.deepEqual(acks[`${id}:sub:k`], [`failed:${id}:sub:k:sub${SUB_AT}x1`, `failed:${id}:sub:k:${end}:sub${SUB_AT}x1`]);
+  };
+
+  before(async () => {
+    sb = sandbox();
+    await sb.seed([...joined("one"), ...joined("batch")]);
+    const home = sb.env.CODING_SH_HOME!;
+    index = await SqliteIndexStore.open(join(home, "index.db"));
+    await index.migrate();
+    v = await startViewer({
+      index,
+      blobs: new FakeBlobs(),
+      port: 0,
+      updateStatus: async () => ({ disabled: "test" }) as any,
+      work: { overlay: join(home, "work.json"), home: sb.env.HOME!, cwd: sb.env.HOME! },
+    });
+  });
+  after(async () => {
+    await v?.close();
+    await index?.close();
+    sb?.cleanup();
+  });
+
+  test("POST /api/work/ack keeps each part in work.json", async () => {
+    const r = await post("/api/work/ack", { id: workItemId("one") });
+    assert.equal(r.status, 200, r.body);
+    assert.equal(r.json().acked, true);
+    assertParts("one");
+  });
+
+  test("POST /api/work/ack-batch keeps each part too", async () => {
+    const r = await post("/api/work/ack-batch", { ids: [workItemId("batch")] });
+    assert.equal(r.status, 200, r.body);
+    assert.equal(r.json().acked, 1);
+    assertParts("batch");
   });
 });
 

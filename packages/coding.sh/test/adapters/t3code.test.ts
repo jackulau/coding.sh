@@ -346,6 +346,24 @@ describe("t3code adapter", () => {
       }
     }
   });
+
+  it("a subagent item's end carries its status: a cancelled, interrupted or declined subagent is no failed subagent, a failed one is", async () => {
+    const db = new DatabaseSync(join(env.home, ".t3", "userdata", "statev2.sqlite"));
+    const set = (status: string) => db.prepare("UPDATE orchestration_v2_projection_turn_items SET status = ?, payload_json = json_set(payload_json, '$.status', ?) WHERE turn_item_id = 'it-sub'").run(status, status);
+    try {
+      for (const [status, failed] of [["completed", false], ["cancelled", false], ["interrupted", false], ["declined", false], ["failed", true]] as const) {
+        set(status);
+        const events = await collect(t3code.backfill!(testCtx().ctx));
+        const end = events.find((e) => e.kind === "subagent.end" && e.payload.subagentId === "it-sub")!;
+        const grok = events.filter((e) => e.sessionId === end.sessionId);
+        assert.deepEqual([end.payload.ok, end.payload.status], [status === "completed", status], status);
+        assert.equal(buildSession(grok).stats.failedSubagents?.length, failed ? 1 : undefined, status);
+      }
+    } finally {
+      set("completed");
+      db.close();
+    }
+  });
 });
 
 /** T3 Code's own indexes on its messages and turn items, as its migrations make them. */

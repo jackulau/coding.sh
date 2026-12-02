@@ -482,6 +482,8 @@ export class CodexRolloutConverter {
   private lateWrite = false;
   private lastTs = 0;
   private lastOk?: boolean;
+  /** How the child's last turn ended: completed, failed (an error), or interrupted (turn_aborted). */
+  private lastStatus?: "completed" | "failed" | "interrupted";
   /** A task_started not yet closed by task_complete/turn_aborted. */
   private turnOpen = false;
   private lastTotal?: number;
@@ -601,6 +603,7 @@ export class CodexRolloutConverter {
         if (full && this.inTurn(str(p.turn_id))) {
           const ok = pt === "task_complete" && p.error == null;
           this.lastOk = ok;
+          this.lastStatus = ok ? "completed" : pt === "turn_aborted" ? "interrupted" : "failed";
           const turn = str(p.turn_id) ?? this.turnId;
           const failure = pt === "task_complete" ? turnFailure(p.error) : undefined;
           if (failure && failure.message !== this.turnError) em.emit("error", failure, { key: [turn ?? ord, "turn-error"], turnId: turn });
@@ -832,7 +835,7 @@ export class CodexRolloutConverter {
     const childDone = !this.turnOpen || Date.now() - this.lastTs > (this.opts.endIfIdleMs ?? ROLLOUT_IDLE_MS);
     if (this.parent && this.opts.mode === "full" && this.opts.edges !== false && this.started && childDone) {
       const em = this.emitter(this.lastTs, -1, undefined);
-      em.emit("subagent.end", { subagentId: this.sessionId, ok: this.lastOk, childSessionId: this.sessionId }, { sessionId: this.parent.sessionId, subagentId: undefined, turnId: undefined, key: [this.sessionId] });
+      em.emit("subagent.end", { subagentId: this.sessionId, ok: this.lastOk, status: this.lastStatus, childSessionId: this.sessionId }, { sessionId: this.parent.sessionId, subagentId: undefined, turnId: undefined, key: [this.sessionId] });
       this.push(em);
     }
     const idle = this.opts.endIfIdleMs;
@@ -1164,7 +1167,9 @@ export const codex: Adapter = {
   // 16 (0.1.8): a time out of the Date range (more than 8.64e15 ms from 1970) is read as missing, also an item's own time.
   // 17 (0.1.8): a token count in a usage record that is not a whole number from 0 to 2^53 - 1 (a fraction, a number too large
   //    to be exact, or one below 0) reads as missing before the uncached input is worked out: with no cached count, the whole input is uncached.
-  parseVersion: 17,
+  // 18 (0.1.9): a child thread's subagent.end carries the status of its last turn (completed, failed or interrupted), so a
+  //    turn_aborted child is a stop, not a failure (core/subagent-failures.ts).
+  parseVersion: 18,
 
   detect() {
     const home = codexHome();

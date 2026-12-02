@@ -180,6 +180,8 @@ interface StoreItem {
   diff?: string;
   text?: string;
   childThreadId?: string;
+  /** The item's status in the store (completed, failed, interrupted, cancelled, declined, error). Set on subagent items. */
+  status?: string;
 }
 
 /** A request T3 put to the user: an approval (command, file change, permission) or a question. */
@@ -466,7 +468,7 @@ async function storeEvents(ctx: NormalizeContext, p: SessionPlan, rows: StoreRow
     } else if (it.kind === "subagent") {
       const child = it.childThreadId ? primary.get(it.childThreadId) : undefined;
       em.emit("subagent.start", { subagentId: it.id, description: it.text?.slice(0, 280), childSessionId: child }, { key: [it.id], ts: it.start });
-      if (it.done) em.emit("subagent.end", { subagentId: it.id, ok: it.ok, childSessionId: child }, { key: [it.id], ts: it.end });
+      if (it.done) em.emit("subagent.end", { subagentId: it.id, ok: it.ok, status: it.status, childSessionId: child }, { key: [it.id], ts: it.end });
     } else {
       const tool = it.kind === "file" ? "edit" : (it.tool ?? "tool");
       const input = it.kind === "file" ? { path: it.path } : it.input;
@@ -808,7 +810,7 @@ function readV2Rows(db: DatabaseSync, threadId: string, runPt: Map<string, strin
           items.push({ ...base, kind: "compact" });
           break;
         case "subagent":
-          items.push({ ...base, kind: "subagent", text: str(pl.prompt) ?? str(pl.title), childThreadId: str(pl.childThreadId) });
+          items.push({ ...base, kind: "subagent", status: status || undefined, text: str(pl.prompt) ?? str(pl.title), childThreadId: str(pl.childThreadId) });
           break;
       }
     }
@@ -1167,7 +1169,9 @@ export const t3code: Adapter = {
   //    number from 0 to 2^53 - 1 reads as missing before the cache counts are taken out of the input, as in the codex adapter (17).
   //    So does a Claude message's 5-minute or 1-hour cache-write count before the two are summed, and its cache-write
   //    total, which the two then replace (claude-code 26).
-  parseVersion: 21,
+  // 22 (0.1.9): a subagent item's subagent.end carries its status, so an interrupted, cancelled or declined subagent is a
+  //    stop, not a failure (core/subagent-failures.ts).
+  parseVersion: 22,
 
   async detect() {
     const env = process.env;

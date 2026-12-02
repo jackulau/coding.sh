@@ -92,6 +92,18 @@ export interface WorkCause {
   waiting?: Waiting;
   /** Failed: what it failed on, e.g. "api 529" or "tests failing". */
   failure?: string;
+  /**
+   * The causes this one joins, when it joins more than one (the main session's own failure and its
+   * subagents' failures). An ack records each beside the cause's own fingerprint, so an ack of the
+   * subagents' part holds when the main session's part goes away.
+   */
+  parts?: readonly WorkCausePart[];
+}
+
+/** One part of a joined cause (WorkCause.parts): the fingerprint a cause of its own would have. */
+export interface WorkCausePart {
+  sessionId: string;
+  fingerprint: string;
 }
 
 export interface WorkItem {
@@ -369,14 +381,63 @@ function failureOf(s: Session): string | undefined {
   return apiFailure(s) ?? (failed > 0 ? `${failed} failing ${failed === 1 ? "test" : "tests"}` : undefined);
 }
 
+/** A subagent that failed (Session.stats.failedSubagents): its own session when it is a member, else the one that started it. */
+interface SubagentFailure {
+  session: Session;
+  name: string;
+  at: number;
+}
+
+/** Names this many failed subagents in a cause; the rest are counted. */
+const FAILED_SUBAGENT_NAMES = 3;
+
+/**
+ * The subagents of an item's sessions that failed, as the sessions that started them saw it
+ * (core/subagent-failures.ts), oldest failure first. Each is named by its session's title, else
+ * the task its call described, else its id.
+ */
+function failedSubagents(members: readonly Session[]): SubagentFailure[] {
+  const byId = new Map(members.map((s) => [s.id, s]));
+  const out: SubagentFailure[] = [];
+  for (const m of members) {
+    for (const f of m.stats.failedSubagents ?? []) {
+      const child = f.sessionId ? byId.get(f.sessionId) : undefined;
+      out.push({ session: child ?? m, name: child?.title ?? f.description ?? f.subagentId, at: f.at });
+    }
+  }
+  return out.sort((a, b) => a.at - b.at);
+}
+
+/** "failed subagent: Audit fixture 064", or "4 failed subagents: D, C, B, 1 more" (newest first). */
+function subagentFailureText(failed: readonly SubagentFailure[]): string {
+  const names = failed.map((f) => f.name).reverse();
+  if (names.length === 1) return `failed subagent: ${names[0]}`;
+  const shown = names.slice(0, FAILED_SUBAGENT_NAMES);
+  const more = names.length - shown.length;
+  return `${names.length} failed subagents: ${shown.join(", ")}${more ? `, ${more} more` : ""}`;
+}
+
+/**
+ * A workflow agent's failure: its own (failureOf), and the subagents that failed under it. `under` is the
+ * agent's sessions (itself and the subagents below it), so a failure a nested subagent saw counts too.
+ */
+function agentFailure(s: Session, under: readonly Session[] = [s]): string | undefined {
+  const own = failureOf(s);
+  const subs = failedSubagents(under);
+  if (!subs.length) return own;
+  const text = subagentFailureText(subs);
+  return own ? `${own}; ${text}` : text;
+}
+
 /**
  * A workflow agent's state: running while it has no end (until it has been quiet
  * for PROBABLY_CLOSED_MS) or an end that is only its last activity seen lately;
- * failed when it ended on an API failure or failing tests; done otherwise.
+ * failed when it ended on an API failure or failing tests, or a subagent under it
+ * (`under`: its sessions) failed; done otherwise.
  */
-export function agentState(s: Session, now: number): AgentState {
+export function agentState(s: Session, now: number, under: readonly Session[] = [s]): AgentState {
   if (s.endedAt === undefined ? now - lastActivity(s) < PROBABLY_CLOSED_MS : workRunning(s, now)) return "running";
-  return failureOf(s) ? "failed" : "done";
+  return agentFailure(s, under) ? "failed" : "done";
 }
 
 /**
@@ -387,6 +448,8 @@ export function agentState(s: Session, now: number): AgentState {
 export interface RunFailure {
   failed: readonly Session[];
   running: boolean;
+  /** Each failed agent's sessions (itself and the subagents below it), by the agent's session id. */
+  under?: ReadonlyMap<string, readonly Session[]>;
 }
 
 /**
@@ -395,8 +458,9 @@ export interface RunFailure {
  */
 export function workCauses(members: readonly Session[], primary: Session, now: number, run?: RunFailure, landed = false): WorkCause[] {
   const out: WorkCause[] = [];
+  const fp = (bucket: Bucket, s: Session, key: string | number): string => `${bucket}:${s.id}:${key}`;
   const cause = (bucket: Bucket, s: Session, at: number, key: string | number, extra: Partial<WorkCause> = {}) =>
-    out.push({ bucket, sessionId: s.id, at, fingerprint: `${bucket}:${s.id}:${key}`, ...extra });
+    out.push({ bucket, sessionId: s.id, at, fingerprint: fp(bucket, s, key), ...extra });
   const blocked = members.filter((s) => s.stats.waiting && BLOCKING.has(s.stats.waiting.kind)).sort((a, b) => a.stats.waiting!.at - b.stats.waiting!.at);
   for (const s of blocked) cause("blocked", s, s.stats.waiting!.at, s.stats.waiting!.toolUseId ?? s.stats.waiting!.at, { waiting: s.stats.waiting });
   const running = members.some((s) => workRunning(s, now));
@@ -408,14 +472,30 @@ export function workCauses(members: readonly Session[], primary: Session, now: n
     const newest = failed[0];
     if (newest) {
       const end = lastActivity(newest);
-      const kinds = [...new Set(failed.map((s) => failureOf(s)!))];
+      const kinds = [...new Set(failed.map((s) => agentFailure(s, run.under?.get(s.id))!))];
       const failure = failed.length === 1 ? kinds[0]! : `${failed.length} failed agents (${kinds.join(", ")})`;
       cause("failed", newest, end, `${end}x${failed.length}`, { failure });
     }
   } else if (stopped) {
     const end = lastActivity(primary);
     const failure = failureOf(primary);
-    if (failure) cause("failed", primary, end, end, { failure });
+    // A subagent that failed (a crash its parent got back as an error) fails the item though the main session went on.
+    const subs = failedSubagents(members);
+    const newest = subs[subs.length - 1];
+    if (newest) {
+      const text = subagentFailureText(subs);
+      // Keyed by the newest failure, not the end: an ack holds until another subagent fails. When the main
+      // session failed too, the cause joins two parts, the main session's failure (keyed by its end) and the
+      // subagents': a new end on its own failure brings the item back, and a clean end keeps the ack.
+      const key = `sub${newest.at}x${subs.length}`;
+      if (failure) {
+        const parts = [
+          { sessionId: primary.id, fingerprint: fp("failed", primary, end) },
+          { sessionId: newest.session.id, fingerprint: fp("failed", newest.session, key) },
+        ];
+        cause("failed", newest.session, end, `${end}:${key}`, { failure: `${failure}; ${text}`, parts });
+      } else cause("failed", newest.session, end, key, { failure: text });
+    } else if (failure) cause("failed", primary, end, end, { failure });
   }
   // Quiet mid-turn: no end, nothing waited on (an interactive turn that ended waits as `turn`).
   const quiet = members.filter((s) => s.endedAt === undefined && !s.stats.waiting && now - lastActivity(s) >= STALL_MS).sort((a, b) => lastActivity(a) - lastActivity(b));
@@ -673,21 +753,28 @@ export interface WorkflowAgent {
   startedAt: number;
 }
 
+/** A run's sessions by the workflow agent they are under (the agent's session id), the agent's own included. */
+function agentSessions(raw: Pick<RawItem, "members" | "workflow">): Map<string, Session[]> {
+  const byAgent = new Map<string, Session[]>();
+  if (!raw.workflow) return byAgent;
+  for (const s of raw.members) {
+    const a = raw.workflow.agentOf.get(s.id) ?? s.id;
+    byAgent.set(a, [...(byAgent.get(a) ?? []), s]);
+  }
+  return byAgent;
+}
+
 /** A run's workflow agents in order of start. Empty for an item that is not a run. */
 export function workflowAgents(raw: Pick<RawItem, "members" | "workflow">, now: number): WorkflowAgent[] {
   if (!raw.workflow) return [];
   const { agentOf } = raw.workflow;
-  const byAgent = new Map<string, Session[]>();
-  for (const s of raw.members) {
-    const a = agentOf.get(s.id) ?? s.id;
-    byAgent.set(a, [...(byAgent.get(a) ?? []), s]);
-  }
+  const byAgent = agentSessions(raw);
   const out: WorkflowAgent[] = [];
   for (const s of raw.members) {
     if ((agentOf.get(s.id) ?? s.id) !== s.id) continue;
     const under = byAgent.get(s.id) ?? [s];
     const cost = under.reduce((n, m) => n + sessionCost(m), 0);
-    const a: WorkflowAgent = { sessionId: s.id, agent: s.agent, state: agentState(s, now), sessions: under.length, startedAt: s.startedAt };
+    const a: WorkflowAgent = { sessionId: s.id, agent: s.agent, state: agentState(s, now, under), sessions: under.length, startedAt: s.startedAt };
     if (s.parent?.phase) a.phase = s.parent.phase;
     if (s.parent?.label) a.label = s.parent.label;
     if (s.title) a.title = s.title;
@@ -952,7 +1039,7 @@ function buildItem(raw: RawItem, now: number, overlay?: WorkOverlay, checkouts?:
   }
   const ids = item.sessionIds;
   const byId = new Map(members.map((s) => [s.id, s]));
-  const run: RunFailure | undefined = raw.workflow ? { failed: agents.filter((a) => a.state === "failed").map((a) => byId.get(a.sessionId)!), running: agents.some((a) => a.state === "running") } : undefined;
+  const run: RunFailure | undefined = raw.workflow ? { failed: agents.filter((a) => a.state === "failed").map((a) => byId.get(a.sessionId)!), running: agents.some((a) => a.state === "running"), under: agentSessions(raw) } : undefined;
   const causes = workCauses(members, primary, now, run, merged);
   const isAcked = (c: WorkCause): boolean => !!overlay && ackedFingerprint(overlay, c.sessionId, c.fingerprint);
   const open = causes.filter((c) => !isAcked(c));

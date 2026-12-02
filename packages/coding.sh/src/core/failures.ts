@@ -31,6 +31,12 @@ export interface ToolFailure {
 }
 
 const REAL: ToolFailure = { cls: "real" };
+
+/** A status an agent gives a call or a subagent that was stopped, not one that failed (opencode, Cursor, T3 Code, Codex, Amp). */
+const STOP_STATUS = /^(?:interrupted|cancell?ed|declined|aborted|stopped|killed|rejected(?:[-_ ]by[-_ ]user)?)$/i;
+
+/** True when `status` says the user or the harness stopped the call or the subagent. */
+export const isStopStatus = (status: unknown): boolean => typeof status === "string" && STOP_STATUS.test(status.trim());
 const INTERRUPTED: ToolFailure = { cls: "interrupted" };
 
 /**

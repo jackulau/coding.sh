@@ -142,7 +142,8 @@
       "tool": "create_file",
       "toolUseId": "toolu_03",
       "ok": false,
-      "error": "rejected-by-user"
+      "error": "rejected-by-user",
+      "interrupted": true
     },
     "id": "851d113813cb83776e25b578f3bfa09ec600806cd5e3ebe678911764ff9b4556",
     "cwd": "/work/demo"
@@ -198,7 +199,8 @@
     "payload": {
       "subagentId": "toolu_04",
       "type": "oracle",
-      "ok": true
+      "ok": true,
+      "status": "done"
     },
     "id": "70ab3452bc1e04dcfbee63decc09cdaa86215c4c4984c29548ed220c313e2661",
     "subagentId": "toolu_04",

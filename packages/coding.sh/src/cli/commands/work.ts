@@ -9,7 +9,7 @@ import { buildWorkTimeline, DEFAULT_MAX_WORK_SESSIONS, type WorkTimeline } from 
 import { createRedactor } from "../../core/redact.ts";
 import type { IndexStore } from "../../core/types.ts";
 import { indexAge, staleIndexText, type IndexAge } from "../../core/ingest-health.ts";
-import { addAck, readOverlay, snoozeItem, writeOverlay, type WorkOverlay } from "../../core/work-overlay.ts";
+import { ackCause, readOverlay, snoozeItem, writeOverlay, type WorkOverlay } from "../../core/work-overlay.ts";
 import {
   BUCKET_LABELS,
   BUCKETS,
@@ -681,7 +681,7 @@ async function ack(c: CommandContext): Promise<number> {
       if (!queue.items.length && agents.length) await rejectAgentTypos(ctx.index, agents);
       const targets = selectBatchAckTargets(queue.items, { probablyClosed: probablyClosed || undefined, group, bucket });
       if (!dryRun && targets.length) {
-        for (const item of targets) addAck(overlay, item.cause!.sessionId, item.cause!.fingerprint);
+        for (const item of targets) ackCause(overlay, item.cause!);
         writeOverlay(ctx.paths.work, overlay);
       }
       const items = targets.map((i) => ({ id: i.id, bucket: i.bucket!, title: i.title ?? null }));
@@ -716,7 +716,7 @@ async function ack(c: CommandContext): Promise<number> {
       else out.note(`${item.id} has nothing to acknowledge (${item.hidden ?? "nothing waits"})`);
       return 0;
     }
-    addAck(overlay, cause.sessionId, cause.fingerprint);
+    ackCause(overlay, cause);
     writeOverlay(ctx.paths.work, overlay);
     // What the item shows now: the next cause, if it has one.
     const { item: after } = await findItem(c, ctx, item.id, overlay, asOf);
