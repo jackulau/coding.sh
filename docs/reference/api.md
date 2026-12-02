@@ -1090,6 +1090,14 @@ supervision risk is low.
 | `failedOutputChars` | Total characters of real failing tool output injected into context. Absent when zero |
 | `supervisionRisk`, `riskReasons` | `medium` or `high` supervision risk with machine-readable reasons (`unverified-edits`, `tactic-oscillation`, `post-compaction-repeats`, `dead-end-loop`, `compaction-churn`). Both absent when risk is low |
 
+`compaction-churn` needs a close compaction or many re-reads. Compactions spaced out across a long
+session are counted but are not risk on their own.
+
+- A compaction, automatic or manual, is close when it comes less than 3 minutes after the previous
+  one in the same thread or subagent, or fewer than 15 tool calls and less than 15 minutes after it.
+- Many re-reads means 3 or more per compaction in `stats.compactionRefetches`.
+- Three close compactions, or a close compaction together with many re-reads, make it `high`.
+
 **Prompt attribution.** `stats.prompt` (`{name, version?}`) holds the prompt template attributed to the session from `session.start` or `llm.call` (`promptName`/`prompt_name`, `promptVersion`/`prompt_version`, or OTel `coding_sh.prompt.*`, `langfuse.observation.prompt.*`, `gen_ai.prompt.*`). Absent when unset.
 
 **Tool errors and fold errors.**

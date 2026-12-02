@@ -4,6 +4,7 @@
 import type { AgentEvent, CompactionRefetchStats, ContextHygieneStats, SupervisionRisk, VerificationStats } from "../schema/index.ts";
 import { isFileEditTool, isShellCall } from "../adapters/_shared/tools.ts";
 import type { ToolFailure } from "./failures.ts";
+import { DERAIL_THRESHOLDS } from "./derail.ts";
 import { outText } from "./proof.ts";
 // sessions.ts imports this module; read commandOf inside functions only.
 import { commandOf } from "./sessions.ts";
@@ -13,10 +14,26 @@ const RECENT_IDS_MAX = 256;
 const FAILED_KEYS_MAX = 256;
 const PRE_COMPACT_MAX = 512;
 const KEY_MAX = 300;
+/**
+ * compaction-churn counts a compaction only when it follows the previous one in its scope closely: less
+ * than CHURN_GAP_MS later (the context-thrash time), or fewer than CHURN_GAP_CALLS tool calls later (the
+ * context-thrash count) and less than CHURN_CALLS_WITHIN_MS later. The count alone is not enough: a thread
+ * that hands its work to subagents, or reads a few large files, makes few calls of its own per window, and
+ * compacting about once an hour that way is routine. Refilling the window within 15 minutes is not.
+ */
+const CHURN_GAP_CALLS = DERAIL_THRESHOLDS.thrashCalls;
+const CHURN_GAP_MS = DERAIL_THRESHOLDS.thrashMs;
+const CHURN_CALLS_WITHIN_MS = 15 * 60_000;
 
 /** Plain v8-serializable fold state for Session.stats.contextHygiene. */
 export interface ContextHygieneState {
   compactions: number;
+  /** Compactions, automatic or manual, that came close after the previous one in their scope (see CHURN_GAP_MS). */
+  closeCompactions: number;
+  /** Tool calls started so far per scope (`subagentId ?? ""`). */
+  calls: Map<string, number>;
+  /** Per scope: the time and tool call count of the last compaction. */
+  lastCompact: Map<string, { ts: number; calls: number }>;
   postCompactionFailedRepeats: number;
   /** Longest consecutive streak of real failed tool calls across scopes. */
   maxDeadEndStreak: number;
@@ -37,6 +54,9 @@ export interface ContextHygieneState {
 export function contextHygieneState(): ContextHygieneState {
   return {
     compactions: 0,
+    closeCompactions: 0,
+    calls: new Map(),
+    lastCompact: new Map(),
     postCompactionFailedRepeats: 0,
     maxDeadEndStreak: 0,
     streak: new Map(),
@@ -138,6 +158,11 @@ export function foldContextHygiene(s: ContextHygieneState, e: AgentEvent, o: Con
   const scope = e.subagentId ?? "";
   if (e.kind === "context.compact") {
     s.compactions++;
+    const calls = s.calls.get(scope) ?? 0;
+    const prev = s.lastCompact.get(scope);
+    const gap = prev ? e.ts - prev.ts : Infinity;
+    if (prev && (gap < CHURN_GAP_MS || (calls - prev.calls < CHURN_GAP_CALLS && gap < CHURN_CALLS_WITHIN_MS))) s.closeCompactions++;
+    setBoundedMap(s.lastCompact, scope, { ts: e.ts, calls }, OPEN_MAX);
     const cur = s.currentFailed.get(scope);
     if (cur?.size) {
       const pre = scopeSet(s.preCompactFailed, scope);
@@ -154,6 +179,7 @@ export function foldContextHygiene(s: ContextHygieneState, e: AgentEvent, o: Con
 
   if (e.kind === "tool.start") {
     if (id && o.seen.has(id)) return;
+    setBoundedMap(s.calls, scope, (s.calls.get(scope) ?? 0) + 1, OPEN_MAX);
     if (!id) return;
     const key = actionKey(tool, p.input);
     if (key) setBoundedMap(s.open, id, key, OPEN_MAX);
@@ -232,10 +258,13 @@ export function contextHygieneOf(
     if (s.maxDeadEndStreak >= 5) high = true;
   }
 
+  // Churn is compactions back to back, or compactions that each cost re-reads. A long session that
+  // compacts now and then, spaced out and without re-reading much, carries no churn risk.
   const refetchCalls = o.compactionRefetches?.calls ?? 0;
-  if (s.compactions >= 2 || (s.compactions >= 1 && refetchCalls >= 3)) {
+  const refetchHeavy = s.compactions >= 1 && refetchCalls >= 3 * s.compactions;
+  if (s.closeCompactions >= 1 || refetchHeavy) {
     reasons.push("compaction-churn");
-    if (s.compactions >= 4 || (s.compactions >= 2 && refetchCalls >= 6)) high = true;
+    if (s.closeCompactions >= 3 || (s.closeCompactions >= 1 && refetchHeavy)) high = true;
   }
 
   const risk: SupervisionRisk | undefined = reasons.length === 0 ? undefined : high || reasons.length >= 2 ? "high" : "medium";

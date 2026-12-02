@@ -28,6 +28,7 @@ grouped by area, with links to the docs for the details.
 - **Capture.** Codex runs are captured without user-scope hooks. A read imports Codex rollouts when `$CODEX_HOME/hooks.json` has no coding.sh hooks, as it does for Claude Code, so runs outside a project with hooks are no longer missing. A session both paths saw is stored once. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/ADAPTERS.md#transcripts-headless-runs-isolation))
 - **MCP.** `sessions_list` orders by a `sort:` in `where` (`sort:-cost` lists the most expensive sessions first) instead of ignoring it. A `limit:` there, and a `sort:` or `limit:` given to `search` or `usage`, now adds a note that it does not apply. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#has-is-sort-and-limit))
 - **Query.** The `error:` key now matches the output of a failed tool call, so `error:TypeError` finds Claude Code, Codex, Cursor, OpenCode, pi and T3 Code tool failures in the CLI, MCP, viewer and the Postgres and ClickHouse stores. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#tool-and-event-keys))
+- **Sessions.** Routine automatic compaction in a long session no longer sets supervision risk. `compaction-churn` now needs compactions back to back (under 3 minutes apart, or fewer than 15 tool calls and under 15 minutes apart) or 3 or more re-reads per compaction. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/api.md#get-apisessionsid))
 
 ## [0.1.8] - 2026-11-28
 
