@@ -799,6 +799,48 @@ describe("SqliteIndexStore", () => {
     }
   });
 
+  it("the upgrade defines each SQL function once, so the SQLite in Node 22.23.3 and older can run it", async () => {
+    const { DatabaseSync } = await loadSqlite();
+    const raw = tracked(new DatabaseSync(join(root, "v9-functions.db")));
+    // That SQLite fails a function redefined in a transaction that wrote to FTS5 ("unable to
+    // delete/modify user-function due to active statements"). This connection fails every
+    // redefinition, so the test fails on any Node when a migration redefines one.
+    const defined = new Set<string>();
+    const db: typeof raw = new Proxy(raw, {
+      get(target, prop) {
+        const v = Reflect.get(target, prop, target);
+        if (typeof v !== "function") return v;
+        if (prop !== "function") return v.bind(target);
+        return (name: string, ...rest: unknown[]) => {
+          assert.ok(!defined.has(name), `${name} is defined again in the upgrade's transaction`);
+          defined.add(name);
+          return (v as (...a: unknown[]) => unknown).call(target, name, ...rest);
+        };
+      },
+    });
+    db.exec("CREATE TABLE migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)");
+    for (const m of MIGRATIONS.filter((m) => m.version <= 9)) {
+      db.exec(m.sql);
+      m.after?.(db);
+    }
+    // Rows that v10, v12 and v13 each write search text for.
+    const insert = db.prepare("INSERT INTO events (id, session_id, ts, agent, kind, payload) VALUES (?, 's', ?, 'claude-code', ?, ?)");
+    insert.run("t1", 1, "tool.start", JSON.stringify({ tool: "Bash", input: { command: "make wombat" } }));
+    insert.run("e1", 2, "error", JSON.stringify({ message: "API Error: 429", errorType: "rate_limit_error" }));
+    insert.run("s1", 3, "subagent.end", JSON.stringify({ subagentId: "a1", type: "reviewer", ok: false, error: "quota exhausted" }));
+    // As SqliteIndexStore.migrate runs them: every pending migration in one transaction.
+    db.exec("BEGIN IMMEDIATE");
+    for (const m of MIGRATIONS.filter((m) => m.version > 9)) {
+      db.exec(m.sql);
+      m.after?.(db);
+    }
+    db.exec("COMMIT");
+    assert.deepEqual([...defined], ["coding_sh_search_text"]);
+    assert.equal(searchIndexOk(raw), true);
+    assert.equal((raw.prepare("SELECT count(*) AS n FROM events_fts_docsize").get() as { n: number }).n, 3, "each row indexed");
+    raw.close();
+  });
+
   it("a store under the progress threshold upgrades silently", async () => {
     const path = join(root, "v9-quiet.db");
     await v9Store(path, (db) => writeV9Events(db, [{ id: "u", kind: "user.message", payload: { text: "hello" }, text: "hello" }]));

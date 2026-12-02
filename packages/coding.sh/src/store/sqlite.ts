@@ -59,6 +59,24 @@ interface Migration {
 
 const sqlList = (xs: readonly string[]) => xs.map((x) => `'${x.replace(/'/g, "''")}'`).join(", ");
 
+const searchTextDefined = new WeakSet<DatabaseSync>();
+
+/**
+ * Defines coding_sh_search_text(kind, payload), the search text of a stored row, for the
+ * migrations that index rows stored before (v10, v12, v13). Once per connection: every pending
+ * migration runs in one transaction, and the SQLite in Node 22.23.3 and older refuses to redefine
+ * a function in a transaction that wrote to an FTS5 table ("unable to delete/modify
+ * user-function due to active statements").
+ */
+function defineSearchText(db: DatabaseSync): void {
+  if (searchTextDefined.has(db)) return;
+  db.function("coding_sh_search_text", (kind, payload) => {
+    const p = typeof payload === "string" ? parse<Record<string, unknown>>(payload) : undefined;
+    return searchableText({ kind, payload: p ?? {} } as AgentEvent) ?? null;
+  });
+  searchTextDefined.add(db);
+}
+
 /**
  * The rows of table `t` that can have search text: SEARCHABLE_KINDS, and of the
  * ERROR_SEARCH_KINDS (model calls, subagent and session ends) only the ones with an
@@ -446,10 +464,7 @@ CREATE VIRTUAL TABLE events_fts_v10 USING fts5(
     after: (db, progress) => {
       const total = num((db.prepare("SELECT max(rowid) AS m FROM events").get() as Row).m) ?? 0;
       // One pass over the events: a tool call with no search_extra gets its text from JS.
-      db.function("coding_sh_search_text", (kind, payload) => {
-        const p = typeof payload === "string" ? parse<Record<string, unknown>>(payload) : undefined;
-        return searchableText({ kind, payload: p ?? {} } as AgentEvent) ?? null;
-      });
+      defineSearchText(db);
       // Kinds as SEARCHABLE_KINDS minus MESSAGE_SEARCH_KINDS in common.ts (written out so this migration never changes).
       const build = db.prepare(`INSERT INTO events_fts_v10 (rowid, text) SELECT rowid, t FROM (
         SELECT rowid, CASE WHEN text IS NOT NULL THEN text
@@ -509,10 +524,7 @@ ALTER TABLE events ADD COLUMN error TEXT;
     version: 12,
     sql: "",
     after: (db, progress) => {
-      db.function("coding_sh_search_text", (kind, payload) => {
-        const p = typeof payload === "string" ? parse<Record<string, unknown>>(payload) : undefined;
-        return searchableText({ kind, payload: p ?? {} } as AgentEvent) ?? null;
-      });
+      defineSearchText(db);
       progress?.step("search index: error text");
       // Written out (not SEARCHABLE_KINDS) so this migration never changes.
       db.exec(`DELETE FROM events_fts WHERE rowid IN (SELECT e.rowid FROM events e JOIN events_fts_docsize d ON d.id = e.rowid
@@ -533,10 +545,7 @@ ALTER TABLE events ADD COLUMN error TEXT;
     version: 13,
     sql: "",
     after: (db, progress) => {
-      db.function("coding_sh_search_text", (kind, payload) => {
-        const p = typeof payload === "string" ? parse<Record<string, unknown>>(payload) : undefined;
-        return searchableText({ kind, payload: p ?? {} } as AgentEvent) ?? null;
-      });
+      defineSearchText(db);
       progress?.step("search index: subagent and session errors");
       // Written out (not ERROR_SEARCH_KINDS) so this migration never changes.
       db.exec(`INSERT INTO events_fts (rowid, text) SELECT rowid, t FROM (
@@ -2060,11 +2069,13 @@ export class SqliteIndexStore implements IndexStore {
       WHERE (? IS NOT NULL OR e.kind = 'llm.call') AND instr(e.payload, '"requestPaged"') > 0
         AND json_type(e.payload, '$.requestPaged') = 'true' AND json_type(e.payload, '$.requestRef') = 'text' AND ${stored}`, cutoff ?? null);
     if (cutoff === undefined) return { expired: [], pagedRequests };
+    // Plain `?` placeholders, the cutoff passed twice: node:sqlite before Node 22.20 binds
+    // positional arguments to `?` only, and fails a numbered `?1` with "column index out of range".
     const expired = refs(`SELECT j.value AS ref FROM events e, json_each(e.blobs) j
-        WHERE e.blobs IS NOT NULL AND e.kind = 'tool.end' AND e.ts < ?1 AND ${stored}
+        WHERE e.blobs IS NOT NULL AND e.kind = 'tool.end' AND e.ts < ? AND ${stored}
       EXCEPT
       SELECT j.value FROM events e, json_each(e.blobs) j
-        WHERE e.blobs IS NOT NULL AND (e.kind <> 'tool.end' OR e.ts >= ?1) AND ${stored}`, cutoff);
+        WHERE e.blobs IS NOT NULL AND (e.kind <> 'tool.end' OR e.ts >= ?) AND ${stored}`, cutoff, cutoff);
     return { expired, pagedRequests };
   }
 
