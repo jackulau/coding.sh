@@ -1,7 +1,7 @@
 #!/bin/sh
 # The packed CLI on the oldest Node it claims (engines in packages/coding.sh/package.json):
 # install the tarball into a throwaway prefix and home, then init, a hook call
-# through hook.sh, ingest, sessions, search, status and doctor. CI runs it with
+# through hook.sh, ingest, sessions, search, status, gc and doctor. CI runs it with
 # `node` on PATH at the floor version; the dev suite needs a newer Node (AGENTS.md).
 #
 #   scripts/release/runtime-floor.sh path/to/coding.sh-X.Y.Z.tgz
@@ -31,5 +31,7 @@ printf '{"session_id":"floor-1","hook_event_name":"UserPromptSubmit","prompt":"f
 "$B" sessions --empty --json | grep -q floor-1 || fail "the session is not in the store"
 "$B" search floor --json | grep -q floor-1 || fail "search (FTS5) did not find the prompt"
 "$B" status >>"$W/log" 2>&1 || fail "status exited non-zero"
+# gc reads the store with the expiry query (retention.toolOutputDays) and deletes nothing young.
+"$B" gc >>"$W/log" 2>&1 || fail "gc exited non-zero"
 "$B" doctor >>"$W/log" 2>&1 || fail "doctor exited non-zero"
 echo "runtime floor ok on node $have"

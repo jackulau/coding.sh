@@ -123,7 +123,12 @@ test("ci.yml runs the release smoke test on a current Node, then the floor, in o
   for (const [name, i] of Object.entries({ node24, install, smoke, pack, floorNode, floor })) assert.notEqual(i, -1, `${name} step`);
   // The smoke test runs on Node 24: the switch to the floor comes after it and after the build.
   assert.ok(node24 < install && install < smoke && smoke < pack && pack < floorNode && floorNode < floor, "step order");
-  assert.equal(job.match(/uses: actions\/setup-node@/g).length, 2);
+  assert.equal(job.match(/uses: actions\/setup-node@/g).length, 3);
+  // Then the store's tests from source on an older Node 22 minor, pinned: its node:sqlite binds
+  // `?1` and redefines functions differently from the newest 22.x the test legs run.
+  const olderNode = at(/node-version: 22\.18\.0(\n|$)/), storeTests = at(/node --no-warnings --test 'test\/store\/\*\*\/\*\.test\.ts'/);
+  assert.ok(floor < olderNode && olderNode < storeTests, "the older Node's store tests come last");
+  for (const i of [olderNode, storeTests]) assert.ok(steps[i].includes("\n        if: ${{ !cancelled() && steps.install.outcome == 'success' }}\n"));
   // A failed smoke test fails the job and the floor still runs, as the two jobs did.
   assert.doesNotMatch(job, /continue-on-error/);
   assert.doesNotMatch(steps[smoke], /\n        if:/);

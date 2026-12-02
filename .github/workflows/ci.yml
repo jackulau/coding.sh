@@ -432,7 +432,8 @@ jobs:
     # Two checks of what would be published, in one job with one install. The pre-publish smoke
     # test runs on a build of this checkout, in a throwaway home, on a current Node. Then the
     # job builds and packs on that Node, installs the tarball and runs it on the oldest Node
-    # packages/coding.sh/package.json allows (engines).
+    # packages/coding.sh/package.json allows (engines). Last, the store's tests run on an older
+    # Node 22 minor (see that step).
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -467,6 +468,21 @@ jobs:
       - name: Run it on the floor
         if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
         run: sh scripts/release/runtime-floor.sh "$RUNNER_TEMP/coding.sh.tgz"
+
+      # node:sqlite in older Node 22 minors differs from the newest 22.x the test legs run: before
+      # 22.20 a numbered `?1` placeholder fails ("column index out of range"), and before 22.23.4
+      # its SQLite fails a function redefined in a transaction that wrote to FTS5, as an upgrade
+      # from an old schema does. So the store's tests also run here, from source, on 22.18.0: it
+      # has both, and it is the oldest Node that runs .ts without a flag (the floor can't).
+      - uses: actions/setup-node@v5
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        with:
+          node-version: 22.18.0
+
+      - name: Store tests on Node 22.18
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: packages/coding.sh
+        run: node --no-warnings --test 'test/store/**/*.test.ts' test/core/gc.test.ts test/core/context.test.ts
 
   action:
     name: GitHub Action
