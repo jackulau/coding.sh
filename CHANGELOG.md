@@ -24,6 +24,7 @@ grouped by area, with links to the docs for the details.
 - **Work.** A failed agent in a fan-out is no longer marked superseded by a sibling with another title on the same branch (same parent or run id), so `needYou` counts it. A later sibling with the same title, a retry, still supersedes it. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#aging-and-superseding))
 - **Site.** The GitHub star count in the header is refreshed every six hours. Before, it changed only when a site change reached main, so it fell days behind. A deploy whose Vercel token is refused now stops before the upload with Vercel's reason, instead of "Could not retrieve Project Settings". ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/RELEASE.md#deploying-the-site))
 - **Store.** `coding.sh gc` no longer fails with "column index out of range" on Node 22.16 to 22.19, and upgrading an index from schema v11 or older no longer fails with "unable to delete/modify user-function" on Node 22.16 to 22.23.3. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/install.md#requirements))
+- **Capture.** `doctor` warns when an agent is hooked in projects only, names the projects and the steps that capture every folder, instead of showing a check mark. `init` run inside such a project now ends with that warning and the steps. New `uninstall --dir` names the project, so the steps run from any folder. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/install.md#user-scope-and-project-scope))
 
 ## [0.1.8] - 2026-11-28
 

@@ -69,7 +69,8 @@ row:
 :::more Every doctor row
 An agent captured by hooks gets `✓` only when a hook that runs this home's `hook.mjs` is in a
 config doctor read, that file exists and nothing blocks it. When an agent row is a warning, the last
-line is `N agents not capturing` in place of `ok`.
+line is `N agents not capturing` in place of `ok`. An agent hooked in projects only is a warning too,
+counted as `N agents hooked only in projects`.
 
 An agent whose only problem is a stale hook file it still runs may be capturing. The last line
 counts it as `N agents with stale hooks`.
@@ -81,7 +82,7 @@ The warnings are in the JSON as `warnings`, each with a `check`, a `message`, th
 | Row says | Means | Fix |
 |---|---|---|
 | `not hooked` | The agent is installed but has no coding.sh hook in its user config or a project doctor checked, and no events in the last 5 minutes. | `coding.sh init --agent <id>` |
-| `hooked in <file> (project)` | The hook is in a project's config (`init --scope project`). doctor looks in the current directory, its parents and the directories of the agent's recent sessions. The agent is captured in that project only. | Nothing, or `coding.sh init --agent <id>` to capture every project. |
+| `hooked only in <file> (project)` | The hook is in a project's config (`init --scope project`), and the user config has none. doctor looks in the current directory, its parents and the directories of the agent's recent sessions. Only sessions in that project are captured live; the note under the row names the projects. `doctor --json` lists them under `onlyInProjects`. | Nothing, if that project is all you want. To capture every folder, run `coding.sh uninstall --scope project --dir <project> --agent <id>` for each project, then `coding.sh init --agent <id>`. doctor prints these steps, one per project. |
 | `hooks in <file> run <path>, not this home's hook` | The hooks run another coding.sh home's `hook.mjs`, usually because `HOME` or `CODING_SH_HOME` changed since they were written. They capture into that home. `doctor --json` lists each file under `hookFiles`. | `coding.sh init --agent <id>` hooks this home too. |
 | `hooked …, but the hook it runs is missing` | The hooks run this home's `hook.sh` (`hook.mjs` on Windows), and that file or the `hook.mjs` beside it is gone. | `coding.sh init` |
 | `events arriving, hook not in user config` | Events came in during the last 5 minutes, but doctor found no hook. They can come from an import, the proxy or a project doctor did not look in. | `coding.sh init --agent <id>`, or run doctor from the project. |

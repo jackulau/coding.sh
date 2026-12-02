@@ -11,7 +11,7 @@
 // hold the configured port: then it routes nothing and names the setting to change.
 // Ends with a few lines: what was set up, how to open the viewer, and the docs URL.
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
 import { parseHookCommand } from "../../adapters/_shared/hooks.ts";
 import { missingDirs, recordDirs } from "../../adapters/_shared/installs.ts";
 import { detectAll, ADAPTERS } from "../../adapters/index.ts";
@@ -141,6 +141,60 @@ export async function scopeConflict(a: Adapter, scope: "user" | "project", cwd: 
   return files.length ? { scope: "project", files } : undefined;
 }
 
+/** Agents hooked in a project's config only, grouped by the project folder that holds their hook files. */
+export interface ProjectOnly {
+  dir: string;
+  agents: string[];
+  /** The hook files in that project. */
+  files: string[];
+}
+
+/**
+ * How an agent hooked only at project scope gets captured in every folder: remove the project
+ * hooks (`uninstall --scope project --dir`, which runs from any folder), then hook the user config.
+ * `init --force` is not a step: hooks in both scopes may capture each event twice.
+ */
+export function everyFolderSteps(env: NodeJS.ProcessEnv, projects: readonly ProjectOnly[]): { benefit: string; command: string }[] {
+  const flags = (ids: readonly string[]) => ids.flatMap((id) => ["--agent", id]);
+  const all = [...new Set(projects.flatMap((p) => p.agents))];
+  if (!all.length) return [];
+  return [
+    ...projects.map((p, i) => ({ benefit: `${i === 0 ? "Capture every folder: first, remove the project hooks in" : "Remove them in"} ${p.dir}${sharedNote(p.files)}`, command: removeProjectHooks(env, p.dir, p.agents) })),
+    { benefit: "Then hook the user config", command: cliCommand(env, ["init", ...flags(all)]) },
+  ];
+}
+
+/** The command that removes these agents' hooks from the project in `dir`, run from any folder. */
+export function removeProjectHooks(env: NodeJS.ProcessEnv, dir: string, agents: readonly string[]): string {
+  return cliCommand(env, ["uninstall", "--scope", "project", "--dir", dir, ...agents.flatMap((id) => ["--agent", id])]);
+}
+
+/** Claude Code's .claude/settings.json is often committed: removing hooks from it changes the repo for everyone. */
+function sharedNote(files: readonly string[]): string {
+  return files.some((f) => basename(f) === "settings.json" && basename(dirname(f)) === ".claude") ? " (this edits .claude/settings.json, which is often committed and shared)" : "";
+}
+
+/** The project folders of the hook files a user-scope init found from `cwd`: `cwd` itself, or the root of its repo. */
+function conflictDirs(files: readonly string[], cwd: string): string[] {
+  const here = resolve(cwd);
+  return [...new Set(files.map((f) => (resolve(f).startsWith(here + sep) ? here : (gitRoot(cwd) ?? here))))];
+}
+
+/** The agents a user-scope init skipped because a project here already holds their hooks, by project folder. */
+function skippedForProjects(plans: readonly AgentPlan[], cwd: string): ProjectOnly[] {
+  const byDir = new Map<string, ProjectOnly>();
+  for (const pl of plans) {
+    if (!pl.skipped || pl.otherScope?.scope !== "project") continue;
+    for (const dir of conflictDirs(pl.otherScope.files, cwd)) {
+      const p = byDir.get(dir) ?? { dir, agents: [], files: [] };
+      p.agents.push(pl.adapter.id);
+      p.files.push(...pl.otherScope.files.filter((f) => resolve(f).startsWith(dir + sep)));
+      byDir.set(dir, p);
+    }
+  }
+  return [...byDir.values()];
+}
+
 /** "a", "a and b", "a, b and c". */
 export function joinNames(names: string[]): string {
   return names.length <= 1 ? (names[0] ?? "") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
@@ -190,7 +244,9 @@ function planBlockers(pl: AgentPlan, env: NodeJS.ProcessEnv, cwd: string): Block
   }
   if (pl.otherScope) {
     const where = `${pl.otherScope.scope} scope (${pl.otherScope.files.map((f) => shortPath(f, env, cwd)).join(", ")})`;
-    out.push({ text: pl.skipped ? `skipping hooks: already installed in ${where}; --force installs both` : `also hooked in ${where}; events may be captured twice`, fatal: false });
+    // Skipped for a project's hooks: that project alone is captured live, and the way out is named after the run.
+    const skipped = pl.otherScope.scope === "project" ? `skipping hooks: already installed in ${where}, so only this project is captured live; hooks in both scopes may capture each event twice (--force installs both)` : `skipping hooks: already installed in ${where}; --force installs both`;
+    out.push({ text: pl.skipped ? skipped : `also hooked in ${where}; events may be captured twice`, fatal: false });
   }
   // Codex runs new hooks only once the user approves them (we never write trust state).
   const codexTrust = pl.adapter.id === "codex" && pl.hooks.changes.length > 0;
@@ -490,6 +546,8 @@ export async function run(c: CommandContext): Promise<number> {
   const candidates = c.flags.import === false ? [] : plans.map((pl) => pl.adapter);
   const withHistory = await Promise.all(candidates.map((a) => hasHistory(a, env)));
   const importFrom = candidates.filter((_, i) => withHistory[i]);
+  // Agents left hooked in this project only (a user-scope init that skipped them): named with the way out.
+  const projectOnly = skippedForProjects(plans, c.cwd);
 
   if (dryRun) {
     if (out.json) {
@@ -518,6 +576,7 @@ export async function run(c: CommandContext): Promise<number> {
       // The same command, flags included, minus the dry run.
       if (own.length + total > 0) out.next("Apply the plan", cliCommand(env, applyArgv(given)));
       else if (routeBlock) out.next("Then run init again", cliCommand(env, applyArgv(withProxyFlag(given))));
+      for (const s of everyFolderSteps(env, projectOnly)) out.next(s.benefit, s.command);
     }
     return failed ? 1 : 0;
   }
@@ -631,6 +690,10 @@ export async function run(c: CommandContext): Promise<number> {
   const setUp = summary(listed.filter(wrote));
   if (already) out.ok(`Already set up: ${already}`);
   if (setUp) out.ok(`Set up ${setUp}`);
+  if (projectOnly.length) {
+    const names = applied.filter((x) => projectOnly.some((p) => p.agents.includes(x.pl.adapter.id))).map((x) => x.pl.adapter.displayName);
+    out.warn(`Not set up for every folder: ${joinNames(names)} ${names.length === 1 ? "keeps its" : "keep their"} hooks in this project only, so sessions in other folders are not captured live`);
+  }
   // Agents load hooks when a session starts: one open while init ran (often the one that ran it) is not recorded live.
   const hookedNow = ready.filter((x) => x.hooks.changes.length).map((x) => x.pl.adapter.displayName);
   if (hookedNow.length) out.note(firstSessionNote(hookedNow));
@@ -660,5 +723,6 @@ export async function run(c: CommandContext): Promise<number> {
     out.next(...routeBlock.fix);
     out.next("Then run init again", cliCommand(env, withProxyFlag(given)));
   }
+  for (const s of everyFolderSteps(env, projectOnly)) out.next(s.benefit, s.command);
   return errors ? 1 : 0;
 }
