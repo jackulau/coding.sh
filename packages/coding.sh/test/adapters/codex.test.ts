@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { CODEX_HOOK_EVENTS, codex, codexExecArgs, codexTrustHash, codexUsage, convertRollout, parseAgentMail, untrustedHooks } from "../../src/adapters/codex.ts";
 import { defaultConfig } from "../../src/core/config.ts";
-import { backfill } from "../../src/core/ingest.ts";
+import { backfill, ingest as ingestSpool } from "../../src/core/ingest.ts";
+import { spoolFile } from "../../src/spool/write.ts";
 import { buildSession } from "../../src/core/sessions.ts";
 import type { Adapter } from "../../src/core/types.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
@@ -200,6 +201,69 @@ describe("codex backfill (rollouts)", () => {
       assert.ok(e, `live ${kind}`);
       assert.ok(backfilled.has(e.id), `${kind} id matches the backfilled copy`);
     }
+  });
+
+  // With no user-scope hooks, every read imports the rollouts (tailWhenUnhooked), so a session that a
+  // project's hooks captured live is read from its rollout too. It must be stored and counted once.
+  it("a session its hooks captured and a read then imported is counted once", async () => {
+    assert.deepEqual(codex.tailWhenUnhooked!(), {}, "this CODEX_HOME has no hooks.json: reads import its rollouts");
+    const store = () => {
+      const index = new MemoryIndexStore();
+      return { index, opts: { config: defaultConfig(), index, blobs: new MemoryBlobStore(), env: process.env } };
+    };
+    const only = store();
+    assert.deepEqual((await backfill({ ...only.opts, adapters: [codex] })).errors, []);
+
+    const both = store();
+    const spool = spoolFile("codex", T0);
+    writeFile(spool, loadSpool("codex/hooks.spool.jsonl").map((l) => `${JSON.stringify(l)}\n`).join(""));
+    try {
+      await ingestSpool({ ...both.opts, adapters: new Map([[codex.id, codex]]) });
+      const hooked = await both.index.getSession(SID);
+      assert.ok(hooked && hooked.stats.turns > 0, "the hooks stored the session");
+      assert.deepEqual((await backfill({ ...both.opts, adapters: [codex] })).errors, []);
+    } finally {
+      rmSync(spool, { force: true });
+    }
+    const count = async (index: MemoryIndexStore) => {
+      const s = (await index.getSession(SID))!;
+      const kinds: Record<string, number> = {};
+      for (const e of await index.listEvents(SID)) if (["user.message", "assistant.message", "llm.call", "tool.start", "tool.end", "turn.end", "session.start"].includes(e.kind)) kinds[e.kind] = (kinds[e.kind] ?? 0) + 1;
+      return { kinds, turns: s.stats.turns, toolCalls: s.stats.toolCalls, filesChanged: s.stats.filesChanged, usage: s.stats.usage };
+    };
+    assert.deepEqual(await count(both.index), await count(only.index));
+  });
+
+  // A read can import a rollout before the spool ingest stores the hooks' lines of it (a read mid-turn,
+  // or while another process holds the spool). What only the hooks know (the gateway, the host app that
+  // launched Codex, the run, the start commit) must reach the session in either order.
+  it("a session imported before its hook lines keeps what only the hooks saw", async () => {
+    const marked = loadSpool("codex/hooks.spool.jsonl").map((l) => ({ ...l, runId: "run-1", gateway: "vercel", host: { id: "t3code", thread: "thread-1" }, git: { root: "/work/demo", head: "a".repeat(40), branch: "main" } }));
+    const session = async (hooksFirst: boolean) => {
+      const index = new MemoryIndexStore();
+      const opts = { config: defaultConfig(), index, blobs: new MemoryBlobStore(), env: process.env };
+      const spool = spoolFile("codex", T0);
+      const hooks = async () => {
+        writeFile(spool, marked.map((l) => `${JSON.stringify(l)}
+`).join(""));
+        try {
+          await ingestSpool({ ...opts, adapters: new Map([[codex.id, codex]]) });
+        } finally {
+          rmSync(spool, { force: true });
+        }
+      };
+      const rollouts = async () => assert.deepEqual((await backfill({ ...opts, adapters: [codex] })).errors, []);
+      if (hooksFirst) await hooks();
+      await rollouts();
+      if (!hooksFirst) await hooks();
+      const s = (await index.getSession(SID))!;
+      const start = (await index.listEvents(SID, { kinds: ["session.start"] }))[0]!;
+      return { host: s.host, runId: s.runId, flags: s.flags.filter((f) => f.startsWith("gateway")), git: start.payload.git, turns: s.stats.turns, toolCalls: s.stats.toolCalls };
+    };
+    const hooksFirst = await session(true);
+    assert.equal(hooksFirst.host, "t3code");
+    assert.equal(hooksFirst.runId, "run-1");
+    assert.deepEqual(await session(false), hooksFirst);
   });
 
   // QA: --since cut a long rollout at the cutoff (no session.start, a mid-session prompt as title, one turn of many)
@@ -421,6 +485,31 @@ describe("codex install", () => {
     writeFile(cfgPath, `${state.join("\n")}\n[features]\nhooks = false\n`);
     assert.ok(codex.tailWhenUnhooked!(), "hooks disabled: tail again");
     await codex.uninstall({ scope: "user", dryRun: false });
+  });
+
+  // Regression: with no user-scope hooks (never inited, or hooks in one project only), reads never
+  // imported rollouts, so every Codex run outside a hooked project was missing. Claude Code imports
+  // its transcripts in that case; Codex now does too.
+  it("tails every rollout while no user-scope hooks are installed, project hooks or not", async () => {
+    writeFile(join(env.home, ".codex", "config.toml"), "");
+    rmSync(file(), { force: true });
+    const sessions = join(env.home, ".codex", "sessions");
+    rmSync(sessions, { recursive: true, force: true });
+    assert.equal(codex.tailWhenUnhooked!(), false, "no sessions folder: nothing to read");
+    mkdirSync(sessions, { recursive: true });
+    try {
+      assert.deepEqual(codex.tailWhenUnhooked!(), {}, "not inited: a read imports all rollouts");
+      const proj = join(env.root, "proj-only");
+      await codex.install({ hookCommand: hookCommand(), scope: "project", projectDir: proj, dryRun: false });
+      assert.deepEqual(codex.tailWhenUnhooked!(), {}, "project hooks only: rollouts from other folders are imported too");
+      await codex.uninstall({ scope: "project", projectDir: proj, dryRun: false });
+      await codex.install({ hookCommand: hookCommand(), scope: "user", dryRun: false });
+      assert.ok(typeof (codex.tailWhenUnhooked!() || {}).since === "number", "user hooks, untrusted: from the install time");
+      await codex.uninstall({ scope: "user", dryRun: false });
+      assert.deepEqual(codex.tailWhenUnhooked!(), {}, "uninstalled: import all rollouts again");
+    } finally {
+      rmSync(sessions, { recursive: true, force: true });
+    }
   });
 
   it("project scope writes .codex/hooks.json and deletes it when only ours", async () => {

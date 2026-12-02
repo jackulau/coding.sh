@@ -55,19 +55,24 @@ sessions; `gemini-cli` stays for older Gemini CLI history. Aider is stale (last 
 | Devin CLI | SQLite `cli/sessions.db` in its sessions folder (`DEVIN_SESSIONS_DIR` moves it). Not read, so there is no backfill. | `devin -p --permission-mode dangerous --respect-workspace-trust false --model M --export f -- "…"`; usage from the `--export` file (ATIF). Without a login it waits at a login picker, so the run stops and says so. (U: not run with a login) | `DEVIN_CONFIG_HOME`, `DEVIN_SESSIONS_DIR`. Eval runs turn every `read_config_from` import off, set `process_model` to `in-process` and copy the login file (`credentials.toml`). | A |
 
 **History on read.** Before `coding.sh init` installs its hooks, a read (`usage`, `sessions`,
-`show`, `ui`) imports Claude Code's transcripts already on disk, so `coding.sh usage` works with no
-setup and shows all of your history. Once the hooks are installed, live capture and the spool take
-over and the transcripts are not re-read on every read (an explicit `ingest --backfill` still does).
-Imports key on the session id, so running `init` later never doubles a session. Codex does the same,
-but only for the narrow window after `init` while its hooks are untrusted or disabled (see below).
+`show`, `ui`) imports Claude Code's transcripts and Codex's rollouts already on disk, so
+`coding.sh usage` works with no setup and shows all of your history. Only user-scope hooks
+(`~/.claude/settings.json`, `$CODEX_HOME/hooks.json`) stop this: with hooks in one project only,
+reads still import every session, including those from other folders. Once user-scope hooks are
+installed, live capture and the spool take over and the transcripts are not re-read on every read
+(an explicit `ingest --backfill` still does). Imports key on the session id, so a session that both
+a hook and an import captured is stored once, and running `init` later never doubles a session.
+When the import stored a session first, the hook's later copies still add what only the hook knows:
+the run, the gateway, the host app and the start commit.
+Codex also imports rollouts while its user-scope hooks are untrusted or disabled (see below).
 
 **After a `--since` import.** `ingest --backfill --since 30d` imports each Claude Code transcript,
 Codex rollout and T3 Code session with activity inside the window whole. A later import skips each
 transcript, rollout or T3 Code thread read whole while it is unchanged. One with no window
 (`ingest --backfill`) also reads what the window left out. A T3 Code thread is read whole when the
 window cut none of its sessions. The import a read runs has no window for T3 Code, or for Claude Code
-until its hooks are installed; for Codex, while its hooks are untrusted or disabled, it starts at the
-install time.
+and Codex until their user-scope hooks are installed; for Codex, while those hooks are untrusted or
+disabled, it starts at the install time.
 
 ## Test results
 

@@ -36,6 +36,12 @@
 // with at most one of the other's: a transcript compaction is a copy of the
 // latest unpaired live one up to COMPACT_SLACK_MS before it, and a live one of
 // the earliest unpaired transcript one up to COMPACT_SLACK_MS after it.
+// What only the live path knows: the run (runId), the gateway its model calls
+// went through, the host app that launched the agent (via, hostThreadId) and the
+// start commit an old hook read (session.start's git). When the import stored
+// its copy first, the live copy stays out (an event under an id already stored,
+// or a copy dropped above), and these are carried onto the stored copy
+// (carryLiveMarks), so a session ends up with them in either order.
 import type { AgentEvent } from "../schema/index.ts";
 import { INTERRUPT_PROMPT } from "../adapters/_shared/claude-transcript.ts";
 import type { IndexStore } from "./types.ts";
@@ -174,4 +180,50 @@ export function copyFilter(index: IndexStore): CopyFilter {
       return (backfill ? c.live : c.backfill).some((o) => o.kind === e.kind && (key !== undefined && o.key !== undefined ? o.key === key && (anywhere || near(o)) : near(o)));
     },
   };
+}
+
+const MARKS = ["gateway", "via", "hostThreadId", "git"] as const;
+
+/** A live event that carries something only the live path knows (see the top of this file). */
+export function hasLiveMarks(e: AgentEvent): boolean {
+  return !isBackfillEvent(e) && (e.runId !== undefined || MARKS.some((k) => e.payload[k] !== undefined));
+}
+
+/** `to` with the marks of `from` it lacks; `to` itself when it lacks none. */
+function withMarks(to: AgentEvent, from: AgentEvent): AgentEvent {
+  let payload = to.payload;
+  for (const k of MARKS) if (from.payload[k] !== undefined && payload[k] === undefined) payload = { ...payload, [k]: from.payload[k] };
+  const runId = to.runId ?? from.runId;
+  if (payload === to.payload && runId === to.runId) return to;
+  const out: AgentEvent = { ...to, payload };
+  if (runId !== undefined) out.runId = runId;
+  return out;
+}
+
+/**
+ * Carries the marks of live events that were not stored (`late`: hasLiveMarks events whose id was
+ * already stored, or dropped by copyFilter) onto the import's stored copies: the event under the same
+ * id, or for a session.start the import's starts. Needs replaceSessionEvents (a store without it keeps
+ * the import's copies as they are).
+ */
+export async function carryLiveMarks(index: IndexStore, late: readonly AgentEvent[]): Promise<void> {
+  if (!late.length || !index.replaceSessionEvents) return;
+  const bySession = new Map<string, AgentEvent[]>();
+  for (const e of late) bySession.set(e.sessionId, [...(bySession.get(e.sessionId) ?? []), e]);
+  for (const [sessionId, events] of bySession) {
+    const stored = await index.listEvents(sessionId, { kinds: [...new Set(events.map((e) => e.kind))] });
+    const byId = new Map(stored.map((e) => [e.id, e]));
+    const out = new Map<string, AgentEvent>();
+    for (const e of events) {
+      const same = byId.get(e.id);
+      const targets = same ? [same] : e.kind === "session.start" ? stored.filter((o) => o.kind === "session.start") : [];
+      for (const t of targets) {
+        if (!isBackfillEvent(t)) continue;
+        const cur = out.get(t.id) ?? t;
+        const next = withMarks(cur, e);
+        if (next !== cur) out.set(t.id, next);
+      }
+    }
+    if (out.size) await index.replaceSessionEvents(sessionId, [...out.keys()], [...out.values()]);
+  }
 }

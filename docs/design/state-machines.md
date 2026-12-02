@@ -356,7 +356,9 @@ State is the tuple (`size`, `mtime`, `since`); `mtime = 0` means unseen. A file 
 
 ### M7. Hooked vs unhooked tailing
 
-- **Codex:** not installed → installed but untrusted, or hooks disabled. In that state `tailWhenUnhooked` returns `{since: installTs}` and a backfill runs on **every lazy CLI read** (`src/adapters/codex.ts:816-822`, `src/cli/common.ts:50-53`). Once trusted, the hooks capture.
+- **Codex:** no coding.sh hooks in `$CODEX_HOME/hooks.json` (none, or project hooks only): `tailWhenUnhooked` returns `{}` and every lazy CLI read imports all rollouts (`src/adapters/codex.ts`, `src/cli/common.ts`).
+- **Codex, untrusted or disabled:** user hooks are installed but cannot fire. `tailWhenUnhooked` returns `{since: installTs}`. Once trusted, the hooks capture and reads import nothing.
+- **Both paths:** a hook line read after the import stored its copy is dropped as a duplicate. Its run, gateway, host and start commit are carried onto the stored copy (`carryLiveMarks`, `src/core/message-copies.ts`).
 - **T3 Code:** `tail()` is true whenever its store exists (`src/adapters/t3code.ts:740`). Each read converts the native Claude transcripts and Codex rollouts again, with the full converters (`src/adapters/t3code.ts:251-261`).
 
 ### M8. Live vs backfill dedupe

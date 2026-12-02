@@ -899,11 +899,12 @@ export interface Adapter {
    */
   tail?(): boolean;
   /**
-   * Like tail, but only while the installed hooks cannot fire (Codex skips
-   * hooks until the user trusts them in /hooks): returns the earliest time to
-   * import from (the hook install, so history stays an explicit
-   * `ingest --backfill`), or false when live hooks capture. Must be cheap: it
-   * runs on every lazy ingest.
+   * Like tail, but only while user-scope hooks cannot capture: none are
+   * installed (import all history, `{}`), or they are installed but cannot
+   * fire (Codex skips hooks until the user trusts them in /hooks; then the
+   * earliest time to import from is the hook install, so older history stays
+   * an explicit `ingest --backfill`). False when live hooks capture or there
+   * is nothing to read. Must be cheap: it runs on every lazy ingest.
    */
   tailWhenUnhooked?(): { since?: number } | false;
   /** Headless driver for eval runs. */
