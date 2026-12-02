@@ -93,6 +93,7 @@ describe("tool evals against the coding.sh MCP server", () => {
     // page) fit in shorter eval_candidates text.
     // harness_changes' headless argument (as improve's: a change only headless runs used says so,
     // and the argument counts them) adds about 80 bytes, less the default its description repeated from since.
+    // session_tree's inRun (false on a run's orchestrator, shown but not counted) fits in a shorter session_tree description.
     assert.ok(s.surfaceBytes < 45_050, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);

@@ -815,6 +815,8 @@ coding.sh tree latest --json --limit 100
 - With --json the tree comes a page at a time: 50 nodes, depth-first, with nextCursor and truncated: true when more are left. totals and worst cover the whole tree on every page. A node whose parent was on an earlier page is at the top level of its page; depth and parentSessionId say where it hangs. Nodes are session digests, as in sessions --json.
 - From a subagent, --json adds ancestors: the sessions above the tree's root (id, agent, role), the top-level agent first. depth counts from the top-level agent, so the root's depth is the number of ancestors.
 - Separate agent processes group into one run when they share a run id: set CODING_SH_RUN_ID on the orchestrator that launches your fan-out, then pass that id.
+- A run's tree holds every session with the run id. An agent of the run whose parent session is not in the run (the orchestrator that started it) nests under that parent and still counts as a top-level agent.
+- That parent is marked as not in the run (inRun: false in --json) and is left out of the totals.
 
 ## `coding.sh replay`
 

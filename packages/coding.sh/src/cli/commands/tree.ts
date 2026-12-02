@@ -6,7 +6,7 @@
 // agent processes that share a run id (CODING_SH_RUN_ID) groups into one run;
 // pass that id (or --run).
 import { costNote } from "../../core/pricing.ts";
-import { buildRunTree, buildSessionTree, buildSubtree, pageTree, TREE_PAGE_NODES, worstNode, worstFirst, type Tree, type TreeNode } from "../../core/tree.ts";
+import { buildRunTree, buildSessionTree, buildSubtree, isTop, pageTree, TREE_PAGE_NODES, worstNode, worstFirst, type Tree, type TreeNode } from "../../core/tree.ts";
 import type { Session } from "../../core/types.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { printedRefs } from "../../core/session-ref.ts";
@@ -33,12 +33,10 @@ const roleOf = (s: Session, depth: number): string => (depth === 0 ? "root" : (s
 
 function nodeJson(n: TreeNode): Record<string, unknown> {
   const s = n.session;
-  return {
-    ...sessionJson(s),
-    depth: n.depth,
-    role: roleOf(s, n.depth),
-    children: n.children.map(nodeJson),
-  };
+  const doc: Record<string, unknown> = { ...sessionJson(s), depth: n.depth, role: roleOf(s, isTop(n) ? 0 : n.depth) };
+  if (n.outside) doc.inRun = false; // the orchestrator above some of a run's agents, not in the run
+  doc.children = n.children.map(nodeJson);
+  return doc;
 }
 
 /** The whole tree's totals and worst node, and one page of its nodes (`limit` from `offset`, depth-first). */
@@ -57,7 +55,7 @@ function treeJson(t: Tree, offset: number, limit: number) {
       durationMs: t.totals.wallMs !== undefined ? Math.round(t.totals.wallMs) : null,
       flags: t.totals.flags,
     },
-    worst: worst ? { id: worst.session.id, role: roleOf(worst.session, worst.depth), flags: worstFirst(worst.session.flags) } : null,
+    worst: worst ? { id: worst.session.id, role: roleOf(worst.session, isTop(worst) ? 0 : worst.depth), flags: worstFirst(worst.session.flags) } : null,
     tree: page.roots.map(nodeJson),
   });
   if (page.next !== undefined) Object.assign(doc, { nextCursor: String(page.next), truncated: true });
@@ -73,7 +71,7 @@ function printNode(out: Output, n: TreeNode, isRoot: boolean, base: number, ref:
   const { costUsd, durationMs, toolCalls, toolErrors } = nodeSummary(s);
   const indent = "  ".repeat(n.depth - base);
   const branch = isRoot ? "" : "└ ";
-  const role = n.depth === 0 ? s.agent : (s.parent?.type ?? s.agent);
+  const role = isTop(n) ? s.agent : (s.parent?.type ?? s.agent);
   const parts = [
     ref(s.id),
     out.style(role, "bold"),
@@ -85,7 +83,8 @@ function printNode(out: Output, n: TreeNode, isRoot: boolean, base: number, ref:
   const flags = worstFirst(s.flags);
   const flagText = flags.length ? out.style(`[${flags.join(" ")}]`, "yellow") : "";
   const title = oneLine(clean(s.title ?? ""), 48);
-  out.print(`${indent}${branch}${parts.join("  ")}${flagText ? `  ${flagText}` : ""}${title ? `  ${out.style(title, "faint")}` : ""}`);
+  const outside = n.outside ? `  ${out.style("(not in the run, started its agents below)", "faint")}` : "";
+  out.print(`${indent}${branch}${parts.join("  ")}${flagText ? `  ${flagText}` : ""}${title ? `  ${out.style(title, "faint")}` : ""}${outside}`);
   for (const c of n.children) printNode(out, c, false, base, ref);
 }
 
@@ -141,10 +140,11 @@ export async function run(c: CommandContext): Promise<number> {
     // in: line, or a node whose id is long, needs quoting or is latest or last.
     const refs = await printedRefs(ctx.index, { whole: tree.flat.map((n) => n.session.id), short: (tree.ancestors ?? []).map((a) => a.id) });
     const t = tree.totals;
-    const subagents = t.sessions - tree.roots.length;
+    const agents = tree.agents ?? tree.roots.length;
+    const subagents = t.sessions - agents;
     out.print(out.style(label ?? treeLabel(tree.roots[0]!.session, refs.whole), "bold"));
     const headline = [
-      tree.runId ? `${plural(tree.roots.length, "agent")}, ${plural(subagents, "subagent")}` : `${plural(subagents, "subagent")}`,
+      tree.runId ? `${plural(agents, "agent")}, ${plural(subagents, "subagent")}` : `${plural(subagents, "subagent")}`,
       t.wallMs !== undefined ? duration(t.wallMs) : null,
       `${plural(t.toolCalls, "tool call")}${t.toolErrors ? ` (${t.toolErrors} failed)` : ""}`,
       t.filesChanged ? `${plural(t.filesChanged, "file")} changed` : null,
@@ -166,7 +166,7 @@ export async function run(c: CommandContext): Promise<number> {
     if (worst) {
       out.print();
       const w = worst.session;
-      const which = fixFirstRole(worst.depth, w.parent?.type);
+      const which = fixFirstRole(isTop(worst) ? 0 : worst.depth, w.parent?.type);
       out.print(out.style("Fix first", "bold"));
       out.print(`  ${which} ${refs.whole(w.id)}: ${worstFirst(w.flags).join(", ")}`);
       out.next("Open it", `coding.sh show ${refs.whole(w.id)}`);
