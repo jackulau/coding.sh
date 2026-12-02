@@ -108,9 +108,10 @@ jobs:
             echo "The build and checks passed, but \`VERCEL_TOKEN\` is not set, so https://coding.sh still serves the previous deploy." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # A Vercel token can be made with an expiry date. After it, `vercel deploy` says only "Could
-      # not retrieve Project Settings", which is how every deploy failed from 2026-11-28 to
-      # 2026-12-02. The project lookup comes first, so a rejected token fails here and says why.
+      # When Vercel refuses the token (it expired, was revoked, or is scoped to another team),
+      # `vercel deploy` says only "Could not retrieve Project Settings", which is how every deploy
+      # failed from 2026-11-28. The project lookup comes first, so a refused token fails here, with
+      # Vercel's own reason.
       - name: Deploy token
         if: steps.creds.outputs.ok == 'true'
         env:
@@ -122,12 +123,16 @@ jobs:
             "https://api.vercel.com/v9/projects/$VERCEL_PROJECT_ID?teamId=$VERCEL_ORG_ID") || code=000
           case $code in
             200) echo "VERCEL_TOKEN can read the project"; exit 0 ;;
-            401 | 403 | 404)
-              if grep -q '"invalidToken":true' "$body"; then why="Vercel does not accept VERCEL_TOKEN: it expired or was revoked."
-              else why="VERCEL_TOKEN cannot read project $VERCEL_PROJECT_ID in team $VERCEL_ORG_ID (HTTP $code): its scope is another team, or the project is gone."
-              fi ;;
+            401 | 403 | 404) ;;
             *) echo "::warning title=Vercel API::The project lookup answered $code. Deploying anyway."; exit 0 ;;
           esac
+          # A refusal reads {"error":{"code":"forbidden","message":"...","invalidToken":true}}, and
+          # invalidToken is there only when Vercel does not know the token at all.
+          said=$(node -e 'try { const e = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).error || {}; console.log([e.code, e.message].filter(Boolean).join(": ")) } catch {}' "$body")
+          if grep -q '"invalidToken":true' "$body"; then why="Vercel does not accept VERCEL_TOKEN: it is mistyped, expired or revoked."
+          else why="Vercel refused VERCEL_TOKEN for project $VERCEL_PROJECT_ID in team $VERCEL_ORG_ID: the token may have expired, or its scope is another team."
+          fi
+          why="$why Vercel answered HTTP $code${said:+ ($said)}."
           fix="Make a token at https://vercel.com/account/tokens scoped to the jack-github12s-projects team, then run: gh secret set VERCEL_TOKEN"
           echo "::error title=Site not deployed::$why $fix"
           { echo "### Site not deployed"; echo "$why $fix"; } >> "$GITHUB_STEP_SUMMARY"

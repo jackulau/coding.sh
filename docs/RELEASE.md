@@ -223,10 +223,12 @@ The workflow deploys only when the `VERCEL_TOKEN` secret is set. Without it the 
 checks the site, then writes a "Site not deployed" warning and a summary, and https://coding.sh
 keeps serving the previous deploy. To set it: `gh secret set VERCEL_TOKEN`.
 
-Before it deploys, the workflow asks Vercel for the project with the token. When Vercel rejects the
-token (it expired or was revoked) or the token cannot see the project, the run fails at the
-"Deploy token" step and says which. A token made with an expiry date stops deploys on that date.
-To replace it, make a token at https://vercel.com/account/tokens scoped to the
+Before it deploys, the workflow asks Vercel for the project with the token. When Vercel refuses
+the token, the run fails at the "Deploy token" step with Vercel's answer: the HTTP status and
+Vercel's error code and message. A token Vercel does not know at all (mistyped, expired or revoked)
+is named as such. A token Vercel knows but that cannot read the project may have expired, or its
+scope is another team; Vercel's answer does not say which. A token made with an expiry date stops
+deploys on that date. To replace it, make a token at https://vercel.com/account/tokens scoped to the
 `jack-github12s-projects` team and run `gh secret set VERCEL_TOKEN`.
 
 Or deploy from your machine, with your own Vercel login:
