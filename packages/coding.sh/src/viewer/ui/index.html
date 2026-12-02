@@ -4816,7 +4816,22 @@ async function showSession(seq, id, eventId, where = "", linkStep = 0, linkView 
     openFold: (key) => { openFold(key); rebuildRows(); },
     comments: commentStore(session.id),
     loadFull: (item) => loadFull(item),
+    childForTool: (start) => childForTool(start),
   };
+
+  // The subagent an Agent (Task) call started. A child names its parent's subagent.start, not the
+  // call, so the call finds that subagent.start first (subagentStartsByCall), once per set of loaded events.
+  let subStarts = null, subStartsOf = null;
+  function childForTool(start) {
+    const direct = ctx.childByEvent.get(start.id);
+    if (direct) return { id: direct.id, session: direct };
+    if (subStartsOf !== allEvents) {
+      subStartsOf = allEvents;
+      subStarts = subagentStartsByCall(allEvents);
+    }
+    const sub = subStarts.get(start.id);
+    return sub ? childFor(sub, ctx) : null;
+  }
 
   // A step whose rows came clipped: its events are read whole (/api/events/:id, once each) and put
   // in place of the clipped ones, so the timeline keeps its objects. Null when nothing is clipped.
@@ -7376,8 +7391,8 @@ function toolSections(tool, input, e, failed, item, ctx) {
     inputShown = true;
   } else if (/^(Task|Agent)$/.test(tool) && typeof inp.prompt === "string") {
     out.push(section("prompt" + (inp.subagent_type ? " · " + inp.subagent_type : ""), clipped(inp.prompt, textBlock)));
-    const child = item.start && ctx.childByEvent.get(item.start.id);
-    if (child) out.push(h("div", { class: "child-ref" }, h("a", { class: "btn btn-sm child-link", href: sessionHref(child.id) }, "Open subagent session", h("span", { "aria-hidden": "true" }, "→")), h("span", { class: "meta truncate" }, sessionTitle(child))));
+    const child = item.start && ctx.childForTool ? ctx.childForTool(item.start) : null;
+    if (child) out.push(h("div", { class: "child-ref" }, h("a", { class: "btn btn-sm child-link", href: sessionHref(child.id) }, "Open subagent session", h("span", { "aria-hidden": "true" }, "→")), h("span", { class: "meta truncate", title: child.id }, child.session ? sessionTitle(child.session) : clip(child.id, 60))));
     inputShown = true;
   }
 
@@ -7527,6 +7542,50 @@ function callDiffSection(ev) {
     }
   });
   return section("compare", h("div", { class: "stack" }, btn, body));
+}
+
+/**
+ * The subagent.start each Agent (Task) call started, by the call's tool.start id. A start that names
+ * its call (parentId, or the call's toolUseId) goes with that call. A start that names none (Claude
+ * Code's SubagentStart hook, which the index keeps over the linked copy PostToolUse writes later)
+ * goes with the earliest call still open at its time that has no start yet, of the same subagent type
+ * when both name one. A call that ended before the start gets none, so a call that failed before it
+ * started a subagent does not take the next call's.
+ */
+function subagentStartsByCall(events) {
+  const out = new Map();
+  const calls = [], byId = new Map(), byUse = new Map(), endAt = new Map(), loose = [];
+  for (const e of events) {
+    const p = e.payload || {};
+    const use = typeof p.toolUseId === "string" && p.toolUseId ? p.toolUseId : null;
+    if (e.kind === "tool.start" && /^(Task|Agent)$/.test(String(p.tool))) {
+      calls.push(e);
+      byId.set(e.id, e);
+      if (use && !byUse.has(use)) byUse.set(use, e);
+    } else if (e.kind === "tool.end" && use && !endAt.has(use)) endAt.set(use, e.ts);
+  }
+  if (!calls.length) return out;
+  for (const e of events) {
+    if (e.kind !== "subagent.start") continue;
+    const p = e.payload || {};
+    const use = typeof p.toolUseId === "string" && p.toolUseId ? p.toolUseId : null;
+    const call = (e.parentId && byId.get(e.parentId)) || (use && byUse.get(use));
+    if (call) { if (!out.has(call.id)) out.set(call.id, e); }
+    else if (!e.parentId && !use) loose.push(e);
+  }
+  for (const s of loose) {
+    const type = s.payload && s.payload.type;
+    const call = calls.find((c) => {
+      if (out.has(c.id) || c.ts > s.ts) return false;
+      const p = c.payload || {};
+      const end = typeof p.toolUseId === "string" ? endAt.get(p.toolUseId) : undefined;
+      if (end !== undefined && end < s.ts) return false;
+      const want = p.input && p.input.subagent_type;
+      return !(typeof want === "string" && typeof type === "string" && want !== type);
+    });
+    if (call) out.set(call.id, s);
+  }
+  return out;
 }
 
 /** The child session a subagent.start/end event belongs to: by childSessionId, subagent id, or the child's parent event. */
