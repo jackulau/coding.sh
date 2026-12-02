@@ -170,7 +170,9 @@ counts do not change. Only `needYou` does.
 - **Superseding.** A later item replaces a failed one when it ran in the same repo and branch (the
   same folder when there is no repo), started after the failure, and ended with no failure. The
   failed item's `supersededBy` names the earliest such item, and its reason says so. An item on
-  another branch does not replace it.
+  another branch does not replace it. Neither does a sibling from the same fan-out: an item that
+  the same item started, or whose session has the same run id, replaces it only when it has the
+  same title, as a retry of the same task does. An item with no title matches none.
 
 `needYou` counts the blocked and failed items that are neither probably closed nor superseded.
 `work --json`, `status`, the statusline and the MCP `status` tool all read it.

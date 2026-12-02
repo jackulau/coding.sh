@@ -219,6 +219,31 @@ describe("failures age out of needs-you, and leave it when a later item passes",
     assert.match(q2.items.find((i) => i.primaryId === "failed")!.reason, /in the same folder/);
   });
 
+  test("siblings of one fan-out on a shared branch do not supersede each other's failures; a retry with the same title does", () => {
+    const main = { repo: repo("/work/demo", "main") };
+    // Six workers 10 minutes apart; the 1st, 3rd and 5th fail, each followed by a sibling that passes.
+    const workers = (link: (i: number) => Extra): Session[] =>
+      [1, 2, 3, 4, 5, 6].map((i) => sess(`w${i}`, (70 - 10 * i) * MIN, { ...main, title: `task ${i}`, ...(i % 2 ? failedApi : undefined), ...link(i) }));
+    const failedIds = (q: ReturnType<typeof queue>) => q.items.filter((i) => i.bucket === "failed").map((i) => i.primaryId).sort();
+    // Started by one orchestrator (a `claude -p` it launched records a harness link).
+    const orch = sess("orch", 2 * HOUR, { ...main, endedAt: ago(MIN) });
+    const spawned = queue([orch, ...workers(() => ({ parent: { sessionId: "orch", type: "harness" } }))]);
+    assert.deepEqual(failedIds(spawned), ["w1", "w3", "w5"]);
+    for (const i of spawned.items) assert.equal(i.supersededBy, undefined, i.primaryId);
+    assert.equal(spawned.needYou, 3);
+    // Sharing a run id (CODING_SH_RUN_ID) with no parent link.
+    const run = queue(workers(() => ({ runId: "fleet-1" })));
+    assert.equal(run.needYou, 3);
+    // A later sibling with the failed one's title is a retry, and supersedes it.
+    const retry = queue(workers((i) => ({ runId: "fleet-1", title: i === 2 ? "task 1" : `task ${i}` })));
+    assert.equal(retry.items.find((i) => i.primaryId === "w1")!.supersededBy, workItemId("w2"));
+    assert.equal(retry.needYou, 2);
+    // Untitled siblings have no title to match: none is a retry.
+    assert.equal(queue(workers(() => ({ runId: "fleet-1", title: undefined }))).needYou, 3);
+    // Unrelated items (no shared parent or run id) still supersede as before.
+    assert.equal(queue(workers(() => ({}))).needYou, 0);
+  });
+
   test("a blocked wait that is probably closed leaves needYou too", () => {
     const w: Waiting = { kind: "permission", at: ago(13 * HOUR), toolUseId: "t1" };
     const q = queue([open("b", 13 * HOUR, { stats: { waiting: w } })]);

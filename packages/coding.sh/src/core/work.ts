@@ -741,6 +741,8 @@ interface BuiltItem {
   item: WorkItem;
   causes: WorkCause[];
   ended: boolean;
+  /** The primary session's run id (CODING_SH_RUN_ID), shared by the members of one fan-out. */
+  runId?: string;
 }
 
 /** Whether `p` is a newer state of a PR than `old`: a `linked` entry never replaces another state, else the later one wins. */
@@ -983,7 +985,9 @@ function buildItem(raw: RawItem, now: number, overlay?: WorkOverlay, checkouts?:
     const until = iso(snooze.until);
     item.next = until ? `snoozed until ${until}` : "snoozed";
   }
-  return { item, causes, ended: !item.running && members.every((s) => s.endedAt !== undefined) };
+  const built: BuiltItem = { item, causes, ended: !item.running && members.every((s) => s.endedAt !== undefined) };
+  if (primary.runId) built.runId = primary.runId;
+  return built;
 }
 
 /** Sort key inside a bucket: oldest wait or stall first; newest failure or finished work first. */
@@ -1006,21 +1010,40 @@ function compare(a: WorkItem, b: WorkItem): number {
 const placeKey = (i: WorkItem): string | undefined => (i.repo ? `repo:${pathKey(i.repo)}\u0000${i.branch ?? ""}` : i.cwd ? `cwd:${pathKey(i.cwd)}` : undefined);
 
 /**
+ * True when `a` and `b` are siblings of one fan-out that do different work:
+ * the same item started both, or they share a run id, and their titles differ.
+ * A sibling with the same title is a retry of the same task. An untitled item
+ * matches no title, so untitled siblings never count as retries.
+ */
+function otherSibling(a: BuiltItem, b: BuiltItem): boolean {
+  const sameParent = a.item.startedBy !== undefined && a.item.startedBy === b.item.startedBy;
+  const sameRun = a.runId !== undefined && a.runId === b.runId;
+  if (!sameParent && !sameRun) return false;
+  return a.item.title === undefined || a.item.title !== b.item.title;
+}
+
+/**
  * Marks each failed item that a later item replaced: one in the same repo and
  * branch (the same cwd when there is no repo) that started after the failure and
- * ended with no failure. The earliest such item is named, and the reason says so.
+ * ended with no failure. A sibling in the same fan-out (same starting item or run
+ * id) replaces it only when it carries the same title. The earliest such item is
+ * named, and the reason says so.
  */
 function supersede(built: readonly BuiltItem[]): void {
-  const passed = new Map<string, WorkItem[]>();
+  const passed = new Map<string, BuiltItem[]>();
   for (const b of built) {
     const k = placeKey(b.item);
-    if (k && b.ended && !b.causes.some((c) => c.bucket === "failed")) passed.set(k, [...(passed.get(k) ?? []), b.item]);
+    if (k && b.ended && !b.causes.some((c) => c.bucket === "failed")) passed.set(k, [...(passed.get(k) ?? []), b]);
   }
-  for (const { item } of built) {
+  for (const b of built) {
+    const { item } = b;
     const k = placeKey(item);
     if (item.cause?.bucket !== "failed" || !k) continue;
     const at = item.cause.at;
-    const later = (passed.get(k) ?? []).filter((x) => x.startedAt > at).sort((a, b) => a.startedAt - b.startedAt)[0];
+    const later = (passed.get(k) ?? [])
+      .filter((x) => x.item.startedAt > at && !otherSibling(b, x))
+      .map((x) => x.item)
+      .sort((a, b) => a.startedAt - b.startedAt)[0];
     if (!later) continue;
     item.supersededBy = later.id;
     item.reason += `; superseded by ${later.id}, which started later ${item.repo ? "on the same branch" : "in the same folder"} and ended with no failure`;

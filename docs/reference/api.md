@@ -2367,6 +2367,7 @@ Item fields for workflow runs, replaced failures, linked worktrees, supervision 
 
 - A workflow run's item has `workflow`: the run's `id`, its `name` when known, and `phases`. Each phase has its `name` (absent if none), `agents`, `running`, `failed`, `done`, and `costUsd` when known.
 - A failed item that a later item on the same branch replaced has `supersededBy`, that item's id.
+- A sibling from the same fan-out (the same `startedBy` or run id) replaces a failed item only when both have the same title. An untitled item matches none.
 - An item whose main session ran in a linked worktree has `repoMain`, the root of the repo's main checkout. `repo` stays the worktree. It is absent in a main checkout.
 - An item whose sessions carry context degradation risk has `supervisionRisk` (`medium` or `high`) and sorted unique `riskReasons`. Both are absent when risk is low.
 - An item with formal-verification activity has `proof` (`langs`, `checks`, `passed`, `failed`, and non-zero `escapeRemaining` or `oscillatingChecks`), aggregated across member sessions. Absent otherwise.
