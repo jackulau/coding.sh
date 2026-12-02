@@ -136,8 +136,8 @@ describe("Work page in a browser", { skip: chrome ? false : "no Chrome/Chromium 
     const MIN = 60e3;
     const HOUR = 60 * MIN;
     const seeded = [
-      mkSession("api-a", now - 20 * MIN, { endedAt: now - 15 * MIN, cwd: "/work/api", title: "retry gateway a", flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } } as never }),
-      mkSession("api-b", now - 21 * MIN, { endedAt: now - 16 * MIN, cwd: "/work/api", title: "retry gateway b", flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } } as never }),
+      mkSession("api-a", now - 20 * MIN, { endedAt: now - 15 * MIN, cwd: "/work/api", title: "retry gateway a", flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as never }),
+      mkSession("api-b", now - 21 * MIN, { endedAt: now - 16 * MIN, cwd: "/work/api", title: "retry gateway b", flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as never }),
       mkSession("old-a", now - 16 * HOUR, { endedAt: undefined, cwd: "/work/old", title: "abandoned wait a", stats: { latency: { wallMs: MIN }, waiting: { kind: "permission", at: now - 15 * HOUR, toolUseId: "oa" } } as never }),
       mkSession("old-b", now - 17 * HOUR, { endedAt: undefined, cwd: "/work/old", title: "abandoned wait b", stats: { latency: { wallMs: MIN }, waiting: { kind: "permission", at: now - 16 * HOUR, toolUseId: "ob" } } as never }),
       mkSession("chg-1", now - 30 * MIN, { endedAt: now - 25 * MIN, cwd: "/work/web", title: "ship search filter", stats: { filesChanged: 2 } }),

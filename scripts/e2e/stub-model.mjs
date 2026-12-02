@@ -19,6 +19,7 @@
 //   responses: its `usage` replaces the usage block, so a docs run shows the token counts a real call has.)
 //   (Any API: `delayMs` answers that much later, so the call's speed is one a real model reaches.)
 //   ({ error: { status, headers?, body } }) answers with that HTTP error instead (a 429 with rate-limit headers, a 529).
+//   ({ drop: true }) closes the connection without an answer, as a network failure does.
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 
@@ -171,6 +172,7 @@ export function startStub({ port = 0, decide: custom } = {}) {
       if (req.method === "GET" && /models$/.test(url)) return json(res, { object: "list", data: [{ id: MODEL, object: "model", owned_by: "stub" }] });
       const answer = (fn) => {
         const d = pick(body);
+        if (d.drop) return void req.socket.destroy();
         if (d.delayMs) return void setTimeout(() => (d.error ? fail(d) : fn(body, res, d)), d.delayMs);
         if (!d.error) return fn(body, res, d);
         fail(d);

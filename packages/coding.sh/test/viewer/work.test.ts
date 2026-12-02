@@ -313,7 +313,7 @@ describe("viewer /api/work: workflow runs, superseded failures and the index's a
   let bare: Viewer;
   type Extra = NonNullable<Parameters<typeof mkSession>[2]>;
   const sess = (id: string, startAgo: number, extra: Extra = {}): Session => mkSession(id, now - startAgo, { cwd: "/work/demo", ...extra });
-  const failing = { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } } as Extra["stats"] };
+  const failing = { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as Extra["stats"] };
   const agent = (id: string, phase: string, startAgo: number, extra: Extra = {}): Session =>
     sess(`lead:sub:${id}`, startAgo, { ...extra, parent: { sessionId: "lead", subagentId: id, workflowId: "run-a", workflowName: "round", phase, label: `${phase}:${id}` } });
   const repo = { root: "/work/web", head: "", branch: "main" } as Extra["repo"];
@@ -592,8 +592,8 @@ describe("viewer /api/work filters and POST /api/work/ack-batch", () => {
   before(async () => {
     sb = sandbox();
     const sessions: Session[] = [
-      mkSession("api-1", now - 20 * MIN, { endedAt: now - 15 * MIN, cwd: "/work/api", title: "retry auth 1", flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } } as never }),
-      mkSession("api-2", now - 21 * MIN, { endedAt: now - 16 * MIN, cwd: "/work/api", title: "retry auth 2", flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } } as never }),
+      mkSession("api-1", now - 20 * MIN, { endedAt: now - 15 * MIN, cwd: "/work/api", title: "retry auth 1", flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as never }),
+      mkSession("api-2", now - 21 * MIN, { endedAt: now - 16 * MIN, cwd: "/work/api", title: "retry auth 2", flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as never }),
       mkSession("old-1", now - 16 * HOUR, { endedAt: undefined, cwd: "/work/old", title: "stale prompt 1", stats: { latency: { wallMs: MIN }, waiting: { kind: "permission", at: now - 15 * HOUR, toolUseId: "o1" } } as never }),
       mkSession("old-2", now - 17 * HOUR, { endedAt: undefined, cwd: "/work/old", title: "stale prompt 2", stats: { latency: { wallMs: MIN }, waiting: { kind: "permission", at: now - 16 * HOUR, toolUseId: "o2" } } as never }),
       mkSession("rev-change", now - 30 * MIN, { endedAt: now - 25 * MIN, cwd: "/work/web", repo: { root: "/work/web", head: "", branch: "feat/search" } as never, title: "add search box", stats: { filesChanged: 2 } }),

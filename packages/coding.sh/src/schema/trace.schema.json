@@ -770,6 +770,14 @@
         "error": {
           "description": "The first failed call's error message, up to 300 characters.",
           "type": "string"
+        },
+        "unresolved": {
+          "description": "The session never got past its last failed call: no model call that worked, reply or tool call came after it.",
+          "const": true
+        },
+        "lastStatusCode": {
+          "description": "With unresolved: the HTTP status of the errors the session never got past (the last of them that had one, in a status field or written as \"API Error: 400\").",
+          "type": "number"
         }
       },
       "required": [

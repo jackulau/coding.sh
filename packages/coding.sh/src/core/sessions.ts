@@ -71,9 +71,9 @@ export const FLAGS = {
   refusal: REFUSAL,
   /** The model wrote a tool call out as text, so it never ran: the tool was not available to it (writesToolCallAsText). */
   textToolCall: "text-tool-call",
-  /** The model API held the session up with rate limits or overload (429, 529): see API_STALL. */
+  /** The model API held the session up with rate limits, overload, server errors or lost connections (429, 529, 5xx, network): see API_STALL. */
   apiStall: "api-stall",
-  /** The session's last failed model call (not a rate limit or overload: see apiStall) was never followed by a call that worked, a reply or a tool call. */
+  /** The session's last failed model call (not a rate limit, overload, server error or lost connection: see apiStall) was never followed by a call that worked, a reply or a tool call. */
   llmError: "llm-error",
   /** A tag, not a failure: the session's source records model calls only (an SDK call outside trace(), the proxy), so its tool count is unknown, not 0. */
   toolsUnseen: "tools:unseen",
@@ -1049,7 +1049,7 @@ function turnCount(t: { live: number; backfill: number; liveIdless: number; back
  * new derivation. A new or retyped sub-state changes the stamp by itself; a
  * new optional field or a change of meaning still needs the bump.
  */
-export const SESSION_FOLD_VERSION = 60; // 3: TamperState tracks shell calls, own lines and source edits since the last green run. 4: skip markers inside string literals are not skips. 5: proxy calls (sansProxy, otherCalls). 6: hook context (stats.hookContext, hook: tags). 7: stats.launch. 8: premature-completion reads what the agent said as it stopped (PrematureState.said, reported). 9: models and proxyModels (stats.models, stats.modelSwitch, model:switch, refusal; model = the main thread's most used). 10: text-tool-call (FlagState.textToolCall). 11: cache:low tag (core/cache-breaks.ts cacheUnderused). 12: model switches per scope (recorded fallbacks, subagents; ModelSwitch count, switchedCalls, extraUsd; model:fallback). 13: idle cache breaks split by where the wait was (CacheBreak.idle, CacheBreakStats.byIdle). 14: unapproved-action (FlagState.unapproved, stats.unapprovedActions). 15: stats.inheritedTokens (a fork subagent's inherited context). 16: tool failures classified (core/failures.ts): toolErrors counts real ones, stats.benignToolErrors and stats.interruptedToolCalls the rest, repeated-tool-failure and phase toolErrors skip them; a REPL cell's bash()/subprocess commands count as verification (core/cells.ts). 17: a session.start an older ingest stamped with a harness marker names no parent (isSpawnMarker), so a ghost harness parent goes; a gateway record with no cost bills nothing (billedCallOf), so the call's cost stays in usage.estimatedCostUsd. 18: stats.memoryUse, the memory and instruction files a session's events name (core/memory-use.ts, SessionState.memory). 19: a session with transcript model calls counts them, not the copies its OTLP logs carry (sansOtel, transcriptCalls). 20: weight edits (stats.weightEdits, the weights:edited tag, SessionState.weightEdits). 21: weight checkpoints (stats.weightEdits.checkpoints, the weights:checkpoint tag), and stats.weightEdits on a session with a checkpoint and no edit. 22: a `<parent>:sub:<agentId>` session with no session.start takes its parent from the id. 23: an API error event (source api, or status 400 or more) counts in stats.llmErrors. 24: api-stall (FlagState.apiStall); filesChanged counts files a shell call writes (shellCallFiles, SessionState.shellFiles), and keys file.change paths relative to the cwd. 25: a session with no prompt is titled by its session.start's name (SessionState.startName), so an SDK trace() of weight edits is not untitled. 26: stats.compactionRefetches (core/waste.ts WasteState.preCompact), reads that fetched again what a compaction dropped. 27: stats.waiting (core/waiting.ts). 28: stats.endInferred, an endedAt that is the last activity seen rather than a session.end. 29: a session with a tool call still open and no real end (no session.end, or only a transcript's quiet marker) has no endedAt (SessionState.endIdle). 30: a host's thread title (a host-link notification's `title`, T3 Code) titles the session before its prompt (SessionState.hostTitle). 31: stats.usage.estimatedCostByTokenType, the estimate split by token type from the calls' payload.costByTokenType (UsageState.split). 32: an `exec` call with a command line (Devin CLI) is a shell call (isShellCall), so filesChanged and waste count it; Devin's `run_subagent` starts a subagent (waiting, unapproved); a permission wait picks an open call of the tool its prompt names, and on a call with no id ends with that tool's end only (WaitingState.wait.tool). 33: a host app store request (T3 Code approvals and questions: a notification with a requestId) sets stats.waiting in a backfill too, until its resolved notification (WaitingState.wait.request); waiting and unapproved share SPAWN_TOOL, so a prompt never names an open invoke_agent call. 34: a host notification before the session.start (T3 Code host-link) opens no phase of its own, so the session.start after it is no resume (OutlineState.begun). 35: titles skip a workflow-harness frame line, a `Project:` header and pasted blocks (TITLE_SKIP); a session.start's payload.tags (Langfuse trace tags from the OTel receiver) become tag:<name> flags (SessionState.tags); also refolds the other changes of improvement round 7. 36: a workflow agent's parent link names its run, phase and label (parent.workflowId, workflowName, phase, label); filesChanged keys a path by the session's cwd after resolving it against the event's (changeKey), so a file edited from two folders counts once; titles skip frame lines before a subagent's prompt is cut to one line, skip a `Project:` line only in a framed prompt, a frame-only workflow agent is titled "<phase> · <label>", and a phase is titled by its first prompt that is not a harness notice or frame (phasePromptTitle), and a T3 Code delegated-task result is a harness notice, not a prompt (isSyntheticPrompt). 37: changeKey keys an absolute path that is outside the event's folder but inside the session's cwd relative to the cwd, so a file a shell call edited after `cd <repo>` from a subfolder counts once. 38: a session a host app drove (payload.via, T3 Code) is the agent that ran, with the host as Session.host (hostedAgent); a host thread that started no agent (SessionState.hostBare) stays the host's; stats.prs, the pull requests a session opened, merged, closed or linked (SessionState.prs, foldPrs); llm-error, a last failed model call the session never got past (FlagState.llmError); the tools:unseen tag, a session whose source records model calls only (FlagState.sight). 39: stats.prs links a PR URL in a call's output only for a push or a gh pr command whose own PR it is, not every URL a compound command printed (release notes), and a view's --repo is not the session's repo. 40: stats.prs caps only the PRs a session linked at PRS_MAX; the ones it opened, merged or closed stay (up to PRS_ALL_MAX), so an orchestrator's early merges are kept. 41: stats.prs.own, a PR the session pushed to or linked to its own thread (HOST_PR_LINK), so an item whose PR another session merged leaves review (core/work.ts prsOfItem). 42: stats.retrieval, the reads, searches and web calls of a session's tool calls and the files it read and then edited (core/retrieval.ts, SessionState.retrieval). 43: stats.waits, how often and how long the session waited on the person and how often the person steered (core/wait-stats.ts, SessionState.waits); a host link's launch (T3 Code: a thread a person started is interactive) is the session's launch (SessionState.hostLaunch); a host's marker makes the transcript prompt it names an agent's (HOST_AGENT_PROMPT, WaitStatsState.marks), opens no outline phase (core/outline.ts) and moves no stall gap (core/derail.ts); a hook's permission prompt joins a host request asked up to 5 s before it, and a request joins an open prompt, only when the request's kind fits the call's tool (OpenWait.requestKind). 44: shell writes through Antigravity's run_command and Droid's Execute (an exec or execute call with a command line) count in filesChanged and stats.retrieval, and the waste stats see both as shell calls; a shell call's reads and writes resolve against its Cwd (run_command) or dir_path (Gemini), and a Git Bash /c/x path is C:/x (onDrive); view_file_outline and view_code_item are reads, a file list piped into xargs rm is not; a search that printed only grep's warnings, counts of zero from a pipeline whose last command counts (RetrievalCall.count) or the lines a literal echo prints (RetrievalCall.echoed) is empty; commandOf, derail.ts and failures.ts read CommandLine (run_command), so the waste stats, the derail checks, failure classes, stats.memoryUse and flag details see the command. 45: every reader of a shell command uses one list of shell tools and command keys (core/shell-tools.ts): test-tamper and unapproved-action read run_command's CommandLine, a shell diff's origin (core/shell-diff.ts) is traced to the command of Execute, Devin's exec or run_command as of Bash, and test-tamper keeps only shell calls' commands for it; failure classes and stats.prs read a bare command string from shell_command, local_shell_call, command_execution and powershell too, and no longer from exec, which is a Codex code-mode cell. 46: a failed shell line drops a file from stats.retrieval only when an error line names its base name whole, not inside a longer name such as data.ts for a.ts (retrieval.ts namedIn). 47: a nested call that reported a cost, even 0, beats its wrapper's estimate, even 0 (rollupUsage tracks whether a nested call reported, and whether the wrapper's cost is an estimate, not the amounts); stats.usage, stats.duplicateUsage and phase tokens skip a token count below 0 or not a finite number; a gateway companion of a nested call whose cost its wrapper takes counts with it, and a billed call keeps its own cost, or none (Folded.costFrom); a gateway generation two companions carry is billed once, by the companion of a counted call. 48: a token count below 0 or not a finite number is skipped in cache breaks (a call's prompt, cache reads and writes, and whether it has a cache field), in the context size the no-progress check reads (derail.ts contextOf), and in stats.inheritedTokens (a count of 0 too), as in stats.usage (pricing.ts tokenCount); a call with such a count does not set the size a no-progress stretch starts from, nor lower the size it reached (derail.ts Ev.partial). 49: stats.turnsByModel, the person's turns by the model that ran them, with the pushback, cancels and durations of each (core/turn-stats.ts, SessionState.turns), and stats.edits and stats.shells, file-edit and shell calls with their real failures; foldWaitStats returns who sent a prompt, so both folds read it the same way. 50: a model call a gateway billed takes part in span nesting with no usage of its own (rollupUsage takesPart): its bill replaces the cost of a call it is nested in, estimated or reported (Nested.billed), and a billed wrapper with no usage counts its nested calls' tokens at its bill. A billed call counts at its bill and has no token counts of its own when it carries no usage, not even zeros; a $0 bill counts as $0 when the call has a cost of its own or calls nested in it; its bill covers the calls nested in it, unless one of them carries its generation id, as the response id of a call with usage or as a bill's, and then covers that call and replaces the cost of each call between them, while the others keep their costs (rollupUsage covered, ownBill); it adds the bills of the calls nested in it, except a bill for a generation a billed call above has, which is a copy (sharedBills, shared). A billed call with no usage and nested calls is checked for a replay (payload.replay), not by its response id; the calls nested in it are checked for copies after it, and those that came before it right after it, in time order under each call; a generation id a call was billed for is one of its response ids, unless a billed call above has it (idsOf); calls that share an id, directly or through other calls, are copies of one response (find); of two copies beside each other, one that is billed or has a billed call nested in it counts, then one a bill above it covers, then one whose cost such a bill replaces, else the one checked first, and the other is left out with the calls nested in it (rank, billedBelow, ownBillBelow); a call and one nested in it at any depth that share a response id are not copies of each other (isAbove); calls nested in each other in a loop count under the one whose span id sorts first, of the billed ones if there are any, and nested calls fold at any depth (parentOf, Nested); a generation's bill is held by the companion of a counted call, then one of a call with no usage, else the first (billOf). 51: in a test's diff line an escaped quote never closes a string literal and a quote that closes nothing is passed over (core/intent.ts closedLiterals), so a skip marker after it counts unless a later literal holds it, and a test is keyed by its first literal that closes. 52: test-tamper reads proofs (core/proof.ts, TamperState.proof): a proof checker's run is a check; a changed theorem statement or spec file that turns a failing check green is high while it stays changed, and so is an escape hatch the agent left in a proof file or a bypass flag on the checker after a failing check. 53: a token count that is not a whole number from 0 to 2^53 - 1 (a fraction, or a number too large to be exact) is skipped as one below 0 is (pricing.ts tokenCount): in stats.usage, stats.duplicateUsage, phase tokens, a model switch's extraUsd, cache breaks, stats.inheritedTokens and the no-progress check; a model call with no other count or cost carries no usage (carriesUsage). 54: stats.verification (core/verification.ts, SessionState.verification) and stats.contextHygiene (core/context-hygiene.ts, SessionState.contextHygiene): mechanical verification checks, unverified edit streaks, proof loop telemetry, post-compaction failed repeats, dead-end streaks and supervision risk. 55: stats.verification.proof skips escape hatches in test/example/scratch paths and kernel-bypass hatches (matching core/proof-report.ts) and uses the unified isWholeProjectProofCheck helper. 56: test-tamper and formal-proof tamper detection recognize explicit human user steers and scope pivots (core/intent.ts TamperState.steer, core/proof.ts ProofState.steer), downgrading authorized post-steer test, statement, and spec edits to info with steeredBy while keeping unsteered weakening and bypass flags high. 57: direct formal proof checker runs (core/proof.ts proofCheck with a ProofLang and no bypass flag) count as verification in isVerifyCommand/isVerifyToolStart and clear the no-verification flag. 58: stats.prompt (SessionState.promptName, SessionState.promptVersion) from session.start and llm.call prompt_name/prompt_version attributes. 59: compaction-churn in stats.contextHygiene counts only compactions less than 3 minutes, or fewer than 15 tool calls and less than 15 minutes, after the previous one in their scope (ContextHygieneState.closeCompactions, calls, lastCompact), or 3 or more re-reads per compaction, so routine automatic compaction in a long session is no longer supervision risk. 60: no-verification counts only edits that need a check (editCheck): not a prose doc other than an agent's instruction or memory file (a doc in a dot-folder, or AGENTS.md, AGENT.md, GEMINI.md, SKILL.md or Claude Code's, any case, also .local or .override), not a file in a .claude-workspace folder, and not a file directly in a temp folder or in a Claude Code scratchpad there (the path with . and .. resolved; Git Bash /x/ drive paths only for the long Windows temp folders) while some event reported a folder, none ran in a temp folder, no shell call wrote a project file that needs a check (FlagState.shellCode) and no shell call named a temp file after it changed (FlagState.tempEdit, tempNames, tempNamed, cwdSeen, tempCwd); a move (file.change movedTo) counts when either end does.
+export const SESSION_FOLD_VERSION = 61; // 3: TamperState tracks shell calls, own lines and source edits since the last green run. 4: skip markers inside string literals are not skips. 5: proxy calls (sansProxy, otherCalls). 6: hook context (stats.hookContext, hook: tags). 7: stats.launch. 8: premature-completion reads what the agent said as it stopped (PrematureState.said, reported). 9: models and proxyModels (stats.models, stats.modelSwitch, model:switch, refusal; model = the main thread's most used). 10: text-tool-call (FlagState.textToolCall). 11: cache:low tag (core/cache-breaks.ts cacheUnderused). 12: model switches per scope (recorded fallbacks, subagents; ModelSwitch count, switchedCalls, extraUsd; model:fallback). 13: idle cache breaks split by where the wait was (CacheBreak.idle, CacheBreakStats.byIdle). 14: unapproved-action (FlagState.unapproved, stats.unapprovedActions). 15: stats.inheritedTokens (a fork subagent's inherited context). 16: tool failures classified (core/failures.ts): toolErrors counts real ones, stats.benignToolErrors and stats.interruptedToolCalls the rest, repeated-tool-failure and phase toolErrors skip them; a REPL cell's bash()/subprocess commands count as verification (core/cells.ts). 17: a session.start an older ingest stamped with a harness marker names no parent (isSpawnMarker), so a ghost harness parent goes; a gateway record with no cost bills nothing (billedCallOf), so the call's cost stays in usage.estimatedCostUsd. 18: stats.memoryUse, the memory and instruction files a session's events name (core/memory-use.ts, SessionState.memory). 19: a session with transcript model calls counts them, not the copies its OTLP logs carry (sansOtel, transcriptCalls). 20: weight edits (stats.weightEdits, the weights:edited tag, SessionState.weightEdits). 21: weight checkpoints (stats.weightEdits.checkpoints, the weights:checkpoint tag), and stats.weightEdits on a session with a checkpoint and no edit. 22: a `<parent>:sub:<agentId>` session with no session.start takes its parent from the id. 23: an API error event (source api, or status 400 or more) counts in stats.llmErrors. 24: api-stall (FlagState.apiStall); filesChanged counts files a shell call writes (shellCallFiles, SessionState.shellFiles), and keys file.change paths relative to the cwd. 25: a session with no prompt is titled by its session.start's name (SessionState.startName), so an SDK trace() of weight edits is not untitled. 26: stats.compactionRefetches (core/waste.ts WasteState.preCompact), reads that fetched again what a compaction dropped. 27: stats.waiting (core/waiting.ts). 28: stats.endInferred, an endedAt that is the last activity seen rather than a session.end. 29: a session with a tool call still open and no real end (no session.end, or only a transcript's quiet marker) has no endedAt (SessionState.endIdle). 30: a host's thread title (a host-link notification's `title`, T3 Code) titles the session before its prompt (SessionState.hostTitle). 31: stats.usage.estimatedCostByTokenType, the estimate split by token type from the calls' payload.costByTokenType (UsageState.split). 32: an `exec` call with a command line (Devin CLI) is a shell call (isShellCall), so filesChanged and waste count it; Devin's `run_subagent` starts a subagent (waiting, unapproved); a permission wait picks an open call of the tool its prompt names, and on a call with no id ends with that tool's end only (WaitingState.wait.tool). 33: a host app store request (T3 Code approvals and questions: a notification with a requestId) sets stats.waiting in a backfill too, until its resolved notification (WaitingState.wait.request); waiting and unapproved share SPAWN_TOOL, so a prompt never names an open invoke_agent call. 34: a host notification before the session.start (T3 Code host-link) opens no phase of its own, so the session.start after it is no resume (OutlineState.begun). 35: titles skip a workflow-harness frame line, a `Project:` header and pasted blocks (TITLE_SKIP); a session.start's payload.tags (Langfuse trace tags from the OTel receiver) become tag:<name> flags (SessionState.tags); also refolds the other changes of improvement round 7. 36: a workflow agent's parent link names its run, phase and label (parent.workflowId, workflowName, phase, label); filesChanged keys a path by the session's cwd after resolving it against the event's (changeKey), so a file edited from two folders counts once; titles skip frame lines before a subagent's prompt is cut to one line, skip a `Project:` line only in a framed prompt, a frame-only workflow agent is titled "<phase> · <label>", and a phase is titled by its first prompt that is not a harness notice or frame (phasePromptTitle), and a T3 Code delegated-task result is a harness notice, not a prompt (isSyntheticPrompt). 37: changeKey keys an absolute path that is outside the event's folder but inside the session's cwd relative to the cwd, so a file a shell call edited after `cd <repo>` from a subfolder counts once. 38: a session a host app drove (payload.via, T3 Code) is the agent that ran, with the host as Session.host (hostedAgent); a host thread that started no agent (SessionState.hostBare) stays the host's; stats.prs, the pull requests a session opened, merged, closed or linked (SessionState.prs, foldPrs); llm-error, a last failed model call the session never got past (FlagState.llmError); the tools:unseen tag, a session whose source records model calls only (FlagState.sight). 39: stats.prs links a PR URL in a call's output only for a push or a gh pr command whose own PR it is, not every URL a compound command printed (release notes), and a view's --repo is not the session's repo. 40: stats.prs caps only the PRs a session linked at PRS_MAX; the ones it opened, merged or closed stay (up to PRS_ALL_MAX), so an orchestrator's early merges are kept. 41: stats.prs.own, a PR the session pushed to or linked to its own thread (HOST_PR_LINK), so an item whose PR another session merged leaves review (core/work.ts prsOfItem). 42: stats.retrieval, the reads, searches and web calls of a session's tool calls and the files it read and then edited (core/retrieval.ts, SessionState.retrieval). 43: stats.waits, how often and how long the session waited on the person and how often the person steered (core/wait-stats.ts, SessionState.waits); a host link's launch (T3 Code: a thread a person started is interactive) is the session's launch (SessionState.hostLaunch); a host's marker makes the transcript prompt it names an agent's (HOST_AGENT_PROMPT, WaitStatsState.marks), opens no outline phase (core/outline.ts) and moves no stall gap (core/derail.ts); a hook's permission prompt joins a host request asked up to 5 s before it, and a request joins an open prompt, only when the request's kind fits the call's tool (OpenWait.requestKind). 44: shell writes through Antigravity's run_command and Droid's Execute (an exec or execute call with a command line) count in filesChanged and stats.retrieval, and the waste stats see both as shell calls; a shell call's reads and writes resolve against its Cwd (run_command) or dir_path (Gemini), and a Git Bash /c/x path is C:/x (onDrive); view_file_outline and view_code_item are reads, a file list piped into xargs rm is not; a search that printed only grep's warnings, counts of zero from a pipeline whose last command counts (RetrievalCall.count) or the lines a literal echo prints (RetrievalCall.echoed) is empty; commandOf, derail.ts and failures.ts read CommandLine (run_command), so the waste stats, the derail checks, failure classes, stats.memoryUse and flag details see the command. 45: every reader of a shell command uses one list of shell tools and command keys (core/shell-tools.ts): test-tamper and unapproved-action read run_command's CommandLine, a shell diff's origin (core/shell-diff.ts) is traced to the command of Execute, Devin's exec or run_command as of Bash, and test-tamper keeps only shell calls' commands for it; failure classes and stats.prs read a bare command string from shell_command, local_shell_call, command_execution and powershell too, and no longer from exec, which is a Codex code-mode cell. 46: a failed shell line drops a file from stats.retrieval only when an error line names its base name whole, not inside a longer name such as data.ts for a.ts (retrieval.ts namedIn). 47: a nested call that reported a cost, even 0, beats its wrapper's estimate, even 0 (rollupUsage tracks whether a nested call reported, and whether the wrapper's cost is an estimate, not the amounts); stats.usage, stats.duplicateUsage and phase tokens skip a token count below 0 or not a finite number; a gateway companion of a nested call whose cost its wrapper takes counts with it, and a billed call keeps its own cost, or none (Folded.costFrom); a gateway generation two companions carry is billed once, by the companion of a counted call. 48: a token count below 0 or not a finite number is skipped in cache breaks (a call's prompt, cache reads and writes, and whether it has a cache field), in the context size the no-progress check reads (derail.ts contextOf), and in stats.inheritedTokens (a count of 0 too), as in stats.usage (pricing.ts tokenCount); a call with such a count does not set the size a no-progress stretch starts from, nor lower the size it reached (derail.ts Ev.partial). 49: stats.turnsByModel, the person's turns by the model that ran them, with the pushback, cancels and durations of each (core/turn-stats.ts, SessionState.turns), and stats.edits and stats.shells, file-edit and shell calls with their real failures; foldWaitStats returns who sent a prompt, so both folds read it the same way. 50: a model call a gateway billed takes part in span nesting with no usage of its own (rollupUsage takesPart): its bill replaces the cost of a call it is nested in, estimated or reported (Nested.billed), and a billed wrapper with no usage counts its nested calls' tokens at its bill. A billed call counts at its bill and has no token counts of its own when it carries no usage, not even zeros; a $0 bill counts as $0 when the call has a cost of its own or calls nested in it; its bill covers the calls nested in it, unless one of them carries its generation id, as the response id of a call with usage or as a bill's, and then covers that call and replaces the cost of each call between them, while the others keep their costs (rollupUsage covered, ownBill); it adds the bills of the calls nested in it, except a bill for a generation a billed call above has, which is a copy (sharedBills, shared). A billed call with no usage and nested calls is checked for a replay (payload.replay), not by its response id; the calls nested in it are checked for copies after it, and those that came before it right after it, in time order under each call; a generation id a call was billed for is one of its response ids, unless a billed call above has it (idsOf); calls that share an id, directly or through other calls, are copies of one response (find); of two copies beside each other, one that is billed or has a billed call nested in it counts, then one a bill above it covers, then one whose cost such a bill replaces, else the one checked first, and the other is left out with the calls nested in it (rank, billedBelow, ownBillBelow); a call and one nested in it at any depth that share a response id are not copies of each other (isAbove); calls nested in each other in a loop count under the one whose span id sorts first, of the billed ones if there are any, and nested calls fold at any depth (parentOf, Nested); a generation's bill is held by the companion of a counted call, then one of a call with no usage, else the first (billOf). 51: in a test's diff line an escaped quote never closes a string literal and a quote that closes nothing is passed over (core/intent.ts closedLiterals), so a skip marker after it counts unless a later literal holds it, and a test is keyed by its first literal that closes. 52: test-tamper reads proofs (core/proof.ts, TamperState.proof): a proof checker's run is a check; a changed theorem statement or spec file that turns a failing check green is high while it stays changed, and so is an escape hatch the agent left in a proof file or a bypass flag on the checker after a failing check. 53: a token count that is not a whole number from 0 to 2^53 - 1 (a fraction, or a number too large to be exact) is skipped as one below 0 is (pricing.ts tokenCount): in stats.usage, stats.duplicateUsage, phase tokens, a model switch's extraUsd, cache breaks, stats.inheritedTokens and the no-progress check; a model call with no other count or cost carries no usage (carriesUsage). 54: stats.verification (core/verification.ts, SessionState.verification) and stats.contextHygiene (core/context-hygiene.ts, SessionState.contextHygiene): mechanical verification checks, unverified edit streaks, proof loop telemetry, post-compaction failed repeats, dead-end streaks and supervision risk. 55: stats.verification.proof skips escape hatches in test/example/scratch paths and kernel-bypass hatches (matching core/proof-report.ts) and uses the unified isWholeProjectProofCheck helper. 56: test-tamper and formal-proof tamper detection recognize explicit human user steers and scope pivots (core/intent.ts TamperState.steer, core/proof.ts ProofState.steer), downgrading authorized post-steer test, statement, and spec edits to info with steeredBy while keeping unsteered weakening and bypass flags high. 57: direct formal proof checker runs (core/proof.ts proofCheck with a ProofLang and no bypass flag) count as verification in isVerifyCommand/isVerifyToolStart and clear the no-verification flag. 58: stats.prompt (SessionState.promptName, SessionState.promptVersion) from session.start and llm.call prompt_name/prompt_version attributes. 59: compaction-churn in stats.contextHygiene counts only compactions less than 3 minutes, or fewer than 15 tool calls and less than 15 minutes, after the previous one in their scope (ContextHygieneState.closeCompactions, calls, lastCompact), or 3 or more re-reads per compaction, so routine automatic compaction in a long session is no longer supervision risk. 60: no-verification counts only edits that need a check (editCheck): not a prose doc other than an agent's instruction or memory file (a doc in a dot-folder, or AGENTS.md, AGENT.md, GEMINI.md, SKILL.md or Claude Code's, any case, also .local or .override), not a file in a .claude-workspace folder, and not a file directly in a temp folder or in a Claude Code scratchpad there (the path with . and .. resolved; Git Bash /x/ drive paths only for the long Windows temp folders) while some event reported a folder, none ran in a temp folder, no shell call wrote a project file that needs a check (FlagState.shellCode) and no shell call named a temp file after it changed (FlagState.tempEdit, tempNames, tempNamed, cwdSeen, tempCwd); a move (file.change movedTo) counts when either end does. 61: api-stall counts server errors and lost connections too (stallError: 5xx, 408, error class server, network or timeout, or a message that names one or writes such a status), and llm-error leaves them to it; it counts each origin's errors and waits apart and takes the most (ApiStallState.by: own, otelSpan, otelLog, proxy), so copies of one attempt count once; stats.llmErrors.unresolved, a last failed call the session never got past, and lastStatusCode, the last status among the failed calls it never got past, read from "API Error: NNN" text when the call has no status field, with a reply at an error's own ts (Claude Code's surfaced error) not counted as getting past it (LastFailState).
 
 /**
  * A session's events folded so far: everything buildSession needs from them,
@@ -1681,7 +1681,14 @@ export function sessionOf(s: SessionState, prev?: Session, sorted?: readonly Age
   }
   if (Object.keys(usage).length) session.stats.usage = usage;
   if (duplicate) session.stats.duplicateUsage = duplicate;
-  if (s.llmErrors) session.stats.llmErrors = { ...s.llmErrors };
+  if (s.llmErrors) {
+    session.stats.llmErrors = { ...s.llmErrors };
+    const { apiStall, llmError, lastFail } = s.flags;
+    if (apiStall.open || llmError.open) {
+      session.stats.llmErrors.unresolved = true;
+      if (lastFail.status !== undefined) session.stats.llmErrors.lastStatusCode = lastFail.status;
+    }
+  }
   const modelFold = sansOtel ? sansOtel.models : s.otherCalls ? s.models : s.proxyModels;
   const models = modelsOf(modelFold);
   if (models) session.stats.models = models;
@@ -1969,12 +1976,16 @@ interface FlagState {
   unapproved: UnapprovedState;
   apiStall: ApiStallState;
   llmError: LlmErrorState;
+  lastFail: LastFailState;
   sight: SightState;
 }
 
+const stallCount = (): StallCount => ({ errors: 0, waitMs: 0, exhausted: false });
+
 const flagState = (): FlagState => ({
-  apiStall: { errors: 0, waitMs: 0, exhausted: false, open: false, at: 0 },
+  apiStall: { by: { own: stallCount(), otelSpan: stallCount(), otelLog: stallCount(), proxy: stallCount() }, open: false, at: 0 },
   llmError: { open: false, at: 0 },
+  lastFail: { open: false, at: 0 },
   sight: { llmCalls: false, blind: true, tools: false },
   premature: prematureState(),
   repeated: repeatedFailureState(),
@@ -2054,18 +2065,34 @@ export function writesToolCallAsText(text: string): boolean {
 
 /** api-stall thresholds. Documented in docs/concepts.md; change both together. */
 export const API_STALL = {
-  /** This many rate-limit or overload errors in one session… */
+  /** This many stall errors (stallError: rate limits, overload, server errors, lost connections) in one session… */
   errors: 3,
   /** …or retry waits the API asked for (retryAfterMs) adding up to this long. */
   waitMs: 60_000,
 } as const;
 
-/** Rate-limit and overload errors the model API returned, and whether the session got past the last one. */
-interface ApiStallState {
+/**
+ * Where a stall error was recorded: the agent's own record (a transcript, a hook, an SDK), its OTLP
+ * spans (source otel-span), its OTLP logs (source otel-log) or the proxy. Each sees every attempt
+ * it sees at all, so the same attempt can come from several of them: Claude Code writes a failed
+ * attempt to its transcript, a claude_code.llm_request span and an api_error log record.
+ */
+type StallOrigin = "own" | "otelSpan" | "otelLog" | "proxy";
+
+const stallOrigin = (e: AgentEvent): StallOrigin =>
+  e.source === "proxy" ? "proxy" : e.source === "otel-log" ? "otelLog" : e.source === "otel-span" ? "otelSpan" : "own";
+
+interface StallCount {
   errors: number;
   waitMs: number;
   /** A retry was the last one allowed (retryAttempt ≥ maxRetries): the request gave up. */
   exhausted: boolean;
+}
+
+/** Stall errors the model API returned (stallError), and whether the session got past the last one. */
+interface ApiStallState {
+  /** The errors each origin recorded. A session counts the most any one origin saw, so copies of an attempt count once. */
+  by: Record<StallOrigin, StallCount>;
   /** No model call or tool call has followed the last such error yet. */
   open: boolean;
   /** ts of the last such error. */
@@ -2081,25 +2108,55 @@ export function capacityError(p: Record<string, unknown>): boolean {
   return [p.errorType, p.error, p.message].some((v) => typeof v === "string" && CAPACITY_TEXT.test(v));
 }
 
+/** What a provider outage or a lost connection says in an error message or type, for a source that gives no status. */
+const OUTAGE_TEXT = /\b(?:api_error|internal server error|bad gateway|service unavailable|gateway time-?out|connection error|connection (?:reset|refused|closed)|socket hang up|fetch failed|network (?:error|is down)|request timed out|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE)\b/i;
+
+/**
+ * A 5xx or 408 status written into an error message, for a source that keeps no status field: the
+ * TypeScript SDK's "HTTP 500: <detail>", Claude Code's surfaced "API Error: 503 no healthy upstream",
+ * or a JSON error such as OpenCode's `{"statusCode":500}`.
+ */
+const OUTAGE_STATUS_TEXT = /\b(?:HTTP|API Error:) (?:5\d\d|408)\b|"status(?:Code)?"\s*:\s*(?:5\d\d|408)\b/;
+
+/**
+ * A failed model call that hit a provider outage or lost its connection: HTTP 5xx or 408, error
+ * class server, network or timeout, or, with no status, a message or type that names one or writes
+ * a 5xx or 408 status (OUTAGE_STATUS_TEXT). Not a bad request, an auth error or a refusal.
+ */
+export function outageError(p: Record<string, unknown>): boolean {
+  if (p.errorClass === "server" || p.errorClass === "network" || p.errorClass === "timeout") return true;
+  if (typeof p.statusCode === "number") return (p.statusCode >= 500 && p.statusCode < 600) || p.statusCode === 408;
+  return [p.errorType, p.error, p.message].some((v) => typeof v === "string" && (OUTAGE_TEXT.test(v) || OUTAGE_STATUS_TEXT.test(v)));
+}
+
+/** A failed model call that api-stall counts: a capacity error or an outage, the errors a retry can get past. */
+export const stallError = (p: Record<string, unknown>): boolean => capacityError(p) || outageError(p);
+
+/** A failed model call: an llm.call that failed or an API error event. */
+const failedModelCall = (e: AgentEvent): boolean => (e.kind === "error" && apiErrorEvent(e.payload)) || (e.kind === "llm.call" && llmCallFailed(e.payload));
+
+/** The agent got going again: a model call that worked, a reply or a tool call. */
+const goingAgain = (e: AgentEvent): boolean => e.kind === "llm.call" || e.kind === "assistant.message" || e.kind === "tool.start";
+
 function foldApiStall(s: ApiStallState, e: AgentEvent): void {
   if (isEnrichment(e)) return;
-  const failed = (e.kind === "error" && apiErrorEvent(e.payload)) || (e.kind === "llm.call" && llmCallFailed(e.payload));
-  if (failed) {
-    if (!capacityError(e.payload)) return;
-    s.errors++;
-    s.waitMs += Math.max(0, num(e.payload.retryAfterMs) ?? 0);
+  if (failedModelCall(e)) {
+    if (!stallError(e.payload)) return;
+    const c = s.by[stallOrigin(e)];
+    c.errors++;
+    c.waitMs += Math.max(0, num(e.payload.retryAfterMs) ?? 0);
     const attempt = num(e.payload.retryAttempt);
     const max = num(e.payload.maxRetries);
-    if (attempt !== undefined && max !== undefined && attempt >= max) s.exhausted = true;
+    if (attempt !== undefined && max !== undefined && attempt >= max) c.exhausted = true;
     s.open = true;
     s.at = e.ts;
     return;
   }
-  // The agent got going again: a model call that worked, a reply or a tool call, after the error (not the error's own message).
-  if (s.open && e.ts > s.at && (e.kind === "llm.call" || e.kind === "assistant.message" || e.kind === "tool.start")) s.open = false;
+  // The agent got going again after the error (not the error's own message).
+  if (s.open && e.ts > s.at && goingAgain(e)) s.open = false;
 }
 
-/** The last failed model call that was not a capacity error, and whether the session got past it. */
+/** The last failed model call that was not a stall error (stallError), and whether the session got past it. */
 interface LlmErrorState {
   /** No model call that worked, reply or tool call has followed it yet. */
   open: boolean;
@@ -2109,15 +2166,65 @@ interface LlmErrorState {
 
 function foldLlmError(s: LlmErrorState, e: AgentEvent): void {
   if (isEnrichment(e)) return;
-  const failed = (e.kind === "error" && apiErrorEvent(e.payload)) || (e.kind === "llm.call" && llmCallFailed(e.payload));
-  if (failed) {
-    // A rate limit or overload is api-stall's to judge.
-    if (capacityError(e.payload)) return;
+  if (failedModelCall(e)) {
+    // A rate limit, overload, server error or lost connection is api-stall's to judge.
+    if (stallError(e.payload)) return;
     s.open = true;
     s.at = e.ts;
     return;
   }
-  if (s.open && e.ts > s.at && (e.kind === "llm.call" || e.kind === "assistant.message" || e.kind === "tool.start")) s.open = false;
+  if (s.open && e.ts > s.at && goingAgain(e)) s.open = false;
+}
+
+/**
+ * The status of the failed model calls, stall errors or not, that the session has not got past:
+ * the last of them that had one. Feeds stats.llmErrors.lastStatusCode.
+ */
+interface LastFailState {
+  /** No model call that worked, reply or tool call has followed the last failed call yet. */
+  open: boolean;
+  /** ts of the last failed call. */
+  at: number;
+  /** While open: the status of the last failed call that had one since the session last got going. */
+  status?: number;
+  /** The last time the session got going again, and the status it left behind. */
+  past?: { at: number; status?: number };
+}
+
+/** A status written into an error message: Claude Code's surfaced "API Error: 503 …", or "HTTP 500: …". */
+const STATUS_TEXT = /\b(?:API Error:|HTTP) ([1-5]\d\d)\b/;
+
+function statusOf(p: Record<string, unknown>): number | undefined {
+  const code = num(p.statusCode);
+  if (code !== undefined) return code;
+  for (const v of [p.message, p.error]) {
+    const m = typeof v === "string" ? STATUS_TEXT.exec(v) : null;
+    if (m) return Number(m[1]);
+  }
+  return undefined;
+}
+
+function foldLastFail(s: LastFailState, e: AgentEvent): void {
+  if (isEnrichment(e)) return;
+  if (failedModelCall(e)) {
+    // A reply at the error's own ts is its surfaced text (Claude Code writes an isApiErrorMessage
+    // assistant line, then its error): the session did not get going again.
+    if (!s.open && s.past?.at === e.ts) {
+      s.open = true;
+      s.status = s.past.status;
+    }
+    const status = statusOf(e.payload);
+    if (!s.open || status !== undefined) s.status = status;
+    s.open = true;
+    s.at = e.ts;
+    s.past = undefined;
+    return;
+  }
+  if (s.open && e.ts > s.at && goingAgain(e)) {
+    s.past = { at: e.ts, status: s.status };
+    s.open = false;
+    s.status = undefined;
+  }
 }
 
 /** Whether the session's source can see tool calls: tools:unseen when it records model calls only. */
@@ -2136,12 +2243,23 @@ function foldSight(s: SightState, e: AgentEvent): void {
 }
 
 /**
- * The model API held the session up: API_STALL.errors or more rate-limit or
- * overload errors, retry waits of API_STALL.waitMs or more in all, a request
- * that ran out of retries, or a last such error the session never got past. A
- * single 429 that a retry got past is not a stall.
+ * The model API held the session up: API_STALL.errors or more stall errors
+ * (rate limits, overload, server errors, lost connections), retry waits of
+ * API_STALL.waitMs or more in all, a request that ran out of retries, or a last
+ * such error the session never got past. Errors and waits count per origin and
+ * the most any one origin saw counts, so an attempt the transcript, the OTLP logs
+ * and the proxy each record counts once. A single 429 or 500 that a retry got
+ * past is not a stall.
  */
-const apiStalled = (s: ApiStallState): boolean => s.errors >= API_STALL.errors || s.waitMs >= API_STALL.waitMs || s.exhausted || s.open;
+function apiStalled(s: ApiStallState): boolean {
+  const counts = Object.values(s.by);
+  return (
+    Math.max(...counts.map((c) => c.errors)) >= API_STALL.errors ||
+    Math.max(...counts.map((c) => c.waitMs)) >= API_STALL.waitMs ||
+    counts.some((c) => c.exhausted) ||
+    s.open
+  );
+}
 
 /** `failure`: how a failed tool.end failed (core/failures.ts); undefined counts it as real. */
 function foldFlags(s: FlagState, e: AgentEvent, failure?: FailureClass): void {
@@ -2158,6 +2276,7 @@ function foldFlags(s: FlagState, e: AgentEvent, failure?: FailureClass): void {
   if (e.kind === "context.compact") s.compaction = true;
   foldApiStall(s.apiStall, e);
   foldLlmError(s.llmError, e);
+  foldLastFail(s.lastFail, e);
   foldSight(s.sight, e);
   if (e.kind === "assistant.message" && !s.textToolCall && typeof e.payload.text === "string" && writesToolCallAsText(e.payload.text)) s.textToolCall = true;
   const g = gatewayOfEvent(e);

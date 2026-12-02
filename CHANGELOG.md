@@ -33,6 +33,7 @@ grouped by area, with links to the docs for the details.
 - **Cost.** Claude Code advisor calls now count in cost, tokens and calls by model. Each one is a model call of its own, priced at the advisor model's rates. Before, its spend was missing. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/how-to/track-cost.md#where-cost-comes-from))
 - **Sessions.** The `no-verification` flag no longer fires on a session whose only edits are prose docs, files in `.claude-workspace`, or files directly in a temp folder such as `/tmp` or a Claude Code scratchpad there. Code, MDX, agent instruction files, files deeper in a temp folder, and a temp file a later shell command names still need a check. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#flags-and-derails))
 - **Sessions.** `tree <run> --run` shows every session of the run. It stopped at 1,000 agents without saying so, and left out agents linked to the orchestrator; those now nest under it. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/explore.md#subagents-and-the-run-tree))
+- **Sessions.** The `api-stall` flag now also counts retried server errors (5xx) and lost connections, and counts once an attempt that the transcript, OTLP spans, OTLP logs and proxy each record. `llm-error` leaves these to it. `coding.sh work` marks such a session failed only when it never got past the last error and names that error. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/api.md#get-apisessionsid))
 
 ## [0.1.8] - 2026-11-28
 

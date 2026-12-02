@@ -816,7 +816,7 @@ session also has model calls from the agent's transcript or OpenTelemetry, those
 
 | Field | Meaning |
 |---|---|
-| `stats.llmErrors` (`count`, `statusCode`, `error`) | `llm.call` events with `ok: false` or a status of 400 or more, with the first failure's status and error. Absent when none failed |
+| `stats.llmErrors` (`count`, `statusCode`, `error`, `unresolved`, `lastStatusCode`) | `llm.call` events with `ok: false` or a status of 400 or more, and API `error` events, with the first failure's status and error. `unresolved` is `true` when no model call that worked, reply or tool call came after the last failure, and absent otherwise. `lastStatusCode`, set only with `unresolved`, is the status of the failures it never got past: the last of them that had one, in a status field or written as `API Error: 400`. A Claude Code reply that only shows the API error does not count as getting past it. Absent when none failed |
 
 `errorClass` is one of `rate_limit` (429), `overloaded` (529), `auth` (401, 403),
 `too_large` (413), `timeout`, `server` (other 5xx), `invalid_request` (other 4xx), `network` and
@@ -837,20 +837,36 @@ Each API error Claude Code retried (a transcript's `api_error` line) is an `erro
 A weekly-limit stall then reads as hundreds of `rate_limit` errors on `seven_day`, not as one
 transient error.
 
-The `api-stall` flag marks a session that rate limits or an overloaded API held up. It counts the
-failed model calls and API `error` events with status 429 or 529, error class `rate_limit` or
-`overloaded`, or a message that names a rate limit, an overload or a usage limit. The session is
-flagged when:
+The `api-stall` flag marks a session that the model API held up: rate limits, an overloaded API,
+server errors or lost connections. It counts the failed model calls and API `error` events that
+are one of these:
+
+- a rate limit or an overload: status 429 or 529, error class `rate_limit` or `overloaded`, or a
+  message that names a rate limit, an overload or a usage limit;
+- an outage: any other 5xx status or 408, or error class `server`, `network` or `timeout`;
+- with no status, a message or error type that names a server error or a lost connection, such as
+  `api_error`, `Connection error`, `ECONNRESET` or `ENOTFOUND`;
+- with no status, a message that holds a 5xx or 408 status, such as the TypeScript SDK's
+  `HTTP 500: <detail>`, Claude Code's `API Error: 503 <detail>` or OpenCode's `"statusCode":500`.
+
+The session is flagged when:
 
 - there are three or more of them,
 - their `retryAfterMs` add up to a minute or more,
 - one was the last retry allowed (`retryAttempt` reached `maxRetries`), or
 - no model call, reply or tool call came after the last one.
 
-One 429 that a retry got past does not flag. A 500, a 400 or an auth error does not count.
+The agent's own record (a transcript, hook or SDK events), its OTLP spans, its OTLP logs and the
+proxy can each record the same failed attempt. Each counts its errors and waits apart, and the most
+any one saw counts, so an attempt counts once. One 429 or 500 that a retry got past does not flag.
+A 400, an auth error or a refusal does not count.
+
+`coding.sh work` counts a session with `api-stall` as failed only when `stats.llmErrors.unresolved`
+is set: a session that got going again after the errors did not fail on them. The item's cause names
+`stats.llmErrors.lastStatusCode`, such as "api 400" for a bad request after a 529 storm it got past.
 
 The `llm-error` flag marks a session whose last failed model call it never got past: a failed
-`llm.call` or an API `error` event that is not a rate limit or an overload, with no model call,
+`llm.call` or an API `error` event that `api-stall` does not count, with no model call,
 reply or tool call after it. A failed call shows in `show` with its status and error, and counts in
 `stats.llmErrors`.
 

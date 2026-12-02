@@ -22,7 +22,7 @@ before(async () => {
   await index.upsertSession(session(`${ROOT}:sub:a7e2b9c4d1f8a3e65`, {
     startedAt: now - 3_000_000, endedAt: now - 2_400_000, cwd: "/work/demo", title: "lane A",
     parent: { sessionId: ROOT, type: "general-purpose" } as any,
-    flags: [FLAGS.apiStall], stats: { events: 4, turns: 1, toolCalls: 2, toolErrors: 0, filesChanged: 0, llmErrors: { count: 3, statusCode: 529 } } as any,
+    flags: [FLAGS.apiStall], stats: { events: 4, turns: 1, toolCalls: 2, toolErrors: 0, filesChanged: 0, llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as any,
   }));
 });
 after(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });

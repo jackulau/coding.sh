@@ -22,7 +22,7 @@ const open = (id: string, quietFor: number, extra: Extra = {}): Session =>
   sess(id, quietFor + MIN, { endedAt: undefined, ...extra, stats: { latency: { wallMs: MIN }, ...extra?.stats } as Partial<Session["stats"]> });
 const queue = (sessions: Session[], opts: Parameters<typeof buildWorkQueue>[1] = {}) => buildWorkQueue(sessions, { now: NOW, ...opts });
 const cost = (usd: number) => ({ usage: { estimatedCostUsd: usd } }) as Partial<Session["stats"]>;
-const failedApi = { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } } as Partial<Session["stats"]> };
+const failedApi = { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as Partial<Session["stats"]> };
 
 /** A workflow agent of `run`, started by `lead`. */
 function agent(id: string, run: string, phase: string | undefined, startAgo: number, extra: Extra = {}, name?: string): Session {

@@ -36,7 +36,7 @@ describe("buckets", () => {
       sess("review", 3 * MIN, { stats: { filesChanged: 2 } }),
       open("turn", 5 * MIN, { stats: { waiting: wait("turn", ago(5 * MIN)) } }),
       open("stalled", STALL_MS + MIN, { agent: "codex" }),
-      sess("failed", 2 * MIN, { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } as never } }),
+      sess("failed", 2 * MIN, { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } as never } }),
       open("blocked", 2 * MIN, { stats: { waiting: wait("permission", ago(2 * MIN), "t1", "Claude needs your permission to use Bash") } }),
       sess("done", 4 * MIN),
       open("running", MIN),
@@ -147,9 +147,47 @@ describe("buckets", () => {
     assert.equal(i.next, `probably closed: resume with \`claude --resume old\`, or \`coding.sh work ack ${i.id}\``);
   });
 
+  test("a session the API held up failed only when it never got past the last error", () => {
+    let n = 0;
+    const ev = (kind: AgentEvent["kind"], payload: Record<string, unknown>): AgentEvent => ({ id: `e${++n}`, v: 0, sessionId: "s", ts: ago(2 * MIN) + n * 1000, agent: "claude-code", kind, payload });
+    const server = (retryAttempt: number) => ev("error", { message: "500 Internal server error", source: "api", statusCode: 500, errorClass: "server", retryAfterMs: 500, retryAttempt, maxRetries: 10 });
+    const storm = () => [ev("user.message", { text: "fix it" }), server(1), server(2), server(3)];
+    const stuck = buildSession(storm());
+    const recovered = buildSession([...storm(), ev("assistant.message", { text: "done" })]);
+    assert.ok(stuck.flags.includes(FLAGS.apiStall) && recovered.flags.includes(FLAGS.apiStall), "both were held up");
+    const q = queue([sess("stuck", 2 * MIN, { flags: stuck.flags, stats: stuck.stats }), sess("recovered", 2 * MIN, { flags: recovered.flags, stats: recovered.stats })]);
+    assert.deepEqual(q.items.filter((i) => i.bucket === "failed").map((i) => [i.primaryId, i.cause?.failure]), [["stuck", "api 500"]]);
+    assert.equal(q.counts.failed, 1);
+  });
+
+  test("an API failure names the error the session never got past", () => {
+    let n = 0;
+    const ev = (kind: AgentEvent["kind"], payload: Record<string, unknown>): AgentEvent => ({ id: `e${++n}`, v: 0, sessionId: "s", ts: ago(2 * MIN) + n * 1000, agent: "claude-code", kind, payload });
+    const overloaded = () => ev("error", { message: "529 Overloaded", source: "api", statusCode: 529 });
+    // A 529 storm it got past, then a bad request it never got past.
+    const s = buildSession([ev("user.message", { text: "fix it" }), overloaded(), overloaded(), overloaded(), ev("assistant.message", { text: "on it" }), ev("llm.call", { ok: false, statusCode: 400, error: "invalid request" })]);
+    assert.equal(s.stats.llmErrors?.statusCode, 529, "the first failure");
+    const q = queue([sess("bad", 2 * MIN, { flags: s.flags, stats: s.stats })]);
+    assert.deepEqual(q.items.map((i) => [i.bucket, i.cause?.failure]), [["failed", "api 400"]]);
+  });
+
+  test("a Claude Code session that ran out of retries is labelled with the status it retried on", () => {
+    let n = 0;
+    const at = (k: number) => ago(2 * MIN) + k * 1000;
+    const ev = (kind: AgentEvent["kind"], payload: Record<string, unknown>, ts = at(++n)): AgentEvent => ({ id: `e${++n}`, v: 0, sessionId: "s", ts, agent: "claude-code", kind, payload });
+    const retry = (retryAttempt: number) => ev("error", { message: "529 overloaded", source: "api", statusCode: 529, errorClass: "overloaded", retryAttempt, maxRetries: 10 });
+    // The isApiErrorMessage line: an assistant.message and an error at one ts.
+    const text = "API Error: Repeated 529 Overloaded errors";
+    const events = [ev("user.message", { text: "fix it" }), retry(1), retry(2), retry(3)];
+    const ts = at(++n);
+    const s = buildSession([...events, ev("assistant.message", { text }, ts), ev("error", { message: text, source: "api" }, ts)]);
+    const q = queue([sess("cc", 2 * MIN, { flags: s.flags, stats: s.stats })]);
+    assert.deepEqual(q.items.map((i) => [i.bucket, i.cause?.failure]), [["failed", "api 529"]]);
+  });
+
   test("failed items with the same API cause are grouped", () => {
-    const failed = (id: string) => sess(id, MIN, { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 2, statusCode: 529 } as never } });
-    const q = queue([failed("a"), failed("b"), sess("c", MIN, { flags: [FLAGS.apiStall] })]);
+    const failed = (id: string) => sess(id, MIN, { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 2, statusCode: 529, unresolved: true, lastStatusCode: 529 } as never } });
+    const q = queue([failed("a"), failed("b"), sess("c", MIN, { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, unresolved: true } as never } })]);
     assert.equal(q.groups.length, 1, "api error (no status code) is a cause of its own, with one item");
     const [g] = q.groups;
     assert.deepEqual({ ...g, items: [...g!.items].sort() }, { bucket: "failed", cause: "api 529", count: 2, items: [workItemId("a"), workItemId("b")].sort() });
@@ -379,7 +417,7 @@ describe("stages and kinds", () => {
   });
 
   test("a failed item with no change is review, with kind research", () => {
-    const i = one([sess("f", 2 * MIN, { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } as never } })]);
+    const i = one([sess("f", 2 * MIN, { flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } as never } })]);
     assert.equal(i.bucket, "failed");
     assert.deepEqual(stageOf(i), ["review", "research"]);
     assert.equal(i.stageWhy, "api 529, last active 1m ago");
@@ -388,7 +426,7 @@ describe("stages and kinds", () => {
   test("with two sessions, the failed reason names whose end it times and the stage the item's last activity", () => {
     // From QA: the main session ended 6h ago on API errors, and its child worked on until 4h ago.
     const H = 60 * MIN;
-    const main = sess("m", 8 * H, { endedAt: ago(6 * H), flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529 } as never } });
+    const main = sess("m", 8 * H, { endedAt: ago(6 * H), flags: [FLAGS.apiStall], stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } as never } });
     const child = sess("m:sub:1", 5 * H, { endedAt: ago(4 * H), parent: { sessionId: "m" } });
     const i = one([main, child]);
     assert.deepEqual([i.bucket, i.sessionIds.length], ["failed", 2]);
@@ -578,7 +616,7 @@ describe("high-scale filters and batch ack selection", () => {
           repo: repo("/work/api", `fix/rate-${i}`),
           title: `api worker ${i}`,
           flags: [FLAGS.apiStall],
-          stats: { llmErrors: { count: 3, statusCode: 529 } as never },
+          stats: { llmErrors: { count: 3, statusCode: 529, unresolved: true, lastStatusCode: 529 } as never },
         }),
       );
     }
