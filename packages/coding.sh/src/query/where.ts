@@ -446,10 +446,21 @@ const KEY_LIST: KeyDef[] = [
   { name: "mcp", level: "event", type: "text", doc: "MCP server of a tool call", example: "mcp:github", sql: ["e.mcp"], get: (e) => [typeof e.payload?.tool === "string" && typeof e.payload.server === "string" ? e.payload.server : undefined], facet: {} },
   // events.error holds payload.error when it is text (written at insert; events_error indexes the rows that have one).
   // An error event (kind error) carries its text in payload.message instead, read from the payload.
+  // A failed tool call carries it in payload.output when the adapter sets no payload.error (Claude Code,
+  // Codex, Cursor, OpenCode, pi, T3 Code): read from the payload of tool.end rows with ok = 0 (events_ok).
   {
-    name: "error", level: "event", type: "text", match: "contains", doc: "Error text of a failed call, or an error event's message, contains (case-insensitive)", example: "error:ENOENT",
-    sql: ["e.error", "(CASE WHEN e.kind = 'error' AND json_type(e.payload, '$.message') = 'text' THEN json_extract(e.payload, '$.message') END)"], present: ["e.error IS NOT NULL", "e.kind = 'error'"],
-    get: (e) => [typeof e.payload?.error === "string" ? e.payload.error : undefined, e.kind === "error" && typeof e.payload?.message === "string" ? e.payload.message : undefined],
+    name: "error", level: "event", type: "text", match: "contains", doc: "Error text of a failed call (its error, or a failed tool call's output), or an error event's message, contains (case-insensitive)", example: "error:ENOENT",
+    sql: [
+      "e.error",
+      "(CASE WHEN e.kind = 'error' AND json_type(e.payload, '$.message') = 'text' THEN json_extract(e.payload, '$.message') END)",
+      "(CASE WHEN e.kind = 'tool.end' AND e.ok = 0 AND json_type(e.payload, '$.output') = 'text' THEN json_extract(e.payload, '$.output') END)",
+    ],
+    present: ["e.error IS NOT NULL", "e.kind = 'error'", "e.ok = 0"],
+    get: (e) => [
+      typeof e.payload?.error === "string" ? e.payload.error : undefined,
+      e.kind === "error" && typeof e.payload?.message === "string" ? e.payload.message : undefined,
+      e.kind === "tool.end" && e.payload?.ok === false && typeof e.payload.output === "string" ? e.payload.output : undefined,
+    ],
   },
   { name: "event.duration", level: "event", type: "number", unit: "ms", doc: "Event duration (30s, 2m)", example: "event.duration>30s", sql: ["e.duration_ms"], get: (e) => [num(e.durationMs)] },
   // Read from the session's start event (payload.user, .environment, .release: OTel and Langfuse trace
