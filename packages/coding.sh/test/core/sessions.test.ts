@@ -291,6 +291,190 @@ describe("failure detectors", () => {
     for (const cmd of ["git diff", "cat test.txt", "ls tests", "echo testing"]) assert.ok(!isVerifyCommand(cmd), cmd);
   });
 
+  // A session that starts in `cwd` and changes each file, with the file.change's own cwd when given;
+  // `{ run }` is a shell call there, `{ path, movedTo }` a move.
+  type Step = string | [path: string, cwd: string | undefined] | { run: string } | { path: string; movedTo: string };
+  const noVerification = (steps: Step[], cwd: string | undefined, verify?: string): boolean => {
+    const events = [ev("session.start", {}, { cwd })];
+    for (const f of steps) {
+      if (typeof f === "object" && "run" in f) {
+        events.push(...bash(f.run, true).map((e) => ({ ...e, cwd })));
+        continue;
+      }
+      if (typeof f === "object" && "movedTo" in f) {
+        events.push(ev("file.change", { path: f.path, op: "modify", movedTo: f.movedTo, tool: "apply_patch" }, { cwd }));
+        continue;
+      }
+      const [path, own] = typeof f === "string" ? [f, cwd] : f;
+      events.push(ev("file.change", { path, op: "create" }, { cwd: own }));
+    }
+    if (verify) events.push(...bash(verify, true));
+    const st = sessionState();
+    for (const e of events) foldSession(st, e);
+    const full = buildSession(events).flags.includes(FLAGS.noVerification);
+    assert.equal(sessionOf(st).flags.includes(FLAGS.noVerification), full, "the incremental fold agrees");
+    assert.equal(detectFlags(events).includes(FLAGS.noVerification), full, "detectFlags agrees");
+    return full;
+  };
+
+  it("no-verification: scratch files and prose docs need no check", () => {
+    const repo = "/work/demo";
+    // The scratch-only sessions an import flagged: a temp dir, a repo-local .claude-workspace, one doc.
+    for (const path of [
+      "/tmp/probe.py",
+      "/var/tmp/out.json",
+      "/dev/shm/x.sh",
+      "/private/tmp/claude-501/-work-demo/3f2a/scratchpad/check.sh",
+      "/var/folders/x1/abc123/T/claude/scratchpad/notes.json",
+      "/private/var/folders/x1/abc123/T/probe.py",
+      "/work/demo/.claude-workspace/plan.json",
+      ".claude-workspace/run.sh",
+      "docs/guide.md",
+      "/work/demo/README.md",
+      "notes.rst",
+    ]) {
+      assert.equal(noVerification([path], repo), false, path);
+    }
+    assert.equal(noVerification(["/tmp/a.py", ".claude-workspace/b.sh", "CHANGELOG.md"], repo), false, "several scratch files and docs");
+    // Windows temp folders, as the agent wrote them and as Git Bash names them.
+    const win = "C:\\Users\\user\\repo";
+    for (const path of [
+      "C:\\Users\\user\\AppData\\Local\\Temp\\claude\\scratchpad\\probe.ps1",
+      "c:/users/user/appdata/local/temp/x.py",
+      "/c/Users/user/AppData/Local/Temp/x.js",
+      "C:\\Windows\\Temp\\setup.log",
+      "C:\\tmp\\out.json",
+      "D:\\Temp\\out.json",
+      "C:\\Users\\user\\repo\\.claude-workspace\\notes.txt",
+    ]) {
+      assert.equal(noVerification([path], win), false, path);
+    }
+    assert.equal(noVerification(["/c/Users/user/AppData/Local/Temp/x.js"], "/c/Users/user/repo"), false, "a Git Bash cwd");
+  });
+
+  it("no-verification: code edits count, under a temp folder too", () => {
+    const repo = "/work/demo";
+    assert.equal(noVerification(["src/app.ts"], repo), true);
+    assert.equal(noVerification(["/tmp/probe.py", "docs/guide.md", "src/app.ts"], repo), true, "one code file among scratch files");
+    assert.equal(noVerification(["/tmp/probe.py", "src/app.ts"], repo, "npm test"), false, "a check clears it");
+    assert.equal(noVerification(["C:\\Users\\user\\repo\\src\\app.ts"], "C:\\Users\\user\\repo"), true);
+    assert.equal(noVerification(["package.json"], repo), true, "config is not prose");
+    assert.equal(noVerification(["requirements.txt"], repo), true, ".txt is not prose");
+    assert.equal(noVerification(["/work/demo/tmp/cache.py"], repo), true, "a repo folder named tmp is the repo's");
+    assert.equal(noVerification(["/TMP/probe.py"], repo), true, "a POSIX path is case-sensitive: /TMP is not /tmp");
+    // A clone or a worktree under a temp folder, made from a folder elsewhere: deeper than the temp folder itself.
+    assert.equal(noVerification(["/tmp/repo/src/app.ts"], "/home/user"), true, "a clone in /tmp");
+    assert.equal(noVerification(["/tmp/wt/app.py"], repo), true, "a git worktree add /tmp/wt");
+    assert.equal(noVerification(["/tmp/claude-501/proj/src/app.ts"], repo), true, "beside a scratchpad is not in it");
+    assert.equal(noVerification(["C:\\Users\\user\\AppData\\Local\\Temp\\wt\\src\\a.ts"], "C:\\Users\\user"), true);
+    // A session that ran in a temp folder may keep its project there: every temp edit counts.
+    assert.equal(noVerification(["/tmp/eval-x1/work/src/app.ts"], "/tmp/eval-x1/work"), true);
+    assert.equal(noVerification(["src/app.ts"], "/tmp/eval-x1/work"), true);
+    assert.equal(noVerification(["/private/tmp/eval-x1/work/src/app.ts"], "/tmp/eval-x1/work"), true, "macOS /private/tmp");
+    assert.equal(noVerification(["/tmp/eval/work/packages/b/src/x.ts"], "/tmp/eval/work/packages/a"), true, "a monorepo in a temp folder");
+    assert.equal(noVerification(["/tmp/probe.py"], "/tmp/eval-x1/work"), true, "a temp file beside a temp project");
+    assert.equal(noVerification(["/tmp/probe.py"], "/tmp"), true, "a session run in the temp folder itself");
+    // A later cd into a temp project: the file.change's own cwd counts, not only the first one.
+    assert.equal(noVerification([["/tmp/proj/main.py", "/tmp/proj"]], "/home/user"), true, "a file deeper in temp");
+    assert.equal(noVerification([["/tmp/main.py", "/tmp/proj"]], "/home/user"), true, "a file directly in temp");
+    assert.equal(noVerification(["/tmp/main.py", ["notes.md", "/tmp/proj"]], "/home/user"), true, "a later event's cwd");
+    // Windows: a drive path in any case, and a Git Bash cwd for a C:\ path.
+    assert.equal(noVerification(["C:\\Temp\\proj\\src\\a.ts"], "c:\\temp\\proj"), true);
+    assert.equal(noVerification(["C:\\Temp\\a.ts"], "c:\\temp\\proj"), true, "a file directly in a temp folder a cwd is under");
+    assert.equal(noVerification(["C:\\Users\\user\\AppData\\Local\\Temp\\run-1\\a.ts"], "/c/Users/user/AppData/Local/Temp/run-1"), true);
+    assert.equal(noVerification(["C:\\Users\\user\\AppData\\Local\\Temp\\a.ts"], "/c/users/USER/appdata/local/temp/run-1"), true);
+    // No event says where the session ran: a temp edit counts.
+    assert.equal(noVerification(["/tmp/probe.py"], undefined), true, "no cwd");
+    assert.equal(noVerification(["C:\\Windows\\Temp\\probe.ps1"], undefined), true, "no cwd on Windows");
+  });
+
+  it("no-verification: MDX and agent instruction or memory files count as edits", () => {
+    const repo = "/work/demo";
+    for (const path of [
+      "docs/page.mdx",
+      "CLAUDE.md",
+      "/work/demo/packages/a/AGENTS.md",
+      "GEMINI.md",
+      "skills/pdf/SKILL.md",
+      ".claude/agents/reviewer.md",
+      ".claude/commands/ship.md",
+      ".claude/rules/style.md",
+      ".codex/prompts/fix.md",
+      ".github/copilot-instructions.md",
+      ".github/instructions/ts.instructions.md",
+      "/home/user/.claude/projects/-work-demo/memory/MEMORY.md",
+    ]) {
+      assert.equal(noVerification([path], repo), true, path);
+    }
+  });
+
+  it("no-verification: every agent's instruction files count, in any case, and every doc in a dot-folder", () => {
+    const repo = "/work/demo";
+    for (const path of [
+      "AGENT.md",
+      "agents.md",
+      "Agents.md",
+      "AGENTS.local.md",
+      "AGENTS.override.md",
+      "claude.md",
+      "CLAUDE.local.md",
+      "gemini.md",
+      "skills/pdf/skill.md",
+      ".factory/droids/reviewer.md",
+      ".factory/commands/ship.md",
+      ".opencode/agent/review.md",
+      ".opencode/command/fix.md",
+      ".github/agents/triage.agent.md",
+      ".devin/knowledge.md",
+      ".amp/notes.md",
+      ".Claude/agents/x.md",
+      ".github/pull_request_template.md",
+    ]) {
+      assert.equal(noVerification([path], repo), true, path);
+    }
+    for (const path of ["docs/agents-guide.md", "docs/my.agents.md", "../docs/guide.md", "./README.md"]) {
+      assert.equal(noVerification([path], repo), false, path);
+    }
+  });
+
+  it("no-verification: a temp edit counts once a shell call brings it into the project", () => {
+    const repo = "/home/u/repo";
+    const pad = "/tmp/claude-1000/-home-u-repo/s1/scratchpad";
+    assert.equal(noVerification(["/tmp/a.py", { run: "cp /tmp/a.py src/a.py" }], repo), true, "cp");
+    assert.equal(noVerification(["/tmp/a.py", { run: "mv /tmp/a.py src/" }], repo), true, "mv into a folder");
+    assert.equal(noVerification(["/tmp/a.py", { run: "cat > src/a.py <<'EOF'\nprint(1)\nEOF" }], repo), true, "a heredoc into the project");
+    assert.equal(noVerification([`${pad}/fix.py`, { run: `python ${pad}/fix.py` }], repo), true, "a scratchpad script run");
+    assert.equal(noVerification(["/tmp/x.patch", { run: "git apply /tmp/x.patch" }], repo), true, "a patch applied");
+    assert.equal(noVerification(["/tmp/t.js", { run: "npx jscodeshift -t /tmp/t.js src" }], repo), true, "a codemod");
+    assert.equal(noVerification(["/tmp/a.py", { run: "cd /tmp && python a.py" }], repo), true, "named by its base name");
+    assert.equal(noVerification(["C:\\Users\\u\\AppData\\Local\\Temp\\fix.ps1", { run: "pwsh -File $env:TEMP\\fix.ps1" }], "C:\\Users\\u\\repo"), true, "Windows");
+    // A shell call that neither names the temp file nor writes a project file needs no check.
+    assert.equal(noVerification(["/tmp/a.py", { run: "ls" }, { run: "git status" }], repo), false, "unrelated commands");
+    assert.equal(noVerification(["/tmp/a.py", { run: "python data.py > /tmp/out.txt" }], repo), false, "another name, a write outside the project");
+    assert.equal(noVerification(["/tmp/a.py", { run: "echo done > notes.md" }], repo), false, "a doc written in the project");
+    assert.equal(noVerification([{ run: "python /tmp/a.py" }, "/tmp/a.py"], repo), false, "a name before the edit");
+    assert.equal(noVerification(["/tmp/a.py", { run: "cp /tmp/a.py src/a.py" }], repo, "pytest"), false, "a check clears it");
+  });
+
+  it("no-verification: a move counts when either end needs a check", () => {
+    const repo = "/work/demo";
+    assert.equal(noVerification([{ path: "/tmp/draft.py", movedTo: "src/app.py" }], repo), true, "a scratch file moved into the project");
+    assert.equal(noVerification([{ path: "docs/a.md", movedTo: "src/a.ts" }], repo), true, "a doc moved to code");
+    assert.equal(noVerification([{ path: "src/a.ts", movedTo: "docs/a.md" }], repo), true, "code moved to a doc");
+    assert.equal(noVerification([{ path: "docs/a.md", movedTo: "docs/b.md" }], repo), false, "a doc renamed");
+    assert.equal(noVerification([{ path: "/tmp/a.py", movedTo: "/tmp/b.py" }], repo), false, "a temp file renamed");
+  });
+
+  it("no-verification: a temp path is read with . and .. resolved, and Git Bash only for Windows temp folders", () => {
+    const repo = "/work/demo";
+    assert.equal(noVerification(["/tmp/claude/s1/scratchpad/../../../repo/src/a.py"], repo), true, "out of a scratchpad into a clone");
+    assert.equal(noVerification(["/tmp/claude/scratchpad/../../../work/demo/src/a.py"], repo), true, "out of temp altogether");
+    assert.equal(noVerification(["/tmp/./probe.py"], repo), false, "a . stays in the temp folder");
+    assert.equal(noVerification(["/x/tmp/a.py"], "/home/user"), true, "a Linux folder named x");
+    assert.equal(noVerification(["/c/tmp/a.py"], "/c/Users/user/repo"), true, "Git Bash /c/tmp is not read as a temp folder");
+    assert.equal(noVerification(["/c/Windows/Temp/a.py"], "/c/Users/user/repo"), false, "Git Bash /c/Windows/Temp is");
+  });
+
   it("no-verification: proof checker commands clear the flag while unverified proof edits keep it", () => {
     for (const cmd of [
       "lake env lean Proof/Bound.lean",
