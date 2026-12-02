@@ -274,6 +274,15 @@ function agentWhere(agent: string, where: Query | undefined): Query {
   return andQuery(where ?? {}, { t: "or", items: [cmp] });
 }
 
+/** What a tool says about a where's sort: and limit: when it orders and counts its rows its own way. */
+function ignoredDirectives(where: Query | undefined, how: string): string | undefined {
+  const d: string[] = [];
+  if (where?.sort) d.push("sort:");
+  if (where?.limit !== undefined) d.push("limit:");
+  if (!d.length) return undefined;
+  return `${d.join(" and ")} in where ${d.length > 1 ? "do" : "does"} not apply here: ${how}.${where?.sort ? " sessions_list orders by sort:." : ""}`;
+}
+
 function queryToolError(e: unknown): unknown {
   if (e instanceof QueryError) return new ToolError(`Invalid where at character ${e.offset + 1}: ${e.message}.${e.next.length ? ` ${e.next.join("; ")}` : ""}`, { reason: e.reason, offset: e.offset });
   if (e instanceof QueryUnsupported) return new ToolError(e.message, { reason: e.reason });
@@ -677,7 +686,7 @@ function toolDefs(): PagedTool[] {
       name: "sessions_list",
       title: "List sessions",
       description:
-        "List captured agent sessions, newest first, with turns, tool calls/errors, tokens, cost, failure flags and derails (where and when a run went off the rails). For text inside sessions use search.",
+        "List captured agent sessions, newest first or by where's sort:, with turns, tool calls/errors, tokens, cost, failure flags and derails (where and when a run went off the rails). For text inside sessions use search.",
       inputSchema: input({
         agent: AGENT,
         repo: REPO,
@@ -722,10 +731,15 @@ function toolDefs(): PagedTool[] {
           };
           const win = listWindow(q, where);
           if (win) page.window = win;
+          const notes: string[] = [];
+          // Rows come from the limit argument: say so when a limit: in where asks for another count.
+          if (p.sortedNewest) notes.push(`This store has no query path: sort: ordered the newest ${p.sortedNewest} sessions only. Narrow since or where.`);
+          if (where?.limit !== undefined && where.limit !== limit) notes.push(`limit:${where.limit} in where does not set the rows here: pass the limit argument.`);
           if (hidden) {
             page.hiddenChildren = hidden;
-            page.note = `${hidden} child ${hidden === 1 ? "session" : "sessions"} not shown: pass includeSubagents: true to list them.`;
+            notes.push(`${hidden} child ${hidden === 1 ? "session" : "sessions"} not shown: pass includeSubagents: true to list them.`);
           }
+          if (notes.length) page.note = notes.join(" ");
           return page;
         } catch (e) {
           throw queryToolError(e);
@@ -867,6 +881,7 @@ function toolDefs(): PagedTool[] {
         const text = strArg(a, "query") ?? "";
         const raw = where ? await searchWhere(ctx.index, text, where, opts).catch((e) => Promise.reject(queryToolError(e))) : await ctx.index.search(text, opts);
         const page = raw.slice(offset, offset + limit);
+        const ignored = ignoredDirectives(userWhere, "search ranks hits by match, and the limit argument sets the rows");
         const sessions = new Map<string, { title?: string; agent?: string }>();
         const short = page.length ? await shortIds(ctx) : (id: string) => id;
         for (const h of page) {
@@ -876,13 +891,15 @@ function toolDefs(): PagedTool[] {
         }
         // A hit keeps its session's full id, the one an agent compares and keeps; shortId beside it is the shortest that resolves today.
         // shortId, like eventId and at, is not in the output schema: every declared byte costs context in every turn (test/mcp/toolevals.test.ts).
-        return {
+        const r: Obj = {
           hits: page.map((h) => {
             const s = sessions.get(h.event.sessionId);
             return { sessionId: h.event.sessionId, shortId: short(h.event.sessionId), eventId: h.event.id, agent: s?.agent ?? h.event.agent, kind: h.event.kind, at: iso(h.event.ts), snippet: clip(h.snippet, 240) ?? "", sessionTitle: s?.title };
           }),
           ...(raw.length > offset + limit ? { nextCursor: String(offset + limit) } : {}),
         };
+        if (ignored) r.note = ignored;
+        return r;
       },
     },
     {
@@ -1031,7 +1048,10 @@ function toolDefs(): PagedTool[] {
         const q = query(a, c, { sinceDefault: "7d", topLevel: false });
         const where = whereArg(a, c.now());
         if (where) q.query = where;
-        return usage(ctx.index, q, (strArg(a, "groupBy") ?? "day") as UsageGroup, numArg(a, "limit", 31), { baseline: a.baseline === true }).catch((e) => Promise.reject(queryToolError(e)));
+        const r = await usage(ctx.index, q, (strArg(a, "groupBy") ?? "day") as UsageGroup, numArg(a, "limit", 31), { baseline: a.baseline === true }).catch((e) => Promise.reject(queryToolError(e)));
+        const ignored = ignoredDirectives(where, "usage orders its groups and topSessions itself, and the limit argument sets the groups");
+        if (ignored) r.notes = [...((r.notes as string[] | undefined) ?? []), ignored];
+        return r;
       },
     },
     {

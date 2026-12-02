@@ -137,6 +137,14 @@ Beside other event keys they match on their own:
 `id:`, `parent:`, `is:root` or `is:child` decides that itself, so `--where is:child` lists
 subagents. The MCP tool `sessions_list` does the same with `includeSubagents` and `where`.
 
+`sessions_list` orders its rows by a `sort:` in `where`, as `sessions` does, and pages in that
+order. On a store plugin with no query path it sorts the newest 20,000 sessions, and adds a note
+when there were more.
+
+The `limit` argument of `sessions_list` sets the rows: a `limit:` in `where` that differs from it
+adds a `note` saying so. The MCP tools `search` and `usage` take the same `where` but order their
+rows their own way: a `sort:` or `limit:` there adds a note that it does not apply.
+
 `sessions` also leaves out trial sessions, the ones eval, compare and exp runs start, unless you
 pass `--include-runs`. It ends with how many it left out. A query with `is:run` or `run:` decides
 that itself.
