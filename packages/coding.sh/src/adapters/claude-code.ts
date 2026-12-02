@@ -919,7 +919,9 @@ export const claudeCode: Adapter = {
   //    count (cache_creation) that is not such a whole number reads as missing before the two are summed, and gives
   //    no 1-hour hint. A cache-write total (cache_creation_input_tokens) that is not one reads as missing too, so
   //    the two are summed in its place, as OTLP does.
-  parseVersion: 26,
+  // 27 (0.1.9): each advisor_message iteration in a response's usage.iterations is an llm.call of its own, with the
+  //    advisor's model and tokens (payload.advisor, executorMessageId), counted once per response.
+  parseVersion: 27,
 
   detect() {
     const dir = claudeConfigDir();

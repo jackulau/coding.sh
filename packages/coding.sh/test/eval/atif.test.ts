@@ -4,11 +4,14 @@ import { readFileSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import { claudeCode } from "../../src/adapters/claude-code.ts";
+import { applyPricing, pricesFor } from "../../src/core/pricing.ts";
+import { buildSession } from "../../src/core/sessions.ts";
 import { parseToml } from "../../src/core/toml.ts";
 import type { AgentEvent, EvalTask, Session } from "../../src/core/types.ts";
 import { ATIF_VERSION, atifFromStore, toAtif, type AtifTrajectory } from "../../src/eval/atif.ts";
 import { exportHarbor, harborTaskName } from "../../src/eval/task.ts";
-import { assertGolden, FIXTURES } from "../adapters/_helpers.ts";
+import { assertGolden, collect, FIXTURES, testCtx } from "../adapters/_helpers.ts";
 import { BUGGY, FakeSnapshots, MemBlobs, MemIndex, tempDir } from "../helpers-eval.ts";
 
 const SID = "11111111-2222-4333-8444-555555555555";
@@ -168,6 +171,37 @@ describe("toAtif", () => {
     await index.putEvents(events);
     const fromStore = await atifFromStore(index, SID);
     assert.deepEqual(fromStore, t);
+  });
+});
+
+describe("toAtif with an advisor call", () => {
+  it("adds the advisor's tokens and cost to the executor's step, which keeps its tool calls", async () => {
+    // scripts/e2e/claude-advisor-capture.mjs: the response that calls Read consulted the advisor
+    // (claude-fable-5-2, 75,646 input and 7,014 output tokens); the next one ends the turn.
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    try {
+      process.env.CLAUDE_CONFIG_DIR = join(FIXTURES, "claude-code", "advisor", "config");
+      const events = applyPricing(await collect(claudeCode.backfill!(testCtx().ctx)), pricesFor());
+      const s = buildSession(events);
+      const t = toAtif(s, events);
+      assert.deepEqual(validateAtif(t), []);
+      const shape = t.steps.map((x) => [x.source, x.model_name, (x.tool_calls ?? []).map((c) => c.function_name)]);
+      assert.deepEqual(shape, [["user", undefined, []], ["agent", "claude-sonnet-4-5", ["Read"]], ["agent", "claude-sonnet-4-5", []]]);
+      const step = t.steps[1]!;
+      assert.equal(step.llm_call_count, 2);
+      assert.equal(step.metrics!.prompt_tokens, 120 + 75_646);
+      assert.equal(step.metrics!.completion_tokens, 30 + 7_014);
+      const advisorUsd = (75_646 * 8 + 7_014 * 40) / 1e6;
+      assert.ok(Math.abs(step.metrics!.cost_usd! - 0.00081 - advisorUsd) < 1e-9);
+      assert.equal(t.steps[2]!.llm_call_count, 1);
+      // The trajectory's totals are the session's.
+      assert.equal(t.final_metrics!.total_prompt_tokens, s.stats.usage!.inputTokens);
+      assert.ok(Math.abs(t.final_metrics!.total_cost_usd! - s.stats.usage!.costUsd!) < 1e-9);
+      const calls = (step.extra!.coding_sh as { advisor_calls?: { model_name?: string }[] }).advisor_calls;
+      assert.deepEqual(calls?.map((c) => c.model_name), ["claude-fable-5-2"]);
+    } finally {
+      process.env.CLAUDE_CONFIG_DIR = prev;
+    }
   });
 });
 

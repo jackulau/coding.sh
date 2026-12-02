@@ -69,6 +69,16 @@ describe("modelMix", () => {
     );
   });
 
+  it("leaves advisor calls out: an advisor on another model is not a fallback", () => {
+    const { rs, events } = world();
+    const advisor = call("claude-fable-5-2", { payload: { responseModel: "claude-fable-5-2", ok: true, advisor: true } });
+    events.get("A-t0")!.push(advisor);
+    assert.deepEqual(answeredBy(events.get("A-t0")!), ["claude-sonnet-5-5-20261001"]);
+    const m = modelMix(rs.filter((r) => r.bundleId === "A"), [], events, sonnet);
+    assert.deepEqual(m?.off.baseline, 1, "only A-t1, which fell back");
+    assert.equal(m?.models["claude-fable-5-2"], undefined);
+  });
+
   it("says nothing when every run stayed on the model, the bundle names none, or names an alias", () => {
     const { rs, events } = world();
     const A = rs.filter((r) => r.bundleId === "A" && r.taskId !== "t1");

@@ -27,6 +27,15 @@
 // message's final usage, so timing from it would give the whole response's tokens
 // to a few lines. Such a call has no durationMs, ttftMs or tokensPerSec; it is
 // stamped at its first block. The full transcript's copy, with the same id, has them.
+//
+// Advisor calls: when the model consults the advisor tool, the response's
+// `usage.iterations` holds one `message` entry per executor step and one
+// `advisor_message` entry per advisor call, with the advisor's own model and token
+// counts. The top-level usage is the sum of the `message` entries only, so each
+// advisor entry is one more llm.call (payload.advisor, keyed by the response's
+// message.id and its place in the list), priced at its own model. It has no
+// messageId of its own: that is the executor's response, which a proxy's copy
+// pairs with (core/call-copies.ts).
 import type { AgentEvent, AgentId, Usage } from "../../schema/index.ts";
 import { billableUsage, promptTokens, tierValue } from "../../core/pricing.ts";
 import { dateMs } from "../../core/dates.ts";
@@ -117,6 +126,28 @@ interface PendingCall {
   /** usage.cache_creation.ephemeral_1h_input_tokens and usage.inference_geo (not global), for pricing. */
   cacheWrite1hTokens?: number;
   inferenceGeo?: string;
+  /** The advisor calls in this response (usage.iterations), from the last line that listed any. */
+  advisors?: AdvisorCall[];
+}
+
+/** One `advisor_message` entry of a response's usage.iterations: an advisor call with its own model and tokens. */
+interface AdvisorCall {
+  /** Its place in usage.iterations, for its id. */
+  index: number;
+  model?: string;
+  usage?: Usage;
+  cacheWrite1hTokens?: number;
+  inferenceGeo?: string;
+}
+
+/** The advisor calls in a response's usage (`iterations` entries of type `advisor_message`), or undefined when there are none. */
+function advisorCalls(u: unknown): AdvisorCall[] | undefined {
+  const out: AdvisorCall[] = [];
+  arr(obj(u).iterations).forEach((it, index) => {
+    if (!isObj(it) || it.type !== "advisor_message") return;
+    out.push({ index, model: str(it.model), usage: anthropicUsage(it), ...anthropicPriceHints(it) });
+  });
+  return out.length ? out : undefined;
 }
 
 interface ToolUse {
@@ -409,6 +440,8 @@ export class ClaudeTranscriptConverter {
       this.pending.serviceTier = tierValue(obj(m.usage).service_tier) ?? this.pending.serviceTier;
       this.pending.speed = tierValue(obj(m.usage).speed) ?? this.pending.speed;
       if (isObj(m.usage)) Object.assign(this.pending, anthropicPriceHints(m.usage));
+      // Each block line repeats the response's usage: its advisor calls count once, with the call.
+      this.pending.advisors = advisorCalls(m.usage) ?? this.pending.advisors;
       this.pending.stopReason = str(m.stop_reason) ?? this.pending.stopReason;
       const routing = obj(obj(obj(m.provider_metadata).gateway).routing);
       this.pending.gatewaySessionId = str(routing.clientSessionId) ?? this.pending.gatewaySessionId;
@@ -778,6 +811,23 @@ export class ClaudeTranscriptConverter {
       },
       { key: [p.msgId], durationMs, usage: p.usage, model: p.model ?? this.model },
     );
+    for (const a of p.advisors ?? []) {
+      em.emit(
+        "llm.call",
+        {
+          provider: "anthropic",
+          responseModel: a.model,
+          ok: true,
+          // An advisor tool call inside the executor's response `executorMessageId`: not a turn of the
+          // main model, so model switches, cache breaks and context size leave it out.
+          advisor: true,
+          executorMessageId: p.msgId,
+          cacheWrite1hTokens: a.cacheWrite1hTokens,
+          inferenceGeo: a.inferenceGeo,
+        },
+        { key: [p.msgId, "advisor", a.index], usage: a.usage, model: a.model },
+      );
+    }
     this.push(em);
   }
 

@@ -14,10 +14,14 @@
 //                           the child session is embedded in subagent_trajectories (depth ≤ 3)
 //   context.compact       → step source "system"
 //   assistant.message with no model call (agents that don't record llm.call) → an agent step
+//   llm.call of an advisor (payload.advisor, Claude Code) → no step of its own: its tokens and cost add
+//                           to the executor's step (the one with its executorMessageId), llm_call_count
+//                           counts it, and extra.coding_sh.advisor_calls names its model
 // Everything coding.sh knows that ATIF has no field for goes under extra.coding_sh.
 // Strings go through the secrets redactor (src/core/redact.ts); `mode: "metadata"`
 // drops text, tool input and output as capture.mode="metadata" does.
 import { isoMs } from "../core/dates.ts";
+import { isAdvisorCall } from "../core/models.ts";
 import { createRedactor, toMetadata, type Redactor } from "../core/redact.ts";
 import type { AgentEvent, Session } from "../core/types.ts";
 
@@ -119,6 +123,21 @@ function metricsOf(e: AgentEvent): AtifMetrics | undefined {
   return Object.keys(m).length ? m : undefined;
 }
 
+/** Two calls' metrics in one step: each count summed where either has it. */
+function addMetrics(a: AtifMetrics | undefined, b: AtifMetrics | undefined): AtifMetrics | undefined {
+  if (!a || !b) return a ?? b;
+  const add = (x?: number, y?: number) => (x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0));
+  const writes = (m: AtifMetrics) => (m.extra?.coding_sh as { cache_write_tokens?: number } | undefined)?.cache_write_tokens;
+  const write = add(writes(a), writes(b));
+  return compact<AtifMetrics>({
+    prompt_tokens: add(a.prompt_tokens, b.prompt_tokens),
+    completion_tokens: add(a.completion_tokens, b.completion_tokens),
+    cached_tokens: add(a.cached_tokens, b.cached_tokens),
+    cost_usd: add(a.cost_usd, b.cost_usd),
+    extra: write ? { coding_sh: { cache_write_tokens: write } } : undefined,
+  });
+}
+
 function argumentsOf(input: unknown): Record<string, unknown> {
   if (isObj(input)) return input;
   if (input === undefined || input === null) return {};
@@ -160,6 +179,8 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
   }
 
   const steps: AtifStep[] = [];
+  /** The agent step of each model call, by its messageId: where an advisor call's usage goes. */
+  const callSteps = new Map<string, AtifStep>();
   const usedReplies = new Set<string>();
   let agentStep: AtifStep | undefined;
   const subs: AtifTrajectory[] = [];
@@ -180,6 +201,7 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
       for (const k of ["provider", "stopReason", "ttftMs", "tokensPerSec", "ok", "error"] as const) if (e.payload[k] !== undefined) extra[k] = e.payload[k];
       if (e.durationMs !== undefined) extra.durationMs = e.durationMs;
       const id = str(e.payload.messageId);
+      if (id) callSteps.set(id, step);
       const reply = id ? replies.get(id) : undefined;
       if (reply) {
         step.message = r(str(reply.payload.text) ?? "");
@@ -198,9 +220,20 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
         steps.push(compact({ step_id: steps.length + 1, timestamp: iso(e.ts), source: "user" as const, message: r(str(e.payload.text) ?? ""), extra: { coding_sh: { event_id: e.id } } }));
         break;
       }
-      case "llm.call":
-        agentStep = newAgentStep(e, true);
+      case "llm.call": {
+        const exec = isAdvisorCall(e) ? callSteps.get(str(e.payload.executorMessageId) ?? "") : undefined;
+        if (!exec) {
+          agentStep = newAgentStep(e, true);
+          break;
+        }
+        // An advisor call made inside the executor's response: part of that step, not a turn of its own.
+        const m = metricsOf(e);
+        exec.metrics = addMetrics(exec.metrics, m);
+        exec.llm_call_count = (exec.llm_call_count ?? 1) + 1;
+        const extra = (exec.extra ??= {}).coding_sh as Record<string, unknown>;
+        ((extra.advisor_calls ??= []) as unknown[]).push(compact({ event_id: e.id, model_name: str(e.payload.responseModel) ?? e.model, metrics: m }));
         break;
+      }
       case "assistant.message": {
         if (usedReplies.has(e.id)) break;
         const id = str(e.payload.messageId);

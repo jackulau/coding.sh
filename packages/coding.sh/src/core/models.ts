@@ -42,6 +42,9 @@ export const modelOf = (e: AgentEvent): string | undefined => {
   return undefined;
 };
 
+/** A call the executor's response made to an advisor model (Claude Code's `advisor_message` iterations): it counts in cost and per-model calls, not as a turn of the main model. */
+export const isAdvisorCall = (e: AgentEvent): boolean => e.kind === "llm.call" && e.payload.advisor === true;
+
 export const isRefusal = (e: AgentEvent): boolean => typeof e.payload.stopReason === "string" && REFUSAL_STOPS.has(e.payload.stopReason.toLowerCase());
 
 const failed = (e: AgentEvent): boolean => e.payload.ok === false || (typeof e.payload.statusCode === "number" && e.payload.statusCode >= 400);
@@ -232,6 +235,7 @@ export function foldModels(s: ModelState, e: AgentEvent): void {
   const model = modelOf(e);
   if (!model) return;
   s.all.set(model, (s.all.get(model) ?? 0) + 1);
+  if (isAdvisorCall(e)) return;
   foldScope(s, e, model);
   if (e.subagentId) return;
   const i = s.n++;

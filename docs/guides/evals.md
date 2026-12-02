@@ -279,7 +279,8 @@ version 1.4, with `[task] name = "coding-sh/<task>"` and an explicit
 session goes to `solution/trajectory.json` as an ATIF-v1.8 trajectory, where Harbor does not show
 it to the agent. `--format atif` writes only `trajectory.json`. Each user message, model call
 and tool call becomes a step. Tool results land in the step's observation. Token counts and cost
-go into the step's metrics. Subagent sessions are embedded under the `Agent` call that started
+go into the step's metrics. An advisor call is not a step: its tokens and cost go into the metrics
+of the step that asked for it. Subagent sessions are embedded under the `Agent` call that started
 them. Text is redacted as capture is (`capture.redact`), and `capture.mode = "metadata"` leaves it
 out. Fields with no ATIF equivalent go under `extra.coding_sh`. Both outputs pass Harbor 0.25's
 own loaders (`TaskConfig` and `Trajectory`).
@@ -2363,7 +2364,8 @@ note: 4 runs of baseline and 5 runs of candidate, over 2 tasks, had model calls 
 
 Model ids match without a provider prefix, a date suffix or a `[1m]` tag. An arm is checked only
 when at least one of its calls was answered by the model it names, so an alias such as `sonnet`
-never reads as a fallback. `--json` carries `report.modelMix`: the model each arm asked for,
+never reads as a fallback. Claude Code advisor calls are left out: an advisor on another model
+is not a fallback. `--json` carries `report.modelMix`: the model each arm asked for,
 `off` runs per arm, calls per answering model and the number of tasks.
 
 ### Iterate on a comparison

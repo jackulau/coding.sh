@@ -160,6 +160,29 @@ describe("helper models and subagents are not a switch", () => {
     assert.equal(s.model, SONNET_55);
   });
 
+  it("advisor calls (Claude Code's advisor_message iterations) count by model but are no switch and break no cache", () => {
+    reset();
+    const FABLE = "claude-fable-5-2";
+    const cached = { usage: { inputTokens: 100, cacheReadTokens: 50_000, outputTokens: 20 } };
+    const advisor = (o: Partial<AgentEvent> = {}) => call(FABLE, { advisor: true, executorMessageId: "msg_1" }, { usage: { inputTokens: 60_000, outputTokens: 500 }, ...o });
+    const sub = { subagentId: "agent-1" };
+    const s = buildSession([
+      ...times(3, () => call(SONNET_55, {}, cached)),
+      // The last responses asked the advisor twice: on the main model's own counts, a hand-over to it.
+      advisor(),
+      advisor(),
+      ...times(2, () => call(SONNET_55, {}, { ...cached, ...sub })),
+      // In a subagent a change of model with no record is a switch at once.
+      advisor(sub),
+    ]);
+    assert.equal(s.stats.modelSwitch, undefined);
+    assert.ok(!s.flags.includes(FLAGS.modelSwitch), s.flags.join(","));
+    assert.deepEqual(s.stats.models, { [SONNET_55]: 5, [FABLE]: 3 });
+    assert.equal(s.model, SONNET_55);
+    // An advisor call reads none of the executor's 50,000 cached tokens: not a cache break.
+    assert.equal(s.stats.cacheBreaks, undefined);
+  });
+
   it("one model: no models, no switch, no flags", () => {
     reset();
     const s = buildSession(times(5, () => call(SONNET_55)));

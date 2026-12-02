@@ -321,6 +321,14 @@ order.
   between lines of one `message.id`. They are one `llm.call` with the usage counted once, timed from
   the `api-request` line that starts the request (`apiRequestId`; `requestId` is the API's
   `req_…`). Verified by `scripts/e2e/claude-subagent-capture.mjs`.
+- **Claude Code:** advisor calls appear only in the asking response's `message.usage.iterations`,
+  as `advisor_message` entries with their own `model` and tokens. coding.sh takes the top-level
+  `usage` as the response's own tokens. `scripts/e2e/claude-advisor-capture.mjs` checks that
+  Claude Code 2.1.319 writes the iterations as the API sent them.
+- **Claude Code:** each `advisor_message` becomes an `llm.call` of its own, counted once per
+  response, with `payload.advisor: true` and the response's id in `payload.executorMessageId`. It
+  counts in cost, tokens and `stats.models`. Model switches, cache breaks and context size leave it
+  out.
 - **Claude Code:** a model call is timed only when coding.sh read the line that starts it: its
   `api-request` line, or, in transcripts without them (older versions), the prompt or tool results
   just before it. A hook reads the last 8 MB of a transcript, which can start in the middle of a

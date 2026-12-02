@@ -5,7 +5,7 @@
 // stats.modelSwitch sees a hand-over inside one session; this also catches a run
 // whose every call the other model answered.
 import type { AgentEvent, HarnessBundle, RunResult } from "../core/types.ts";
-import { modelOf } from "../core/models.ts";
+import { isAdvisorCall, modelOf } from "../core/models.ts";
 
 export interface ModelMix {
   /** The model each arm's bundle asks for. */
@@ -29,11 +29,11 @@ export function modelKey(id: string): string {
     .replace(/-\d{8}$/, "");
 }
 
-/** The models that answered a run's own model calls, one entry per call; subagents' calls are left out. */
+/** The models that answered a run's own model calls, one entry per call; subagents' and advisor calls are left out. */
 export function answeredBy(events: readonly AgentEvent[]): string[] {
   const out: string[] = [];
   for (const e of events) {
-    if (e.kind !== "llm.call" || e.subagentId) continue;
+    if (e.kind !== "llm.call" || e.subagentId || isAdvisorCall(e)) continue;
     const m = modelOf(e);
     if (m) out.push(m);
   }
