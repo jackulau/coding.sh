@@ -211,6 +211,10 @@ records pointing at Vercel. The project's domain settings 301 `www.coding.sh` to
 touches the site, `docs/`, the CLI reference sources, the schema, the SDK, `install.sh` or
 `CHANGELOG.md`. It runs on the self-hosted desk runner.
 
+The nav's GitHub star count is read when the site is deployed, so the workflow also deploys every
+six hours to keep it current. A scheduled run pings no search engine, and when GitHub gives no
+count it stops without deploying, so the live nav keeps the count it has.
+
 `apps/site/scripts/vercel-config.mjs` writes `dist/vercel.json` from `worker/moved.ts` and
 `public/_headers`: the moved-page redirects, www to the apex, the headers, and the noindex rules
 the worker set. Vercel runs no build; the workflow uploads `dist` as it is.
@@ -218,6 +222,12 @@ the worker set. Vercel runs no build; the workflow uploads `dist` as it is.
 The workflow deploys only when the `VERCEL_TOKEN` secret is set. Without it the run builds and
 checks the site, then writes a "Site not deployed" warning and a summary, and https://coding.sh
 keeps serving the previous deploy. To set it: `gh secret set VERCEL_TOKEN`.
+
+Before it deploys, the workflow asks Vercel for the project with the token. When Vercel rejects the
+token (it expired or was revoked) or the token cannot see the project, the run fails at the
+"Deploy token" step and says which. A token made with an expiry date stops deploys on that date.
+To replace it, make a token at https://vercel.com/account/tokens scoped to the
+`jack-github12s-projects` team and run `gh secret set VERCEL_TOKEN`.
 
 Or deploy from your machine, with your own Vercel login:
 

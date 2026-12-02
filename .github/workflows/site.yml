@@ -20,6 +20,10 @@ on:
       - "packages/coding.sh/package.json"
       - "packages/sdk/**"
       - ".github/workflows/site.yml"
+  # The nav's star count is read when the site is deployed (the Star count step), and main can go
+  # days without a change to the site. A deploy every six hours keeps the count current.
+  schedule:
+    - cron: "17 */6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -36,6 +40,10 @@ jobs:
     environment:
       name: production
       url: https://coding.sh
+    # The two IDs name the project, so the run needs no `vercel link`.
+    env:
+      VERCEL_ORG_ID: team_8fC53H833QIj4TRacHGNrTsQ
+      VERCEL_PROJECT_ID: prj_hYh07lIzxy9qY7336K1XjFBsIlKW
     steps:
       - uses: actions/checkout@v5
         with:
@@ -60,6 +68,11 @@ jobs:
         run: |
           stars=$(node scripts/stars.mjs || true)
           if [ -n "$stars" ]; then echo "SITE_GITHUB_STARS=$stars" >> "$GITHUB_ENV"
+          elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            # A scheduled run deploys only to refresh the count. Without one it would take the
+            # count off the live nav, so it stops and coding.sh keeps its last deploy.
+            echo "::error title=No star count::GitHub gave no star count, so the scheduled refresh stops and coding.sh keeps its last deploy."
+            exit 1
           else echo "::warning title=No star count::GitHub gave no star count, so the nav is built without one."
           fi
 
@@ -95,15 +108,37 @@ jobs:
             echo "The build and checks passed, but \`VERCEL_TOKEN\` is not set, so https://coding.sh still serves the previous deploy." >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # dist is uploaded as built: Vercel runs no build. The two IDs name the
-      # project, so the run needs no `vercel link`.
+      # A Vercel token can be made with an expiry date. After it, `vercel deploy` says only "Could
+      # not retrieve Project Settings", which is how every deploy failed from 2026-11-28 to
+      # 2026-12-02. The project lookup comes first, so a rejected token fails here and says why.
+      - name: Deploy token
+        if: steps.creds.outputs.ok == 'true'
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+        run: |
+          body="$RUNNER_TEMP/vercel-project.json"
+          code=$(curl -s -o "$body" -w "%{http_code}" --connect-timeout 5 --max-time 20 \
+            -H "Authorization: Bearer $VERCEL_TOKEN" \
+            "https://api.vercel.com/v9/projects/$VERCEL_PROJECT_ID?teamId=$VERCEL_ORG_ID") || code=000
+          case $code in
+            200) echo "VERCEL_TOKEN can read the project"; exit 0 ;;
+            401 | 403 | 404)
+              if grep -q '"invalidToken":true' "$body"; then why="Vercel does not accept VERCEL_TOKEN: it expired or was revoked."
+              else why="VERCEL_TOKEN cannot read project $VERCEL_PROJECT_ID in team $VERCEL_ORG_ID (HTTP $code): its scope is another team, or the project is gone."
+              fi ;;
+            *) echo "::warning title=Vercel API::The project lookup answered $code. Deploying anyway."; exit 0 ;;
+          esac
+          fix="Make a token at https://vercel.com/account/tokens scoped to the jack-github12s-projects team, then run: gh secret set VERCEL_TOKEN"
+          echo "::error title=Site not deployed::$why $fix"
+          { echo "### Site not deployed"; echo "$why $fix"; } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      # dist is uploaded as built: Vercel runs no build.
       - name: Deploy
         if: steps.creds.outputs.ok == 'true'
         working-directory: apps/site
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-          VERCEL_ORG_ID: team_8fC53H833QIj4TRacHGNrTsQ
-          VERCEL_PROJECT_ID: prj_hYh07lIzxy9qY7336K1XjFBsIlKW
         run: npx --yes vercel@66 deploy --cwd dist --prod --yes --token "$VERCEL_TOKEN"
 
       # Right after a good deploy, the desk runner has failed to look up coding.sh. A request curl
@@ -140,9 +175,10 @@ jobs:
           done
           exit "$failed"
 
-      # Ping IndexNow (Bing, Yandex and others) with every URL in the live sitemap.
+      # Ping IndexNow (Bing, Yandex and others) with every URL in the live sitemap. A scheduled run
+      # changes only the star count, so it pings nothing.
       - name: IndexNow
-        if: steps.creds.outputs.ok == 'true'
+        if: steps.creds.outputs.ok == 'true' && github.event_name != 'schedule'
         continue-on-error: true
         working-directory: apps/site
         run: node scripts/indexnow.mjs
