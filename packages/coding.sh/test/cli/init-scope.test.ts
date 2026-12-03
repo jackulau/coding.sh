@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { run } from "../../src/cli/commands/init.ts";
+import { everyFolderSteps, run } from "../../src/cli/commands/init.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { Output } from "../../src/cli/output.ts";
 import type { CommandContext } from "../../src/cli/types.ts";
 import { tmpEnv, writeFile, type TmpEnv } from "../adapters/_helpers.ts";
@@ -57,8 +58,24 @@ describe("init with coding.sh hooks already in the other scope", () => {
     mkdirSync(proj, { recursive: true });
     await init(proj, { scope: "project" });
     const r = await init(proj, { scope: "user" });
-    assert.match(r.stderr, /skipping hooks: already installed in project scope/);
+    assert.match(r.stderr, /skipping hooks: already installed in project scope \(.*\), so only this project is captured live; hooks in both scopes may capture each event twice/);
     assert.ok(!existsSync(join(t.home, ".cursor", "hooks.json")));
+    // Not only in the plan: the run ends saying what it did not do, and the steps that capture every folder.
+    assert.match(r.stderr, /! Not set up for every folder: Cursor CLI keeps its hooks in this project only, so sessions in other folders are not captured live/);
+    const steps = r.stderr.slice(r.stderr.indexOf("Capture every folder"));
+    const removeArgs = ["uninstall", "--scope", "project", "--dir", proj, "--agent", "cursor"];
+    assert.ok(steps.startsWith(`Capture every folder: first, remove the project hooks in ${proj}:\n    ${cliCommand(process.env, removeArgs)}\n`), r.stderr);
+    assert.match(steps, /\n\s+Then hook the user config:\n {4}coding\.?sh init --agent cursor$/m);
+
+    // Following them: the project's hooks go and the user config gets them, with nothing skipped.
+    const { run: uninstall } = await import("../../src/cli/commands/uninstall.ts");
+    const quiet = new Output({ json: false, env: process.env, stdout: { write: () => true, isTTY: false }, stderr: { write: () => true, isTTY: false }, stdin: { isTTY: false } });
+    // Run from another folder: --dir names the project.
+    assert.equal(await uninstall({ flags: { agent: ["cursor"], scope: "project", dir: proj, yes: true }, positionals: [], rest: [], out: quiet, env: process.env, cwd: t.root, debug: false, signal: new AbortController().signal }), 0);
+    assert.ok(!existsSync(join(proj, ".cursor", "hooks.json")), "the project's hooks are gone");
+    const again = await init(proj, { scope: "user" });
+    assert.doesNotMatch(again.stderr, /skipping hooks|Not set up for every folder/);
+    assert.match(readFileSync(join(t.home, ".cursor", "hooks.json"), "utf8"), /hook\.(?:mjs|sh)/);
   });
 
   // qa:capture-10: the repo root's .claude/settings.local.json and the user's settings both run in a
@@ -80,10 +97,28 @@ describe("init with coding.sh hooks already in the other scope", () => {
     assert.equal(r.code, 0);
     assert.match(r.stderr, /skipping hooks: already installed in project scope \(.*settings\.local\.json\)/);
     assert.ok(!existsSync(join(t.home, ".claude", "settings.json")), "user hooks not written");
+    // The project hooks are at the repo root, so that is where `uninstall --scope project` must run.
+    assert.ok(r.stderr.includes(`Capture every folder: first, remove the project hooks in ${repo}:`), r.stderr);
     // Outside the repo nothing is in the way.
     const outside = join(t.root, "elsewhere");
     mkdirSync(outside, { recursive: true });
     assert.doesNotMatch((await init(outside, { agent: ["claude-code"], scope: "user", import: false, "dry-run": true })).stderr, /skipping hooks|also hooked in/);
+  });
+
+  test("the steps say when they edit Claude Code's .claude/settings.json, which is often committed", () => {
+    const dir = join(t.root, "shared");
+    const [local] = everyFolderSteps(process.env, [{ dir, agents: ["claude-code"], files: [join(dir, ".claude", "settings.local.json")] }]);
+    assert.ok(!local!.benefit.includes("settings.json"), local!.benefit);
+    const [shared] = everyFolderSteps(process.env, [{ dir, agents: ["claude-code"], files: [join(dir, ".claude", "settings.json")] }]);
+    assert.equal(shared!.benefit, `Capture every folder: first, remove the project hooks in ${dir} (this edits .claude/settings.json, which is often committed and shared)`);
+  });
+
+  test("uninstall --dir needs --scope project and a folder that exists", async () => {
+    const { run: uninstall } = await import("../../src/cli/commands/uninstall.ts");
+    const quiet = new Output({ json: false, env: process.env, stdout: { write: () => true, isTTY: false }, stderr: { write: () => true, isTTY: false }, stdin: { isTTY: false } });
+    const ctx = (flags: Record<string, string | string[] | boolean>) => ({ flags: { agent: ["cursor"], yes: true, ...flags }, positionals: [], rest: [], out: quiet, env: process.env, cwd: t.root, debug: false, signal: new AbortController().signal });
+    await assert.rejects(uninstall(ctx({ dir: t.root })), /--dir goes with --scope project/);
+    await assert.rejects(uninstall(ctx({ scope: "project", dir: join(t.root, "missing") })), /No such folder/);
   });
 
   test("a project dir that is the home directory is not a conflict with itself", async () => {

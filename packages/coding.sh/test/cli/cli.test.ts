@@ -12,6 +12,7 @@ import { assertStartupBudget } from "../helpers-timing.ts";
 import { which } from "../../src/adapters/_shared/detect.ts";
 import { hookPathForCommand, hookShFor } from "../../src/adapters/_shared/hooks.ts";
 import { pathOf, printBin } from "../_bin.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { SQLITE_SCHEMA_VERSION, SqliteIndexStore } from "../../src/store/sqlite.ts";
 
 let distDir = "";
@@ -1332,7 +1333,7 @@ describe("cli QA regressions", () => {
 describe("doctor on a dogfood machine", () => {
   // Dogfood: hooks wired in <project>/.claude/settings.local.json, events
   // arriving, and doctor said "! Claude Code v2.1.319, not hooked, last event 2s ago".
-  function claudeHome(): { h: Home; PATH: string; proj: string; run: (cwd: string, args: string[], extra?: NodeJS.ProcessEnv) => SpawnSyncReturns<string>; hook: (cwd: string) => void } {
+  function claudeHome(): { h: Home; PATH: string; proj: string; run: (cwd: string, args: string[], extra?: NodeJS.ProcessEnv) => SpawnSyncReturns<string>; hook: (cwd: string) => void; envOf: (extra: NodeJS.ProcessEnv) => Record<string, string> } {
     const h = tmpHome();
     const bin = join(h.root, "bin");
     printBin(bin, "claude", "2.1.319 (Claude Code)");
@@ -1351,29 +1352,54 @@ describe("doctor on a dogfood machine", () => {
       const r = spawnSync(process.execPath, [HOOK, "claude-code", "SessionStart"], { env: envOf({}), cwd, encoding: "utf8", input: JSON.stringify({ session_id: "dog-1", cwd, hook_event_name: "SessionStart" }) });
       assert.equal(r.status, 0, r.stderr);
     };
-    return { h, PATH, proj, run, hook };
+    return { h, PATH, proj, run, hook, envOf };
   }
 
-  it("reports hooks in a project's .claude/settings.local.json, from the project and from the spooled events' cwd", () => {
-    const { h, proj, run, hook } = claudeHome();
+  // Capture was hooked in one project only, every other folder went uncaptured for weeks, and
+  // doctor printed "✓ Claude Code ... hooked in <file> (project)".
+  it("warns when hooks are in a project's .claude/settings.local.json only, from the project and from the spooled events' cwd", () => {
+    const { h, proj, run, hook, envOf } = claudeHome();
     const init = run(proj, ["init", "--scope", "project", "--agent", "claude-code", "--yes"]);
     assert.equal(init.status, 0, init.stderr);
     const file = join(proj, ".claude", "settings.local.json");
     assert.ok(existsSync(file));
-    const row = new RegExp(`^✓ Claude Code\\s+v2\\.1\\.319, hooked in ${file.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(project\\), `, "m");
+    const row = new RegExp(`^! Claude Code\\s+v2\\.1\\.319, hooked only in ${esc(file)} \\(project\\), `, "m");
+    // The first step names the project, so it works from any folder.
+    const removeArgs = ["uninstall", "--scope", "project", "--dir", proj, "--agent", "claude-code"];
+    const remove = cliCommand(envOf({}), removeArgs);
+    const steps = new RegExp(`remove the project hooks in ${esc(proj)}:\\n\\s+${esc(remove)}\\n\\n\\s+Then hook the user config:\\n\\s+${esc(BIN)} init --agent claude-code`);
 
     const inProj = run(proj, ["doctor", "--agent", "claude-code"]);
     assert.match(inProj.stdout, row);
-    assert.doesNotMatch(inProj.stdout + inProj.stderr, /not hooked|Capture the agents without hooks/);
+    assert.doesNotMatch(inProj.stdout, /✓ Claude Code/);
+    assert.match(inProj.stdout, new RegExp(`^  Only sessions in ${esc(proj)} are captured live; sessions in other folders are not\\.$`, "m"));
+    assert.equal(inProj.stdout.trimEnd().split("\n").at(-1), "1 agent hooked only in projects");
+    assert.match(inProj.stderr, steps);
+    assert.doesNotMatch(inProj.stdout + inProj.stderr, /not hooked|Capture the agents without hooks|--force/);
 
     // From elsewhere, the project is known from where the agent's events ran.
     hook(proj);
     const elsewhere = run(h.home, ["doctor", "--agent", "claude-code"]);
     assert.match(elsewhere.stdout, row);
-    const doc = parseJson(run(h.home, ["doctor", "--json", "--agent", "claude-code"]).stdout, "doctor") as { agents: { id: string; hooked: boolean; projectHooks: string[] }[] };
+    assert.match(elsewhere.stderr, steps);
+    const doc = parseJson(run(h.home, ["doctor", "--json", "--agent", "claude-code"]).stdout, "doctor") as { agents: { id: string; hooked: boolean; projectHooks: string[]; onlyInProjects?: string[] }[]; warnings: { agent?: string; message: string; next?: string }[] };
     const a = doc.agents.find((x) => x.id === "claude-code")!;
     assert.equal(a.hooked, false, "hooked stays about the user config");
     assert.deepEqual(a.projectHooks, [file]);
+    assert.deepEqual(a.onlyInProjects, [proj]);
+    const w = doc.warnings.find((x) => x.agent === "claude-code")!;
+    assert.equal(w.message, `Claude Code is hooked only in the project ${proj}: sessions in other folders are not captured live. To capture every folder, remove the hooks from that project, then run ${BIN} init --agent claude-code`);
+    assert.equal(w.next, remove);
+
+    // The steps doctor names, run from the home folder: the project's hooks go, the user config gets them, and the row is ok.
+    const un = run(h.home, [...removeArgs, "--yes"]);
+    assert.equal(un.status, 0, un.stderr);
+    assert.ok(!existsSync(file), "init made the project file, so uninstall removes it");
+    const ui = run(h.home, ["init", "--agent", "claude-code", "--yes", "--no-import", "--no-mcp"]);
+    assert.equal(ui.status, 0, ui.stderr);
+    const fixed = (parseJson(run(proj, ["doctor", "--json", "--agent", "claude-code"]).stdout, "doctor") as { agents: { id: string; hooked: boolean; onlyInProjects?: string[] }[] }).agents.find((x) => x.id === "claude-code")!;
+    assert.equal(fixed.hooked, true);
+    assert.equal(fixed.onlyInProjects, undefined);
   });
 
   it("reports one state when a project's hooks run another home's hook, and names each settings file", () => {

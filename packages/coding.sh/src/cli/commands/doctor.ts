@@ -31,7 +31,7 @@ import { version } from "../meta.ts";
 import { ago, LABEL_WIDTH, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { ingestStoppedField, readIngestStopped } from "../../core/ingest-health.ts";
-import { blockingNotes, hookTarget, otherScopeHooks, pickAdapters, runningStaleNotes, staleNotes } from "./init.ts";
+import { blockingNotes, everyFolderSteps, hookTarget, joinNames, otherScopeHooks, pickAdapters, removeProjectHooks, runningStaleNotes, staleNotes, type ProjectOnly } from "./init.ts";
 import { ingestStoppedText } from "./status.ts";
 import { staleStatusLine } from "./statusline.ts";
 import { median } from "../../stats/summary.ts";
@@ -99,14 +99,14 @@ function upward(dir: string, home: string): string[] {
  * looked for in `dirs` (deduped, at most 12). Found with the same dry-run
  * uninstall `init` uses, so every adapter with project scope is covered.
  */
-export async function projectHookFiles(a: Adapter, dirs: readonly string[]): Promise<string[]> {
-  const found = new Set<string>();
+export async function projectHookFiles(a: Adapter, dirs: readonly string[]): Promise<{ file: string; dir: string }[]> {
+  const found = new Map<string, string>();
   for (const dir of [...new Set(dirs.map((d) => resolve(d)))].slice(0, 12)) {
     if (!existsSync(dir)) continue;
     const r = await otherScopeHooks(a, "user", dir, []);
-    for (const f of r?.files ?? []) found.add(f);
+    for (const f of r?.files ?? []) if (!found.has(f)) found.set(f, dir);
   }
-  return [...found];
+  return [...found].map(([file, dir]) => ({ file, dir }));
 }
 
 /** A config file holding coding.sh hooks, as doctor read it. */
@@ -391,6 +391,11 @@ function staleHooks(a: DoctorAgent): boolean {
   return a.capture === "hooks" && hooksHere(a) !== undefined && a.blockers.length > 0 && staleNotes(a.blockers).length === a.blockers.length;
 }
 
+/** Up to three project folders, then how many more. */
+function projectList(dirs: readonly string[]): string {
+  return dirs.length > 3 ? `${dirs.slice(0, 3).join(", ")} and ${dirs.length - 3} more` : joinNames([...dirs]);
+}
+
 /** Stale hooks, and the agent still runs one of them (it differs from what this CLI writes): it may be capturing. */
 function mayCapture(a: DoctorAgent): boolean {
   return staleHooks(a) && runningStaleNotes(a.blockers).length > 0;
@@ -407,6 +412,11 @@ interface DoctorAgent {
   hooked: boolean;
   /** Project-level config files holding coding.sh hooks, looked for only when the user config has none. */
   projectHooks: string[];
+  /**
+   * The project folders whose hooks for this home are the only ones the agent has (none in the user config):
+   * sessions in other folders are not captured live. Absent when the user config holds the hooks.
+   */
+  onlyInProjects?: string[];
   /** Every settings file doctor read holding its hooks (user config and projects), with the hook.mjs each runs and whether that is this home's (current). */
   hookFiles: HookFile[];
   /** Captured by reading the agent's own store (T3 Code), not by hooks. */
@@ -435,21 +445,26 @@ export interface DoctorWarning {
  * A hook-captured agent is ok only when hooks that run this home's hook.mjs are in a config
  * doctor read, that file exists, and nothing blocks them. Recent events alone are not capture:
  * they also come from an import, the proxy or a project doctor did not look in.
+ * Hooks in projects only (none in the user config) capture those projects: `projectOnly`, a warning, not ok.
  */
-function agentRow(a: DoctorAgent, hookInstalled: boolean, env: NodeJS.ProcessEnv): { state: string; ok: boolean; notes: string[] } {
-  if (a.capture === "wrapper") return { state: `no hooks needed; capture with ${runCommand(env, a.id === "wrapper" ? "<cmd>" : a.id)}`, ok: true, notes: [] };
+function agentRow(a: DoctorAgent, hookInstalled: boolean, env: NodeJS.ProcessEnv): { state: string; ok: boolean; projectOnly: boolean; notes: string[] } {
+  if (a.capture === "wrapper") return { state: `no hooks needed; capture with ${runCommand(env, a.id === "wrapper" ? "<cmd>" : a.id)}`, ok: true, projectOnly: false, notes: [] };
   const recent = a.lastEventAgeMs !== null && a.lastEventAgeMs < RECENT_EVENT_MS;
-  if (a.store) return { state: a.hooked ? "reads its store" : "no store yet", ok: a.hooked || recent, notes: a.notes };
+  if (a.store) return { state: a.hooked ? "reads its store" : "no store yet", ok: a.hooked || recent, projectOnly: false, notes: a.notes };
   const here = hooksHere(a);
   const elsewhere = a.hookFiles.find((f) => !f.current);
   const where = (f: HookFile) => `${f.file}${f.scope === "project" ? " (project)" : ""}`;
   const more = (n: number) => (n > 1 ? ` and ${n - 1} more` : "");
+  // Hooked for this home in projects only: those projects are captured live, other folders are not.
+  const only = a.onlyInProjects;
   const state =
     here !== undefined && a.blockers.length ? (staleHooks(a) ? "hooked but stale" : "hooked but not firing")
-    : here !== undefined ? `hooked${here === true ? "" : ` in ${where(here)}${more(a.hookFiles.filter((f) => f.current).length)}`}${hookInstalled ? "" : ", but the hook it runs is missing"}`
+    : here !== undefined ? `hooked${only ? " only" : ""}${here === true ? "" : ` in ${where(here)}${more(a.hookFiles.filter((f) => f.current).length)}`}${hookInstalled ? "" : ", but the hook it runs is missing"}`
     : elsewhere ? `hooks in ${where(elsewhere)} run ${elsewhere.hook}, not this home's hook`
     : recent ? "events arriving, hook not in user config" : "not hooked";
-  return { state, ok: here !== undefined && hookInstalled && a.blockers.length === 0, notes: a.blockers };
+  const working = here !== undefined && hookInstalled && a.blockers.length === 0;
+  if (working && only) return { state, ok: false, projectOnly: true, notes: [`Only sessions in ${projectList(only)} are captured live; sessions in other folders are not.${only.length > 3 ? " The steps below name every project." : ""}`] };
+  return { state, ok: working, projectOnly: false, notes: a.blockers };
 }
 
 export async function run(c: CommandContext): Promise<number> {
@@ -551,13 +566,16 @@ export async function run(c: CommandContext): Promise<number> {
     // (Claude Code also reads <project>/.claude/settings.json and settings.local.json).
     const shown = result.installed || named.includes(adapter.id);
     const dirs = shown && capture === "hooks" && !result.hooked ? [...upward(c.cwd, home), ...(newest ? spoolCwds(newest.file) : []), ...(cwdsByAgent[adapter.id] ?? [])] : [];
-    const projectHooks = dirs.length ? await projectHookFiles(adapter, dirs) : [];
+    const found = dirs.length ? await projectHookFiles(adapter, dirs) : [];
+    const projectHooks = found.map((f) => f.file);
     // Which settings file each hook lives in, and whether it runs this home's hook.mjs
     // (a project file written under another HOME or CODING_SH_HOME feeds that home, not this one).
     const hookFiles: HookFile[] =
       capture !== "hooks" || !shown ? []
       : [...(result.hooked ? await hookFilesIn(adapter, "user", c.cwd, p.hook) : []), ...projectHooks.map((file): HookFile => ({ file, scope: "project", ...hookTarget(file, p.hook) }))];
-    agents.push({
+    // No hooks in the user config, some in projects for this home: only those projects are captured live.
+    const onlyIn = result.hooked ? [] : [...new Set(found.filter((f) => hookFiles.some((h) => h.file === f.file && h.current)).map((f) => f.dir))];
+    const agent: DoctorAgent = {
       id: adapter.id,
       name: adapter.displayName,
       tier: adapter.tier,
@@ -579,7 +597,9 @@ export async function run(c: CommandContext): Promise<number> {
       // Hooks will not fire (agent too old, hooks disabled, not trusted yet):
       // "hooked" alone would read as working capture.
       blockers: blockingNotes(result.notes),
-    });
+    };
+    if (onlyIn.length) agent.onlyInProjects = onlyIn;
+    agents.push(agent);
   }
 
   const spool = { path: p.spool, ...spoolWritable(p.spool) };
@@ -622,6 +642,9 @@ export async function run(c: CommandContext): Promise<number> {
   const bin = nextStepBin(env);
   let notCapturing = 0;
   let withStaleHooks = 0;
+  // Agents hooked in projects only, by project folder: the steps that capture every folder name each.
+  const projectOnly: ProjectOnly[] = [];
+  let onlyProjects = 0;
   for (const a of shown) {
     const r = agentRow(a, hookBin.installed, env);
     // The built-in wrapper is not something "installed": it is part of coding.sh.
@@ -632,7 +655,24 @@ export async function run(c: CommandContext): Promise<number> {
     // "Any command (coding.sh run --)" reads better as "Any command" than cut off.
     const label = a.name.length >= LABEL_WIDTH ? a.name.replace(/\s*\(.*\)$/, "") : a.name;
     if (r.ok) row(label, parts.join(", "), "ok");
-    else {
+    else if (r.projectOnly) {
+      const dirs = a.onlyInProjects ?? [];
+      onlyProjects++;
+      const init = cliCommand(env, ["init", "--agent", a.id]);
+      // One warning per project, each with the command that removes its hooks from any folder.
+      dirs.forEach((dir, i) => {
+        const files = a.hookFiles.filter((h) => h.scope === "project" && h.current && resolve(h.file).startsWith(resolve(dir) + sep)).map((h) => h.file);
+        const p = projectOnly.find((x) => x.dir === dir);
+        if (p) {
+          p.agents.push(a.id);
+          p.files.push(...files);
+        } else projectOnly.push({ dir, agents: [a.id], files });
+        const where = dirs.length === 1 ? `only in the project ${dir}` : `only in ${dirs.length} projects, ${dir} among them`;
+        const w: DoctorWarning = { check: "agent", agent: a.id, message: `${a.name} is hooked ${where}: sessions in other folders are not captured live. To capture every folder, remove the hooks from ${dirs.length === 1 ? "that project" : "each project"}, then run ${init}`, next: removeProjectHooks(env, dir, [a.id]) };
+        if (i === 0) warn(label, parts.join(", "), w);
+        else warnings.push(w);
+      });
+    } else {
       const maybe = mayCapture(a);
       if (maybe) withStaleHooks++;
       else notCapturing++;
@@ -712,6 +752,7 @@ export async function run(c: CommandContext): Promise<number> {
   if (unhooked.length) out.next("Capture the agents without hooks", cliCommand(env, ["init", ...unhooked.flatMap((a) => ["--agent", a.id])]));
   const stale = shown.filter(staleHooks);
   if (stale.length) out.next("Rewrite the stale hooks", cliCommand(env, ["init", ...stale.flatMap((a) => ["--agent", a.id])]));
+  for (const st of everyFolderSteps(env, projectOnly)) out.next(st.benefit, st.command);
   // `ok` and the exit code are about the spool and the store, so a script that checks them keeps
   // working; an agent that cannot capture is in `warnings` and on the last line.
   out.data({ ok: problems === 0, warnings, agents, hook: hookBin, mcp, spool, store, ...ingestStoppedField(stopped), receiver, proxy, gateway });
@@ -719,6 +760,7 @@ export async function run(c: CommandContext): Promise<number> {
   if (notCapturing) counts.push(`${plural(notCapturing, "agent")} not capturing`);
   // Stale hooks the agent still runs may capture, so those agents are counted apart.
   if (withStaleHooks) counts.push(`${notCapturing ? withStaleHooks : plural(withStaleHooks, "agent")} with stale hooks`);
+  if (onlyProjects) counts.push(`${counts.length ? onlyProjects : plural(onlyProjects, "agent")} hooked only in projects`);
   out.print(problems ? "problems found" : counts.join(", ") || "ok");
   return problems ? 1 : 0;
 }

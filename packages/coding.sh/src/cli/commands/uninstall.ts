@@ -14,6 +14,7 @@ import { applyProxyUninstall, isProxyAgent, planProxyUninstall, readProxyInstall
 import { changeJson, printChanges } from "../changes.ts";
 import { list, requireConsent, shellQuote, str } from "../common.ts";
 import { nextStepBin, rerunWithYes, windowsShell } from "../next-steps.ts";
+import { UsageError } from "../args.ts";
 import { plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { pickAdapters } from "./init.ts";
@@ -107,7 +108,12 @@ export async function run(c: CommandContext): Promise<number> {
   const dryRun = c.flags["dry-run"] === true;
   const proxyOnly = c.flags.proxy === true;
   const adapters = named.length ? pickAdapters(named) : ADAPTERS;
-  const opts = (dry: boolean): RemoveOpts => ({ scope, projectDir: c.cwd, dryRun: dry, env: c.env, proxyOnly });
+  // --dir names the project, so the command works from any folder; without it, the current folder is the project.
+  const dir = str(c.flags.dir);
+  if (dir !== undefined && scope !== "project") throw new UsageError("--dir goes with --scope project", { reason: "invalid_argument" });
+  const projectDir = resolve(c.cwd, dir ?? ".");
+  if (dir !== undefined && !existsSync(projectDir)) throw new UsageError(`No such folder: ${projectDir}`, { reason: "invalid_argument" });
+  const opts = (dry: boolean): RemoveOpts => ({ scope, projectDir, dryRun: dry, env: c.env, proxyOnly });
   const what = proxyOnly ? "No agents routed through the coding.sh proxy" : "No coding.sh hooks or MCP entries installed";
 
   const plans: ({ id: string; name: string } & Removal)[] = [];

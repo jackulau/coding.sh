@@ -129,6 +129,23 @@ prompts, tool calls, tokens and cost, but not while it runs.
 
 Check your setup with `coding.sh doctor`.
 
+### User scope and project scope
+
+`init` hooks each agent's user config, so sessions in every folder are captured. `init --scope
+project` hooks the current project only. Hooks in both scopes may capture each event twice, so
+`init` skips an agent that already has hooks in the other scope, unless you pass `--force`.
+
+When a project's hooks stop a plain `init`, the plan says so, and the run ends with a warning that
+sessions in other folders are not captured live. It then prints the steps that capture every
+folder: `coding.sh uninstall --scope project --dir <project> --agent <id>` for each project (the
+repo root when the hooks are there), then `coding.sh init --agent <id>`. `--dir` names the project,
+so the steps work from any folder. `doctor` warns about an agent hooked in projects only, one
+warning per project, and prints the same steps.
+
+For Claude Code, the project hooks can be in `.claude/settings.json` as well as
+`.claude/settings.local.json`. `settings.json` is often committed, so removing them changes the
+repo for everyone who uses it. The step says so when that file holds them.
+
 ## Updates
 
 Commands print one dim line on stderr when a newer release is out. The check runs in the
