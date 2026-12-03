@@ -3175,6 +3175,7 @@ coding.sh handoff latest --json
 
 The brief keeps the original goal, changed files, passing checks, unresolved failed approaches under
 Do Not Repeat, supervision risk signals when medium or high, and formal-proof status when present.
+The MCP tool `session_get` with `view: "handoff"` returns the same brief as `coding.sh handoff <session> --json`.
 
 For multi-day work spanning several sessions, `coding.sh handoff --work <id>` stitches every session
 in that work item chronologically (`--since 30d` by default, `--max-sessions 20`). It preserves the
@@ -3201,6 +3202,7 @@ coding.sh steer latest --strict --json
 - Pass `--prompt` to print only `suggestedSteer` on stdout (nothing with exit 0 on `continue`), ready for scripts and orchestrators.
 - Pass `--strict` to exit 1 when `status` is `intervene`, and `--fresh` to ingest pending captures before advising.
 - The viewer and `coding.sh serve` expose the same pure report at `GET /api/sessions/{id}/steer`.
+- The MCP tool `session_get` with `view: "steer"` returns the same report as `--json`, in place of the session digest.
 - At-risk sessions (`#/s/<id>`) and work items (`#/w/<id>`) show a Live Steer card with directives and a copyable steer prompt; healthy items make no `/steer` requests.
 
 ### Diagnosing sessions into Signals

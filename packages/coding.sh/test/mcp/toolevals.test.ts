@@ -97,6 +97,9 @@ describe("tool evals against the coding.sh MCP server", () => {
     // session_tree's inRun (false on a run's orchestrator, shown but not counted) fits in a shorter session_tree description.
     // session_tree's sort and costliest (about 0.2 KB) fit in its shorter description and title, no default on run, and
     // descriptions that repeated a since default, a verdict enum or session_get tail's default, and latency's example tool names.
+    // session_get's view (steer and handoff, as coding.sh steer and handoff --json give them) adds about 0.15 KB; its
+    // output schema's required list and shorter session_current, replay, failures, latency, subagents, eval and
+    // experiment text paid for it.
     assert.ok(s.surfaceBytes < 45_050, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);

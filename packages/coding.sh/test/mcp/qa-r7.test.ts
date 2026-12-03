@@ -250,8 +250,9 @@ describe("error results and the outputSchema", () => {
   };
 
   it("the validator in this test rejects an error shape that breaks a schema", () => {
-    const t = tools.find((x) => x.name === "session_get")!;
-    assert.deepEqual(violations({ session: { id: "a", agent: "b" }, timeline: [] }, t.outputSchema!), []);
+    // session_current requires its digest; session_get does not, since its steer and handoff views have none.
+    const t = tools.find((x) => x.name === "session_current")!;
+    assert.deepEqual(violations({ matchedBy: "env", session: { id: "a", agent: "b" }, timeline: [] }, t.outputSchema!), []);
     assert.notDeepEqual(violations({ error: { message: "x", reason: "not_found" } }, t.outputSchema!), []);
   });
 

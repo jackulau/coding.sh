@@ -11,9 +11,9 @@ import {
   DEFAULT_MAX_DEAD_ENDS,
   DEFAULT_MAX_WORK_DEAD_ENDS,
   DEFAULT_MAX_WORK_SESSIONS,
+  handoffRedactor,
 } from "../../core/handoff.ts";
 import { indexAge } from "../../core/ingest-health.ts";
-import { createRedactor } from "../../core/redact.ts";
 import { readOverlay } from "../../core/work-overlay.ts";
 import { parseSinceWhen, positiveInt, UsageError } from "../args.ts";
 import { autoIngest, notFoundWithBacklog, pendingField, readIngest, resolveSession, str, withContext } from "../common.ts";
@@ -53,10 +53,7 @@ export async function run(c: CommandContext): Promise<number> {
 
   return withContext(c, async (ctx) => {
     const backlog = await autoIngest(ctx, readIngest(c));
-    const redactor = createRedactor({
-      redact: [...new Set(["secrets", ...ctx.config.capture.redact])],
-      patterns: ctx.config.capture.redactPatterns,
-    });
+    const redactor = handoffRedactor(ctx.config.capture);
 
     if (workRef) {
       const age = ctx.storeOverridden ? undefined : indexAge(ctx.paths.root);

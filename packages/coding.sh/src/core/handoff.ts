@@ -753,6 +753,14 @@ function finalizePassingChecks(passingByKey: ReadonlyMap<string, PassingAcc>): H
 }
 
 /**
+ * The redactor a handoff brief uses, as `coding.sh handoff` and MCP session_get's handoff view build it:
+ * secrets always, plus the capture config's redactors and patterns.
+ */
+export function handoffRedactor(capture: { redact: readonly string[]; redactPatterns: readonly string[] }, env?: NodeJS.ProcessEnv): Redactor {
+  return createRedactor({ redact: [...new Set(["secrets", ...capture.redact])], patterns: capture.redactPatterns, env });
+}
+
+/**
  * Builds a deterministic, fully redacted context-reset handoff packet for a session.
  * Pure: performs no disk, git, or network I/O and makes no LLM calls.
  */
