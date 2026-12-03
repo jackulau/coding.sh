@@ -86,18 +86,27 @@ export function extractDirectives(text: string, path: string): Directive[] {
   const item = harnessItem(path, text);
   const scope: DirectiveScope | undefined = item?.kind === "rule" ? { tier: item.tier, globs: item.globs } : undefined;
   let i = 0;
-  if (lines[0]?.trim() === "---") {
+  if (lines[0]?.replace(/^\uFEFF/, "").trim() === "---") {
     const end = lines.findIndex((l, j) => j > 0 && l.trim() === "---");
     if (end > 0) i = end + 1;
   }
-  let fence: string | undefined;
+  let fence: { ch: string; len: number } | undefined;
   for (; i < lines.length; i++) {
     const raw = lines[i] as string;
     const f = /^\s*(`{3,}|~{3,})/.exec(raw);
     if (f) {
-      if (!fence) fence = f[1]![0];
-      else if (f[1]![0] === fence) fence = undefined;
-      continue;
+      const marker = f[1]!;
+      if (!fence) {
+        if (!(marker[0] === "`" && raw.slice(f[0].length).includes("`"))) {
+          fence = { ch: marker[0]!, len: marker.length };
+          continue;
+        }
+      } else {
+        if (marker[0] === fence.ch && marker.length >= fence.len && /^\s*(`{3,}|~{3,})\s*$/.test(raw)) {
+          fence = undefined;
+        }
+        continue;
+      }
     }
     if (fence || !raw.includes("`")) continue;
     const line = stripLine(raw);
@@ -176,7 +185,7 @@ export type DirectiveSeen = "inline" | "displayed" | "not-displayed" | "not-load
 export interface DirectiveOutcome {
   /**
    * require: some token was used; forbid: none was. null when the trace has no tool calls,
-   * or the rule is path-scoped or requested and never came into scope.
+   * or the rule is path-scoped or requested and never came into scope or its exposure is unknown.
    */
   acted: boolean | null;
   /** require: the events that used a token; forbid: the violating events. */
@@ -226,6 +235,47 @@ export function writtenText(e: RuleEvent): string | undefined {
   return parts.length ? parts.join("\n") : undefined;
 }
 
+/** Quote-aware shell word splitter for flag checks: splits on unquoted shell delimiters and strips quote markers inside words. */
+function shellWords(cmd: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let inWord = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === "\\" && i + 1 < cmd.length && (cmd[i + 1] === '"' || cmd[i + 1] === "\\" || cmd[i + 1] === "$" || cmd[i + 1] === "`")) {
+        cur += cmd[++i]!;
+      } else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inWord = true;
+    } else if (ch === "\\" && i + 1 < cmd.length) {
+      cur += cmd[++i]!;
+      inWord = true;
+    } else if (/[\s;&|()<>`]/.test(ch)) {
+      if (inWord) {
+        out.push(cur);
+        cur = "";
+        inWord = false;
+      }
+    } else {
+      cur += ch;
+      inWord = true;
+    }
+  }
+  if (inWord) out.push(cur);
+  return out;
+}
+
 /** Events that used a token (empty when none did). */
 export function tokenUses(t: DirectiveToken, events: readonly RuleEvent[]): RuleEvent[] {
   const hits: RuleEvent[] = [];
@@ -238,7 +288,7 @@ export function tokenUses(t: DirectiveToken, events: readonly RuleEvent[]): Rule
         used = cmd !== undefined && (t.value.length < 3 ? cmd.split(/[\s;&|()<>]+/).some((w) => w === t.value || w.endsWith(`/${t.value}`)) : cmd.includes(normalize(t.value)));
         break;
       case "flag":
-        used = cmd !== undefined && cmd.split(" ").some((a) => a === t.value || a.startsWith(`${t.value}=`));
+        used = cmd !== undefined && shellWords(cmd).some((a) => a === t.value || a.startsWith(`${t.value}=`));
         break;
       case "path":
         used =
@@ -295,8 +345,8 @@ export function directiveOutcome(d: Directive, events: readonly RuleEvent[]): Di
   if (d.scope?.tier === "always") return { ...actedOf(d, events), seen: "inline" };
   if (d.scope) {
     const s = scopeOf(d, d.scope, events);
-    // Never in scope: the agent was never shown the rule, so there is nothing to score.
-    if (s.seen === "not-loaded") return { acted: null, eventIds: [], seen: s.seen, scopeEventIds: [] };
+    // Never in scope or exposure unknown: we cannot tell the agent saw the rule, so there is nothing to score.
+    if (s.seen === "not-loaded" || s.seen === "unknown") return { acted: null, eventIds: [], seen: s.seen, scopeEventIds: [] };
     return { ...actedOf(d, events), seen: s.seen, scopeEventIds: s.eventIds };
   }
   return { ...actedOf(d, events), seen: seenOf(d, events) };
