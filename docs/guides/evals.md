@@ -3044,6 +3044,10 @@ agent loads). The pass rate is always judged. A candidate is:
   `hold p` in the reason) and a listed
   objective is significantly better by at least `--min-gain` (default 10%). Cost, tokens, times and
   turns are compared as per-task log ratios with a one-sided permutation test; size is a byte count.
+  Any one of them can keep the candidate, so their p-values are Holm-corrected across the sampled
+  measures listed, as `exp metrics` does. The reason prints each kept measure's corrected p
+  (`cost / run -40% [-40%, -40%], p 0.004 (Holm over 3 measures: p 0.012)`), and names a measure
+  that was significant alone but not after the correction;
 - **rejected** when the pass rate fell and did not hold within the margin, however much cheaper or
   faster it got;
 - **inconclusive** otherwise.
@@ -3052,6 +3056,21 @@ A measure decides only when at least 80% of each arm's runs reported it: cost an
 captured sessions, so run `coding.sh init` for the agent first. With fewer than 5 tasks no
 one-sided test can reach significance, so nothing is kept on quality or on efficiency (a smaller
 file with the same passes too), and the round says so.
+
+The Holm correction multiplies the smallest p, 2^-n over n tasks, by the number of sampled measures
+listed. At 6 tasks, 3 measures can still reach 0.05 (3/64) and 4 cannot; the round warns when no
+measure can, and names the number of tasks it needs.
+
+A seeded simulation (4,000 rounds each, 3 runs per task, every run passing, log-normal noise per
+run) shows the effect of listing `pass,cost,tokens,wall,turns`:
+
+- An unchanged candidate was kept in 14 to 15% of rounds before the correction when each measure
+  had its own noise. After it: under 5% at 12 tasks, and none at 6 tasks.
+- A candidate 30% cheaper on cost alone was kept in 80 to 90% of rounds at 12 tasks (86 to 95%
+  before). At 6 tasks it was never kept (72 to 78% before).
+- Listing `cost` alone is unchanged: 4.5 to 5.2% for an unchanged candidate.
+
+So list the measures you care about, not all of them.
 
 **Cuts.** When the primary objective is not `pass`, the proposer cuts instead of adding. It sees the
 target file and its largest sections, and what made the last round's runs slow or expensive:
@@ -3098,6 +3117,9 @@ ROUND	CANDIDATE	VERDICT	PASS	COST/RUN	WALL/RUN	SIZE	REASON
 Pareto front (pass rate vs cost / run): r_5f83c31fad (round 1, not kept): 0% pass, $0.0347; r_9387e6524f (round 3): 100% pass, $0.0372
 climb: still gaining after 3 rounds (log wealth -0.17 of 3.00; a flat plateau needs at least 21 rounds to show at this suite size)
 ```
+
+This climb ran before the Holm correction. Round 2 was kept on cost / run alone at p 0.031. Now
+that p is corrected across the other measures listed, so round 2 may be inconclusive.
 
 ### Canary re-test
 

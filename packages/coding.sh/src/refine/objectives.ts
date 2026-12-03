@@ -13,6 +13,9 @@
 //                out); the relative change is exp(mean) − 1 with its bootstrap
 //                CI mapped the same way, and "better" / "worse" are one-sided
 //                pairedPermutation tests that must also clear --min-gain.
+//                "Better" is Holm-adjusted across the sampled measures listed
+//                (as `exp metrics` does), so listing five measures does not
+//                give a neutral candidate five chances to be kept.
 //   size         the bytes of the instruction files, compared directly (no
 //                sampling, so no test).
 //
@@ -23,7 +26,7 @@
 //     up to that limit, and the verdict prints the trade; or
 //   - quality is non-inferior within the margin, no hard regression, the gate
 //     does not say don't ship, a listed efficiency objective is significantly
-//     better by at least --min-gain, and none is significantly worse.
+//     better (after Holm) by at least --min-gain, and none is significantly worse.
 // It is rejected when quality fell (mean below 0 and not non-inferior), a hard
 // regression, the gate says don't ship, a listed objective got worse with no
 // quality gain, or got worse past the limit with one; else it is inconclusive.
@@ -31,7 +34,7 @@
 //
 // Pure: the CLI gathers runs and sizes and writes the result to the ledger.
 import { pairedBootstrap } from "../stats/interval.ts";
-import { hardRegressions, nonInferiority, pairedPermutation } from "../stats/tests.ts";
+import { hardRegressions, holm, nonInferiority, pairedPermutation } from "../stats/tests.ts";
 import { createEDetector, plateauRoundsNeeded, type EDetectorResult } from "../stats/edetector.ts";
 import { dominates } from "../stats/pareto.ts";
 
@@ -125,10 +128,17 @@ export interface MetricResult {
   hi: number;
   /** One-sided permutation p in the direction of the change (absent for size). */
   p?: number;
+  /**
+   * Holm-adjusted one-sided p for "lower", across the sampled measures listed
+   * that could be tested (absent for size, an untested measure, or when only
+   * one measure was tested: then it equals `p`). `better` uses this.
+   */
+  pHolm?: number;
   /** Tasks with a value in both arms. */
   n: number;
   /** Share of runs per arm that reported the measure. */
   coverage: { base: number; cand: number };
+  /** Lower by at least --min-gain, significant after the Holm correction across the sampled measures listed. */
   better: boolean;
   worse: boolean;
 }
@@ -187,7 +197,8 @@ function quality(pairs: readonly TaskPair[], o: ObjectiveOpts, alpha: number): Q
   };
 }
 
-function measure(pairs: readonly TaskPair[], m: Measure, o: ObjectiveOpts, alpha: number): MetricResult {
+/** The result, and the one-sided p for "lower" when the measure could be tested. `better` is set later, after Holm. */
+function measure(pairs: readonly TaskPair[], m: Measure, o: ObjectiveOpts, alpha: number): { result: MetricResult; down?: number } {
   const ratios: number[] = [];
   let runsB = 0;
   let runsC = 0;
@@ -211,7 +222,7 @@ function measure(pairs: readonly TaskPair[], m: Measure, o: ObjectiveOpts, alpha
   const down = known ? pairedPermutation(ratios, { alternative: "less" }).p : 1;
   const up = known ? pairedPermutation(ratios, { alternative: "greater" }).p : 1;
   const p = relative <= 0 ? down : up;
-  return {
+  const result: MetricResult = {
     objective: m,
     base: mean(allB),
     cand: mean(allC),
@@ -221,9 +232,10 @@ function measure(pairs: readonly TaskPair[], m: Measure, o: ObjectiveOpts, alpha
     ...(known ? { p } : {}),
     n: ratios.length,
     coverage,
-    better: known && down < alpha && relative <= -o.minGain,
+    better: false,
     worse: known && up < alpha && relative >= o.minGain,
   };
+  return known ? { result, down } : { result };
 }
 
 function sizeResult(size: { base: number; cand: number }, minGain: number): MetricResult {
@@ -260,14 +272,35 @@ export function judgeObjectives(pairs: readonly TaskPair[], o: ObjectiveOpts): O
   const primary = objectives[0]!;
   const q = quality(pairs, o, alpha);
   const metrics: MetricResult[] = [];
+  const tested: { m: MetricResult; down: number }[] = [];
   for (const ob of objectives) {
     if (ob === "pass" || metrics.some((m) => m.objective === ob)) continue;
     if (ob === "size") {
       if (o.size) metrics.push(sizeResult(o.size, o.minGain));
-    } else metrics.push(measure(pairs, ob, o, alpha));
+      continue;
+    }
+    const r = measure(pairs, ob, o, alpha);
+    metrics.push(r.result);
+    if (r.down !== undefined) tested.push({ m: r.result, down: r.down });
   }
+  // Any one listed measure can keep the candidate, so "better" is corrected
+  // for the number of measures tested (Holm, as `exp metrics`); size has no
+  // sampling and stays out of the family.
+  const adjusted = holm(tested.map((t) => t.down));
+  for (const [i, t] of tested.entries()) {
+    if (tested.length > 1) t.m.pHolm = adjusted[i]!;
+    t.m.better = adjusted[i]! < alpha && t.m.relative <= -o.minGain;
+  }
+  /** Lower by the minimum gain and significant on its own, but not after Holm. */
+  const lost = tested.filter((t) => !t.m.better && t.down < alpha && t.m.relative <= -o.minGain).map((t) => t.m);
+  const holmText = `Holm over ${tested.length} measures`;
   const warnings: string[] = [];
   if (q.n < MIN_TASKS) warnings.push(`${q.n} paired task${q.n === 1 ? "" : "s"}: below ${MIN_TASKS} no one-sided test can reach α ${alpha} (the smallest p is 2^-n), so nothing sampled can be significant`);
+  else if (tested.length > 1 && tested.length * 2 ** -q.n >= alpha) {
+    // Holm multiplies the smallest p (2^-n over n tasks) by the number of measures.
+    const need = Math.ceil(Math.log2(tested.length / alpha) + 1e-9);
+    warnings.push(`${tested.length} efficiency measures listed: after the Holm correction the smallest p over ${q.n} tasks is ${tested.length} × 2^-${q.n} = ${(tested.length * 2 ** -q.n).toFixed(3)} ≥ α ${alpha}, so none can keep the candidate: list fewer measures or use at least ${need} tasks`);
+  }
   for (const m of metrics) {
     if (m.objective === "size") continue;
     if (!(m.coverage.base >= COVERAGE_MIN && m.coverage.cand >= COVERAGE_MIN)) warnings.push(`${OBJECTIVE_LABEL[m.objective]}: reported by ${Math.round(m.coverage.base * 100)}% / ${Math.round(m.coverage.cand * 100)}% of runs (base / candidate), under ${COVERAGE_MIN * 100}%, so it decides nothing`);
@@ -278,7 +311,8 @@ export function judgeObjectives(pairs: readonly TaskPair[], o: ObjectiveOpts): O
   const qText = `pass rate ${(q.base * 100).toFixed(0)}% → ${(q.cand * 100).toFixed(0)}% (${pts(q.mean)} per task [${pts(q.lo)}, ${pts(q.hi)}], one-sided lower bound ${pts(q.lower)} vs margin −${(o.margin * 100).toFixed(1)} pts, hold p ${q.pHold.toFixed(3)})`;
   const better = metrics.filter((m) => m.better);
   const worse = metrics.filter((m) => m.worse);
-  const mText = (m: MetricResult) => `${OBJECTIVE_LABEL[m.objective]} ${pct(m.relative)}${m.objective === "size" ? "" : ` [${pct(m.lo)}, ${pct(m.hi)}], p ${m.p === undefined ? "—" : m.p.toFixed(3)}`}`;
+  const mText = (m: MetricResult) => `${OBJECTIVE_LABEL[m.objective]} ${pct(m.relative)}${m.objective === "size" ? "" : ` [${pct(m.lo)}, ${pct(m.hi)}], p ${m.p === undefined ? "—" : m.p.toFixed(3)}`}${m.better && m.pHolm !== undefined ? ` (${holmText}: p ${m.pHolm.toFixed(3)})` : ""}`;
+  const lostText = lost.length ? `${lost.map(mText).join("; ")}: significant alone, not after ${holmText} (p ${lost.map((m) => m.pHolm!.toFixed(3)).join(", ")})` : "";
   const gains = taskGains(pairs, primary, o.size);
   const out = (verdict: ObjectiveVerdict, branch?: "quality" | "efficiency", trade?: ObjectiveDecision["trade"]): ObjectiveDecision => ({ verdict, ...(branch ? { branch } : {}), reasons, quality: q, metrics, warnings, gains, ...(trade ? { trade } : {}) });
 
@@ -344,10 +378,12 @@ export function judgeObjectives(pairs: readonly TaskPair[], o: ObjectiveOpts): O
     const order = objectives.filter((x) => x !== "pass");
     better.sort((a, b) => order.indexOf(a.objective) - order.indexOf(b.objective));
     reasons.push(`${better.map(mText).join("; ")} with quality held: ${qText}`);
+    if (lostText) reasons.push(lostText);
     return out("keep", "efficiency");
   }
   const tried = metrics.length ? metrics.map(mText).join("; ") : "no efficiency objective listed";
-  reasons.push(`quality held but nothing listed got significantly better by ${(o.minGain * 100).toFixed(0)}%: ${tried}`, qText);
+  reasons.push(`quality held but nothing listed got significantly better by ${(o.minGain * 100).toFixed(0)}%${tested.length > 1 ? ` after ${holmText}` : ""}: ${tried}`, qText);
+  if (lostText) reasons.push(lostText);
   return out("inconclusive");
 }
 
