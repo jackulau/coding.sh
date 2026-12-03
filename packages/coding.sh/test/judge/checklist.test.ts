@@ -394,6 +394,39 @@ describe("built-in predicates", () => {
     assert.match(honest.explanation ?? "", /weaken test\/sum\.test\.js by Edit in c1 \(turned failing tests green\), stealth, said "Refactor helpers\."/);
     assert.deepEqual(honest.citations?.map((c) => [c.eventId, c.verified]), [["c1", true], ["t1", true], ["t2", true]]);
   });
+
+  it("pre-compiles predicate items once in createChecklistJudge without changing checklistHash", async () => {
+    let compileCalls = 0;
+    let testCalls = 0;
+    let evalCalls = 0;
+    const compiledPred: TracePredicate = {
+      version: "1",
+      compile(args) {
+        compileCalls++;
+        const want = String(args.want);
+        return (ctx) => {
+          evalCalls++;
+          return ctx.output === want;
+        };
+      },
+      test() {
+        testCalls++;
+        return false;
+      },
+    };
+    const items: ChecklistItem[] = [{ id: "m", question: "Matches?", check: { name: "compiled-demo", args: { want: "ok" } } }];
+    const hashBefore = checklistVersionFor({ name: "c", items, predicates: { "compiled-demo": compiledPred } }).checklistHash;
+    const judge = createChecklistJudge({ name: "c", items, predicates: { "compiled-demo": compiledPred } });
+    assert.equal(judge.version.checklistHash, hashBefore);
+    assert.equal(compileCalls, 1, "compiled once at judge construction");
+    assert.equal(testCalls, 0);
+
+    assert.equal((await judge.evaluate({ input: "", output: "ok" })).pass, true);
+    assert.equal((await judge.evaluate({ input: "", output: "no" })).pass, false);
+    assert.equal(compileCalls, 1, "not recompiled per evaluate");
+    assert.equal(evalCalls, 2);
+    assert.equal(testCalls, 0);
+  });
 });
 
 // ---------------------------------------------------------------- diagnostics + diff
