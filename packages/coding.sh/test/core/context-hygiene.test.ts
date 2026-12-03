@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, describe, it } from "node:test";
 import { deserialize, serialize } from "node:v8";
 import * as show from "../../src/cli/commands/show.ts";
+import { contextHygieneOf, contextHygieneState, foldContextHygiene } from "../../src/core/context-hygiene.ts";
 import { buildSession, foldSession, isFoldState, sessionOf, sessionState } from "../../src/core/sessions.ts";
 import type { AgentEvent, EventKind } from "../../src/schema/index.ts";
 import { runCmd, sandbox, type Sandbox } from "../cli/_cmd.ts";
@@ -144,6 +145,104 @@ describe("stats.contextHygiene", () => {
     assert.deepEqual(unverifiedHigh.stats.contextHygiene, {
       supervisionRisk: "high",
       riskReasons: ["unverified-edits"],
+    });
+  });
+
+  it("leaves routine automatic compaction in a long session at low risk", () => {
+    // Six automatic compactions, each 40 passing tool calls and over 10 minutes after the last.
+    const events: AgentEvent[] = [];
+    let ts = T0;
+    for (let c = 0; c < 6; c++) {
+      for (let i = 0; i < 40; i++) {
+        ts += 20_000;
+        events.push(...bash(`grep -n step${c}-${i} src/a.ts`, true, "1: ok").map((e) => ({ ...e, ts })));
+      }
+      ts += 1_000;
+      events.push(ev("context.compact", { trigger: "auto" }, { ts }));
+    }
+    const s = buildSession(events);
+    assert.deepEqual(s.stats.contextHygiene, { compactions: 6 });
+  });
+
+  it("leaves a main thread that delegates to subagents and compacts about hourly at low risk", () => {
+    // Four automatic compactions about 55 minutes apart, with 8 Agent calls of the main thread
+    // between them and the subagents' own calls in their scopes.
+    const events: AgentEvent[] = [];
+    let ts = T0;
+    for (let c = 0; c < 4; c++) {
+      for (let i = 0; i < 8; i++) {
+        ts += 6 * 60_000;
+        const id = `ag${c}-${i}`;
+        events.push(ev("tool.start", { tool: "Agent", toolUseId: id, input: { prompt: "do part" } }, { ts }));
+        for (let j = 0; j < 5; j++) events.push(...bash(`step ${c} ${i} ${j}`, true).map((e) => ({ ...e, ts: ts + 1_000 + j, subagentId: id })));
+        events.push(ev("tool.end", { tool: "Agent", toolUseId: id, ok: true }, { ts: ts + 5 * 60_000 }));
+      }
+      ts += 7 * 60_000;
+      events.push(ev("context.compact", { trigger: "auto" }, { ts }));
+    }
+    const s = buildSession(events);
+    assert.deepEqual(s.stats.contextHygiene, { compactions: 4 });
+  });
+
+  it("flags compaction-churn for compactions back to back, by tool calls or by time, and for a manual /compact storm", () => {
+    let ts = T0;
+    const at = (es: AgentEvent[], gapMs: number): AgentEvent[] => es.map((e) => ({ ...e, ts: (ts += gapMs) }));
+    // Two automatic compactions 5 tool calls apart, 10 minutes apart: close by calls.
+    const byCalls = buildSession([
+      ...at([ev("context.compact", { trigger: "auto" })], 0),
+      ...at([...bash("a", true), ...bash("b", true), ...bash("c", true), ...bash("d", true), ...bash("e", true)], 60_000),
+      ...at([ev("context.compact", { trigger: "auto" })], 1_000),
+    ]);
+    assert.equal(byCalls.stats.contextHygiene?.supervisionRisk, "medium");
+    assert.deepEqual(byCalls.stats.contextHygiene?.riskReasons, ["compaction-churn"]);
+
+    // Two compactions 30 tool calls apart but within 3 minutes: close by time.
+    ts = T0;
+    const many: AgentEvent[] = [];
+    for (let i = 0; i < 30; i++) many.push(...bash(`cmd${i}`, true));
+    const byTime = buildSession([
+      ...at([ev("context.compact", { trigger: "auto" })], 0),
+      ...at(many, 1_000),
+      ...at([ev("context.compact", { trigger: "auto" })], 1_000),
+    ]);
+    assert.deepEqual(byTime.stats.contextHygiene?.riskReasons, ["compaction-churn"]);
+
+    // Four manual compactions in a row: three close ones make it high.
+    ts = T0;
+    const storm = buildSession(at([
+      ev("context.compact", { trigger: "manual" }),
+      ...bash("ls", true),
+      ev("context.compact", { trigger: "manual" }),
+      ...bash("ls", true),
+      ev("context.compact", { trigger: "manual" }),
+      ev("context.compact", { trigger: "manual" }),
+    ], 30_000));
+    assert.equal(storm.stats.contextHygiene?.compactions, 4);
+    assert.equal(storm.stats.contextHygiene?.supervisionRisk, "high");
+    assert.deepEqual(storm.stats.contextHygiene?.riskReasons, ["compaction-churn"]);
+
+    // Compactions in different subagents do not pair up.
+    ts = T0;
+    const scoped = buildSession(at([
+      ev("context.compact", { trigger: "auto" }, { subagentId: "a1" }),
+      ev("context.compact", { trigger: "auto" }, { subagentId: "a2" }),
+    ], 1_000));
+    assert.deepEqual(scoped.stats.contextHygiene, { compactions: 2 });
+  });
+
+  it("flags compaction-churn when compactions cost 3 or more re-reads each", () => {
+    const st = contextHygieneState();
+    let ts = T0;
+    for (let c = 0; c < 3; c++) {
+      for (let i = 0; i < 20; i++) for (const e of bash(`cmd${c}-${i}`, true)) foldContextHygiene(st, e, { seen: new Set() });
+      ts += 30 * 60_000;
+      foldContextHygiene(st, ev("context.compact", { trigger: "auto" }, { ts }), { seen: new Set() });
+    }
+    assert.equal(contextHygieneOf(st, { compactionRefetches: { calls: 8, tokens: 100, compactions: 3 } })?.supervisionRisk, undefined);
+    assert.deepEqual(contextHygieneOf(st, { compactionRefetches: { calls: 9, tokens: 100, compactions: 3 } }), {
+      compactions: 3,
+      supervisionRisk: "medium",
+      riskReasons: ["compaction-churn"],
     });
   });
 
