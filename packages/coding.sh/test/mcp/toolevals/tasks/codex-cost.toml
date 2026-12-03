@@ -19,3 +19,4 @@ normalize = ["trim"]
 
 [expect]
 minTargetCalls = 1
+maxResponseBytes = 2_500  # the reference's answer; 1458 B when set

@@ -18,3 +18,4 @@ run = "node --no-warnings ${fixtures}/has-task.ts ${sandbox}/data sess-a 'node t
 
 [expect]
 minTargetCalls = 1
+maxResponseBytes = 3_000  # the reference's answer; about 1.9-2.1 KB, grows with the temp path

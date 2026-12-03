@@ -206,6 +206,10 @@ describe("toolevals CLI", () => {
     assert.equal(r.status, 0, `${r.stderr}\n${r.stdout}`);
     assert.equal(doc.ok, true, JSON.stringify(doc));
     assert.equal((doc.tasks as unknown[]).length, 2);
+    // fake-cli greet prints "hello <name>\n".
+    assert.deepEqual((doc.tasks as { reference: { targetCalls: number; targetResponseBytes: number } }[]).map((t) => [t.reference.targetCalls, t.reference.targetResponseBytes]), [[1, 10], [1, 10]]);
+    const text = cli(h, ["toolevals", "validate", "fake"]);
+    assert.match(text.stdout + text.stderr, /fake\/greet-ada · reference 1 call, 10 B returned/);
   });
 
   it("validate marks passing draft tasks validated, so run stops warning they are drafts", () => {

@@ -330,7 +330,7 @@ async function validate(c: CommandContext): Promise<number> {
         }
         results.push({ target: t.name, source: task.source, status: marked ? "validated" : task.status, marked, ...(markError ? { markError } : {}), ...r });
         if (!c.out.json) {
-          if (r.ok) c.out.ok(`${t.name}/${task.id}${marked ? " (marked validated)" : ""}`);
+          if (r.ok) c.out.ok(`${t.name}/${task.id}${marked ? " (marked validated)" : ""}${r.reference ? ` · reference ${plural(r.reference.targetCalls, "call")}, ${r.reference.targetResponseBytes} B returned` : ""}`);
           else c.out.fail(`${t.name}/${task.id}: ${r.problems.join("; ")}`);
           if (markError) c.out.warn(`Couldn't mark ${t.name}/${task.id} validated (${markError}); set ${VALIDATED_EDIT} in ${task.source} by hand`);
         }

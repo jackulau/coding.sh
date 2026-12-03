@@ -180,7 +180,8 @@ export interface ToolTask {
   checks: Check[];
   budget: Budget;
   reference?: string[];
-  expect?: { minTargetCalls?: number };
+  /** `minTargetCalls`: the reference call count, for `efficiency`. `maxResponseBytes`: `validate` fails when the reference path's target responses are larger. */
+  expect?: { minTargetCalls?: number; maxResponseBytes?: number };
   /** MCP targets, model driver: prompt, elicitation answers and roots. */
   mcp?: TaskMcp;
   status: "draft" | "validated";
@@ -237,6 +238,8 @@ export interface ToolMetrics {
   turnsSource: "llm.call" | "messages" | "adapter";
   toolCalls: number;
   targetCalls: number;
+  /** Bytes the target sent back over the same calls as `targetCalls`: stdout for a CLI, the response for MCP and HTTP. */
+  targetResponseBytes: number;
   invalidCalls: number;
   invalidRate: number;
   invalidKinds: Record<string, number>;
@@ -388,6 +391,8 @@ export interface ToolArmSummary {
   silentFailures?: number;
   /** Target calls summed over the trials with a known outcome, divided by passes; null with no pass, absent when no trial has metrics. */
   targetCallsPerSuccess?: number | null;
+  /** `targetResponseBytes` per trial over the trials with a known outcome: the arm's mean and each task's mean. Absent when no trial has it. */
+  targetResponseBytes?: { mean: number; tasks: Record<string, number> };
 }
 
 export interface ToolTaskOutcome {

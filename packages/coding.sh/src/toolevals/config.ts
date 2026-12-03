@@ -285,7 +285,15 @@ export function parseTask(t: TomlTable | Record<string, unknown>, source: string
   }
   const reference = strs(t.reference);
   if (reference) task.reference = reference;
-  if (isTable(t.expect) && typeof t.expect.minTargetCalls === "number") task.expect = { minTargetCalls: t.expect.minTargetCalls };
+  if (isTable(t.expect)) {
+    const e = t.expect;
+    // A byte budget that is silently dropped would let the reference path grow unchecked: refuse a bad one.
+    if (e.maxResponseBytes !== undefined && !(typeof e.maxResponseBytes === "number" && Number.isInteger(e.maxResponseBytes) && e.maxResponseBytes >= 0)) throw new ToolEvalsConfigError(`${where}: task ${id} expect.maxResponseBytes must be a whole number of bytes`);
+    const expect: NonNullable<ToolTask["expect"]> = {};
+    if (typeof e.minTargetCalls === "number") expect.minTargetCalls = e.minTargetCalls;
+    if (typeof e.maxResponseBytes === "number") expect.maxResponseBytes = e.maxResponseBytes;
+    if (Object.keys(expect).length) task.expect = expect;
+  }
   if (t.mcp !== undefined) task.mcp = parseTaskMcp(t.mcp, `${where}: task ${id}`);
   if (defaults.suiteDir) task.suiteDir = defaults.suiteDir;
   return task;

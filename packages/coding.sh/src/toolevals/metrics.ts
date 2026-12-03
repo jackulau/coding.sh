@@ -32,6 +32,11 @@ function addUsage(sum: Usage, u: Usage | undefined): void {
   }
 }
 
+/** Bytes the target sent back over its non-`meta` calls: stdout for a CLI, the response for MCP and HTTP. */
+export function targetResponseBytes(tap: readonly TapRecord[]): number {
+  return tap.reduce((n, r) => (r.class === "meta" ? n : n + (r.stdoutBytes ?? r.responseBytes ?? 0)), 0);
+}
+
 export const totalTokens = (u: Usage): number => (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cacheReadTokens ?? 0) + (u.cacheWriteTokens ?? 0);
 
 /** Identity used for retries: CLI subcommand path, MCP tool, HTTP method + template. */
@@ -359,6 +364,7 @@ export function computeMetrics(i: MetricsInput): ToolMetrics {
     turnsSource,
     toolCalls: toolStarts.length,
     targetCalls: calls.length,
+    targetResponseBytes: targetResponseBytes(calls),
     invalidCalls: invalid.length,
     invalidRate: calls.length ? invalid.length / calls.length : 0,
     invalidKinds,

@@ -157,6 +157,7 @@ costUsd = 0.50
 
 [expect]
 minTargetCalls = 2                       # reference count, used for the efficiency ratio
+maxResponseBytes = 4000                  # validate fails when the reference gets more back
 ```
 
 | Check kind | Pass condition | Notes |
@@ -199,6 +200,12 @@ Task validation runs before a task is used, mirroring `validateTask`:
 2. A reference trial passes: a scripted list of shell commands in `reference = [...]`, run through
    the shim.
 3. `instruction` does not contain the expected output (`ngramOverlap` from `src/eval/leakage.ts`).
+
+`validate` reports the reference's `targetCalls` and `targetResponseBytes`: the bytes the target
+sent back over those calls (§6). The text output prints them on each passing task's line, and
+`--json` puts them under `tasks[].reference`. With `expect.maxResponseBytes` set, a reference that
+gets more bytes back fails validation. The budget applies to the reference only, not to agent
+trials.
 
 ### 3.1 Task kinds: bad, guard, control
 
@@ -413,9 +420,11 @@ otherwise.
 | `passAnyK` | Fraction of tasks where at least one trial passes (pass@k) | per task |
 | `silentFailures` | Per arm: failed trials with no task error whose `invalidCalls`, `failedCalls` and `retries` are all 0, so nothing in the trace flags them. Absent at 0 or when no trial has metrics | per arm, from trial metrics |
 | `targetCallsPerSuccess` | Per arm: `targetCalls` summed over the trials with a known outcome, divided by passes. Null with no pass, absent when no trial has metrics | per arm, from trial metrics |
+| `targetResponseBytes` (arm) | Per arm: `{ mean, tasks }`, the mean `targetResponseBytes` per trial over the trials with a known outcome, and the same mean per task id. Absent when no trial has it. The text lists the 5 largest tasks | per arm, from trial metrics |
 | `turns` | Model calls: count of `llm.call` events, without the ones a shell simulator or MCP sampling made (`payload.purpose`). Fallbacks: distinct assistant message ids, then the adapter-reported count (Claude `result.num_turns`) | events; `turnsSource` records which was used |
 | `toolCalls` | `tool.start` events, all tools, parent and children | events |
 | `targetCalls` | Tap records excluding `meta` | tap |
+| `targetResponseBytes` | Bytes the target sent back over the `targetCalls` records: stdout for a CLI, the JSON-RPC response for MCP, the response body for HTTP. Help output counts too. 0 with no target call | tap |
 | `invalidCalls`, `invalidRate` | Records of class `invalid`; rate = `invalidCalls / targetCalls` | tap |
 | `invalidKinds` | Counts by reason: `unknown-flag`, `unknown-command`, `missing-arg`, `not-found`, `schema`, `unknown-tool`, `http-4xx` | tap; reason from pattern or error code |
 | `failedCalls` | Records of class `failed` | tap |
@@ -797,7 +806,7 @@ codes are 0, 1, 2 and 130.
 |---|---|
 | `coding.sh toolevals init --cli <bin> \| --mcp "<cmd>" \| --mcp-url <url> \| --http <url> [--name n] [--dry-run]` | Adds `[toolevals.targets.<n>]` to `coding.sh.toml`, crawls the surface, and writes `evals/toolevals/<n>/` with 3 starter tasks marked `draft` |
 | `coding.sh toolevals surface <target> [--variant v] [--json]` | Surface bytes, description bytes and estimated tokens per tool or subcommand |
-| `coding.sh toolevals validate [<target>] [--json]` | Runs task validation (§3) |
+| `coding.sh toolevals validate [<target>] [--json]` | Runs task validation (§3) and prints the reference's calls and response bytes |
 | `coding.sh toolevals validate <target> --against <variant> [--driver <d>… [-k 1]] [--yes] [--json]` | Checks kinded tasks on the old variant (§3.1): bad tasks must fail, guard and control tasks must pass |
 | `coding.sh toolevals run <target> --driver <d>… [--variant <v>…] [-k 3 \| --samples adaptive] [--stop-on-regression --baseline <experimentId>] [--split dev\|heldout\|all] [--task id…] [--concurrency n] [--shell-model <provider/model>] [--keep] [--yes] [--json]` | Runs an experiment and prints its id plus a per-arm summary (§8). `--shell-model`: model drivers on a CLI target, simulated shell (§4.2) |
 | `coding.sh toolevals compare <experimentId> --baseline <arm> --candidate <arm> [--json]` | §8.2 report |
@@ -934,7 +943,7 @@ export interface ToolTask {                 // structurally a Case: id, input (=
   instruction: string;
   setup: { commands: string[]; files: Record<string, string>; env: Record<string, string> };
   checks: Check[]; budget: Budget; reference?: string[];
-  expect?: { minTargetCalls?: number };
+  expect?: { minTargetCalls?: number; maxResponseBytes?: number };
   status: "draft" | "validated";
   source: string;                           // file path (and line for JSONL), for error messages
 }
@@ -952,7 +961,7 @@ export interface TapRecord {
 export interface ToolMetrics {
   success: boolean; budgetExceeded?: keyof Budget;
   turns: number; turnsSource: "llm.call" | "messages" | "adapter";
-  toolCalls: number; targetCalls: number; invalidCalls: number; invalidRate: number;
+  toolCalls: number; targetCalls: number; targetResponseBytes: number; invalidCalls: number; invalidRate: number;
   invalidKinds: Record<string, number>; failedCalls: number;
   helpLookups: number; helpBytesRead: number;
   retries: number; selfCorrections: number; recoveryRate: number | null;
