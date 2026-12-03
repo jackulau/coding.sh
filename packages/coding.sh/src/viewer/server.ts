@@ -25,7 +25,7 @@ import { isFailureFlag } from "../core/failure-flags.ts";
 import { phaseLabel, sessionOutline, storedOutline } from "../core/outline.ts";
 import { buildProofReport } from "../core/proof-report.ts";
 import { loadReplay, type Baseline, type Replay } from "../core/replay.ts";
-import { buildSessionTree, worstFirst, worstNode, type TreeNode } from "../core/tree.ts";
+import { buildSessionTree, pageTree, worstFirst, worstNode, type TreeNode } from "../core/tree.ts";
 import { buildSteerAdvice } from "../core/steer.ts";
 import { shortener } from "../core/session-ref.ts";
 import type { ExperimentResult } from "../datasets/types.ts";
@@ -716,6 +716,32 @@ async function benchmarkDetail(ctx: ApiCtx, runs: readonly BenchRun[], src: Benc
   return { ...rest, failures: out };
 }
 
+/**
+ * Nodes one /api/sessions/<id>/tree reply carries unless `limit` asks for another count, and the most
+ * it may ask for. A fan-out of thousands of subagents is megabytes as one reply; the rest comes by cursor.
+ */
+const TREE_API_PAGE_NODES = 500;
+const TREE_API_MAX_NODES = 5000;
+
+/**
+ * The session `id` and its ancestors, root first, that come at or after `end` in tree order (the
+ * order pageTree counts). Empty when the session is before `end`, so the first page already holds it.
+ */
+function pastPage(roots: readonly TreeNode[], id: string, end: number): TreeNode[] {
+  const path: { node: TreeNode; at: number }[] = [];
+  let at = 0;
+  const find = (nodes: readonly TreeNode[]): boolean => {
+    for (const node of nodes) {
+      path.push({ node, at: at++ });
+      if (node.session.id === id || find(node.children)) return true;
+      path.pop();
+    }
+    return false;
+  };
+  if (!find(roots)) return [];
+  return path.filter((p) => p.at >= end).map((p) => p.node);
+}
+
 /** One /api/sessions/<id>/tree node: the session's own numbers and its subagents. */
 function treeNode(n: TreeNode): Record<string, unknown> {
   const s = n.session;
@@ -855,12 +881,18 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       if (sub === "tree") {
         // The whole multi-agent run this session belongs to: its top-level agent
         // and every subagent under it, with per-node numbers and rolled-up totals.
+        // The totals and the worst node cover the whole tree; `tree` holds one page of its nodes in tree
+        // order (core/tree.ts pageTree), and nextCursor, with truncated, where the next page starts.
         await visibleSession(ctx, sessionId);
+        const limit = intParam(q, "limit", TREE_API_PAGE_NODES, 1, TREE_API_MAX_NODES);
+        const cursor = q.get("cursor") ?? "0";
+        if (!/^\d{1,9}$/.test(cursor)) throw new HttpError(400, "cursor must be the nextCursor of the last page");
         const tree = await buildSessionTree(ctx.index, sessionId);
         if (!tree) throw notFound();
         const worst = worstNode(tree.roots);
         const t = tree.totals;
-        return sendJsonCompressed(req, res, {
+        const page = pageTree(tree.roots, Number(cursor), limit);
+        const body: Record<string, unknown> = {
           root: tree.roots[0]?.session.id ?? sessionId,
           totals: {
             sessions: t.sessions,
@@ -871,9 +903,18 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
             durationMs: t.wallMs ?? null,
             flags: t.flags,
           },
-          worst: worst ? { sessionId: worst.session.id, role: worst.depth === 0 ? "root" : (worst.session.parent?.type ?? "subagent"), flags: worstFirst(worst.session.flags) } : null,
-          tree: tree.roots.map(treeNode),
-        });
+          // The title too: the worst node may be on a later page than the one that names it.
+          worst: worst ? { sessionId: worst.session.id, role: worst.depth === 0 ? "root" : (worst.session.parent?.type ?? "subagent"), title: worst.session.title ?? null, flags: worstFirst(worst.session.flags) } : null,
+          tree: page.roots.map(treeNode),
+        };
+        if (page.next !== undefined) Object.assign(body, { nextCursor: String(page.next), truncated: true });
+        // A subagent deep in a big fan-out is past the first page: send its own row, and its ancestors
+        // past the page, with that page, so the session the tree was opened from is shown at once.
+        if (!q.has("cursor") && page.next !== undefined) {
+          const pinned = pastPage(tree.roots, sessionId, page.next);
+          if (pinned.length) Object.assign(body, { pinned: pinned.map((n) => treeNode({ ...n, children: [] })) });
+        }
+        return sendJsonCompressed(req, res, body);
       }
       if (sub === "proof") {
         // Trace-only formal-verification integrity report (no disk I/O; safe on `coding.sh serve`).

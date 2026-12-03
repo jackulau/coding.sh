@@ -6597,7 +6597,8 @@ function proofReviewCard(s, seq, jumpEvent) {
  * agent and every subagent, each with its model, cost, tokens, duration, tool
  * calls and flags, plus rolled-up totals and the worst subagent to fix first.
  * Only shown when the session is part of a run (it has a parent or subagents).
- * The tree is fetched from /api/sessions/{id}/tree the first time it is opened.
+ * The tree is fetched from /api/sessions/{id}/tree the first time it is opened,
+ * one page of nodes at a time: "Load more" appends the next page in tree order.
  */
 function runTreePanel(s, kidCount) {
   if (!s.parent && !kidCount) return null;
@@ -6633,7 +6634,14 @@ function runTreePanel(s, kidCount) {
           " — ", data.worst.flags[0])
       : null;
     const nodes = h("div", { class: "rt-nodes" });
-    const walk = (n) => {
+    // Every row by session id. In a running run a new subagent shifts the node offsets the cursor
+    // counts, so a page can repeat the last row of the one before: a row that is already shown is
+    // not drawn again. A pinned row (this session, past the first page) moves to its place in the
+    // tree when its own page comes.
+    const shown = new Set();
+    const pinned = new Map();
+    let total = t.sessions || 0;
+    const rowOf = (n) => {
       const current = n.id === s.id;
       const row = h("div", { class: "rt-node" + (current ? " current" : "") },
         h("span", { class: "rt-role" }, n.role),
@@ -6645,11 +6653,52 @@ function runTreePanel(s, kidCount) {
           usageCost(n.usage || {}, n.model).none ? null : h("span", null, usageCost(n.usage || {}, n.model).text),
           (n.flags && n.flags.length) ? h("span", { class: "fail", title: n.flags.join(", ") }, n.flags[0]) : null));
       row.firstChild.style.marginLeft = (n.depth || 0) * 1.1 + "rem";
-      nodes.append(row);
+      return row;
+    };
+    const pinBox = h("div", { class: "rt-nodes" }, h("p", { class: "meta" }, "This agent, further down the tree:"));
+    const walk = (n) => {
+      // A row already shown is a repeat from a page the offsets shifted under: its children may be new.
+      if (!shown.has(n.id)) {
+        const row = pinned.get(n.id) || rowOf(n);
+        nodes.append(row);
+        shown.add(n.id);
+        if (pinned.delete(n.id) && !pinned.size) pinBox.remove();
+      }
       for (const c of n.children || []) walk(c);
     };
     for (const root of data.tree || []) walk(root);
-    swap(body, totals, worst, nodes);
+    for (const n of data.pinned || []) if (!shown.has(n.id)) { const row = rowOf(n); pinned.set(n.id, row); pinBox.append(row); }
+    // A page's nodes come in tree order with their depth, so the next page's rows go after this one's.
+    const more = h("div", { class: "more" });
+    const moreButton = (cursor) => {
+      const left = total - shown.size - pinned.size;
+      swap(more, h("button", {
+        class: "btn", type: "button",
+        onclick: async (e) => {
+          const btn = e.currentTarget;
+          btn.disabled = true;
+          btn.textContent = "Loading…";
+          let next;
+          try {
+            next = await api("/api/sessions/" + encodeURIComponent(s.id) + "/tree" + qs({ cursor }));
+          } catch (err) {
+            toast("Could not load more of the run tree: " + err.message);
+            moreButton(cursor);
+            return;
+          }
+          for (const root of next.tree || []) walk(root);
+          if (next.totals) total = next.totals.sessions || 0;
+          if (next.nextCursor) moreButton(next.nextCursor);
+          else if (total > shown.size + pinned.size) {
+            // Agents that joined under rows already shown came before the cursor: a reload shows them.
+            const joined = total - shown.size - pinned.size;
+            swap(more, h("p", { class: "meta" }, plural(joined, "agent") + " joined the run since the tree loaded. Reload to see " + (joined === 1 ? "it." : "them.")));
+          } else more.remove();
+        },
+      }, left > 0 ? "Load more (" + fmtNum(left) + " left)" : "Load more"));
+    };
+    if (data.nextCursor) moreButton(data.nextCursor);
+    swap(body, totals, worst, pinned.size ? pinBox : null, nodes, data.nextCursor ? more : null);
   });
   return details;
 }
@@ -6659,7 +6708,8 @@ function worstLink(data) {
   const w = data.worst;
   const find = (ns) => { for (const n of ns || []) { if (n.id === w.sessionId) return n; const c = find(n.children); if (c) return c; } return null; };
   const node = find(data.tree);
-  const title = node && node.title ? oneLine(node.title) : "";
+  const name = w.title || (node && node.title);
+  const title = name ? oneLine(name) : "";
   return h("a", { href: sessionHref(w.sessionId), title: title ? title + " (" + w.role + ")" : w.sessionId }, title ? [clip(title, 80), h("span", { class: "meta" }, " (" + w.role + ")")] : w.role);
 }
 
