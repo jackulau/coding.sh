@@ -99,13 +99,23 @@ export function createNativeIngestHandler(d: IngestRouteDeps): (req: IncomingMes
         throw new HttpError(400, RPC.INVALID_ARGUMENT, "body is not valid JSON");
       }
       const batch = parseNativeBatch(parsed, project);
+      const invalid = batch.rejected.length;
       let inserted = 0;
+      let conflicts = 0;
+      const rejected = batch.rejected;
       if (batch.events.length) {
         const r = await queue.submit({ kind: "native", project, events: batch.events, items: batch.events.length, bytes: body.byteLength });
         inserted = r.inserted;
+        // An id another event already holds: that event was not stored (the queue counts it on /metrics).
+        for (const j of r.conflicts) {
+          const { index, clientId } = batch.sources[j]!;
+          rejected.push({ index, error: `id ${clientId} is already stored for another event (another session or kind); give each event an id that is unique in the project` });
+        }
+        conflicts = r.conflicts.length;
+        if (conflicts) rejected.sort((a, b) => a.index - b.index);
       }
-      if (batch.rejected.length) metrics.ingestEvents.inc({ project, result: "rejected" }, batch.rejected.length);
-      sendJson(res, 200, { accepted: batch.events.length, inserted, rejected: batch.rejected }, cors);
+      if (invalid) metrics.ingestEvents.inc({ project, result: "rejected" }, invalid);
+      sendJson(res, 200, { accepted: batch.events.length - conflicts, inserted, rejected }, cors);
     } catch (err) {
       const e = err instanceof HttpError ? err : new HttpError(500, RPC.INTERNAL, "internal error");
       if (!(err instanceof HttpError)) log.error("ingest", { error: (err as Error).message });

@@ -13,7 +13,7 @@ import { generateKey, sha256 } from "../../src/server/auth.ts";
 import { resolveServeConfig, type ServeConfig } from "../../src/server/config.ts";
 import { isLoopbackHost } from "../../src/otel/receiver.ts";
 import { createLogger } from "../../src/server/log.ts";
-import { DIRTY_KEY, IngestQueue } from "../../src/server/queue.ts";
+import { type CommittedEntry, DIRTY_KEY, IngestQueue } from "../../src/server/queue.ts";
 import { startServe, type ServeHandle, type ServeOptions } from "../../src/server/serve.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
@@ -158,6 +158,38 @@ for (const kind of ["memory", "sqlite"] as const) {
       assert.match(m.text, /coding_sh_ingest_events_total\{project="demo",result="inserted"\} 2/);
       assert.match(m.text, /coding_sh_ingest_auth_failures_total/);
       assert.ok(!m.text.includes(ikDemo) && !m.text.includes(rkAll));
+      await h.shutdown();
+    });
+
+    it("reports an event whose id another sender's event already holds, and still dedupes a resend", async () => {
+      const ik = generateKey("ingest");
+      const rk = generateKey("read");
+      const { h } = await serve(kind, tmpEnv({ CODING_SH_INGEST_KEYS: `team:${ik}`, CODING_SH_READ_KEYS: `*:${rk}` }));
+      const msg = (id: string, sessionId: string, text: string, ts: number) => ev(id, sessionId, { kind: "user.message", ts, payload: { text } });
+      // Two machines share the key and number their own events.
+      const carol = batch([msg("e1", "s1", "carol prompt", NOW - 3000), msg("e2", "s1", "carol answer", NOW - 2900)], "carol-laptop");
+      const dave = batch([ev("e1", "s1", { kind: "assistant.message", ts: NOW - 2000, payload: { text: "dave reply" } }), msg("e2", "s2", "dave answer", NOW - 1900), msg("e3", "s1", "dave more", NOW - 1800)], "dave-laptop");
+      assert.deepEqual((await call(h, "/v1/ingest", { key: ik, body: carol })).json, { accepted: 2, inserted: 2, rejected: [] });
+      const d = await call(h, "/v1/ingest", { key: ik, body: dave });
+      assert.equal(d.status, 200);
+      assert.equal(d.json.accepted, 1);
+      assert.equal(d.json.inserted, 1);
+      assert.deepEqual(d.json.rejected.map((r: { index: number }) => r.index), [0, 1], "another kind and another session");
+      assert.match(d.json.rejected[0].error, /^id e1 is already stored for another event/);
+      // The same sender resending the same events is a plain duplicate.
+      assert.deepEqual((await call(h, "/v1/ingest", { key: ik, body: carol })).json, { accepted: 2, inserted: 0, rejected: [] });
+      const d2 = await call(h, "/v1/ingest", { key: ik, body: dave });
+      assert.deepEqual([d2.json.inserted, d2.json.rejected.length], [0, 2], "the resend is reported again and stores nothing");
+      // A resend that stamps a new time, or carries another payload, is still a resend.
+      const again = await call(h, "/v1/ingest", { key: ik, body: batch([msg("x", "s3", "first", NOW - 1000), msg("x", "s3", "second", NOW - 900), msg("e2", "s1", "carol again", NOW - 100)]) });
+      assert.deepEqual([again.json.accepted, again.json.inserted, again.json.rejected], [3, 1, []]);
+
+      const texts = async (sid: string) => ((await call(h, `/api/sessions/${encodeURIComponent(sid)}/events`, { key: rk })).json.items as AgentEvent[]).map((e) => e.payload.text);
+      assert.deepEqual(await texts("team/s1"), ["carol prompt", "carol answer", "dave more"]);
+      assert.deepEqual(await texts("team/s3"), ["first"]);
+      const m = await call(h, "/metrics", { key: rk });
+      assert.match(m.text, /coding_sh_ingest_events_total\{project="team",result="conflict"\} 4/);
+      assert.match(m.text, /coding_sh_ingest_events_total\{project="team",result="duplicate"\} 5/);
       await h.shutdown();
     });
 
@@ -604,12 +636,18 @@ describe("ingest queue: what a commit hands on (onCommit)", () => {
   const native = (ids: string[]): AgentEvent[] => ids.map((id) => ({ id, v: 0, sessionId: "s", ts: NOW, agent: "sdk", kind: "user.message", payload: { text: id } }));
   const entry = (ids: string[]) => ({ kind: "native" as const, project: "default", events: native(ids), items: ids.length, bytes: 10 });
   /** MemoryIndexStore as a store plugin that only has the required contract (Postgres, ClickHouse). */
-  const plain = (): MemoryIndexStore => Object.assign(new MemoryIndexStore(), { putEventsReturningIds: undefined });
-  function queue(store: IndexStore): { q: IngestQueue; handed: string[][] } {
+  const plain = (): MemoryIndexStore => Object.assign(new MemoryIndexStore(), { putEventsReturningIds: undefined, eventKeys: undefined });
+  function queue(store: IndexStore): { q: IngestQueue; handed: string[][]; committed: string[][] } {
     const handed: string[][] = [];
-    const q = new IngestQueue({ store, blobs: new MemoryBlobStore(), config, maxEvents: 100, maxBytes: 1e6, onCommit: (cs) => void handed.push(...cs.map((c) => c.insertedEvents.map((e) => e.id))) });
+    // What the forward gets: every event of the request as stored, as id@session:ts.
+    const committed: string[][] = [];
+    const onCommit = (cs: CommittedEntry[]) => {
+      handed.push(...cs.map((c) => c.insertedEvents.map((e) => e.id)));
+      committed.push(...cs.map((c) => c.events.map((e) => `${e.id}@${e.sessionId}:${e.ts - NOW}`)));
+    };
+    const q = new IngestQueue({ store, blobs: new MemoryBlobStore(), config, maxEvents: 100, maxBytes: 1e6, onCommit });
     q.setWritable(true);
-    return { q, handed };
+    return { q, handed, committed };
   }
 
   for (const [name, make] of [["a store that names the ids it inserted", () => new MemoryIndexStore()], ["a store with putEvents alone", plain]] as const) {
@@ -624,6 +662,49 @@ describe("ingest queue: what a commit hands on (onCommit)", () => {
       assert.equal((await q.submit(entry(["z", "v", "x", "w"]))).inserted, 2);
       await q.drain(1000);
       assert.deepEqual(handed, [["x", "y"], ["z"], [], ["v", "w"]]);
+    });
+
+    it(`${name}: an id another event holds is reported, not handed on, and a resend stays a duplicate`, async () => {
+      const { q, handed, committed } = queue(make());
+      const other = (ids: string[]) => ({ ...entry(ids), events: native(ids).map((e) => ({ ...e, kind: "assistant.message" as const })) });
+      // Two requests in one tick that both use "y": the second one's event is another event.
+      const a = q.submit(entry(["x", "y"]));
+      const b = q.submit(other(["y", "z"]));
+      q.start();
+      assert.deepEqual((await a).conflicts, []);
+      assert.deepEqual([(await b).conflicts, (await b).stored], [[0], 1]);
+      // A resend of the first is a plain duplicate, also with a new ts; the second's "y" is reported again.
+      const later = { ...entry(["x", "y"]), events: native(["x", "y"]).map((e) => ({ ...e, ts: NOW + 5 })) };
+      assert.deepEqual([(await q.submit(later)).conflicts, (await q.submit(later)).inserted], [[], 0]);
+      assert.deepEqual((await q.submit(other(["y", "z"]))).conflicts, [0]);
+      await q.drain(1000);
+      assert.deepEqual(handed, [["x", "y"], ["z"], [], [], []]);
+      // The forward gets the events as stored: never the conflicting "y".
+      assert.deepEqual(committed, [["x@s:0", "y@s:0"], ["z@s:0"], ["x@s:5", "y@s:5"], ["x@s:5", "y@s:5"], ["z@s:0"]]);
+    });
+
+    it(`${name}: an id stored in another session is reported and not handed on`, async () => {
+      const { q, handed, committed } = queue(make());
+      q.start();
+      await q.submit(entry(["e2"]));
+      const r = await q.submit({ ...entry(["e2", "e9"]), events: native(["e2", "e9"]).map((e) => ({ ...e, sessionId: "s2" })) });
+      assert.deepEqual([r.conflicts, r.inserted, r.stored], [[0], 1, 1]);
+      await q.drain(1000);
+      assert.deepEqual(handed, [["e2"], ["e9"]]);
+      assert.deepEqual(committed, [["e2@s:0"], ["e9@s2:0"]]);
+    });
+
+    it(`${name}: a tick's inserted count is not credited to a request's conflict`, async () => {
+      const { q } = queue(make());
+      q.start();
+      await q.submit(entry(["y"]));
+      // One tick: A holds a new event and a conflict, B a new event.
+      const a = q.submit({ ...entry(["x", "y"]), events: native(["x", "y"]).map((e) => (e.id === "y" ? { ...e, kind: "assistant.message" as const } : e)) });
+      const b = q.submit(entry(["z"]));
+      const [ra, rb] = await Promise.all([a, b]);
+      assert.deepEqual([ra.inserted, ra.stored, ra.conflicts], [1, 1, [1]]);
+      assert.deepEqual([rb.inserted, rb.stored, rb.conflicts], [1, 1, []]);
+      await q.drain(1000);
     });
 
     it(`${name}: a tick that fails after its put still owes its events, and the retry hands them on once`, async () => {
@@ -647,6 +728,25 @@ describe("ingest queue: what a commit hands on (onCommit)", () => {
       assert.deepEqual(handed, [["x", "y", "z"], []]);
     });
   }
+
+  it("a resend reads the stored keys of its ids, not whole sessions, when the store can", async () => {
+    const store = new MemoryIndexStore();
+    const reads: string[] = [];
+    const listEvents = store.listEvents.bind(store);
+    // Whole-session reads only: merging message copies reads one kind, with a filter.
+    store.listEvents = (sid, opts) => (opts?.kinds || reads.push(sid), listEvents(sid, opts));
+    const q = new IngestQueue({ store, blobs: new MemoryBlobStore(), config, maxEvents: 100, maxBytes: 1e6 });
+    q.setWritable(true);
+    q.start();
+    const other = { ...entry(["y"]), events: native(["y"]).map((e) => ({ ...e, sessionId: "s2" })) };
+    await Promise.all([q.submit(entry(["x"])), q.submit(other)]);
+    reads.length = 0;
+    // A tick of resends and one conflict. The rebuild reads s, the one session the tick stores to; the check reads none.
+    const [a, b] = await Promise.all([q.submit(entry(["x", "y"])), q.submit(other)]);
+    assert.deepEqual([a.conflicts, b.conflicts], [[1], []]);
+    assert.deepEqual(reads, ["s"]);
+    await q.drain(1000);
+  });
 });
 
 describe("single writer (sqlite)", () => {

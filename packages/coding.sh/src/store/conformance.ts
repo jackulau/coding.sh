@@ -141,6 +141,17 @@ export function runIndexStoreConformance(name: string, make: () => Promise<Index
       assert.equal((await s.listEvents(a.sessionId)).length, 4);
     }));
 
+    it("eventKeys, where the store has it, gives the session and kind of the stored ids only", withStore(async (s) => {
+      if (!s.eventKeys) return;
+      const a = fixtureEvent();
+      const b = fixtureEvent({ sessionId: "s2", kind: "user.message" });
+      await s.putEvents([a, b]);
+      assert.deepEqual(await s.eventKeys([]), []);
+      const keys = (await s.eventKeys([b.id, "missing", a.id, b.id])).sort((x, y) => (x.id < y.id ? -1 : 1));
+      const want = [a, b].map((e) => ({ id: e.id, sessionId: e.sessionId, kind: e.kind })).sort((x, y) => (x.id < y.id ? -1 : 1));
+      assert.deepEqual(keys, want);
+    }));
+
     it("round-trips every event field", withStore(async (s) => {
       const e: AgentEvent = {
         id: "full",
