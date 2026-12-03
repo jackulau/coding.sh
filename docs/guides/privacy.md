@@ -125,7 +125,7 @@ endpoint that takes coding.sh's JSON (`http`). Sinks send metadata unless you se
 [[sinks]]
 kind = "otlp"                      # or "http"
 endpoint = "http://localhost:4318"
-mode = "metadata"                  # the default; "full" sends content, redacted first
+mode = "metadata"                  # the default; "full" sends content, redacted, with ~ for the home folder
 headers = { Authorization = "Bearer ${OTEL_TOKEN}" }
 ```
 

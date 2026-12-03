@@ -187,6 +187,24 @@ When none is known, the attribute is absent. A `chat` span carries the call's re
 `gen_ai.request.reasoning.level`, and an `execute_tool` span for a Skill call carries the skill in
 `gen_ai.skill.name`. Both are sent in either mode, and are absent when the event has no value.
 
+### Home paths and blobs
+
+In `full` mode, both sinks put `~` in place of a home folder in the text they send, and so does
+serve's `[serve.forward]`. They replace:
+
+- `/Users/<name>`, `/home/<name>` and `/var/home/<name>`;
+- `C:\Users\<name>`, also written with `/`, and `/c/Users/<name>` as Git Bash, WSL and Cygwin
+  write it;
+- this machine's own home folder, wherever it is.
+
+So `/home/<name>/src/app` goes out as `~/src/app`. A Windows name with a space is replaced whole
+only when a separator follows it. `/Users/Shared`, `C:\Users\Public` and `/home/linuxbrew` stay.
+Your own store keeps the full paths. Because the name is gone, a backend that groups by repo
+puts `~/src/app` from two people in one group.
+
+A sink does not send blobs. A payload larger than `capture.maxInlineBytes` goes out as its short
+preview, and the full text stays in your local blob store.
+
 ## `[prices]`
 
 One `[prices."<model>"]` table per model, with prices in USD per million tokens. Ingest and

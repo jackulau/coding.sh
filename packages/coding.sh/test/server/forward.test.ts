@@ -211,6 +211,24 @@ describe("serve forward: metadata allowlist and full-mode redaction", () => {
     await h.shutdown();
   });
 
+  it("full mode puts ~ in place of home folders in spans that arrived over OTLP, as the sinks do", async () => {
+    const c = await stub();
+    const metrics = new ServeMetrics();
+    const f = new OtlpForwarder({ config: { endpoint: c.url, headers: {}, mode: "full", maxBufferSpans: 100 }, redactor: createRedactor(), metrics, flushMs: 10_000 });
+    const span = { traceId: TRACE, spanId: "e7ad6b7169203331", name: "x", kind: 1, startTimeUnixNano: "1", endTimeUnixNano: "2", events: [], links: [], status: { code: 2, message: "failed in /Users/alice/src/app" } };
+    const attributes = { "code.filepath": "/home/bob/work/app/main.ts", "process.cwd": "C:\\Users\\Ann Lee\\code\\app" };
+    f.enqueue([{ resource: { attributes: { "host.dir": "/home/bob" } }, scopeSpans: [{ scope: { name: "t", attributes: {} }, spans: [{ ...span, attributes }] }] }], "default");
+    await f.pump();
+    const body = JSON.stringify(c.bodies);
+    for (const name of ["alice", "bob", "Ann", "Lee"]) assert.ok(!body.includes(name), `sent ${name}`);
+    const [s] = await c.spans(1);
+    assert.equal(attr(s.attributes, "code.filepath").stringValue, "~/work/app/main.ts");
+    assert.equal(attr(s.attributes, "process.cwd").stringValue, "~\\code\\app");
+    assert.equal(s.status.message, "failed in ~/src/app");
+    await f.close(100);
+    metrics.close();
+  });
+
   it("the allowlist table", () => {
     const str = { stringValue: "x" };
     const cases: [string, object, boolean][] = [
