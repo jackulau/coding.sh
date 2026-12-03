@@ -101,6 +101,15 @@ describe("clickhouse --where compiler", () => {
   it("is:flagged leaves out tags and the notes compaction, step-retried and resumed", () => {
     assert.equal(IS_SQL.flagged, "arrayExists(f -> position(f, ':') = 0 AND NOT has(['compaction', 'step-retried', 'resumed'], f), flags)");
   });
+
+  it("is:trial compiles with database-qualified runs and experiments FINAL subqueries and NULL-safe run_id check", () => {
+    const c = compile("is:trial");
+    assert.ok(c.sql.includes("has(flags, 'run:trial')"), c.sql);
+    assert.ok(c.sql.includes("SELECT id FROM `t`.runs FINAL"), c.sql);
+    assert.ok(c.sql.includes("SELECT id FROM `t`.experiments FINAL"), c.sql);
+    assert.ok(c.sql.includes("isNotNull(run_id)"), c.sql);
+    assert.deepEqual(c.params, {});
+  });
 });
 
 describe("clickhouse --where matches the scan", { skip: SKIP }, () => {

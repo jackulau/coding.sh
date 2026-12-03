@@ -92,6 +92,15 @@ describe("postgres --where compiler", () => {
   it("is:flagged leaves out tags and the notes compaction, step-retried and resumed", () => {
     assert.equal(IS_SQL.flagged, "EXISTS (SELECT 1 FROM json_array_elements_text(s.flags::json) AS f(v) WHERE strpos(f.v, ':') = 0 AND f.v NOT IN ('compaction', 'step-retried', 'resumed'))");
   });
+
+  it("is:trial compiles with schema-qualified runs and experiments tables and NULL-safe run_id check", () => {
+    const c = compile("is:trial");
+    assert.ok(c.sql.includes("f.v = 'run:trial'"), c.sql);
+    assert.ok(c.sql.includes('SELECT id FROM "t".runs'), c.sql);
+    assert.ok(c.sql.includes('SELECT id FROM "t".experiments'), c.sql);
+    assert.ok(c.sql.includes("s.run_id IS NOT NULL"), c.sql);
+    assert.deepEqual(c.params, []);
+  });
 });
 
 describe("postgres --where matches the scan", { skip: SKIP }, () => {

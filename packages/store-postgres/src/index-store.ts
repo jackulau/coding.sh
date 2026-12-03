@@ -43,7 +43,7 @@ import {
   type PgUrl,
 } from "./pool.ts";
 import { searchFolded } from "./search.ts";
-import { compileWhere, facetSource, orderBy, tsQuery } from "./where.ts";
+import { compileWhere, facetSource, orderBy, pgTrialSql, tsQuery } from "./where.ts";
 
 /** Rows per INSERT; one transaction covers the whole putEvents batch. */
 const INSERT_CHUNK = 500;
@@ -173,7 +173,7 @@ class Where {
 }
 
 /** WHERE parts for a SessionFilter; `p` prefixes column names ("s." when sessions is aliased). */
-function sessionFilter(w: Where, f: Omit<SessionFilter, "limit" | "offset">, p = ""): Where {
+function sessionFilter(w: Where, f: Omit<SessionFilter, "limit" | "offset">, p = "", t: (table: string) => string = (table) => table): Where {
   if (f.project) w.add(`${p}project_id = ?`, f.project);
   // The agent that ran, or the host app that drove it (Session.host), as in the SQLite store.
   if (f.agent) w.add(`(${p}agent = ? OR ${p}stats::json ->> 'host' = ?)`, f.agent, f.agent);
@@ -182,6 +182,7 @@ function sessionFilter(w: Where, f: Omit<SessionFilter, "limit" | "offset">, p =
   if (f.repoRoot) w.add(`${p}repo_root = ?`, f.repoRoot);
   if (f.runId === null) w.add(`${p}run_id IS NULL`);
   else if (f.runId !== undefined) w.add(`${p}run_id = ?`, f.runId);
+  if (f.excludeTrials) w.add(`NOT ${pgTrialSql(t, p)}`);
   if (f.flag) w.add(`EXISTS (SELECT 1 FROM json_array_elements_text(${p}flags::json) AS j(v) WHERE j.v = ?)`, f.flag);
   if (f.since !== undefined) w.add(`${p}started_at >= ?`, f.since);
   if (f.until !== undefined) w.add(`${p}started_at < ?`, f.until);
@@ -459,7 +460,7 @@ export class PgIndexStore implements IndexStore {
   }
 
   async listSessions(f: SessionFilter = {}): Promise<Session[]> {
-    const w = sessionFilter(new Where(), f);
+    const w = sessionFilter(new Where(), f, "", this.t);
     const sql = `SELECT * FROM ${this.t("sessions")} ${w.sql} ORDER BY started_at DESC, id
       LIMIT ${w.param(f.limit ?? null)} OFFSET ${w.param(f.offset ?? 0)}`;
     return (await this.q(sql, w.params)).map(rowToSession);
@@ -469,7 +470,7 @@ export class PgIndexStore implements IndexStore {
 
   /** The filter and the query as WHERE parts over `sessions s` (src/where.ts compiles the query). */
   private queryWhere(q: Query, o: QueryOpts): Where {
-    const w = sessionFilter(new Where(), o.filter ?? {}, "s.");
+    const w = sessionFilter(new Where(), o.filter ?? {}, "s.", this.t);
     if (q.root) w.add(compileWhere(q.root, (v) => w.param(v), this.t("events")));
     return w;
   }

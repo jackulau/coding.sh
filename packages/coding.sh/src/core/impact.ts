@@ -8,6 +8,7 @@ import { liveApplies, tests, type ApplyEntry, type LedgerEntry } from "../refine
 import type { Session } from "../schema/index.ts";
 import { isoMs } from "./dates.ts";
 import { isFailureFlag } from "./failure-flags.ts";
+import { isTrialSession, type TrialSets } from "./trials.ts";
 
 /** Minimum organic sessions required on each side of an applied refinement before scoring a delta. */
 export const MIN_REFINEMENT_SESSIONS = 5;
@@ -114,6 +115,8 @@ export interface ComputeImpactOptions {
   sessions: readonly Session[];
   /** Optional wider session pool for refinement before/after windows (defaults to `sessions`). */
   comparisonSessions?: readonly Session[];
+  /** Stored run/experiment ids for legacy trial detection when `run:trial` is absent. */
+  trialSets?: TrialSets;
   ledgerEntries?: readonly LedgerEntry[];
   datasets?: number;
   experiments?: number;
@@ -319,7 +322,7 @@ export function computeImpact(opts: ComputeImpactOptions): ImpactReport {
     agents.add(s.agent);
     const rk = repoKey(s);
     if (rk !== undefined) repos.add(rk);
-    if (!s.runId) organicSessions++;
+    if (!isTrialSession(s, opts.trialSets)) organicSessions++;
 
     const hasFailure = s.flags.some(isFailureFlag);
     if (hasFailure) flaggedSessions++;
@@ -380,7 +383,7 @@ export function computeImpact(opts: ComputeImpactOptions): ImpactReport {
   const minSessions = opts.minRefinementSessions ?? MIN_REFINEMENT_SESSIONS;
   const maxRefinements = opts.maxRefinements ?? MAX_REFINEMENTS_SHOWN;
 
-  const organicPool = (opts.comparisonSessions ?? sessions).filter((s) => !s.runId && !s.parent?.sessionId);
+  const organicPool = (opts.comparisonSessions ?? sessions).filter((s) => !isTrialSession(s, opts.trialSets) && !s.parent?.sessionId);
   const recentApplies = applied
     .map((entry) => ({ entry, atMs: Date.parse(entry.at) }))
     .filter((item) => Number.isFinite(item.atMs))

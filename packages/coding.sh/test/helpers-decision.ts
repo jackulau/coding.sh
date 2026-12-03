@@ -69,8 +69,11 @@ export function retrySession(id: string, o: SessionOpts): AgentEvent[] {
 }
 
 /** Store a session's events and the session row built from them. */
-export async function putSession(index: IndexStore, events: AgentEvent[], extra: { runId?: string } = {}): Promise<void> {
+export async function putSession(index: IndexStore, events: AgentEvent[], extra: { runId?: string; flags?: string[] } = {}): Promise<void> {
   await index.putEvents(events);
   const s = buildSession(events);
-  await index.upsertSession(extra.runId ? { ...s, runId: extra.runId } : s);
+  const flags = extra.flags ? [...new Set([...s.flags, ...extra.flags])] : s.flags;
+  const row = { ...s, flags };
+  if (extra.runId) row.runId = extra.runId;
+  await index.upsertSession(row);
 }

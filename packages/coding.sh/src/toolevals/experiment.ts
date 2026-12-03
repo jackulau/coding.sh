@@ -240,6 +240,7 @@ async function runTrialInner(o: TrialOpts): Promise<TrialResult> {
           bundle,
           blobs: o.blobs,
           trialId,
+          trial: job.attempt,
           mcp: mcpStdio || mcpUrl ? { name: target.name, stdio: mcpStdio, url: mcpUrl } : undefined,
           extraEnv,
           otelEndpoint: o.otelEndpoint,

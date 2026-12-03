@@ -1,6 +1,7 @@
 // The hook's work, as a function: ./hook.ts runs it with the process's own stdin, stdout, argv and
 // env, and test/verify/hook-entry.test.ts runs it in-process on chosen stdin bytes. The contract
 // is in ./hook.ts.
+import { isTrialEnv, normalizeScopeEnv } from "../core/trials.ts";
 import type { SpoolLine } from "../core/types.ts";
 import { gatewayFromEnv } from "../integrations/gateway/ids.ts";
 import { devinHookAgent } from "./devin.ts";
@@ -113,8 +114,8 @@ const asIs: RedactLine = (line, rawText) => ({ line, rawText });
  * beside the bundled hook, ./redact.ts from source). A failed import throws, and the
  * hook logs it and writes no line.
  */
-async function lineRedactor(text: string, env: NodeJS.ProcessEnv): Promise<RedactLine> {
-  if (!needsRedaction(text, env)) return asIs;
+async function lineRedactor(text: string, env: NodeJS.ProcessEnv, scope?: string): Promise<RedactLine> {
+  if (!needsRedaction(text, env, scope)) return asIs;
   const engine = new URL(import.meta.url.endsWith(".ts") ? "./redact.ts" : "./hook-redact.mjs", import.meta.url);
   const { spoolLineRedactor } = (await import(engine.href)) as typeof import("./redact.ts");
   return spoolLineRedactor(env);
@@ -182,6 +183,9 @@ export async function runHook(argv: string[], io: HookIO): Promise<void> {
       if (devin === "devin") line.agent = "devin";
       if (devin !== "drop") {
         if (env.CODING_SH_RUN_ID) line.runId = env.CODING_SH_RUN_ID;
+        if (isTrialEnv(env)) line.trial = true;
+        const scope = normalizeScopeEnv(env);
+        if (scope) line.scope = scope;
         const host = hostOf(env);
         if (host) line.host = host;
         // Hooks inherit the agent's env (Claude Code settings env included).
@@ -192,7 +196,7 @@ export async function runHook(argv: string[], io: HookIO): Promise<void> {
         // Started from another agent's shell tool: that agent's session id is in the env (./spawned.ts).
         const spawnedBy = spawnedByFromEnv(env);
         if (spawnedBy) line.spawnedBy = spawnedBy;
-        appendSpool(line, env, { rawText: text, redact: await lineRedactor(text, env) });
+        appendSpool(line, env, { rawText: text, redact: await lineRedactor(text, env, scope) });
         if (truncated) logSpoolError(new Error(`stdin truncated at ${MAX_STDIN_BYTES} bytes`), { agent: line.agent, event }, env);
         captured = true;
       }

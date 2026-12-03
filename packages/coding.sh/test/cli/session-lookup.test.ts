@@ -93,11 +93,13 @@ describe("latest", () => {
 
   test("skips a session an eval, compare or experiment trial made, unless there is nothing else", async () => {
     const { index, ctx } = await open();
-    await index.upsertSession(session("trial-only", now - 9000, { runId: "run_01" }));
+    await index.upsertSession(session("trial-only", now - 9000, { runId: "run_01", flags: ["run:trial"] }));
     assert.equal((await resolveSession(ctx, "latest")).id, "trial-only");
     await index.upsertSession(session("mine", now - 5000));
-    await index.upsertSession(session("trial", now, { runId: "run_02" }));
+    await index.upsertSession(session("trial", now, { runId: "run_02", flags: ["run:trial"] }));
     assert.equal((await resolveSession(ctx, "latest")).id, "mine");
+    await index.upsertSession(session("fanout", now + 1000, { runId: "fleet-1" }));
+    assert.equal((await resolveSession(ctx, "latest")).id, "fanout");
   });
 
   test("an agent run under `coding.sh run` resolves to its wrapper session", async () => {

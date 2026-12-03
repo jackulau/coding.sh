@@ -137,7 +137,7 @@ Beside other event keys they match on their own:
 | Key | Level | Matches | Example |
 |---|---|---|---|
 | `has` | session | Has `tests` (test results seen), `cost`, `repo` (a git repo), `error` (a failed tool or model call) or `title` | `has:tests` |
-| `is` | session | Is `root` (top level), `child` (a subagent), `flagged` (a failure flag: no colon, and not `compaction`, `step-retried` or `resumed`), `run` (from an eval run) or `ended` | `is:root` |
+| `is` | session | Is `root` (top level), `child` (a subagent), `flagged` (a failure flag: no colon, and not `compaction`, `step-retried` or `resumed`), `run` (has a `CODING_SH_RUN_ID`, fan-out or trial), `trial` (from an eval, compare, exp or bench trial) or `ended` | `is:root` |
 | `sort` | query | Order by `started` or any number key above; `-` for descending | `sort:-cost` |
 | `limit` | query | Maximum rows | `limit:50` |
 
@@ -153,9 +153,9 @@ The `limit` argument of `sessions_list` sets the rows: a `limit:` in `where` tha
 adds a `note` saying so. The MCP tools `search` and `usage` take the same `where` but order their
 rows their own way: a `sort:` or `limit:` there adds a note that it does not apply.
 
-`sessions` also leaves out trial sessions, the ones eval, compare and exp runs start, unless you
-pass `--include-runs`. It ends with how many it left out. A query with `is:run` or `run:` decides
-that itself.
+`sessions` also leaves out trial sessions (`is:trial`: eval, compare, exp and bench trials), unless
+you pass `--include-runs`, while keeping user fan-outs that set `CODING_SH_RUN_ID`. It ends with how
+many trials it left out. A query with `is:trial`, `is:run` or `run:` decides that itself.
 
 ### Dates and times
 
@@ -338,6 +338,7 @@ tags out, and the notes `compaction`, `step-retried` and `resumed` too.
 | `weights:checkpoint` | Recorded the file its weights were saved to (`stats.weightEdits.checkpoints`). |
 | `cache:low` | Wrote a prompt cache of at least 4,096 tokens over three or more turns, and read back less than it wrote. |
 | `tools:unseen` | Came from a source that records model calls only: the proxy, or an SDK call outside `trace()`. `sessions` prints `-` under TOOLS, since the session may have run tools. |
+| `run:trial` | Ran as an eval, experiment, or benchmark trial (`CODING_SH_TRIAL`). Excluded by default from `sessions`, `stats`, and `work`; query with `is:trial` or `--runs`. |
 | `fold:error` | Could not be folded into stats. `coding.sh ingest` tries again. |
 
 ## Facets

@@ -274,13 +274,23 @@ for (const impl of IMPLS) describe(`hook contract (${impl === "node" ? "hook.mjs
     assert.equal(readdirSync(join(h, "spool", "opencode")).filter((f) => f.endsWith(".jsonl")).length, 1, "one shared day file");
   });
 
-  test("records parent agents' session ids from the env as spawnedBy; none in an eval run or for unsafe ids", () => {
+  test("records parent agents' session ids from the env as spawnedBy; keeps them for fan-outs, drops them in eval trials or for unsafe ids", () => {
     const h = freshHome();
     const payload = JSON.stringify({ session_id: "child", hook_event_name: "SessionStart" });
     const env = { CODING_SH_HOME: h, CLAUDE_CODE_SESSION_ID: "c1a2-b3", CODEX_THREAD_ID: "019a-thread", CODEX_TOOL_CALL_ID: "call_7" };
     assert.equal(runHook_(["codex", "SessionStart"], payload, env).code, 0);
     assert.equal(runHook_(["gemini-cli", "SessionStart"], payload, { CODING_SH_HOME: h, CLAUDE_CODE_SESSION_ID: "c1a2-b3" }).code, 0);
-    assert.equal(runHook_(["codex", "SessionStart"], payload, { ...env, CODING_SH_HOME: freshHome(), CODING_SH_RUN_ID: "run-1" }).code, 0);
+    const hFanout = freshHome();
+    assert.equal(runHook_(["codex", "SessionStart"], payload, { ...env, CODING_SH_HOME: hFanout, CODING_SH_RUN_ID: "fleet-1" }).code, 0);
+    assert.deepEqual(readLines(hFanout, "codex").map((l) => l.spawnedBy), [
+      [
+        { agent: "claude-code", session: "c1a2-b3" },
+        { agent: "codex", session: "019a-thread", toolCallId: "call_7" },
+      ],
+    ]);
+    const hTrial = freshHome();
+    assert.equal(runHook_(["codex", "SessionStart"], payload, { ...env, CODING_SH_HOME: hTrial, CODING_SH_RUN_ID: "run-1", CODING_SH_TRIAL: "1" }).code, 0);
+    assert.equal(readLines(hTrial, "codex")[0]!.spawnedBy, undefined);
     assert.deepEqual(readLines(h, "codex").map((l) => l.spawnedBy), [
       [
         { agent: "claude-code", session: "c1a2-b3" },
@@ -598,6 +608,8 @@ describeSh("hook.sh", () => {
     // Each reason hook.sh hands a call on, before and after it has read the payload.
     const cases: [string, string[], Record<string, string>][] = [
       ["eval run", ["claude-code", "Stop"], { CODING_SH_RUN_ID: "r1" }],
+      ["eval trial", ["claude-code", "Stop"], { CODING_SH_TRIAL: "1" }],
+      ["scope tag", ["claude-code", "Stop"], { CODING_SH_SCOPE: "pr-review" }],
       ["host app", ["claude-code", "Stop"], { T3CODE_THREAD_ID: "t" }],
       ["gateway port", ["claude-code", "Stop"], { ANTHROPIC_BASE_URL: "http://127.0.0.1:8317" }],
       ["remote base URL", ["claude-code", "Stop"], { ANTHROPIC_BASE_URL: "https://ai-gateway.vercel.sh" }],
@@ -649,12 +661,28 @@ describeSh("hook.sh", () => {
   test("a call handed to hook.mjs records the pid and ppid of the hook process, and replies once", () => {
     const h = freshHome();
     nodeStarts();
-    const r = spawnSync("/bin/sh", [HOOK_SH, "claude-code", "Stop", "--echo-continue"], { input: '{"session_id":"s1"}', env: { PATH: SH_PATH, NODE_LOG, CODING_SH_HOME: h, CODING_SH_RUN_ID: "r1" }, encoding: "utf8" });
+    const r = spawnSync("/bin/sh", [HOOK_SH, "claude-code", "Stop", "--echo-continue"], { input: '{"session_id":"s1"}', env: { PATH: SH_PATH, NODE_LOG, CODING_SH_HOME: h, CODING_SH_RUN_ID: "r1", CODING_SH_TRIAL: "2", CODING_SH_SCOPE: "eval-suite" }, encoding: "utf8" });
     assert.deepEqual({ code: r.status, stdout: r.stdout, stderr: r.stderr }, { code: 0, stdout: '{"continue":true}\n', stderr: "" });
     assert.equal(nodeStarts(), 1);
     const [line, ...rest] = readLines(h, "claude-code");
     assert.equal(rest.length, 0);
-    assert.deepEqual({ runId: line?.runId, pid: line?.pid, ppid: line?.ppid }, { runId: "r1", pid: r.pid, ppid: process.pid });
+    assert.deepEqual({ runId: line?.runId, trial: line?.trial, scope: line?.scope, pid: line?.pid, ppid: line?.ppid }, { runId: "r1", trial: true, scope: "eval-suite", pid: r.pid, ppid: process.pid });
+  });
+
+  test("CODING_SH_TRIAL and CODING_SH_SCOPE alone hand off to hook.mjs so the shell fast path never drops them", () => {
+    const h = freshHome();
+    nodeStarts();
+    const r1 = spawnSync("/bin/sh", [HOOK_SH, "claude-code", "PostToolUse"], { input: '{"session_id":"s-t"}', env: { PATH: SH_PATH, NODE_LOG, CODING_SH_HOME: h, CODING_SH_TRIAL: "1" }, encoding: "utf8" });
+    const r2 = spawnSync("/bin/sh", [HOOK_SH, "claude-code", "PostToolUse"], { input: '{"session_id":"s-s"}', env: { PATH: SH_PATH, NODE_LOG, CODING_SH_HOME: h, CODING_SH_SCOPE: "fleet-a" }, encoding: "utf8" });
+    assert.equal(r1.status, 0);
+    assert.equal(r2.status, 0);
+    assert.equal(nodeStarts(), 2);
+    const lines = readLines(h, "claude-code");
+    assert.equal(lines.length, 2);
+    assert.equal(lines[0]!.trial, true);
+    assert.equal(lines[0]!.scope, undefined);
+    assert.equal(lines[1]!.trial, undefined);
+    assert.equal(lines[1]!.scope, "fleet-a");
   });
 
   test("--reply={} (Antigravity's hooks) writes the line and prints {} itself, with no node on PATH", () => {

@@ -224,11 +224,11 @@ describe("writeCorpusDir", () => {
     for (const [i, flags] of flagSets.entries()) {
       const at = T0 + i * 1000;
       const captured = sessionEvents(`note${i}`, { cwd: "/work/demo", startedAt: at }, steps(i, true));
-      const ran = sessionEvents(`note-run${i}`, { cwd: "/work/demo", startedAt: at, runId: "run" }, steps(i, true));
-      for (const evs of [captured, ran]) {
-        await index.putEvents(evs);
-        await index.upsertSession({ ...buildSession(evs), flags });
-      }
+      const ran = sessionEvents(`note-run${i}`, { cwd: "/work/demo", startedAt: at, runId: `run_n${i}` }, steps(i, true));
+      await index.putEvents(captured);
+      await index.upsertSession({ ...buildSession(captured), flags });
+      await index.putEvents(ran);
+      await index.upsertSession({ ...buildSession(ran), flags: [...flags, "run:trial"] });
       await index.putRun({ id: `run_n${i}`, experimentId: "exp_n", taskId: "tn", bundleId: "b".repeat(64), attempt: i + 1, sessionId: `note-run${i}`, pass: true, verifierExit: 0, agent: { exitCode: 0, timedOut: false, durationMs: 5000, stdoutTail: "", stderrTail: "" }, startedAt: at, endedAt: at + 5000 });
     }
     const dir = fresh();

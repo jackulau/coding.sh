@@ -14,6 +14,7 @@ import {
   type RefinementStatus,
 } from "../../core/impact.ts";
 import { userHome } from "../../core/paths.ts";
+import { loadTrialSets } from "../../core/trials.ts";
 import type { SessionFilter } from "../../core/types.ts";
 import { FileEvalStore } from "../../datasets/store.ts";
 import { parsePlace, TOTALS_SCAN_CAP, type Place } from "../../mcp/data.ts";
@@ -202,7 +203,7 @@ export async function run(c: CommandContext): Promise<number> {
       if (windowSessions.length === 0) await rejectAgentTypos(ctx.index, agents);
 
       const evalStore = new FileEvalStore({ root: ctx.paths.root, index: ctx.index });
-      const [datasets, experiments] = await Promise.all([evalStore.listDatasets(), evalStore.listExperiments()]);
+      const [datasets, experiments, trialSets] = await Promise.all([evalStore.listDatasets(), evalStore.listExperiments(), loadTrialSets(ctx.index)]);
       const overhead = measureStoreOverhead(ctx.paths);
 
       const report = computeImpact({
@@ -210,6 +211,7 @@ export async function run(c: CommandContext): Promise<number> {
         until,
         sessions: windowSessions,
         comparisonSessions: found.sessions,
+        trialSets,
         ledgerEntries,
         datasets: datasets.length,
         experiments: experiments.length,

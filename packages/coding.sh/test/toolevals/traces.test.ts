@@ -70,6 +70,7 @@ const tap = (tool: string, cls: TapRecord["class"], ts: number, args: Record<str
 async function trialOf(blobs: BlobStore, index: IndexStore, id: string, taskId: string, pass: boolean, records: TapRecord[], variant = "base"): Promise<TrialResult> {
   const sid = `${id}-session`;
   const events = claudeSession(sid, NOW - DAY, [], { runId: id });
+  events[0] = { ...events[0]!, payload: { ...events[0]!.payload, trial: true } };
   await index.putEvents(events);
   await index.upsertSession(buildSession(events));
   const tapBlob = await blobs.put(records.map((r) => JSON.stringify(r)).join("\n") + "\n", { contentType: "application/x-ndjson" });

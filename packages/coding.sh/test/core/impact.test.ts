@@ -103,7 +103,7 @@ describe("computeImpact catches and window", () => {
       makeSession("s-run-clean", {
         agent: "claude-code",
         runId: "run_eval_1",
-        flags: [],
+        flags: ["run:trial"],
         stats: {
           usage: { costUsd: 0.5 },
           verification: { checks: 1, passed: 1, failed: 0, maxUnverifiedEdits: 5 },
@@ -193,11 +193,14 @@ describe("computeImpact catches and window", () => {
 describe("computeImpact applied refinements", () => {
   const appliedAt = new Date(BASE_TS).toISOString();
 
-  function batch(prefix: string, offsetDays: number, specs: { fail?: boolean; cost?: number; unverified?: number; pushback?: number; replied?: number; toolErrors?: number; runId?: string }[]): Session[] {
-    return specs.map((sp, i) =>
-      makeSession(`${prefix}-${i}`, {
+  function batch(prefix: string, offsetDays: number, specs: { fail?: boolean; cost?: number; unverified?: number; pushback?: number; replied?: number; toolErrors?: number; runId?: string; trial?: boolean }[]): Session[] {
+    return specs.map((sp, i) => {
+      const flags: string[] = [];
+      if (sp.fail) flags.push("looping");
+      if (sp.trial) flags.push("run:trial");
+      return makeSession(`${prefix}-${i}`, {
         startedAt: BASE_TS + offsetDays * DAY_MS + i * 3_600_000,
-        flags: sp.fail ? ["looping"] : [],
+        flags,
         runId: sp.runId,
         stats: {
           toolCalls: 10,
@@ -209,8 +212,8 @@ describe("computeImpact applied refinements", () => {
               ? { "claude-sonnet": { turns: sp.replied + 1, replied: sp.replied, pushback: sp.pushback ? { broken: sp.pushback } : undefined } }
               : undefined,
         },
-      }),
-    );
+      });
+    });
   }
 
   it("marks a refinement improved when >=5 organic sessions on each side show a clear failure-rate drop", () => {
@@ -317,8 +320,8 @@ describe("computeImpact applied refinements", () => {
       { fail: true, cost: 2.0 },
       { fail: true, cost: 2.0 },
       { fail: true, cost: 2.0 },
-      // Trial run with runId must not count toward organic sample size.
-      { fail: true, cost: 2.0, runId: "run_trial_1" },
+      // Eval trial with run:trial must not count toward organic sample size.
+      { fail: true, cost: 2.0, runId: "run_trial_1", trial: true },
     ]);
     const after = batch("a", 2, [
       { fail: false, cost: 1.0 },

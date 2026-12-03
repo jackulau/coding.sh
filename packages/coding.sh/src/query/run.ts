@@ -5,9 +5,10 @@
 // the Postgres and ClickHouse plugins) or the in-memory store (cheap) can afford, so
 // other stores get a clear QueryUnsupported error.
 import type { EventPage, EventQueryOpts, FacetCount, IndexStore, QueryOpts, SearchHit, SearchOpts } from "../core/types.ts";
+import { loadTrialSets } from "../core/trials.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
-import { matchesEvent, matchesSession, sortSessions } from "./match.ts";
-import { assertTextHasTerms, FACET_KEYS, KEYS, needsEvents, QueryUnsupported, withoutKey, type Node, type Query } from "./where.ts";
+import { matchesEvent, matchesSession, sortSessions, type MatchContext } from "./match.ts";
+import { assertTextHasTerms, FACET_KEYS, KEYS, needsEvents, QueryUnsupported, usesTrial, withoutKey, type Node, type Query } from "./where.ts";
 
 /** Most sessions the scan fallback reads per query. */
 export const QUERY_SCAN_CAP = 20_000;
@@ -30,11 +31,21 @@ function unsupported(index: IndexStore, what: string): QueryUnsupported {
 export function sessionMatcher(index: IndexStore, root: Node | undefined): (s: Session) => Promise<boolean> {
   if (!root) return async () => true;
   assertTextHasTerms(root);
-  if (!needsEvents(root)) return async (s) => matchesSession(root, s, () => []);
-  if (!SCAN_EVENTS.has(index.kind)) throw unsupported(index, "Event keys and free text");
+  const needEvents = needsEvents(root);
+  if (needEvents && !SCAN_EVENTS.has(index.kind)) throw unsupported(index, "Event keys and free text");
+  const needTrial = usesTrial(root);
+  let ctxPromise: Promise<MatchContext | undefined> | undefined;
+  const ctxFor = (): Promise<MatchContext | undefined> => {
+    if (!needTrial) return Promise.resolve(undefined);
+    ctxPromise ??= loadTrialSets(index).then((trial) => ({ trial }));
+    return ctxPromise;
+  };
+  if (!needEvents) {
+    return async (s) => matchesSession(root, s, () => [], await ctxFor());
+  }
   return async (s) => {
-    const events = await index.listEvents(s.id);
-    return matchesSession(root, s, () => events);
+    const [events, ctx] = await Promise.all([index.listEvents(s.id), ctxFor()]);
+    return matchesSession(root, s, () => events, ctx);
   };
 }
 
@@ -129,10 +140,11 @@ export async function findEvents(index: IndexStore, q: Query, o: EventQueryOpts 
     throw new QueryUnsupported(`Event results need the event index: the ${index.kind} store has no event query path. Use the Sessions results, or query the SQLite store.`);
   }
   if (q.root) assertTextHasTerms(q.root);
+  const ctx: MatchContext | undefined = usesTrial(q.root) ? { trial: await loadTrialSets(index) } : undefined;
   const hits: AgentEvent[] = [];
   for (let offset = 0; offset < QUERY_SCAN_CAP; offset += 500) {
     const rows = await index.listSessions({ ...o.filter, limit: 500, offset });
-    for (const s of rows) for (const e of await index.listEvents(s.id)) if (matchesEvent(q.root, e, s)) hits.push(e);
+    for (const s of rows) for (const e of await index.listEvents(s.id)) if (matchesEvent(q.root, e, s, ctx)) hits.push(e);
     if (rows.length < 500) break;
   }
   // Newest first; the same ts falls back to id, so the cursor `<ts>:<id>` is total.
@@ -168,12 +180,13 @@ export async function searchWhere(index: IndexStore, text: string, q: Query, opt
   assertTextHasTerms(q.root);
   const limit = opts.limit ?? 50;
   const hits = await index.search(text, { ...opts, limit: Math.min(2000, limit * 10) });
+  const ctx: MatchContext | undefined = usesTrial(q.root) ? { trial: await loadTrialSets(index) } : undefined;
   const sessions = new Map<string, Session | undefined>();
   const out: SearchHit[] = [];
   for (const h of hits) {
     const id = h.event.sessionId;
     if (!sessions.has(id)) sessions.set(id, await index.getSession(id));
-    if (matchesEvent(q.root, h.event, sessions.get(id))) out.push(h);
+    if (matchesEvent(q.root, h.event, sessions.get(id), ctx)) out.push(h);
     if (out.length >= limit) break;
   }
   return out;

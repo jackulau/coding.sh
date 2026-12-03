@@ -40,7 +40,7 @@ import {
 } from "coding.sh/store";
 import { ChClient, migrateDatabase, nextVer, openError, Params, parseChUrl, quoteIdent, quoteLiteral, type RequestOpts } from "./client.ts";
 import { searchText } from "./search.ts";
-import { compileWhere, facetRows, likeTerms, orderBy, termsSql } from "./where.ts";
+import { chTrialSql, compileWhere, facetRows, likeTerms, orderBy, termsSql } from "./where.ts";
 
 /** Rows per INSERT request. */
 const INSERT_CHUNK = 5000;
@@ -204,7 +204,7 @@ class Where {
 }
 
 /** WHERE parts for a SessionFilter. */
-function sessionFilter(w: Where, f: Omit<SessionFilter, "limit" | "offset">): Where {
+function sessionFilter(w: Where, f: Omit<SessionFilter, "limit" | "offset">, t: (table: string) => string = (table) => table): Where {
   if (f.project) w.add(`project_id = ${w.bind("String", f.project)}`);
   // The agent that ran, or the host app that drove it (Session.host), as in the SQLite store.
   if (f.agent) w.add(`(agent = ${w.bind("String", f.agent)} OR JSONExtractString(stats, 'host') = ${w.bind("String", f.agent)})`);
@@ -213,6 +213,7 @@ function sessionFilter(w: Where, f: Omit<SessionFilter, "limit" | "offset">): Wh
   if (f.repoRoot) w.add(`repo_root = ${w.bind("String", f.repoRoot)}`);
   if (f.runId === null) w.add("run_id IS NULL");
   else if (f.runId !== undefined) w.add(`run_id = ${w.bind("String", f.runId)}`);
+  if (f.excludeTrials) w.add(`NOT ${chTrialSql(t)}`);
   if (f.flag) w.add(`has(flags, ${w.bind("String", f.flag)})`);
   if (f.since !== undefined) w.add(`started_at >= ${w.bind("Float64", f.since)}`);
   if (f.until !== undefined) w.add(`started_at < ${w.bind("Float64", f.until)}`);
@@ -480,7 +481,7 @@ export class ChIndexStore implements IndexStore {
   }
 
   async listSessions(f: SessionFilter = {}): Promise<Session[]> {
-    const w = sessionFilter(new Where(), f);
+    const w = sessionFilter(new Where(), f, (name) => this.t(name));
     const limit = f.limit === undefined ? NO_LIMIT : String(Math.max(0, Math.floor(f.limit)));
     const sql = `SELECT * FROM ${this.t("sessions")} FINAL ${w.sql} ORDER BY started_at DESC, id
       LIMIT ${w.bind("UInt64", limit)} OFFSET ${w.bind("UInt64", Math.max(0, Math.floor(f.offset ?? 0)))}`;
@@ -491,7 +492,7 @@ export class ChIndexStore implements IndexStore {
 
   /** The filter and the query as WHERE parts over `sessions FINAL` (src/where.ts compiles the query). */
   private queryWhere(q: Query, o: QueryOpts): Where {
-    const w = sessionFilter(new Where(), o.filter ?? {});
+    const w = sessionFilter(new Where(), o.filter ?? {}, (name) => this.t(name));
     if (q.root) w.add(compileWhere(q.root, (type, v) => w.bind(type, v), this.t("events")));
     return w;
   }

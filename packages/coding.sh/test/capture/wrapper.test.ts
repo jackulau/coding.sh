@@ -297,4 +297,33 @@ const t = setInterval(() => { if (existsSync(${JSON.stringify(pidFile)})) { clea
       }
     }
   });
+
+  test("forwards CODING_SH_TRIAL and trimmed/capped/redacted CODING_SH_SCOPE onto spooled lines", async () => {
+    const h = join(tmp(), "home");
+    const dir = tmp("csh-wrap-trial-");
+    const secret = ["ghp_", "B".repeat(36)].join("");
+    await wrapRunDetailed({
+      cmd: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      cwd: dir,
+      env: { CODING_SH_HOME: h, CODING_SH_RUN_ID: "exp-1", CODING_SH_TRIAL: "2", CODING_SH_SCOPE: `  suite/${secret}  ` },
+      snapshot: false,
+    });
+    const ls = lines("wrapper", h);
+    assert.equal(ls.length, 2);
+    assert.equal(ls.every((l) => l.runId === "exp-1" && l.trial === true), true);
+    assert.equal(ls.some((l) => JSON.stringify(l).includes(secret)), false, "secret in scope must be redacted on spool");
+    assert.ok(ls[0]!.scope && ls[0]!.scope.startsWith("suite/"));
+
+    const h2 = join(tmp(), "home2");
+    await wrapRunDetailed({
+      cmd: process.execPath,
+      args: ["-e", "process.exit(0)"],
+      cwd: dir,
+      env: { CODING_SH_HOME: h2, CODING_SH_RUN_ID: "fleet-9", CODING_SH_TRIAL: "0", CODING_SH_SCOPE: "  " + "a".repeat(160) },
+      snapshot: false,
+    });
+    const ls2 = lines("wrapper", h2);
+    assert.equal(ls2.every((l) => l.runId === "fleet-9" && !("trial" in l) && l.scope?.length === 128), true);
+  });
 });

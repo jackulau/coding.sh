@@ -43,18 +43,36 @@ export async function scrubSpoolFile(spoolDir: string, path: string, redactorFor
       // The reader reports a fragment with a line glued on, then yields that line: the same nextOffset.
       const last = bad.at(-1);
       if (last?.nextOffset === nextOffset && offset > last.offset) last.kept = offset;
-      if (line.raw === undefined) continue;
+      if (line.raw === undefined && line.scope === undefined) continue;
       const redactor = redactorFor(line.cwd);
-      const clean = found(redactor, (tally) => redactForBlob(redactor, line.raw, tally));
-      if (clean === undefined) continue;
+      const cleanRaw = line.raw !== undefined ? found(redactor, (tally) => redactForBlob(redactor, line.raw, tally)) : undefined;
+      const cleanScope = line.scope !== undefined ? (found(redactor, (tally) => redactForBlob(redactor, line.scope, tally)) as string | undefined) : undefined;
+      if (cleanRaw === undefined && cleanScope === undefined) continue;
       const end = nextOffset - 1;
-      let text = JSON.stringify({ ...line, raw: clean });
+      const updated = { ...line };
+      if (cleanRaw !== undefined) updated.raw = cleanRaw;
+      if (cleanScope !== undefined) updated.scope = cleanScope;
+      let text = JSON.stringify(updated);
       if (Buffer.byteLength(text) > end - offset) {
-        const { raw: _raw, ...rest } = line;
-        const name = `${line.ts}-scrub-${Math.random().toString(36).slice(2, 10)}.json`;
-        text = JSON.stringify({ ...rest, rawFile: `raw/${name}` });
-        if (Buffer.byteLength(text) > end - offset) text = JSON.stringify({ ...rest, raw: "" });
-        else await writeSide(join(path, "..", "raw"), name, typeof clean === "string" ? sideFileText(clean) : JSON.stringify(clean));
+        if (cleanRaw !== undefined) {
+          const { raw: _raw, ...rest } = updated;
+          const name = `${line.ts}-scrub-${Math.random().toString(36).slice(2, 10)}.json`;
+          text = JSON.stringify({ ...rest, rawFile: `raw/${name}` });
+          if (Buffer.byteLength(text) > end - offset) text = JSON.stringify({ ...rest, raw: "" });
+          else await writeSide(join(path, "..", "raw"), name, typeof cleanRaw === "string" ? sideFileText(cleanRaw) : JSON.stringify(cleanRaw));
+        }
+        // If a redacted scope still makes the line longer than its slot, shorten or drop `scope`
+        // rather than letting the length guard below leave the original secret on disk.
+        if (cleanScope !== undefined && Buffer.byteLength(text) > end - offset) {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          const shortened = JSON.stringify({ ...parsed, scope: "[REDACTED]" });
+          if (Buffer.byteLength(shortened) <= end - offset) {
+            text = shortened;
+          } else {
+            const { scope: _scope, ...withoutScope } = parsed;
+            text = JSON.stringify(withoutScope);
+          }
+        }
       }
       edits.push({ offset, end, text });
     }

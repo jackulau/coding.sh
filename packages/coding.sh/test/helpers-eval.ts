@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { isTrialSession } from "../src/core/trials.ts";
 import { bundleId } from "../src/runner/bundle.ts";
 import type {
   Adapter,
@@ -75,7 +76,12 @@ export class MemIndex implements IndexStore {
     return this.sessions.get(id);
   }
   async listSessions(f: SessionFilter = {}) {
-    return [...this.sessions.values()].filter((s) => (f.runId === undefined ? true : f.runId === null ? !s.runId : s.runId === f.runId));
+    const trialSets = f.excludeTrials ? { runIds: new Set(this.runs.map((r) => r.id)), expIds: new Set<string>() } : undefined;
+    return [...this.sessions.values()].filter((s) => {
+      if (f.runId !== undefined && (f.runId === null ? !!s.runId : s.runId !== f.runId)) return false;
+      if (f.excludeTrials && isTrialSession(s, trialSets)) return false;
+      return true;
+    });
   }
   async listEvents(sessionId: string, opts: { kinds?: string[] } = {}) {
     return this.events

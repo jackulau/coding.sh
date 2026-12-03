@@ -147,11 +147,16 @@ describe("show: the Flags row leaves out notes and tags", () => {
 describe("sessions: long titles and trial sessions", () => {
   const USER = "8c1d0e2f-aaaa-4bbb-8ccc-000000000005";
   const TRIAL = "8c1d0e2f-aaaa-4bbb-8ccc-000000000006";
+  const FANOUT = "8c1d0e2f-aaaa-4bbb-8ccc-000000000007";
   const title = `Refactor ${"the parser and its tests ".repeat(8)}`.slice(0, 200);
   let sb: Sandbox;
   before(async () => {
     sb = sandbox();
-    await sb.seed([mkSession(USER, T0, { title, flags: ["no-verification"] }), mkSession(TRIAL, T0 + 1000, { title: "trial", runId: "run-1", flags: ["no-verification"] } as Partial<ReturnType<typeof mkSession>>)]);
+    await sb.seed([
+      mkSession(USER, T0, { title, flags: ["no-verification"] }),
+      mkSession(TRIAL, T0 + 1000, { title: "trial", runId: "run-1", flags: ["no-verification", "run:trial"] } as Partial<ReturnType<typeof mkSession>>),
+      mkSession(FANOUT, T0 + 2000, { title: "fanout worker", runId: "fleet-1", flags: ["no-verification"] } as Partial<ReturnType<typeof mkSession>>),
+    ]);
   });
   after(() => sb.cleanup());
 
@@ -168,24 +173,27 @@ describe("sessions: long titles and trial sessions", () => {
     assert.equal(j.json.sessions.find((s: { id: string }) => s.id === USER).title, title);
   });
 
-  it("lists the user's session, says one trial was left out, and --include-runs lists both", async () => {
+  it("lists the user's and fan-out sessions, says one trial was left out, and --include-runs lists all", async () => {
     const r = await runCmd(sessions, sb, {});
     assert.ok(r.stdout.includes(USER));
+    assert.ok(r.stdout.includes(FANOUT), "user fan-out stays in");
     assert.ok(!r.stdout.includes(TRIAL), "the trial stays out");
     assert.match(r.stderr, /1 session from eval, compare or exp runs not shown \(--include-runs\)/);
     const j = await runCmd(sessions, sb, { json: true });
-    assert.deepEqual(j.json.sessions.map((s: { id: string }) => s.id), [USER]);
+    assert.deepEqual(j.json.sessions.map((s: { id: string }) => s.id).sort(), [USER, FANOUT].sort());
     assert.equal(j.json.hiddenRuns, 1);
     const all = await runCmd(sessions, sb, { flags: { "include-runs": true }, json: true });
-    assert.deepEqual(all.json.sessions.map((s: { id: string }) => s.id).sort(), [USER, TRIAL].sort());
+    assert.deepEqual(all.json.sessions.map((s: { id: string }) => s.id).sort(), [USER, FANOUT, TRIAL].sort());
     assert.equal(all.json.hiddenRuns, undefined);
   });
 
-  it("is:flagged leaves the trial out too, and a query that names runs picks them itself", async () => {
+  it("is:flagged leaves the trial out too, is:trial picks only the trial, and is:run picks both trial and fan-out", async () => {
     const flagged = await runCmd(sessions, sb, { flags: { where: "is:flagged" }, json: true });
-    assert.deepEqual(flagged.json.sessions.map((s: { id: string }) => s.id), [USER]);
+    assert.deepEqual(flagged.json.sessions.map((s: { id: string }) => s.id).sort(), [USER, FANOUT].sort());
     assert.equal(flagged.json.hiddenRuns, 1);
+    const trials = await runCmd(sessions, sb, { flags: { where: "is:trial" }, json: true });
+    assert.deepEqual(trials.json.sessions.map((s: { id: string }) => s.id), [TRIAL]);
     const runs = await runCmd(sessions, sb, { flags: { where: "is:run" }, json: true });
-    assert.deepEqual(runs.json.sessions.map((s: { id: string }) => s.id), [TRIAL]);
+    assert.deepEqual(runs.json.sessions.map((s: { id: string }) => s.id).sort(), [TRIAL, FANOUT].sort());
   });
 });

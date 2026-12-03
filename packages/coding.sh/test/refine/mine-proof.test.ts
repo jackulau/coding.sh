@@ -23,7 +23,7 @@ const shellFail = (id: string, command: string, output: string): Step[] => [
   ["tool.end", { tool: "Bash", toolUseId: id, ok: false, output }],
 ];
 
-async function indexOf(sessions: { id: string; day: number; steps: Step[]; runId?: string }[]): Promise<MemoryIndexStore> {
+async function indexOf(sessions: { id: string; day: number; steps: Step[]; runId?: string; flags?: string[] }[]): Promise<MemoryIndexStore> {
   const index = new MemoryIndexStore();
   for (const s of sessions) {
     const opts: { cwd: string; startedAt: number; runId?: string } = { cwd: CWD, startedAt: T0 + s.day * DAY };
@@ -31,7 +31,10 @@ async function indexOf(sessions: { id: string; day: number; steps: Step[]; runId
     const evs = sessionEvents(s.id, opts, s.steps);
     await index.putEvents(evs);
     const built = buildSession(evs);
-    await index.upsertSession(s.runId ? { ...built, runId: s.runId } : built);
+    const flags = s.flags ? [...new Set([...built.flags, ...s.flags])] : built.flags;
+    const row = { ...built, flags };
+    if (s.runId) row.runId = s.runId;
+    await index.upsertSession(row);
   }
   return index;
 }
@@ -95,22 +98,23 @@ describe("refine mine proof-failure detector", () => {
     assert.ok(lines.some((l) => /proof {2}3x in 3 sessions over 2 days: lean: simp made no progress/.test(l)));
   });
 
-  it("respects minSupport, excludes runId sessions, and redacts secrets", async () => {
+  it("respects minSupport, excludes trial sessions while keeping fan-outs, and redacts secrets", async () => {
     const secret = ["sk-ant-api03-", "K".repeat(40)].join("");
-    const mk = (id: string, day: number, runId?: string) => ({
+    const mk = (id: string, day: number, runId?: string, flags?: string[]) => ({
       id,
       day,
       runId,
+      flags,
       steps: [
         ...opening,
         ...shellFail(`${id}-1`, "lake env lean Proof/Secret.lean", `Proof/Secret.lean:3:1: error: omega could not prove goal with token ${secret}`),
       ] as Step[],
     });
 
-    const below = await mineFindings({ index: await indexOf([mk("o1", 0), mk("o2", 1), mk("e1", 1, "run_1"), mk("e2", 2, "run_2")]), evalRuns: false });
-    assert.equal(below.findings.filter((f) => f.kind === "proof-failure").length, 0, "eval runs excluded, leaving only 2 organic sessions");
+    const below = await mineFindings({ index: await indexOf([mk("o1", 0), mk("o2", 1), mk("e1", 1, "run_1", ["run:trial"]), mk("e2", 2, "run_2", ["run:trial"])]), evalRuns: false });
+    assert.equal(below.findings.filter((f) => f.kind === "proof-failure").length, 0, "eval trials excluded, leaving only 2 organic sessions");
 
-    const ok = await mineFindings({ index: await indexOf([mk("o1", 0), mk("o2", 0), mk("o3", 1)]), evalRuns: false });
+    const ok = await mineFindings({ index: await indexOf([mk("o1", 0), mk("o2", 0), mk("o3", 1, "fleet-1")]), evalRuns: false });
     const found = ok.findings.filter((f) => f.kind === "proof-failure");
     assert.equal(found.length, 1);
     assert.equal(found[0]!.label, "lean: omega could not prove");

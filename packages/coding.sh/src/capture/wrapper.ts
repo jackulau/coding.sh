@@ -31,6 +31,7 @@ import type { ChildProcess } from "node:child_process";
 import { spawn } from "../core/spawn.ts";
 import { randomUUID } from "node:crypto";
 import { trackChild } from "../core/children.ts";
+import { isTrialEnv, normalizeScopeEnv } from "../core/trials.ts";
 import { constants } from "node:os";
 import { isatty } from "node:tty";
 import type { SpoolLine } from "../core/types.ts";
@@ -103,6 +104,8 @@ export async function wrapRunDetailed(opts: WrapRunOptions): Promise<WrapRunResu
   env.CODING_SH_SESSION_ID = sessionId;
   const disabled = isDisabled(env);
   const runId = env.CODING_SH_RUN_ID;
+  const trial = isTrialEnv(env);
+  const scope = normalizeScopeEnv(env);
   const gateway = gatewayFromEnv(env);
   const snapOpts: SnapshotOptions | undefined = opts.snapshot === false ? undefined : { ...opts.snapshot, env };
 
@@ -111,6 +114,8 @@ export async function wrapRunDetailed(opts: WrapRunOptions): Promise<WrapRunResu
     try {
       const line: SpoolLine = { v: 0, agent, event, ts, pid: process.pid, cwd, raw: { sessionId, ...raw } };
       if (runId) line.runId = runId;
+      if (trial) line.trial = true;
+      if (scope) line.scope = scope;
       if (gateway) line.gateway = gateway;
       appendSpool(line, env, { redact: spoolLineRedactor(env) });
     } catch (e) {

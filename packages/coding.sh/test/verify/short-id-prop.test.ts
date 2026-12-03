@@ -582,7 +582,10 @@ function rowSession(id: string, r: Row): Session {
   const startedAt = T0 + r.at * 1000;
   const s: Session = { id, agent: r.agent, startedAt, flags: [], stats: { events: 1, turns: r.work ? 1 : 0, toolCalls: 0, toolErrors: 0, filesChanged: 0 } };
   if (r.ran !== null) s.endedAt = startedAt + r.ran * 1000;
-  if (r.run && r.agent !== "wrapper") s.runId = "run-1";
+  if (r.run && r.agent !== "wrapper") {
+    s.runId = "run-1";
+    s.flags.push("run:trial");
+  }
   const cwd = CWDS[r.cwd];
   if (cwd) s.cwd = cwd;
   if (r.start) s.repo = { root: "/work/demo", head: "0".repeat(40), snapshot: "1".repeat(40) };
@@ -594,9 +597,13 @@ function rowSession(id: string, r: Row): Session {
 async function latestStore(c: Latest): Promise<{ index: MemoryIndexStore; listed: Session[] }> {
   const index = new MemoryIndexStore();
   const sessions = c.rows.map((r, i) => rowSession(`row-${i}`, r));
-  if (c.trials) for (const s of sessions) s.runId = "run-1";
-  // At most 200 top-level sessions without a run id (see the header).
-  const lead = c.trials ? 0 : Math.min(c.lead, 200 - sessions.filter((s) => s.runId === undefined).length);
+  if (c.trials)
+    for (const s of sessions) {
+      s.runId = "run-1";
+      if (!s.flags.includes("run:trial")) s.flags.push("run:trial");
+    }
+  // At most 200 organic top-level sessions (see the header).
+  const lead = c.trials ? 0 : Math.min(c.lead, 200 - sessions.filter((s) => !s.flags.includes("run:trial")).length);
   for (let i = 0; i < lead; i++) sessions.push(rowSession(`lead-${i}`, { agent: "claude-code", at: 6 + (i % 3), ran: 1, run: false, work: false, start: false, end: false, cwd: i % 3 }));
   for (let i = 0; i < c.subs; i++) {
     const sub = rowSession(`sub-${i}`, { agent: "claude-code", at: 9, ran: null, run: false, work: true, start: false, end: false, cwd: 1 });
@@ -620,13 +627,13 @@ interface LatestPick {
   hit?: Session;
   /** How many sessions that count are newer than `hit`. */
   at: number;
-  /** True when every top-level session has a run id. */
+  /** True when every top-level session is an eval trial. */
   runs: boolean;
 }
 
 function latestOf(listed: readonly Session[]): LatestPick {
   const top = listed.filter((s) => !s.parent);
-  const organic = top.filter((s) => s.runId === undefined);
+  const organic = top.filter((s) => !s.flags.includes("run:trial"));
   const runs = organic.length === 0 && top.length > 0;
   const pool = runs ? top : organic;
   const of = runs ? " (every session has a run id)" : "";
@@ -821,7 +828,7 @@ test("each check fails on a mutant of the shortener, the reader, the call resolv
         ref,
       ),
   });
-  const runsCount = editFilter((f) => ({ ...f, runId: undefined }));
+  const runsCount = editFilter((f) => ({ ...f, excludeTrials: undefined }));
   const subagentsCount = editFilter((f) => ({ ...f, parentSessionId: undefined }));
   const noWrapper = editFilter((f) => (f.agent === "wrapper" ? { ...f, agent: "none" } : f));
   const newestOfAll: Subject = { ...REAL, find: async (index, ref) => (WORDS.has(ref) ? (await index.listSessions({ parentSessionId: null, limit: 1 }))[0] : findSessionRef(index, ref)) };

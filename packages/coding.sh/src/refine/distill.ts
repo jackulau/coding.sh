@@ -125,7 +125,7 @@ export async function distill(o: DistillOptions): Promise<{ draws: DistillDraw[]
     const overlay = o.adapter.overlay ? await o.adapter.overlay(emptyBundle(o.adapter.id), cwd, { workDir: cwd, runRoot: cwd, home }) : { env: {}, flags: [] };
     const started = Date.now();
     const limitMs = o.timeoutMs ?? DISTILL_TIMEOUT_MS;
-    const out = await o.adapter.run({ cwd, instruction: DISTILL_BRIEF, ...(o.model ? { model: o.model } : {}), env: { ...(o.env ?? {}), ...overlay.env }, timeoutMs: limitMs, flags: overlay.flags, runId: o.runId?.(i) ?? `distill-${i}` });
+    const out = await o.adapter.run({ cwd, instruction: DISTILL_BRIEF, ...(o.model ? { model: o.model } : {}), env: { ...(o.env ?? {}), ...overlay.env, CODING_SH_TRIAL: String(i) }, timeoutMs: limitMs, flags: overlay.flags, runId: o.runId?.(i) ?? `distill-${i}` });
     const cost = out.usage?.costUsd;
     if (cost !== undefined) spent += cost;
     const d: DistillDraw = { draw: i, cwd, rejections: [], ...(cost !== undefined ? { costUsd: cost } : {}), durationMs: out.durationMs || Date.now() - started };

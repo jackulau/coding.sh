@@ -44,7 +44,7 @@ async function fakeIndex(): Promise<MemIndex & { reads: number }> {
     session("d2", ["skill:docx", "skill:xlsx"], "Turn the meeting notes into a Word document"),
     session("x1", [], "Fix the flaky test"),
     session("sub", ["skill:pdf"], "a subagent prompt", { parent: { sessionId: "p1" } }),
-    session("run", ["skill:pdf"], "a run prompt", { runId: "r1" }),
+    session("run", ["skill:pdf", "run:trial"], "a run prompt", { runId: "r1" }),
     session("old", ["skill:pdf"], "an old prompt", { startedAt: NOW - 200 * DAY }),
     session("dup", ["skill:pdf"], "merge these three  invoices into one file"),
   ];

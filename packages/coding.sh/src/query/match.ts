@@ -6,8 +6,14 @@
 // positive event clauses ANDed together must hold for the same event, and a
 // negated one means "no such event". Text means one event holds every word.
 import type { AgentEvent, Session } from "../schema/index.ts";
+import { isTrialSession, type TrialSets } from "../core/trials.ts";
 import { searchableText, searchTerms, termMatches } from "../store/common.ts";
 import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
+
+/** Extra store context needed for clauses that cross-check other tables (`is:trial`). */
+export interface MatchContext {
+  trial?: TrialSets;
+}
 
 /** ASCII-only lower case, as SQLite's LIKE folds case. */
 function asciiLower(s: string): string {
@@ -91,7 +97,8 @@ function numberMatches(c: Cmp, v: Value, x: unknown): boolean {
 }
 
 /** One clause on one row (a session for session keys, an event for event keys). */
-export function leafMatches(n: Leaf, row: Session | AgentEvent): boolean {
+export function leafMatches(n: Leaf, row: Session | AgentEvent, ctx?: MatchContext): boolean {
+  if (n.t === "is" && n.name === "trial") return isTrialSession(row as Session, ctx?.trial);
   if (n.t === "has" || n.t === "is") return (n.t === "has" ? HAS : IS)[n.name]!.get(row as Session);
   if (n.t === "text") {
     assertTextHasTerms(n);
@@ -118,23 +125,23 @@ export function textMatches(words: string[], e: AgentEvent): boolean {
 }
 
 /** The query on one event and its session (event level: `search --where`). */
-export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | undefined): boolean {
+export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | undefined, ctx?: MatchContext): boolean {
   if (!n) return true;
   switch (n.t) {
     case "and":
-      return n.items.every((x) => matchesEvent(x, e, s));
+      return n.items.every((x) => matchesEvent(x, e, s, ctx));
     case "or":
-      return n.items.some((x) => matchesEvent(x, e, s));
+      return n.items.some((x) => matchesEvent(x, e, s, ctx));
     case "not":
-      return !matchesEvent(n.item, e, s);
+      return !matchesEvent(n.item, e, s, ctx);
     case "text":
       assertTextHasTerms(n);
       return textMatches(n.words, e);
     case "cmp":
-      if (KEYS.get(n.key)!.level === "event") return leafMatches(n, e);
-      return s !== undefined && leafMatches(n, s);
+      if (KEYS.get(n.key)!.level === "event") return leafMatches(n, e, ctx);
+      return s !== undefined && leafMatches(n, s, ctx);
     default:
-      return s !== undefined && leafMatches(n, s);
+      return s !== undefined && leafMatches(n, s, ctx);
   }
 }
 
@@ -142,28 +149,28 @@ export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | un
  * The query on one session. `events` is called only when a clause needs them
  * (and at most once per session by the caller's cache).
  */
-export function matchesSession(n: Node | undefined, s: Session, events: () => AgentEvent[]): boolean {
+export function matchesSession(n: Node | undefined, s: Session, events: () => AgentEvent[], ctx?: MatchContext): boolean {
   if (!n) return true;
-  const anyEvent = (node: Node) => events().some((e) => matchesEvent(node, e, undefined));
+  const anyEvent = (node: Node) => events().some((e) => matchesEvent(node, e, undefined, ctx));
   switch (n.t) {
     case "text":
       assertTextHasTerms(n);
       return events().some((e) => textMatches(n.words, e));
     case "cmp":
-      return KEYS.get(n.key)!.level === "event" ? anyEvent(n) : leafMatches(n, s);
+      return KEYS.get(n.key)!.level === "event" ? anyEvent(n) : leafMatches(n, s, ctx);
     case "has":
     case "is":
-      return leafMatches(n, s);
+      return leafMatches(n, s, ctx);
     case "not":
-      return !matchesSession(n.item, s, events);
+      return !matchesSession(n.item, s, events, ctx);
     case "or":
-      return levelOf(n) === "event" ? anyEvent(n) : n.items.some((x) => matchesSession(x, s, events));
+      return levelOf(n) === "event" ? anyEvent(n) : n.items.some((x) => matchesSession(x, s, events, ctx));
     case "and": {
       // Positive event clauses hold for one event together; the rest one by one.
       const together = n.items.filter((x) => x.t !== "not" && levelOf(x) === "event");
       const rest = n.items.filter((x) => !together.includes(x));
       if (together.length && !anyEvent(together.length === 1 ? together[0]! : { t: "and", items: together })) return false;
-      return rest.every((x) => matchesSession(x, s, events));
+      return rest.every((x) => matchesSession(x, s, events, ctx));
     }
   }
 }

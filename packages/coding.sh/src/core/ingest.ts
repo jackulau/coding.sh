@@ -442,7 +442,9 @@ async function ingestLocked(opts: IngestOptions, env: NodeJS.ProcessEnv, spoolDi
     if (endTs === undefined) return;
     freshEnds.delete(s.id);
     const root = s.repo?.root;
-    if (!root || s.runId || now() - endTs > END_SNAPSHOT_MAX_AGE_MS) return;
+    // Skip eval trials (the runner snapshots and diffs its own worktree) and fan-outs sharing a run id
+    // (avoids .git/index.lock contention when many concurrent fan-out agents end together).
+    if (!root || s.runId || s.flags.includes(FLAGS.runTrial) || now() - endTs > END_SNAPSHOT_MAX_AGE_MS) return;
     const snap = profileFor(s.cwd).config.snapshot;
     if (!snap.enabled) return;
     const key = `${root}\0${snap.maxFiles}\0${snap.timeoutMs}`;
@@ -832,8 +834,8 @@ async function ingestLocked(opts: IngestOptions, env: NodeJS.ProcessEnv, spoolDi
         break;
       }
       fr.readPos = rec.nextOffset;
-      // The scrub redacts line.raw with the redactor of the line's cwd: clean only if that same redactor found nothing in it here.
-      if (rec.line.raw !== undefined && rawClean.get(rec.line) !== profileFor(rec.line.cwd).redactor) fr.scrub = true;
+      // The scrub redacts line.raw and line.scope with the redactor of the line's cwd: clean only if that same redactor found nothing in them here.
+      if ((rec.line.raw !== undefined && rawClean.get(rec.line) !== profileFor(rec.line.cwd).redactor) || rec.line.scope !== undefined) fr.scrub = true;
       if (rec.line.rawFile) {
         try {
           fr.raws.push({ path: resolveRawFile(spoolDir, file.path, rec.line.rawFile), nextOffset: rec.nextOffset, cwd: rec.line.cwd });
@@ -1064,6 +1066,10 @@ export function spoolNormalizer(o: SpoolNormalizerOptions): (line: SpoolLine, so
       }
       let ev = e;
       if (ev.runId === undefined && line.runId) ev = { ...ev, runId: line.runId };
+      // Trial and scope markers from the hook's env (CODING_SH_TRIAL, CODING_SH_SCOPE): carried onto
+      // session.start (or the line's first event so a session that missed SessionStart still gets them).
+      if (line.trial && ev.payload.trial === undefined && (ev.kind === "session.start" || out.length === 0)) ev = { ...ev, payload: { ...ev.payload, trial: true } };
+      if (line.scope && ev.payload.scope === undefined && (ev.kind === "session.start" || out.length === 0)) ev = { ...ev, payload: { ...ev.payload, scope: line.scope } };
       if (ev.source === undefined) ev = { ...ev, source: capturePath };
       // Gateway routing seen in the hook's env: mark model calls, and the line's
       // first event so the session is tagged even when no call is in this line.

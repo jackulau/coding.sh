@@ -239,12 +239,17 @@ describe("refine diagnose", () => {
     for (const id of s.remediation!.sessions.preserved) assert.ok(!s.occurrences.some((o) => o.sessionId === id));
   });
 
-  it("skips eval-run sessions unless asked", async () => {
-    const index = await store([{ id: "a", day: 0, steps: editMiss("a") }, { id: "r", day: 1, steps: editMiss("r"), runId: "run_1" }]);
+  it("skips eval-trial sessions unless asked, while keeping user fan-outs", async () => {
+    const trialSteps: Step[] = [["session.start", { trial: true }], ...editMiss("r").slice(1)];
+    const index = await store([
+      { id: "a", day: 0, steps: editMiss("a") },
+      { id: "r", day: 1, steps: trialSteps, runId: "run_1" },
+      { id: "f", day: 2, steps: editMiss("f"), runId: "fleet-1" },
+    ]);
     const r = await run(index, freshDir(), undefined);
-    assert.deepEqual(r.plan.sessions.map((s) => s.id), ["a"]);
+    assert.deepEqual(r.plan.sessions.map((s) => s.id).sort(), ["a", "f"]);
     const all = await run(index, freshDir(), undefined, { filter: { since: 0, includeRuns: true } });
-    assert.deepEqual(all.plan.sessions.map((s) => s.id).sort(), ["a", "r"]);
+    assert.deepEqual(all.plan.sessions.map((s) => s.id).sort(), ["a", "f", "r"]);
   });
 
   it("sessionIds names exactly those sessions; an id that is not in the index rejects instead of planning nothing", async () => {

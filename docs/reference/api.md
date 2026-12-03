@@ -875,6 +875,10 @@ The `tools:unseen` tag marks a session whose source records model calls only: ev
 the proxy, or from an SDK call outside `trace()`. Its tool count is unknown, not 0, so `sessions`
 prints `-` under TOOLS and `show` says so on its Turns row.
 
+The `run:trial` tag marks a session that ran as an eval, experiment, or benchmark trial
+(`CODING_SH_TRIAL`). Like other colon tags it is not a failure; `is:trial` and `excludeTrials`
+match it alongside legacy trial runs.
+
 **Waste and cache breaks.** Each stat is absent when there is nothing to report.
 
 | Field | Meaning |

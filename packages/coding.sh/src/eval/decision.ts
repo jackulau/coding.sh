@@ -15,6 +15,7 @@ import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { createRedactor, type Redactor } from "../core/redact.ts";
 import { commandOf, isVerifyToolStart, similarInputs } from "../core/sessions.ts";
+import { isTrialSession, loadTrialSets } from "../core/trials.ts";
 import type { AgentEvent, BlobStore, IndexStore } from "../core/types.ts";
 import { createDataset, splitFor } from "../datasets/dataset.ts";
 import type { Case, Dataset } from "../datasets/types.ts";
@@ -513,7 +514,8 @@ export async function buildDecisionDataset(o: BuildDecisionOpts): Promise<Decisi
   const dropped: DroppedCut[] = [];
   const cases: Case[] = [];
   const fromSessions = new Set<string>();
-  const listed = await o.index.listSessions({ parentSessionId: null, runId: null, ...(o.since !== undefined ? { since: o.since } : {}), limit: o.scan ?? 2000 });
+  const trialSets = await loadTrialSets(o.index);
+  const listed = await o.index.listSessions({ parentSessionId: null, excludeTrials: true, ...(o.since !== undefined ? { since: o.since } : {}), limit: o.scan ?? 2000 });
   const sessions = listed
     .filter((s) => (o.since === undefined || s.startedAt >= o.since) && (!o.agents?.length || o.agents.includes(s.agent)))
     .filter((s) => !o.repo || insideDir(o.repo, s.cwd) || insideDir(o.repo, s.repo?.root))
@@ -534,7 +536,7 @@ export async function buildDecisionDataset(o: BuildDecisionOpts): Promise<Decisi
       perAnchor[anchor.id]!.found += cuts.length;
       let keptHere = 0;
       for (const cut of cuts) {
-        if (s.runId) {
+        if (isTrialSession(s, trialSets)) {
           drop(anchor.id, cut.cutBeforeEventId, "eval-run");
           continue;
         }

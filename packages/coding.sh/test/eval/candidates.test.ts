@@ -39,7 +39,7 @@ function fixture(): CandidateItem[] {
     { session: session("plain"), events: events("plain") },
     { session: session("flagged", { flags: ["premature-completion", "skill:pdf"] }), events: events("flagged", { pushback: true }) },
     { session: session("sub", { flags: ["premature-completion"], parent: { sessionId: "flagged" } }), events: events("sub") },
-    { session: session("run", { flags: ["repeated-tool-failure"], runId: "run_1" }), events: events("run") },
+    { session: session("run", { flags: ["repeated-tool-failure", "run:trial"], runId: "run_1" }), events: events("run") },
     { session: session("nogit", { flags: ["premature-completion"], repo: undefined }), events: events("nogit").map((e) => ({ ...e, repo: undefined })) },
     { session: session("noprompt", { flags: ["no-verification"] }), events: events("noprompt", { prompt: false }) },
     { session: session("noedit", { flags: ["no-verification"], endSnapshot: "snap", stats: { events: 3, turns: 1, toolCalls: 2, toolErrors: 0, filesChanged: 0 } }), events: events("noedit", { edits: false }) },
@@ -326,5 +326,32 @@ describe("a session's folder that is not on this machine", () => {
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  it("keeps user fan-out sessions eligible while rejecting run:trial, bench_*, and legacy stored runs", async () => {
+    const index = new MemIndex();
+    await index.putRun({
+      id: "legacy_run",
+      taskId: "t1",
+      bundleId: "b1",
+      attempt: 1,
+      pass: false,
+      verifierExit: 1,
+      agent: { exitCode: 0, durationMs: 1, stdoutTail: "", stderrTail: "", timedOut: false },
+      startedAt: NOW - DAY,
+      endedAt: NOW - DAY + 1000,
+    });
+    const fanout = session("fanout", { runId: "fleet-1" });
+    const legacy = session("legacy", { runId: "legacy_run" });
+    const bench = session("bench", { runId: "bench_abc:c1:1" });
+    for (const s of [fanout, legacy, bench]) {
+      await index.upsertSession(s);
+      await index.putEvents(events(s.id));
+    }
+    const ranked = await rankSessions(index, [fanout, legacy, bench], { now: NOW, startReadable: () => true });
+    assert.deepEqual(
+      Object.fromEntries(ranked.map((c) => [c.sessionId, c.eligible ? "eligible" : c.reject])),
+      { fanout: "eligible", legacy: "run", bench: "run" },
+    );
   });
 });

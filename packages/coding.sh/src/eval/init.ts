@@ -280,7 +280,7 @@ export const isFlagged = (s: Session): boolean => failureFlags(s.flags).length >
 export async function recentSessions(o: Pick<InitOpts, "root" | "since" | "sessionsRepo">, index: IndexStore, now: number, flaggedOnly = true, query?: Query): Promise<Session[]> {
   const since = now - (o.since ?? DEFAULT_SINCE_MS);
   const where = o.sessionsRepo;
-  const filter = { ...(where ? {} : { repoRoot: o.root }), runId: null, parentSessionId: null, since };
+  const filter = { ...(where ? {} : { repoRoot: o.root }), excludeTrials: true, parentSessionId: null, since };
   const all = query ? (await findSessions(index, query, { filter })).sessions : await index.listSessions(filter);
   return all
     .filter((s) => (!flaggedOnly || isFlagged(s)) && s.startedAt >= since && (!where || where === "all" || insideDir(where, s.repo?.root) || insideDir(where, s.cwd)))

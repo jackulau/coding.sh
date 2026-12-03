@@ -17,6 +17,7 @@ import { DERAIL_THRESHOLDS } from "./derail.ts";
 import { failureState, foldFailure } from "./failures.ts";
 import { changeKey, FLAGS } from "./sessions.ts";
 import { shellCallFiles } from "./shell-files.ts";
+import { isTrialSession } from "./trials.ts";
 import type { IndexStore, SessionFilter } from "./types.ts";
 import { ackedFingerprint, snoozeOf, type WorkOverlay } from "./work-overlay.ts";
 
@@ -144,6 +145,8 @@ export interface WorkItem {
   startedBy?: string;
   /** Set on the item of one workflow run: its agents by phase. */
   workflow?: WorkWorkflow;
+  /** Set on the item of one fan-out run (shared CODING_SH_RUN_ID): its top-level agents by state. */
+  run?: WorkRun;
   /** For an agent that reports no prompts: the stall may be an approval wait. */
   hint?: string;
   /** The short id `next` names the cause's session by (WorkOptions.shortId), when it names one. */
@@ -184,6 +187,17 @@ export interface WorkWorkflow {
   id: string;
   name?: string;
   phases: WorkPhase[];
+}
+
+/** A fan-out run: the shared run id (CODING_SH_RUN_ID) and its top-level agents by state. */
+export interface WorkRun {
+  id: string;
+  agents: number;
+  blocked: number;
+  failed: number;
+  stalled: number;
+  running: number;
+  done: number;
 }
 
 /** Failed items that share one API cause ("api 529 x4"). */
@@ -270,16 +284,21 @@ function ownItem(s: Session): boolean {
 interface RawItem {
   rootId: string;
   members: Session[];
-  /** Key of the item that started this one: a session id, or a workflow run's key. */
+  /** Key of the item that started this one: a session id, or a workflow/fan-out run's key. */
   startedByRoot?: string;
-  /** Set on a workflow run: the run's key (workflowRunKey), which the item's id hashes. */
+  /** Set on a workflow or fan-out run: the run's key (workflowRunKey / fanoutRunKey), which the item's id hashes. */
   key?: string;
   /** Set on a workflow run: its id, and for each member the workflow agent it belongs to. */
   workflow?: { id: string; agentOf: Map<string, string> };
+  /** Set on a fan-out run: its CODING_SH_RUN_ID, and for each member the top-level fan-out agent it belongs to. */
+  fanout?: { id: string; agentOf: Map<string, string> };
 }
 
 /** The key of one workflow run's item: the session that ran the workflow and the run's id. */
 export const workflowRunKey = (parentId: string, workflowId: string): string => `${parentId}/workflow/${workflowId}`;
+
+/** The key of one fan-out run's item: its shared run id (CODING_SH_RUN_ID). */
+export const fanoutRunKey = (runId: string): string => `run/${runId}`;
 
 /**
  * Sessions grouped into items by parent links. A session whose parent is not
@@ -288,13 +307,30 @@ export const workflowRunKey = (parentId: string, workflowId: string): string => 
  * when the root arrives. A link with a workflowId (a workflow agent) puts the
  * session, and every session under it, in the run's item, keyed by the parent's
  * id and the workflowId; the session that ran the workflow stays its own item.
+ * A non-trial session with a shared runId (CODING_SH_RUN_ID) that does not
+ * belong to a workflow groups with its subagents under fanoutRunKey(runId).
  */
 export function groupWorkItems(sessions: readonly Session[]): RawItem[] {
   const byId = new Map(sessions.map((s) => [s.id, s]));
   const keyOf = new Map<string, string>();
-  // The workflow agent each session in a run descends from (itself for the agent).
+  // The top-level workflow or fan-out agent each member descends from (itself for the agent).
   const agentOf = new Map<string, string>();
   const runs = new Map<string, { parentId: string; workflowId: string }>();
+  const fanouts = new Map<string, string>();
+  const hasAncestorWorkflowOrRun = (start: Session, runId: string): boolean => {
+    const visited = new Set<string>([start.id]);
+    let p: Session | undefined = start;
+    while (p) {
+      if (p.parent?.workflowId) return true;
+      if (p.runId === runId && !isTrialSession(p)) return true;
+      if (ownItem(p)) return false;
+      const up = byId.get(p.parent!.sessionId);
+      if (!up || visited.has(up.id)) return false;
+      visited.add(up.id);
+      p = up;
+    }
+    return false;
+  };
   const find = (s: Session): string => {
     const seen: Session[] = [];
     let cur: Session | undefined = s;
@@ -312,6 +348,17 @@ export function groupWorkItems(sessions: readonly Session[]): RawItem[] {
       if (wf) {
         key = workflowRunKey(cur.parent!.sessionId, wf);
         runs.set(key, { parentId: cur.parent!.sessionId, workflowId: wf });
+        agent = cur.id;
+        break;
+      }
+      if (cur.runId && !isTrialSession(cur)) {
+        const next: Session | undefined = !ownItem(cur) ? byId.get(cur.parent!.sessionId) : undefined;
+        if (next && !seen.includes(next) && hasAncestorWorkflowOrRun(next, cur.runId)) {
+          cur = next;
+          continue;
+        }
+        key = fanoutRunKey(cur.runId);
+        fanouts.set(key, cur.runId);
         agent = cur.id;
         break;
       }
@@ -339,18 +386,37 @@ export function groupWorkItems(sessions: readonly Session[]): RawItem[] {
     let it = items.get(key);
     if (!it) {
       const run = runs.get(key);
-      it = run ? { rootId: run.parentId, key, members: [], workflow: { id: run.workflowId, agentOf: new Map() } } : { rootId: key, members: [] };
+      const fanoutId = fanouts.get(key);
+      it = run
+        ? { rootId: run.parentId, key, members: [], workflow: { id: run.workflowId, agentOf: new Map() } }
+        : fanoutId !== undefined
+          ? { rootId: key, key, members: [], fanout: { id: fanoutId, agentOf: new Map() } }
+          : { rootId: key, members: [] };
       items.set(key, it);
     }
     it.members.push(s);
     const agent = agentOf.get(s.id);
     if (it.workflow && agent !== undefined) it.workflow.agentOf.set(s.id, agent);
+    if (it.fanout && agent !== undefined) it.fanout.agentOf.set(s.id, agent);
   }
   for (const it of items.values()) {
-    if (it.key) {
-      // A run is started by the session that ran the workflow: its item, or the id that item would have.
+    if (it.workflow) {
+      // A workflow run is started by the session that ran it: its item, or the id that item would have.
       const parent = byId.get(it.rootId);
       it.startedByRoot = parent ? find(parent) : it.rootId;
+      continue;
+    }
+    if (it.fanout) {
+      // A fan-out whose top-level agents share one external orchestrator parent records it as startedByRoot.
+      const parents = new Set<string>();
+      for (const m of it.members) {
+        if (it.fanout.agentOf.get(m.id) !== m.id || !m.parent?.sessionId) continue;
+        const pid = m.parent.sessionId;
+        const parent = byId.get(pid);
+        const parentKey = parent ? find(parent) : pid;
+        if (parentKey !== it.key) parents.add(parentKey);
+      }
+      if (parents.size === 1) it.startedByRoot = [...parents][0]!;
       continue;
     }
     const root = byId.get(it.rootId);
@@ -464,7 +530,9 @@ export function workCauses(members: readonly Session[], primary: Session, now: n
   const blocked = members.filter((s) => s.stats.waiting && BLOCKING.has(s.stats.waiting.kind)).sort((a, b) => a.stats.waiting!.at - b.stats.waiting!.at);
   for (const s of blocked) cause("blocked", s, s.stats.waiting!.at, s.stats.waiting!.toolUseId ?? s.stats.waiting!.at, { waiting: s.stats.waiting });
   const running = members.some((s) => workRunning(s, now));
-  const anyWait = members.some((s) => s.stats.waiting);
+  // Only blocking waits (any member) or the primary's turn wait hold the item open; a non-primary
+  // member sitting on `waiting.kind === "turn"` emits no turn cause and must not suppress failures.
+  const anyWait = blocked.length > 0 || primary.stats.waiting?.kind === "turn";
   const stopped = !running && !anyWait;
   if (run) {
     const failed = stopped && !run.running ? [...run.failed] : [];
@@ -648,8 +716,8 @@ function describe(item: WorkItem, cause: WorkCause, members: readonly Session[],
     case "failed": {
       // With several sessions, say whose end the age is, since the stage's "last active" is the whole
       // item's: a run's newest failed agent, or else the main session (workCauses fails no other).
-      const runFailed = item.workflow?.phases.reduce((n, p) => n + p.failed, 0) ?? 0;
-      const who = members.length < 2 ? "" : item.workflow ? (runFailed > 1 ? "last failed agent " : "failed agent ") : "main session ";
+      const runFailed = item.workflow?.phases.reduce((n, p) => n + p.failed, 0) ?? item.run?.failed ?? 0;
+      const who = members.length < 2 ? "" : item.workflow || item.run ? (runFailed > 1 ? "last failed agent " : "failed agent ") : "main session ";
       // The agent's own resume command keeps the full id: the agent's CLI takes no prefix.
       return { reason: `${who}ended ${age} ago on ${cause.failure}`, next: resume ? `\`coding.sh show ${shortId(s.id)}\`, then \`${resume}\`` : `\`coding.sh show ${shortId(s.id)}\`` };
     }
@@ -687,7 +755,9 @@ export function rootCheckouts(sessions: readonly Session[]): Checkouts {
   for (const s of sessions) {
     if (!s.cwd || !s.repo?.root || !s.repo.branch || pathKey(s.cwd) !== pathKey(s.repo.root)) continue;
     const k = pathKey(s.repo.root);
-    out.set(k, [...(out.get(k) ?? []), { at: s.startedAt, branch: s.repo.branch }]);
+    const list = out.get(k);
+    if (list) list.push({ at: s.startedAt, branch: s.repo.branch });
+    else out.set(k, [{ at: s.startedAt, branch: s.repo.branch }]);
   }
   return out;
 }
@@ -759,9 +829,51 @@ function agentSessions(raw: Pick<RawItem, "members" | "workflow">): Map<string, 
   if (!raw.workflow) return byAgent;
   for (const s of raw.members) {
     const a = raw.workflow.agentOf.get(s.id) ?? s.id;
-    byAgent.set(a, [...(byAgent.get(a) ?? []), s]);
+    const list = byAgent.get(a);
+    if (list) list.push(s);
+    else byAgent.set(a, [s]);
   }
   return byAgent;
+}
+
+/** Rollup counts and failed top-level agents for a fan-out run (`raw.fanout`). */
+function fanoutSummary(raw: Pick<RawItem, "members" | "fanout">, now: number): { run: WorkRun; failed: Session[]; under: Map<string, Session[]> } | undefined {
+  if (!raw.fanout) return undefined;
+  const { id, agentOf } = raw.fanout;
+  const under = new Map<string, Session[]>();
+  for (const s of raw.members) {
+    const a = agentOf.get(s.id) ?? s.id;
+    const list = under.get(a);
+    if (list) list.push(s);
+    else under.set(a, [s]);
+  }
+  const run: WorkRun = { id, agents: 0, blocked: 0, failed: 0, stalled: 0, running: 0, done: 0 };
+  const failed: Session[] = [];
+  for (const s of raw.members) {
+    if ((agentOf.get(s.id) ?? s.id) !== s.id) continue;
+    run.agents++;
+    const group = under.get(s.id) ?? [s];
+    if (group.some((m) => m.stats.waiting && BLOCKING.has(m.stats.waiting.kind))) run.blocked++;
+    else if (group.some((m) => m.endedAt === undefined && !m.stats.waiting && now - lastActivity(m) >= STALL_MS)) run.stalled++;
+    else if (group.some((m) => workRunning(m, now))) run.running++;
+    else if (agentFailure(s, group)) {
+      run.failed++;
+      failed.push(s);
+    } else run.done++;
+  }
+  return { run, failed, under };
+}
+
+/** Shared title when every titled top-level fan-out agent agrees; otherwise `Run <id>`. */
+function fanoutTitle(runId: string, members: readonly Session[], agentOf: ReadonlyMap<string, string>): string {
+  let shared: string | undefined;
+  for (const s of members) {
+    if ((agentOf.get(s.id) ?? s.id) !== s.id) continue;
+    if (!s.title) continue;
+    if (shared === undefined) shared = s.title;
+    else if (shared !== s.title) return `Run ${runId}`;
+  }
+  return shared ?? `Run ${runId}`;
 }
 
 /** A run's workflow agents in order of start. Empty for an item that is not a run. */
@@ -972,8 +1084,8 @@ function proofOfItem(members: readonly Session[]): WorkProof | undefined {
  *   or multi-turn human conversation.
  * Undefined when no signal is present.
  */
-export function workMode(raw: Pick<RawItem, "workflow">, primary: Session, members: readonly Session[]): WorkMode | undefined {
-  if (raw.workflow || primary.parent?.type === "harness" || primary.stats.launch === "headless" || members.some((s) => s.stats.durable !== undefined)) {
+export function workMode(raw: Pick<RawItem, "workflow" | "fanout">, primary: Session, members: readonly Session[]): WorkMode | undefined {
+  if (raw.workflow || raw.fanout || primary.parent?.type === "harness" || primary.stats.launch === "headless" || members.some((s) => s.stats.durable !== undefined)) {
     return "autonomous";
   }
   if (
@@ -994,17 +1106,18 @@ export function workItem(raw: RawItem, now: number, overlay?: WorkOverlay, check
 }
 
 function buildItem(raw: RawItem, now: number, overlay?: WorkOverlay, checkouts?: Checkouts, isCheckout?: (dir: string, root: string) => boolean, shortId?: (id: string) => string, prStates?: PrStates): BuiltItem {
-  const members = [...raw.members].sort((a, b) => a.startedAt - b.startedAt);
-  const root = raw.workflow ? undefined : members.find((s) => s.id === raw.rootId);
+  const members = [...raw.members].sort((a, b) => a.startedAt - b.startedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const root = raw.workflow || raw.fanout ? undefined : members.find((s) => s.id === raw.rootId);
   const primary = root ?? members[0]!;
   const ordered = [primary, ...members.filter((s) => s !== primary)];
   const cost = members.reduce((n, s) => n + sessionCost(s), 0);
   const agents = workflowAgents(raw, now);
+  const fanout = fanoutSummary(raw, now);
   const runName = raw.workflow ? members.find((s) => s.parent?.workflowName)?.parent?.workflowName : undefined;
   const item: WorkItem = {
     id: workItemId(raw.key ?? raw.rootId),
     rootId: raw.rootId,
-    title: raw.workflow ? (runName ?? `Workflow ${raw.workflow.id.slice(0, 8)}`) : (primary.title ?? members.find((s) => s.title)?.title),
+    title: raw.workflow ? (runName ?? `Workflow ${raw.workflow.id.slice(0, 8)}`) : raw.fanout ? fanoutTitle(raw.fanout.id, members, raw.fanout.agentOf) : (primary.title ?? members.find((s) => s.title)?.title),
     agent: primary.agent,
     agents: [...new Set(members.map((s) => s.agent))],
     primaryId: primary.id,
@@ -1037,9 +1150,14 @@ function buildItem(raw: RawItem, now: number, overlay?: WorkOverlay, checkouts?:
     item.workflow = { id: raw.workflow.id, phases: workflowPhases(agents) };
     if (runName) item.workflow.name = runName;
   }
+  if (fanout) item.run = fanout.run;
   const ids = item.sessionIds;
   const byId = new Map(members.map((s) => [s.id, s]));
-  const run: RunFailure | undefined = raw.workflow ? { failed: agents.filter((a) => a.state === "failed").map((a) => byId.get(a.sessionId)!), running: agents.some((a) => a.state === "running"), under: agentSessions(raw) } : undefined;
+  const run: RunFailure | undefined = raw.workflow
+    ? { failed: agents.filter((a) => a.state === "failed").map((a) => byId.get(a.sessionId)!), running: agents.some((a) => a.state === "running"), under: agentSessions(raw) }
+    : fanout
+      ? { failed: fanout.failed, running: fanout.run.running > 0, under: fanout.under }
+      : undefined;
   const causes = workCauses(members, primary, now, run, merged);
   const isAcked = (c: WorkCause): boolean => !!overlay && ackedFingerprint(overlay, c.sessionId, c.fingerprint);
   const open = causes.filter((c) => !isAcked(c));
@@ -1124,17 +1242,33 @@ function supersede(built: readonly BuiltItem[]): void {
   const passed = new Map<string, BuiltItem[]>();
   for (const b of built) {
     const k = placeKey(b.item);
-    if (k && b.ended && !b.causes.some((c) => c.bucket === "failed")) passed.set(k, [...(passed.get(k) ?? []), b]);
+    if (!k || !b.ended || b.causes.some((c) => c.bucket === "failed")) continue;
+    const list = passed.get(k);
+    if (list) list.push(b);
+    else passed.set(k, [b]);
   }
+  for (const list of passed.values()) list.sort((a, b) => a.item.startedAt - b.item.startedAt);
   for (const b of built) {
     const { item } = b;
     const k = placeKey(item);
     if (item.cause?.bucket !== "failed" || !k) continue;
+    const list = passed.get(k);
+    if (!list?.length) continue;
     const at = item.cause.at;
-    const later = (passed.get(k) ?? [])
-      .filter((x) => x.item.startedAt > at && !otherSibling(b, x))
-      .map((x) => x.item)
-      .sort((a, b) => a.startedAt - b.startedAt)[0];
+    let lo = 0;
+    let hi = list.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (list[mid]!.item.startedAt <= at) lo = mid + 1;
+      else hi = mid;
+    }
+    let later: WorkItem | undefined;
+    for (let i = lo; i < list.length; i++) {
+      if (!otherSibling(b, list[i]!)) {
+        later = list[i]!.item;
+        break;
+      }
+    }
     if (!later) continue;
     item.supersededBy = later.id;
     item.reason += `; superseded by ${later.id}, which started later ${item.repo ? "on the same branch" : "in the same folder"} and ended with no failure`;
@@ -1143,7 +1277,7 @@ function supersede(built: readonly BuiltItem[]): void {
 
 /** True when `needle` (already trimmed and lowercased) appears in any searchable item field. */
 function matchesWorkQuery(item: WorkItem, needle: string): boolean {
-  const fields = [item.title, item.repo, item.branch, item.id, item.primaryId, item.workflow?.name, item.reason];
+  const fields = [item.title, item.repo, item.branch, item.id, item.primaryId, item.workflow?.name, item.run?.id, item.reason];
   return fields.some((v) => v !== undefined && v.toLowerCase().includes(needle));
 }
 
@@ -1229,7 +1363,11 @@ export function buildWorkQueue(sessions: readonly Session[], opts: WorkOptions =
   if (!bucketOnly || bucketOnly.has("failed")) {
     for (const i of visible) {
       const f = i.bucket === "failed" ? i.cause?.failure : undefined;
-      if (f?.startsWith("api ")) byCause.set(f, [...(byCause.get(f) ?? []), i.id]);
+      if (f?.startsWith("api ")) {
+        const list = byCause.get(f);
+        if (list) list.push(i.id);
+        else byCause.set(f, [i.id]);
+      }
     }
   }
   const groups: WorkGroup[] = [...byCause].filter(([, ids]) => ids.length > 1).map(([cause, items]) => ({ bucket: "failed", cause, count: items.length, items }));
@@ -1285,7 +1423,7 @@ const PARENT_LOOKUPS = 500;
  * started before it (so a long-running root keeps its children), up to PARENT_LOOKUPS.
  */
 export async function loadWorkSessions(index: IndexStore, filter: Pick<SessionFilter, "since">, cap = WORK_SCAN_CAP): Promise<WorkLoad> {
-  const sessions = await index.listSessions({ ...filter, limit: cap + 1 });
+  const sessions = await index.listSessions({ ...filter, excludeTrials: true, limit: cap + 1 });
   const truncated = sessions.length > cap;
   if (truncated) sessions.length = cap;
   const have = new Set(sessions.map((s) => s.id));
@@ -1482,6 +1620,7 @@ export function workItemJson(i: WorkItem): Record<string, unknown> {
   if (i.costUsd !== undefined) out.costUsd = i.costUsd;
   if (i.prs) out.prs = i.prs.map((p) => defined({ url: p.url, repo: p.repo, number: p.number, state: p.state, at: iso(p.at) }));
   if (i.workflow) out.workflow = defined({ id: i.workflow.id, name: i.workflow.name || undefined, phases: i.workflow.phases.map((p) => ({ ...p })) });
+  if (i.run) out.run = { ...i.run };
   if (i.supervisionRisk) out.supervisionRisk = i.supervisionRisk;
   if (i.riskReasons?.length) out.riskReasons = [...i.riskReasons];
   if (i.proof) out.proof = defined({ ...i.proof, langs: [...i.proof.langs] });

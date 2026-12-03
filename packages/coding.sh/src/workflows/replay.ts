@@ -229,7 +229,7 @@ export async function replayWorkflow(o: ReplayOpts): Promise<{ prediction: Cache
   const prediction = predictCacheHits(o.base.nodes, r.string(o.baseScript), r.string(o.editedScript), { argsChanged });
   if (o.dryRun) return { prediction };
   const c: WorkflowCase = { id: o.base.run.caseId ?? "replay", workflow: o.base.run.name, split: "dev", args: o.args ?? o.baseArgs ?? {}, truth: { kind: "seeded-bugs", bugs: [] } };
-  const env = { CODING_SH_WORKFLOW_RUN_ID: `replay-${o.base.run.id}-${Date.now()}`, CODING_SH_RUN_ID: `replay-${o.base.run.id}` };
+  const env = { CODING_SH_WORKFLOW_RUN_ID: `replay-${o.base.run.id}-${Date.now()}`, CODING_SH_RUN_ID: `replay-${o.base.run.id}`, CODING_SH_TRIAL: "1" };
   const res = await o.driver.run({ name: "replay", script: o.script, args: o.args, resumeFromRunId: o.base.run.id }, c, env);
   if (!res.sources) return { prediction };
   const tree = buildWorkflowTree(res.sources, { base: o.base });

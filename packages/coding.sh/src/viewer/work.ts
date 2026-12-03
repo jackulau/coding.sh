@@ -256,19 +256,22 @@ export async function workShow(index: IndexStore, src: WorkSource, id: string, q
     }
     timeline = buildWorkTimeline(item, memberSessions, eventsBySession, { shortId, redact: createRedactor() });
   }
+  const allIds = [item.primaryId, ...children.map((s) => s.id)];
+  const maxSessions = 200;
   const doc: Record<string, unknown> = {
     ...workItemJson(item),
     now: new Date(now).toISOString(),
     sessionFilesChanged: mainFilesChanged(item, byId),
     workflowAgents: item.workflow ? itemWorkflowAgents(item, sessions, now).map(({ startedAt, ...a }) => ({ ...a, startedAt: isoMs(startedAt) ?? null })) : undefined,
     files: files.slice(0, FILES_MAX),
-    sessions: [item.primaryId, ...children.map((s) => s.id)].map((sid) => {
+    sessions: allIds.slice(0, maxSessions).map((sid) => {
       const s = byId.get(sid);
       if (!s) return { id: sid };
       const row: Record<string, unknown> = { id: s.id, agent: s.agent, title: s.title ?? null, parentSessionId: s.parent?.sessionId ?? null };
       if (s.stats.waiting) row.waiting = s.stats.waiting.kind;
       return row;
     }),
+    sessionsTruncated: allIds.length > maxSessions ? true : undefined,
     spanDays: timeline ? timeline.spanDays : undefined,
     timeline: timeline ? timeline.entries : undefined,
   };

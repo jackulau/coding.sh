@@ -8,6 +8,7 @@
 // every surface. This file imports no store, so the CLI registry can load the
 // key docs for help without one.
 import { CONTEXT_FLAGS, isFailureFlag } from "../core/failure-flags.ts";
+import { isTrialSession, sqliteTrialSql } from "../core/trials.ts";
 import type { AgentEvent, ProofLang, Session, SupervisionRisk } from "../schema/index.ts";
 import { parseWhen } from "./time.ts";
 
@@ -495,7 +496,8 @@ export const IS: Record<string, HasDef> = {
   root: { doc: "a top-level session", sql: "(s.parent_session_id IS NULL)", get: (s) => s.parent?.sessionId === undefined },
   child: { doc: "a subagent session", sql: "(s.parent_session_id IS NOT NULL)", get: (s) => s.parent?.sessionId !== undefined },
   flagged: { doc: "has a failure flag: not a tag with a colon, and not compaction, step-retried or resumed", sql: `EXISTS (SELECT 1 FROM json_each(s.flags) WHERE ${sqlFailureFlag("value")})`, get: (s) => (s.flags ?? []).some(isFailureFlag) },
-  run: { doc: "from an eval run", sql: "(s.run_id IS NOT NULL)", get: (s) => s.runId !== undefined },
+  run: { doc: "has a run id (CODING_SH_RUN_ID: fan-out or trial)", sql: "(s.run_id IS NOT NULL)", get: (s) => s.runId !== undefined },
+  trial: { doc: "from an eval, compare, exp, or bench trial", sql: sqliteTrialSql("s."), get: (s) => isTrialSession(s) },
   ended: { doc: "has an end", sql: "(s.ended_at IS NOT NULL)", get: (s) => s.endedAt !== undefined },
 };
 
@@ -1015,6 +1017,14 @@ export function needsEvents(n: Node | undefined): boolean {
   if (n.t === "and" || n.t === "or") return n.items.some(needsEvents);
   if (n.t === "not") return needsEvents(n.item);
   return n.t === "text" || (n.t === "cmp" && KEYS.get(n.key)!.level === "event");
+}
+
+/** True when any clause tests `is:trial` (needs stored run/experiment ids for legacy trials in memory). */
+export function usesTrial(n: Node | undefined): boolean {
+  if (!n) return false;
+  if (n.t === "and" || n.t === "or") return n.items.some(usesTrial);
+  if (n.t === "not") return usesTrial(n.item);
+  return n.t === "is" && n.name === "trial";
 }
 
 /**

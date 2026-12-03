@@ -140,13 +140,13 @@ describe("repeated instructions", () => {
     assert.equal(r.findings.filter((f) => f.kind === "repeated-instruction").length, 0);
   });
 
-  it("leaves out runId sessions and keeps ids stable across calls", async () => {
+  it("leaves out trial sessions while keeping fan-outs and keeps ids stable across calls", async () => {
     const steps = (n: number): Step[] => [...opening, ...tscFail(`r${n}`, "Error: ENOENT: no such file or directory, open '/work/demo/x.json'")];
     const sessions = [
       { id: "o1", day: 0, steps: steps(1) },
-      { id: "o2", day: 1, steps: steps(2) },
-      { id: "e1", day: 1, steps: steps(3), runId: "run_1" },
-      { id: "e2", day: 2, steps: steps(4), runId: "run_2" },
+      { id: "o2", day: 1, steps: steps(2), runId: "fleet-1" },
+      { id: "e1", day: 1, steps: steps(3), runId: "run_1", flags: ["run:trial"] },
+      { id: "e2", day: 2, steps: steps(4), runId: "run_2", flags: ["run:trial"] },
     ];
     const index = await indexOf(sessions);
     const r1 = await mineFindings({ index, evalRuns: false });

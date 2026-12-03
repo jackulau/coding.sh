@@ -287,7 +287,7 @@ export async function runFork(o: RunForkOptions): Promise<ForkRunResult> {
     const bundle: HarnessBundle = { id: runId, name: "fork", agent: "claude-code", flags: [], env: {}, files: {}, remove: [], createdAt: Date.now() };
     const overlay = (await claudeCode.overlay?.(bundle, ws.root, { workDir: ws.root, runRoot: dirname(ws.root), home: ws.home })) ?? { env: {}, flags: [] };
     // The fork's ~/… files went to the run's home; the overlay's config dir is inside it.
-    const env: Record<string, string> = { ...overlay.env, ANTHROPIC_BASE_URL: splice.url, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
+    const env: Record<string, string> = { ...overlay.env, ANTHROPIC_BASE_URL: splice.url, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", CODING_SH_TRIAL: "1" };
     const out = await claudeCode.run({ cwd: ws.cwd, instruction: o.prompt, ...(o.model ? { model: o.model } : {}), env, timeoutMs: o.timeoutMs ?? 20 * 60_000, flags: overlay.flags, runId, stdoutFile });
     const parsed = streamActions(existsSync(stdoutFile) ? readFileSync(stdoutFile, "utf8") : out.stdoutTail);
     const r: ForkRunResult = {

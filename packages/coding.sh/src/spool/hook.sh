@@ -15,7 +15,7 @@
 #   session id goes to spool/disabled-sessions, so ingest and an import of the
 #   agent's transcripts leave that session out (hook.mjs does the same).
 # - Anything it does not handle goes to hook.mjs with the same arguments and
-#   stdin: any other --reply, an eval run (CODING_SH_RUN_ID), a host app (T3 Code), a
+#   stdin: any other --reply, a run/trial/scope tag (CODING_SH_RUN_ID, CODING_SH_TRIAL, CODING_SH_SCOPE), a host app (T3 Code), a
 #   Claude Code hook that Devin CLI may have run (DEVIN_PROJECT_DIR), a
 #   model base URL that may be a gateway's (gateway detection), a session start while
 #   `init --proxy` is installed (proxy restart), a relative CODING_SH_HOME, a
@@ -124,7 +124,7 @@ case $agent in "" | *[!a-z0-9._-]* | [!a-z0-9]* | *..*) to_node "$@" ;; esac
 [ ${#agent} -le 64 ] || to_node "$@"
 case $event in "" | *[!A-Za-z0-9._:-]*) to_node "$@" ;; esac
 
-[ -n "${CODING_SH_RUN_ID-}${T3CODE_THREAD_ID-}" ] && to_node "$@"
+[ -n "${CODING_SH_RUN_ID-}${CODING_SH_TRIAL-}${CODING_SH_SCOPE-}${T3CODE_THREAD_ID-}" ] && to_node "$@"
 case ${CODEX_INTERNAL_ORIGINATOR_OVERRIDE-} in [Tt]3*) to_node "$@" ;; esac
 # Devin CLI runs Claude Code's hooks too: hook.mjs works out whose call it is (spool/devin.ts).
 [ "$agent" = claude-code ] && [ -n "${DEVIN_PROJECT_DIR-}" ] && to_node "$@"
