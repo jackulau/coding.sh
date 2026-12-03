@@ -4426,7 +4426,7 @@ coding.sh refine run [options]
 |---|---|---|
 | `--rounds <N>` |  | Most rounds (default: 3, none with --until-plateau) |
 | `--candidate <FILE|r_…>` |  | Test these in order instead of asking the proposer (repeatable) |
-| `--until-plateau` |  | With --suite: keep climbing until the e-detector says the climb stopped gaining; --resume continues an interrupted round. |
+| `--until-plateau` |  | With --suite: keep climbing until the e-detector says the climb stopped gaining; --resume continues an interrupted round. Refused on a suite too small for any round to keep an edit. |
 | `--proposer-model <MODEL>` |  | Model that writes the edit (default: --judge-model, else --model, else claude-sonnet-5-5 or gpt-6-sol) |
 | `--mined <FILE>` |  | Also show the proposer the patterns in this file (the output of refine mine --json) |
 | `--proposer-command <CMD>` |  | Shell command that writes the edit instead of the proposer model: the prompt on stdin, the JSON reply on stdout (e.g. 'claude -p') |

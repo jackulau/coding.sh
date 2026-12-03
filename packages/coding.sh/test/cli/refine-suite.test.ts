@@ -119,6 +119,17 @@ console.log(JSON.stringify({ type: "result", result: "Done." }));
     mkdirSync(join(t, "tests"));
     writeFileSync(join(t, "tests", "check.mjs"), `import { existsSync } from "node:fs";\nprocess.exit(existsSync("done.txt") ? 0 : 1);\n`);
   }
+  // A suite too small for any one-sided test to reach α 0.05 (2^-3 = 0.125).
+  const tiny = join(repo, "evals", "tiny");
+  mkdirSync(tiny, { recursive: true });
+  writeFileSync(join(tiny, "suite.json"), JSON.stringify({ name: "tiny", purpose: "regression", trials: 2, tasks: "tasks", harness: "fake" }));
+  for (let i = 0; i < 3; i++) {
+    const t = join(tiny, "tasks", `tiny-${i}`);
+    mkdirSync(join(t, "tests"), { recursive: true });
+    writeFileSync(join(t, "task.json"), JSON.stringify({ name: `tiny-${i}`, verifier: { command: verifier, timeoutMs: 60_000 } }));
+    writeFileSync(join(t, "instruction.md"), `Do tiny chore ${i}.\n`);
+    writeFileSync(join(t, "tests", "check.mjs"), `import { existsSync } from "node:fs";\nprocess.exit(existsSync("done.txt") ? 0 : 1);\n`);
+  }
   mkdirSync(join(repo, ".claude", "skills", "pdf"), { recursive: true });
   writeFileSync(join(repo, ".claude", "skills", "pdf", "SKILL.md"), "---\nname: pdf\ndescription: Read PDF files\n---\nUse pdftotext.\n");
   git("init", "-q");
@@ -157,8 +168,20 @@ describe("refine --suite: flags", () => {
     const plan = JSON.parse(r.stdout) as { suite: string; tasks: number; k: number; sessionsPerRound: number; rounds: null; mode: string; target: string; margin: number; drivers: string[]; plateau: string };
     assert.deepEqual([plan.suite, plan.tasks, plan.k, plan.sessionsPerRound, plan.rounds, plan.mode, plan.target, plan.margin, plan.plateau], ["chores", TASKS, 2, TASKS * 4, null, "cut", "CLAUDE.md", 0.02, "insufficient"]);
     assert.match(plan.drivers.join("\n"), /CLAUDE\.md is \d+ bytes .* Largest sections: ## Style/);
+    // The floor before anything is spent: the smallest p 8 tasks reach, and what a cut's hold costs.
+    assert.deepEqual((plan as typeof plan & { floor: unknown }).floor, { tasks: TASKS, alpha: 0.05, minP: 2 ** -TASKS, improve: 5, hold: 411, canKeep: true });
     const text = cli(["refine", "run", "--suite", "chores", "--objective", "wall", "--dry-run"]);
     assert.match(text.stdout, /Until|Up to 3 rounds: cut CLAUDE\.md/);
+    assert.match(text.stdout, /^Floor: 8 tasks, so the smallest one-sided p is 2\^-8 = 0\.004 \(α 0\.05\); a significant gain needs at least 5 tasks to improve\. A cut is kept on efficiency only when the pass rate also holds within 2\.0 pts: with no change on any task that takes 411 tasks, and this suite has 8$/m);
+    const tinyTest = cli(["refine", "test", draft("dry", TRIMMED), "--suite", "tiny", "--dry-run"]);
+    assert.equal(tinyTest.status, 0, tinyTest.stdout + tinyTest.stderr);
+    assert.match(tinyTest.stdout, /^Floor: 3 tasks, so the smallest one-sided p is 2\^-3 = 0\.125, not below α 0\.05: no round can keep anything/m);
+    // --until-plateau on a suite that can keep nothing is refused before any run, dry run or not.
+    for (const extra of [["--dry-run"], ["--yes"]]) {
+      const refused = cli(["refine", "run", "--suite", "tiny", "--until-plateau", ...extra]);
+      assert.equal(refused.status, 2, refused.stdout + refused.stderr);
+      assert.match(refused.stderr, /Suite tiny has 3 tasks: the smallest one-sided p is 2\^-3, not below α 0\.05, so no round can keep an edit and --until-plateau would only spend/);
+    }
     assert.equal(cli(["refine", "run", "--suite", "chores", "--objective", "wall"]).stderr.includes("needs confirmation from the user"), true, "a climb runs agents, so it asks first");
   });
 });

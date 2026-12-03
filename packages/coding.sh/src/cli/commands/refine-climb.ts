@@ -33,11 +33,14 @@ import {
   parseObjectives,
   parseRise,
   parseShare,
+  suiteFloor,
+  suiteFloorLine,
   type ArmPoint,
   type ClimbPlateau,
   type ClimbRound,
   type MetricResult,
   type Objective,
+  type SuiteFloor,
 } from "../../refine/objectives.ts";
 import { refineMaxCostRise } from "../../refine/config.ts";
 import { checkProtected, protectedLines, type ProtectCheck } from "../../refine/protect.ts";
@@ -121,6 +124,17 @@ function canaryPlanLine(p: ReturnType<typeof canaryPlan>): string {
   if (p.policy === "off") return "Canary: off";
   if (!p.model) return "Canary: none (a kept candidate that removes lines gets a note; set --canary-model to re-test it under a cheaper model)";
   return `Canary: ${p.policy === "all" ? "every" : "a"} kept candidate${p.policy === "all" ? "" : " that removes lines"} runs again under ${p.model}, up to ${plural(p.sessions, "agent session")}${p.estimateUsd !== undefined ? ` (about ${money(p.estimateUsd)} at the last round's cost per run)` : ""}`;
+}
+
+/** What the suite can show before any round runs, at the gate's α (the judge's). */
+const floorOf = (e: Env, f: Fitness, o: ClimbOpts) => suiteFloor(f.tasks.length, { objectives: o.objectives, margin: o.margin, alpha: e.gate.alpha ?? 0.05 });
+
+/** --until-plateau on a suite that can keep nothing would spend rounds until the detector stops it. */
+function refuseUntilPlateau(o: ClimbOpts, floor: SuiteFloor): never {
+  throw new UsageError(
+    `Suite ${o.suite} has ${plural(floor.tasks, "task")}: the smallest one-sided p is 2^-${floor.tasks}, not below α ${floor.alpha}, so no round can keep an edit and --until-plateau would only spend. A significant gain needs at least ${floor.improve} tasks to improve: add tasks to the suite`,
+    { reason: "invalid_argument", suggestion: `coding.sh refine run --suite ${o.suite} --dry-run` },
+  );
 }
 
 function climbOpts(c: CommandContext, root: string): ClimbOpts {
@@ -216,7 +230,7 @@ function printRound(c: CommandContext, t: TestEntry, checks?: { protect: Protect
   if (t.suite && o) {
     out.print(`  suite      ${t.suite.name}: ${plural(t.suite.tasks, "task")} x ${t.suite.k} x 2 arms (${t.suite.experiment ?? "not run"})`);
     const q = o.quality;
-    out.print(`  pass rate  ${fmtValue("pass", q.base)} → ${fmtValue("pass", q.cand)}  ${ptsText(q.mean)} per task [${ptsText(q.lo)}, ${ptsText(q.hi)}]; lower bound ${ptsText(q.lower)} vs margin −${(o.margin * 100).toFixed(1)} pts${q.better ? "  better" : ""}`);
+    out.print(`  pass rate  ${fmtValue("pass", q.base)} → ${fmtValue("pass", q.cand)}  ${ptsText(q.mean)} per task, bootstrap 95% [${ptsText(q.lo)}, ${ptsText(q.hi)}]; sign-flip p ${q.p.toFixed(3)}; lower bound ${ptsText(q.lower)} vs margin −${(o.margin * 100).toFixed(1)} pts${q.better ? "  better" : ""}`);
     for (const m of o.metrics) out.print(`  ${OBJECTIVE_LABEL[m.objective].replace(" / run", "/run").padEnd(9)}  ${metricLine(m)}`);
     for (const w of o.warnings) out.print(`  note       ${w}`);
   }
@@ -459,7 +473,7 @@ export async function climbTest(c: CommandContext, e: Env): Promise<number> {
   if (e.o.dryRun) {
     const checks = cands.map((k) => ({ id: k.id, files: k.changed.map((x) => x.path), removed: removedCount(base.files, k.changed), protect: checkProtected(base.files, k.arm.files, { ...e.protect, allow: e.allow }), critics: runCritics(base.files, k.arm.files) }));
     if (out.json) {
-      out.data({ dryRun: true, ledger: ledgerFile(e.dir), suite: o.suite, tasks: f.tasks.length, k: f.k, sessions, harness: f.harness.name, objectives: o.objectives, margin: o.margin, minGain: o.minGain, maxCostRise: limitJson(o.maxCostRise), reuse: o.reuse?.what ?? null, canary: canaryPlan(e, f, o), candidates: checks.map((x) => ({ id: x.id, files: x.files, protected: x.protect.ok, critics: x.critics.ok, removed: x.removed })) });
+      out.data({ dryRun: true, ledger: ledgerFile(e.dir), suite: o.suite, tasks: f.tasks.length, k: f.k, sessions, harness: f.harness.name, objectives: o.objectives, margin: o.margin, minGain: o.minGain, maxCostRise: limitJson(o.maxCostRise), reuse: o.reuse?.what ?? null, canary: canaryPlan(e, f, o), floor: floorOf(e, f, o), candidates: checks.map((x) => ({ id: x.id, files: x.files, protected: x.protect.ok, critics: x.critics.ok, removed: x.removed })) });
       return 0;
     }
     out.print(`Suite ${o.suite}: ${roundsText(f)} per candidate, harness ${f.harness.name} (${f.harness.agent})`);
@@ -467,6 +481,7 @@ export async function climbTest(c: CommandContext, e: Env): Promise<number> {
     if (o.reuse) out.print(`Reuse: copy earlier rounds' finished runs of ${o.reuse.what === "both" ? "both arms" : "the base arm"} instead of re-running them (the pair is then not interleaved; drift is not balanced)`);
     for (const x of checks) out.print(`${x.id}  ${x.files.join(", ")}: ${!x.protect.ok ? `rejected before any run: ${x.protect.rejections[0]!.reason}` : !x.critics.ok ? `rejected before any run: ${x.critics.rejections[0]!.reason}` : "passes the protected-line and critic checks"}`);
     out.print(canaryPlanLine(canaryPlan(e, f, o)));
+    out.print(suiteFloorLine(floorOf(e, f, o), o.margin));
     out.print(`Would run up to ${plural(sessions, "agent session")}`);
     return 0;
   }
@@ -519,6 +534,8 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
   const given = list(c.flags.candidate);
   const f = await loadFitness(c, e.ctx, e.root, o.suite);
   checkCanary(o, f.harness);
+  const floor = floorOf(e, f, o);
+  if (untilPlateau && !floor.canKeep) refuseUntilPlateau(o, floor);
   const start = baseArm(e.root);
   const mode = o.primary === "pass" ? "add" : "cut";
   const path = climbTarget(c, e, f, start, mode === "cut" && !given.length);
@@ -531,7 +548,7 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
     const { drivers, from } = given.length ? { drivers: [] as string[], from: undefined } : await driversFor(e, f, o, start, path);
     const plan = { dryRun: true, ledger: ledgerFile(e.dir), suite: o.suite, tasks: f.tasks.length, k: f.k, sessionsPerRound: perRound, rounds: Number.isFinite(maxRounds) ? maxRounds : null, untilPlateau, target: path, agent: f.harness.agent, targetLoad: targetLoad(f.harness.agent, path, loads) ?? null, newFile, mode, proposer: given.length ? null : proposerName(e), objectives: o.objectives, margin: o.margin, minGain: o.minGain, maxCostRise: limitJson(o.maxCostRise), reuse: o.reuse?.what ?? null, canary: canaryPlan(e, f, o), drivers, ...(from ? { driversFrom: from } : {}), plateau: before.status };
     if (out.json) {
-      out.data(plan);
+      out.data({ ...plan, floor });
       return 0;
     }
     out.print(`${untilPlateau ? "Until the e-detector says plateau" : `Up to ${plural(maxRounds, "round")}`}: ${given.length ? "test each --candidate" : `${mode === "cut" ? "cut" : "add to"} ${path}${newFile ? " (new file)" : ""}${targetLoadText(f.harness.agent, path, loads)} with ${proposerName(e)}`}, run ${o.suite} (${roundsText(f)} = ${plural(perRound, "agent session")} a round), apply what is kept`);
@@ -543,6 +560,7 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
       for (const d of drivers) out.print(`  ${d}`);
     }
     out.print(climbPlateauLine(before));
+    out.print(suiteFloorLine(floor, o.margin));
     return 0;
   }
   if (before.status === "stop" && untilPlateau && !isResume(c)) {

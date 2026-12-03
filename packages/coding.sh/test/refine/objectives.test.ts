@@ -3,7 +3,7 @@
 // cheaper or faster candidate whose pass rate fell beyond the margin.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { climbFront, climbPlateau, DEFAULT_MAX_COST_RISE, frontKey, judgeObjectives, parseObjectives, parseRise, parseShare, taskGains, type ClimbRound, type RunPoint, type TaskPair } from "../../src/refine/objectives.ts";
+import { climbFront, climbPlateau, DEFAULT_MAX_COST_RISE, frontKey, judgeObjectives, parseObjectives, parseRise, parseShare, suiteFloor, suiteFloorLine, taskGains, tasksToImprove, type ClimbRound, type RunPoint, type TaskPair } from "../../src/refine/objectives.ts";
 import { keepRate } from "./_efficiency-sim.ts";
 
 /** k runs of one arm: `passes` of them pass, each with this cost and wall time. */
@@ -43,6 +43,8 @@ describe("judgeObjectives", () => {
     assert.equal(d.quality.nonInferior, false);
     assert.equal(d.verdict, "inconclusive");
     assert.match(d.warnings.join("\n"), /with no change on any task, a hold within 2\.0 pts needs 411 tasks/);
+    const exact = judgeObjectives(pairs, { ...opts, margin: 0, objectives: ["cost"] });
+    assert.match(exact.warnings.join("\n"), /below the −0\.0 pt margin \(with a margin of 0 no number of tasks can show a hold\)/);
   });
 
   it("rejects a much cheaper candidate that loses quality beyond the margin", () => {
@@ -116,6 +118,73 @@ describe("judgeObjectives", () => {
     assert.match(d.reasons[0]!, /nothing listed got significantly better by 10%/);
   });
 
+  it("says a pass-rate gain is not significant with the numbers, not that nothing listed got better", () => {
+    // A real edit's round on 6 tasks, 2 trials (gains 1, 1, 0, .5, .5, 0): +50 pts, its
+    // bootstrap interval excludes 0, but 4 tasks moved, so p ≥ 2^-4.
+    const arms = [[0, 2], [0, 2], [2, 2], [0, 1], [0, 1], [0, 0]] as const;
+    const pairs = arms.map(([b, c], i) => ({ task: `t${i}`, base: runs(2, b), cand: runs(2, c) }));
+    const d = judgeObjectives(pairs, { ...opts, margin: 0.02, objectives: ["pass"] });
+    assert.equal(d.verdict, "inconclusive");
+    assert.ok(d.quality.lo > 0, "the bootstrap interval excludes 0");
+    assert.equal(
+      d.reasons[0],
+      "pass rate rose +50.0 pts per task but not significantly: 4 of 6 tasks improved, 0 got worse, sign-flip p 0.063, not below α 0.05 (this test decides, not the bootstrap interval). The smallest p 6 tasks can reach is 2^-6 = 0.016, and a significant gain needs at least 5 of 6 to improve: add tasks or trials",
+    );
+    assert.match(d.reasons[1]!, /^pass rate 17% → 67% \(\+50\.0 pts per task, bootstrap 95% \[\+16\.7 pts, \+83\.3 pts\], one-sided lower bound/);
+    assert.ok(!d.reasons.some((r) => /nothing listed|no efficiency objective listed|not shown to hold/.test(r)), d.reasons.join("\n"));
+    // Below 5 tasks no test can get there, whatever moved.
+    const few = judgeObjectives(pairs.slice(0, 4), { ...opts, margin: 0.02, objectives: ["pass"] });
+    assert.match(few.reasons[0]!, /3 of 4 tasks improved, 0 got worse, sign-flip p 0\.125, .*The smallest p 4 tasks can reach is 2\^-4 = 0\.063: a significant gain needs at least 5 tasks to improve, so add tasks$/);
+    // In a cut climb the same rise reads as a rise too, counted on the pass rate, not the cost.
+    const cutPairs = arms.map(([b, c], i) => ({ task: `t${i}`, base: runs(2, b, { cost: 0.2 }), cand: runs(2, c, { cost: 0.1 }) }));
+    const cut = judgeObjectives(cutPairs, { ...opts, margin: 0.02, objectives: ["cost", "pass"] });
+    assert.equal(cut.verdict, "inconclusive");
+    assert.equal(cut.quality.nonInferior, false);
+    assert.match(cut.reasons[0]!, /^pass rate rose \+50\.0 pts per task but not significantly: 4 of 6 tasks improved, 0 got worse, sign-flip p 0\.063/);
+    assert.ok(!cut.reasons.some((r) => /not shown to hold/.test(r)), cut.reasons.join("\n"));
+    // With no rise, what failed is the hold.
+    const flat = judgeObjectives(suite(6, () => runs(2, 2, { cost: 0.2 }), () => runs(2, 2, { cost: 0.1 })), { ...opts, margin: 0.02, objectives: ["cost", "pass"] });
+    assert.match(flat.reasons[0]!, /^quality not shown to hold: /);
+  });
+
+  it("says a no-op pass-rate climb did not rise, held or not", () => {
+    const tied = (n: number) => suite(n, () => runs(2, 2), () => runs(2, 2));
+    const small = judgeObjectives(tied(6), { ...opts, margin: 0.02, objectives: ["pass"] });
+    assert.equal(small.quality.nonInferior, false);
+    assert.equal(small.reasons[0], "pass rate did not rise (+0.0 pts per task): 0 of 6 tasks improved, 0 got worse, sign-flip p 1.000, not below α 0.05 (this test decides, not the bootstrap interval). The smallest p 6 tasks can reach is 2^-6 = 0.016, and a significant gain needs at least 5 of 6 to improve");
+    // 165 tied tasks hold within 5 pts: the reason still leads with the pass rate, and names no missing objective.
+    const held = judgeObjectives(tied(165), { ...opts, objectives: ["pass"] });
+    assert.equal(held.quality.nonInferior, true);
+    assert.match(held.reasons[0]!, /^pass rate did not rise \(\+0\.0 pts per task\): 0 of 165 tasks improved, 0 got worse, sign-flip p 1\.000/);
+    assert.ok(!held.reasons.some((r) => /no efficiency objective listed/.test(r)), held.reasons.join("\n"));
+    const listed = judgeObjectives(suite(165, () => runs(2, 2, { cost: 0.1 }), () => runs(2, 2, { cost: 0.1 })), { ...opts, objectives: ["pass", "cost"] });
+    assert.match(listed.reasons[1]!, /^quality held, but nothing listed got significantly better by 10%: cost \/ run/);
+  });
+
+  it("states the floor of a suite before any round: the smallest p, the tasks to improve, a cut's hold", () => {
+    assert.deepEqual([tasksToImprove(0.05), tasksToImprove(0.0625), tasksToImprove(0.01)], [5, 5, 7]);
+    const pass = suiteFloor(6, { objectives: ["pass"], margin: 0.02 });
+    assert.deepEqual(pass, { tasks: 6, alpha: 0.05, minP: 1 / 64, improve: 5, canKeep: true });
+    assert.equal(suiteFloorLine(pass, 0.02), "Floor: 6 tasks, so the smallest one-sided p is 2^-6 = 0.016 (α 0.05); a significant gain needs at least 5 tasks to improve");
+    const cut = suiteFloor(6, { objectives: ["cost", "pass"], margin: 0.02 });
+    assert.equal(cut.hold, 411);
+    assert.match(suiteFloorLine(cut, 0.02), /A cut is kept on efficiency only when the pass rate also holds within 2\.0 pts: with no change on any task that takes 411 tasks, and this suite has 6$/);
+    // A margin of 0 is no hold at all, not a large number of tasks.
+    const exact = suiteFloor(6, { objectives: ["cost", "pass"], margin: 0 });
+    assert.equal(exact.hold, Infinity);
+    assert.match(suiteFloorLine(exact, 0), /holds within 0\.0 pts: with a margin of 0 no number of tasks can show it$/);
+    // Above 20 tasks the test samples sign flips, so 2^-n is the floor only for equal changes.
+    assert.match(
+      suiteFloorLine(suiteFloor(25, { objectives: ["pass"], margin: 0.02 }), 0.02),
+      /^Floor: 25 tasks, so the smallest one-sided p is 2\^-25 = 3\.0e-8 when every changed task moved by the same amount, else 5\.0e-5 \(above 20 tasks the test samples 20,000 sign flips\) \(α 0\.05\)/,
+    );
+    const tiny = suiteFloor(4, { objectives: ["pass"], margin: 0.02 });
+    assert.equal(tiny.canKeep, false);
+    assert.equal(suiteFloorLine(tiny, 0.02), "Floor: 4 tasks, so the smallest one-sided p is 2^-4 = 0.063, not below α 0.05: no round can keep anything (a significant gain needs at least 5 tasks to improve)");
+    // Size needs no test, but 4 tasks can't show a hold even at a 99-point margin.
+    assert.equal(suiteFloor(4, { objectives: ["size"], margin: 0.99 }).canKeep, false);
+  });
+
   it("warns below 5 tasks, where no one-sided test can reach significance", () => {
     const pairs = suite(4, () => runs(3, 3, { cost: 0.2 }), () => runs(3, 3, { cost: 0.1 }));
     const d = judgeObjectives(pairs, { ...opts, objectives: ["cost"] });
@@ -162,7 +231,7 @@ describe("judgeObjectives", () => {
       assert.ok(d.quality.better && d.quality.p < 0.05, "the gain passes the exact permutation test");
       const cost = d.metrics.find((m) => m.objective === "cost")!;
       assert.ok(cost.worse, "the cost rise is itself beyond noise");
-      assert.match(d.reasons[0]!, /^quality improved: \+33\.3 pts per task \[\+33\.3 pts, \+33\.3 pts\], p 0\.004, for cost \/ run \+20% \[\+20%, \+20%\], p 0\.004 \(limit \+50%\)$/);
+      assert.match(d.reasons[0]!, /^quality improved: \+33\.3 pts per task, bootstrap 95% \[\+33\.3 pts, \+33\.3 pts\], p 0\.004, for cost \/ run \+20% \[\+20%, \+20%\], p 0\.004 \(limit \+50%\)$/);
       assert.deepEqual(d.trade, { limit: 0.5, rose: ["cost"], within: true });
     });
 
