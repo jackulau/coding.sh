@@ -190,6 +190,15 @@ describe("derail detection", () => {
       assert.deepEqual(flags(circle(120, 12)), [], "no edits anywhere: a question, not a task");
     });
 
+    it("leaves an advisor call's prompt out of the context size", () => {
+      // 90 reads that cycle through 12 files at a 100k context, then an advisor call that read 160k of its own.
+      reset();
+      const events = [...edit("a.ts", "1", "2")];
+      for (let i = 0; i < DERAIL_THRESHOLDS.noProgressCalls + 10; i++) events.push(llm(100_000), ...read(`src/f${i % 12}.ts`, `body ${i}`));
+      events.push(ev("llm.call", { ok: true, advisor: true }, { usage: { inputTokens: 160_000, outputTokens: 50 } }), ...read("src/f0.ts", "body again"));
+      assert.deepEqual(flags(events), []);
+    });
+
     it("reads a token count that is not a whole number from 0 to 2^53 - 1 as absent in the context size", () => {
       // 90 reads that cycle through 12 files at a 100k context, then one more model call and a repeated read.
       const stretch = (last: Usage) => {

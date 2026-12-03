@@ -22,7 +22,7 @@
 // waiting for its coordinator or a notification); else `away` (the main session
 // idle between turns: the person was away).
 import type { AgentEvent, CacheBreakCause, CacheBreakStats, CacheIdleKind, Usage } from "../schema/index.ts";
-import { modelOf } from "./models.ts";
+import { isAdvisorCall, modelOf } from "./models.ts";
 import { billableUsage, cacheWrite1h, callRates, callTier, eventPrice, geoValue, pricesFor, promptTokens, tokenCount, type Prices } from "./pricing.ts";
 
 export interface CacheBreak {
@@ -128,7 +128,8 @@ export function foldCacheBreaks(s: CacheBreakState, e: AgentEvent, prices: Price
     return;
   }
   // Gateway companions repeat a call's usage; replayed calls were never sent again.
-  if (e.kind !== "llm.call" || !e.usage || e.payload.replay === true || e.source === "gateway") return;
+  // An advisor call reads its own context, not the main thread's cache.
+  if (e.kind !== "llm.call" || !e.usage || e.payload.replay === true || e.source === "gateway" || isAdvisorCall(e)) return;
   const u = e.usage;
   const p = promptTokens(billableUsage(u));
   if (p <= 0) return;

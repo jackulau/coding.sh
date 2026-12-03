@@ -3,9 +3,6 @@
 See what your AI agents spend, per session, agent, model, repo and day, and open the session that
 cost the most. Works for coding agents, SDK apps and OpenTelemetry apps alike.
 
-coding.sh reads the token counts that any AI agent records, turns them into cost, and keeps both
-with each session.
-
 ## Before you start
 
 - coding.sh is installed and has sessions ([Quickstart](https://coding.sh/docs/quickstart)).
@@ -138,6 +135,8 @@ from the first of these that exists:
    or `cost_usd`.
 3. **Estimate.** Each kind of token times the model's list price, marked `~`. Only whole token
    counts from 0 to 2^53 - 1 are priced.
+
+Claude Code advisor calls count as model calls of their own, at the advisor model's rates.
 
 A model with no price keeps no cost, never $0. `usage` names it under the table, with the fix: a
 `[prices."<model>"]` table in config.toml ([Configuration](https://coding.sh/docs/config#prices)).

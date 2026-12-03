@@ -546,6 +546,8 @@ function npEvent(e: AgentEvent): Ev | undefined {
     case "context.compact":
       return { ev: "compact", manual: e.payload.trigger === "manual" };
     case "llm.call": {
+      // An advisor call's prompt is the advisor's context, not the session's.
+      if (e.payload.advisor === true) return undefined;
       const { tokens, partial } = contextOf(e);
       const x: Ev = { ev: "llm" };
       if (tokens !== undefined) x.ctx = tokens;

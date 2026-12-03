@@ -461,6 +461,44 @@ describe("claude-code backfill", () => {
     }
   });
 
+  it("counts an advisor call (usage.iterations advisor_message) once, priced by its own model", async () => {
+    // scripts/e2e/claude-advisor-capture.mjs: the first response's usage lists its own iteration and an
+    // advisor_message iteration on claude-fable-5-2, a model that appears nowhere else in the transcript.
+    // Claude Code writes that response as two streamed lines, each with the same usage.
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    try {
+      process.env.CLAUDE_CONFIG_DIR = join(FIXTURES, "claude-code", "advisor", "config");
+      const events = applyPricing(await collect(claudeCode.backfill!(testCtx().ctx)), pricesFor());
+      const s = buildSession(events);
+      assertWellFormed(events);
+      const calls = events.filter((e) => e.kind === "llm.call");
+      const advisors = calls.filter((e) => e.payload.advisor === true);
+      assert.equal(advisors.length, 1, "two streamed lines repeat the usage: one advisor call");
+      const a = advisors[0]!;
+      assert.equal(a.model, "claude-fable-5-2");
+      assert.equal(a.payload.executorMessageId, calls[0]!.payload.messageId);
+      assert.equal(a.payload.messageId, undefined, "not a copy of the executor's response");
+      assert.equal(a.usage?.inputTokens, 75_646);
+      assert.equal(a.usage?.outputTokens, 7_014);
+      // claude-fable-5-2 at $8 input and $40 output per M.
+      const advisorUsd = (75_646 * 8 + 7_014 * 40) / 1e6;
+      assert.equal(a.usage?.costUsd, advisorUsd);
+      // The two executor calls (120 input and 30 output tokens each) plus the advisor's.
+      const u = s.stats.usage!;
+      assert.equal(u.inputTokens, 2 * 120 + 75_646);
+      assert.equal(u.outputTokens, 2 * 30 + 7_014);
+      assert.ok(Math.abs(u.costUsd! - 2 * 0.00081 - advisorUsd) < 1e-9, String(u.costUsd));
+      assert.deepEqual(s.stats.models, { "claude-sonnet-4-5": 2, "claude-fable-5-2": 1 });
+      // Not a turn of the main model: no switch, no cache break, and the session's model stays the executor's.
+      assert.equal(s.model, "claude-sonnet-4-5");
+      assert.ok(!s.flags.includes("model:switch"), s.flags.join(","));
+      assert.equal(s.stats.modelSwitch, undefined);
+      assert.equal(s.stats.cacheBreaks, undefined);
+    } finally {
+      process.env.CLAUDE_CONFIG_DIR = prev;
+    }
+  });
+
   it("marks a tool output Claude Code persisted to a file (the model got a preview) as cut", async () => {
     // Real capture (scripts/e2e/claude-edge-capture.mjs): `seq 1 200000` prints 1.2 MB.
     const prev = process.env.CLAUDE_CONFIG_DIR;

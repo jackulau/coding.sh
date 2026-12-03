@@ -37,7 +37,7 @@
 import type { AgentEvent, CallTally, PushbackKind, TurnTally } from "../schema/index.ts";
 import { isFileEditTool, isShellCall } from "../adapters/_shared/tools.ts";
 import type { ToolFailure } from "./failures.ts";
-import { modelOf } from "./models.ts";
+import { isAdvisorCall, modelOf } from "./models.ts";
 import { PUSHBACK_KINDS, pushbackKind } from "./pushback.ts";
 import type { PromptBy } from "./wait-stats.ts";
 
@@ -203,7 +203,7 @@ export function foldTurnStats(s: TurnStatsState, e: AgentEvent, o: TurnFacts): v
   t.end = Math.max(t.end ?? o.end, o.end);
   if (e.subagentId) return;
   if (e.kind === "llm.call") {
-    const model = modelOf(e);
+    const model = isAdvisorCall(e) ? undefined : modelOf(e);
     if (!model) return;
     const calls = o.proxyCall ? t.proxy : o.otelCopy ? t.otel : t.own;
     calls.set(model, (calls.get(model) ?? 0) + 1);

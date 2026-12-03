@@ -64,6 +64,11 @@ describe("turns and their models", () => {
     assert.deepEqual(turns([begin(0), prompt(0), llm(1, "model-b"), llm(2, "model-a"), turnEnd(5)]), { "model-b": { turns: 1, durationsMs: [5_000] } });
   });
 
+  test("advisor calls do not pick the model", () => {
+    const advisor = (sec: number) => ev(sec, "llm.call", { advisor: true }, { model: "model-adv" });
+    assert.deepEqual(turns([begin(0), prompt(0), llm(1, "model-a"), advisor(2), advisor(3), turnEnd(5)]), { "model-a": { turns: 1, durationsMs: [5_000] } });
+  });
+
   test("a subagent's calls do not pick the model, but its work, even after the turn's end, is the turn's", () => {
     const sub = { subagentId: "a1" };
     const events = [begin(0), prompt(0), llm(1, "model-a"), llm(5, "model-c", sub), llm(8, "model-c", sub), turnEnd(12), llm(45, "model-c", sub)];
