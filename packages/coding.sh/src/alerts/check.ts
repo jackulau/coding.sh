@@ -5,8 +5,11 @@
 // again by the next check, until a delivery gets through or the target is turned off.
 import type { IndexStore } from "../core/types.ts";
 import { type AlertPayload, deliver, type DeliverOptions } from "./notify.ts";
-import { readMeasure } from "./measure.ts";
-import { type AlertDef, type AlertState, type GroupState, loadAlerts, MAX_FAILED_DELIVERIES, saveAlerts, withAlertsLock } from "./store.ts";
+import { type Reading, readMeasure } from "./measure.ts";
+import { type AlertDef, type AlertState, type GroupState, loadAlerts, MAX_FAILED_DELIVERIES, MAX_NOTIFIED_IDS, saveAlerts, withAlertsLock } from "./store.ts";
+
+/** Maximum violating session ids included in one alert payload. */
+export const MAX_PAYLOAD_SESSIONS = 20;
 
 /** A group's state for a value; null is no data, which --no-data maps. Direction "under" fires below the thresholds. */
 export function classify(def: Pick<AlertDef, "over" | "warn" | "noData" | "direction">, value: number | null, previous: AlertState): AlertState {
@@ -74,12 +77,45 @@ export interface CheckOptions extends DeliverOptions {
   lockWaitMs?: number;
 }
 
-export function payloadOf(def: AlertDef, g: Pick<GroupResult, "agent" | "state" | "previous" | "value">, at: number): AlertPayload {
-  // Key order is the documented body order: ..., threshold, direction?, window, by?, at.
+export function payloadOf(
+  def: AlertDef,
+  g: Pick<GroupResult, "agent" | "state" | "previous" | "value"> & { sessions?: string[]; totalSessions?: number; newSessions?: number },
+  at: number,
+): AlertPayload {
+  // Key order is the documented body order: ..., threshold, direction?, window, by?, at, sessions?, totalSessions?, newSessions?.
   const dir = def.direction === "under" ? { direction: "under" as const } : {};
   const head = { alert: def.name, state: g.state, previous: g.previous, value: g.value, threshold: thresholdOf(def, g.state), ...dir, window: def.window };
   const iso = new Date(at).toISOString();
-  return g.agent !== undefined ? { ...head, by: { agent: g.agent }, at: iso } : { ...head, at: iso };
+  const payload: AlertPayload = g.agent !== undefined ? { ...head, by: { agent: g.agent }, at: iso } : { ...head, at: iso };
+  if (g.sessions?.length) {
+    payload.sessions = g.sessions;
+    if (g.totalSessions !== undefined) payload.totalSessions = g.totalSessions;
+    if (g.newSessions !== undefined) payload.newSessions = g.newSessions;
+  }
+  return payload;
+}
+
+const isAlerting = (state: AlertState): boolean => state === "ALERT" || state === "WARNING";
+
+/** Newest violating ids first, then previously notified ids, deduplicated and capped at MAX_NOTIFIED_IDS. */
+function mergeNotifiedIds(violatingIds: readonly string[], previous?: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of violatingIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= MAX_NOTIFIED_IDS) return out;
+  }
+  if (previous) {
+    for (const id of previous) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= MAX_NOTIFIED_IDS) return out;
+    }
+  }
+  return out;
 }
 
 /** Records one delivery on the alert: a success resets the count, the 5th failure in a row disables the target. */
@@ -98,33 +134,37 @@ async function checkOne(def: AlertDef, o: CheckOptions, now: number): Promise<Al
   if (def.warn !== undefined) r.warn = def.warn;
   if (def.direction === "under") r.direction = "under";
   if (def.by) r.by = def.by;
-  let values: Map<string, number | null>;
+  let reading: Reading;
   try {
-    const reading = await readMeasure(o.index, def, now);
-    values = reading.values;
+    reading = await readMeasure(o.index, def, now);
     if (reading.truncated) r.truncated = true;
   } catch (e) {
     r.error = (e as Error).message;
     return r;
   }
+  const { values } = reading;
   // Groups seen before and absent now have no data.
   const keys = [...new Set([...values.keys(), ...Object.keys(def.states)])].sort();
-  const due: { group: GroupResult; saved: GroupState; from: AlertState }[] = [];
+  const due: { group: GroupResult; saved: GroupState; from: AlertState; violatingIds: string[]; prevNotified?: string[] }[] = [];
   for (const key of keys) {
     const prev = def.states[key];
     const previous = prev?.state ?? "OK";
     const value = values.get(key) ?? null;
     const state = classify(def, value, previous);
     const changed = state !== previous;
-    const saved: GroupState = { state, value, since: changed || !prev ? now : prev.since, checkedAt: now };
-    def.states[key] = saved;
-    const group: GroupResult = { state, previous, value, changed };
-    if (def.by) group.agent = key;
     // The target has the previous state, or an older one when a delivery did not get through.
     // Back at that one, there is nothing to tell it.
     const from = prev?.lastDelivered ?? previous;
+    const saved: GroupState = { state, value, since: changed || !prev ? now : prev.since, checkedAt: now };
+    if ((state !== "OK" || state !== from) && prev?.notifiedIds?.length) saved.notifiedIds = prev.notifiedIds;
+    def.states[key] = saved;
+    const group: GroupResult = { state, previous, value, changed };
+    if (def.by) group.agent = key;
     if (prev?.lastDelivered !== undefined && state !== from) group.lastDelivered = from;
-    if (state !== from) due.push({ group, saved, from });
+    if (state !== from) {
+      const violatingIds = isAlerting(state) ? (reading.groupSessionIds?.get(key) ?? (def.by ? [] : (reading.sessionIds ?? []))) : [];
+      due.push({ group, saved, from, violatingIds, prevNotified: prev?.notifiedIds });
+    }
     r.groups.push(group);
   }
   const worst = r.groups.reduce<GroupResult | undefined>((w, g) => (!w || RANK[g.state] > RANK[w.state] ? g : w), undefined);
@@ -132,7 +172,7 @@ async function checkOne(def: AlertDef, o: CheckOptions, now: number): Promise<Al
     r.state = worst.state;
     r.value = worst.value;
   }
-  for (const { group, saved, from } of due) {
+  for (const { group, saved, from, violatingIds, prevNotified } of due) {
     // Kept until a delivery gets through, so the next check sends this change again.
     saved.lastDelivered = from;
     if (def.delivery.disabledAt !== undefined) {
@@ -141,11 +181,22 @@ async function checkOne(def: AlertDef, o: CheckOptions, now: number): Promise<Al
     }
     const opts: DeliverOptions = { ...o };
     if (def.secret) opts.secret = def.secret;
-    const d = await deliver(def.notify, payloadOf(def, { ...group, previous: from }, now), opts);
+    const extra: { sessions?: string[]; totalSessions?: number; newSessions?: number } = {};
+    if (violatingIds.length > 0) {
+      const seen = new Set(prevNotified ?? []);
+      let newCount = 0;
+      for (const id of violatingIds) if (!seen.has(id)) newCount++;
+      extra.sessions = violatingIds.slice(0, MAX_PAYLOAD_SESSIONS);
+      if (violatingIds.length > MAX_PAYLOAD_SESSIONS) extra.totalSessions = violatingIds.length;
+      extra.newSessions = newCount;
+    }
+    const d = await deliver(def.notify, payloadOf(def, { ...group, previous: from, ...extra }, now), opts);
     recordDelivery(def, d, now);
     if (d.ok) {
       r.notified++;
       delete saved.lastDelivered;
+      if (saved.state === "OK") delete saved.notifiedIds;
+      else if (violatingIds.length > 0) saved.notifiedIds = mergeNotifiedIds(violatingIds, prevNotified);
     } else r.failed++;
   }
   r.disabled = def.delivery.disabledAt !== undefined;

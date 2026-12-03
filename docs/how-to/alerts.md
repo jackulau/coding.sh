@@ -45,6 +45,16 @@ session:
 `value` is `null` when there is no data. A real change has no `test`. `by` (`{"agent": …}`) is there
 only with `--by agent`, and `direction` (`"under"`) only with `--under`.
 
+When an alert enters `WARNING` or `ALERT` on `failure-rate`, `sessions`, `flag:<FLAG>` or
+`score:<NAME>`, the payload adds the matching or violating sessions:
+
+- `sessions`: up to 20 session IDs, newest first. Absent for `cost` alerts, empty windows and `OK` recoveries.
+- `totalSessions`: total matching or violating sessions when more than 20 match.
+- `newSessions`: count of violating sessions not yet notified since the last `OK` recovery (up to 200 tracked).
+
+By default alerts read top-level sessions with subagent spend rolled in. A `--where` query that
+scopes children or a run (`is:child`, `parent:`, `id:`, `run:` or `is:run`) includes subagent sessions too.
+
 ## Test it
 
 ```sh

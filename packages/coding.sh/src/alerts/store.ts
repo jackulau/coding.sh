@@ -25,6 +25,9 @@ export type AlertTarget = { kind: "webhook"; url: string } | { kind: "command"; 
 /** Failed deliveries in a row that disable a target until `alert test` gets through. */
 export const MAX_FAILED_DELIVERIES = 5;
 
+/** Maximum violating session ids kept per group to count new violations on later alerts. */
+export const MAX_NOTIFIED_IDS = 200;
+
 export interface GroupState {
   state: AlertState;
   value: number | null;
@@ -36,6 +39,8 @@ export interface GroupState {
    * delivery failed, or the target was off): the next check sends that change again.
    */
   lastDelivered?: AlertState;
+  /** Violating session ids already included in the last delivered alert notification (capped at 200). */
+  notifiedIds?: string[];
 }
 
 export interface AlertDef {

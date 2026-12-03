@@ -27,6 +27,12 @@ export interface AlertPayload {
   by?: { agent: string };
   /** ISO time of the check. */
   at: string;
+  /** Up to 20 matching or violating session ids, newest first. Absent when none or on OK recovery. */
+  sessions?: string[];
+  /** Total matching or violating sessions when truncated past 20. */
+  totalSessions?: number;
+  /** Violating sessions not yet notified since the last OK recovery (up to 200 tracked). */
+  newSessions?: number;
   /** Sent by `coding.sh alert test`. */
   test?: true;
 }
