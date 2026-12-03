@@ -459,6 +459,8 @@ async function sessionGetPages(a: Obj, c: ToolCtx): Promise<(limit: number) => O
   // Turns are 1-based; 0 names no turn, so it is refused rather than read as "the whole session".
   if (a.turn === 0) throw new ToolError("turn must be 1..N (1-based) or negative from the end (-1 = last turn); turn 0 does not exist. Omit turn for the whole session.");
   const s = await resolveSession(ctx, strArg(a, "sessionId")!);
+  const view = strArg(a, "view");
+  if (view) return sessionView(ctx, s, view, a);
   const tail = a.tail === true;
   const offset = tail ? 0 : cursorArg(a);
   const cursor = tail ? tailCursorArg(a) : undefined;
@@ -497,6 +499,25 @@ async function sessionGetPages(a: Obj, c: ToolCtx): Promise<(limit: number) => O
     if (e instanceof RangeError) throw new ToolError(e.message);
     throw e;
   }
+}
+
+/**
+ * session_get's views: what `coding.sh steer <id> --json` and `coding.sh handoff <id> --json` return, from the
+ * same core functions, in place of the digest. Each reads the whole session, so it takes no turn, cursor or tail.
+ */
+async function sessionView(ctx: Context, s: Session, view: string, a: Obj): Promise<(limit: number) => Obj> {
+  const extra = ["turn", "cursor", "tail"].filter((k) => a[k] !== undefined && a[k] !== false);
+  if (extra.length) throw new ToolError(`view ${view} reads the whole session: drop ${extra.join(", ")}.`);
+  const events = await ctx.index.listEvents(s.id);
+  let doc: Obj;
+  if (view === "steer") {
+    const { buildSteerAdvice } = await import("../core/steer.ts");
+    doc = { ...buildSteerAdvice(s, events) };
+  } else {
+    const { buildHandoff, handoffRedactor } = await import("../core/handoff.ts");
+    doc = { ...buildHandoff(s, events, { redact: handoffRedactor(ctx.config.capture, ctx.env) }) };
+  }
+  return () => doc;
 }
 
 /** session_replay's fork: step N's stored model call sent once more with the given context files (`""` drops one). Loaded on use. */
@@ -791,11 +812,12 @@ function toolDefs(): PagedTool[] {
           limit: LIMIT(40, 200),
           cursor: CURSOR,
           tail: { type: "boolean", default: false, description: "Show the last entries; nextCursor pages back." },
+          view: { type: "string", enum: ["steer", "handoff"], description: "In place of the digest. steer: continue, nudge or intervene. handoff: a context-reset brief." },
         },
         ["sessionId"],
       ),
-      // With tail, nextCursor pages back (session_current's digest does not page).
-      outputSchema: { ...DIGEST_OUT, properties: { ...(DIGEST_OUT.properties as Obj), nextCursor: { type: "string", description: "With tail: older entries." } } },
+      // With tail, nextCursor pages back (session_current's digest does not page). A view has no session or timeline.
+      outputSchema: out({ ...(DIGEST_OUT.properties as Obj), nextCursor: { type: "string", description: "With tail: older entries." } }),
       annotations: READ,
       async run(a, c) {
         return (await sessionGetPages(a, c))(numArg(a, "limit", 40));
@@ -808,7 +830,7 @@ function toolDefs(): PagedTool[] {
       description:
         "The calling agent's session: by session id env var, else one in this directory or repo (subagents and worktrees too), active in the last 30 min first, else newest. Its summary and latest timeline.",
       inputSchema: input({
-        cwd: { type: "string", description: "Working directory to match. Default: the MCP server's directory (your project)." },
+        cwd: { type: "string", description: "Directory to match. Default: the MCP server's (your project)." },
         limit: LIMIT(15, 100),
       }),
       outputSchema: out({ matchedBy: { type: "string", enum: ["env", "cwd-running", "cwd-recent"] }, ...(DIGEST_OUT.properties as Obj) }, ["matchedBy", "session", "timeline"]),
@@ -848,7 +870,7 @@ function toolDefs(): PagedTool[] {
           from: { type: "integer", minimum: 1, description: "With to: the first step of a range." },
           to: { type: "integer", minimum: 1, description: "With from: the last step (included); each file's diff over the range." },
           fork: { type: "object", description: 'With step: send its model call again with these files ({"AGENTS.md": text}); recorded vs forked next action. Calls the model.' },
-          limit: { ...LIMIT(100, 1000), description: "Max files per page (fewer when they are long)." },
+          limit: { ...LIMIT(100, 1000), description: "Max files per page (fewer if long)." },
           cursor: CURSOR,
         },
         ["sessionId"],
@@ -961,7 +983,7 @@ function toolDefs(): PagedTool[] {
       name: "harness_changes",
       title: "Did an AGENTS.md change help?",
       description:
-        "Did a committed AGENTS.md, CLAUDE.md, rule or skill change help? Per change: lines added, flagged sessions before vs after (and which after, with flags), how often the agent follows each new line, and a verdict. No model calls.",
+        "Did a committed AGENTS.md, CLAUDE.md, rule or skill change help? Per change: lines added, flagged sessions before vs after (and which after, with flags), how often the agent follows each new line, a verdict. No model calls.",
       inputSchema: input({
         repo: { type: "string", description: "Repo path or folder name. Default: the server's repo." },
         commit: { type: "string", description: "Only this change: a commit sha or prefix." },
@@ -1004,7 +1026,7 @@ function toolDefs(): PagedTool[] {
       name: "failures",
       title: "What went wrong",
       description:
-        "Raw failure data: sessions with failure flags or failing tests, the most frequent tool errors (with a sample message), and prompts where the user pushed back. For what to fix first, call improve.",
+        "Raw failure data: sessions with failure flags or failing tests, the most frequent tool errors (with a sample), and prompts where the user pushed back. For what to fix first, call improve.",
       inputSchema: input({ since: SINCE("7d"), until: UNTIL, agent: AGENT, repo: REPO, limit: LIMIT(10, 50) }),
       outputSchema: out(
         {
@@ -1026,7 +1048,7 @@ function toolDefs(): PagedTool[] {
       name: "latency",
       title: "Latency",
       description:
-        "Latency over a window: model-call p50/p95 and time to first token, overall and per model, plus the slowest tools (p50/p95/max) and slowest calls. Tools that wait on the user or a subagent go in waitingTools.",
+        "Latency over a window: model-call p50/p95 and time to first token, overall and per model; slowest tools (p50/p95/max) and calls. Tools that wait on the user or a subagent go in waitingTools.",
       inputSchema: input({ since: SINCE("7d"), until: UNTIL, agent: AGENT, repo: REPO, model: { type: "string", description: "Only model calls whose model contains this." }, limit: LIMIT(10, 50) }),
       outputSchema: out(
         {
@@ -1091,7 +1113,7 @@ function toolDefs(): PagedTool[] {
       name: "subagents",
       title: "Subagent tree",
       description:
-        "The subagents a session spawned, as a tree: type, task description, duration, ok, tool calls and errors, and child session ids to open with session_get. Pages the top-level subagents with limit/cursor; count is the whole tree.",
+        "The subagents a session spawned, as a tree: type, task description, duration, ok, tool calls and errors, and child session ids to open with session_get. Pages top-level subagents; count is the whole tree.",
       inputSchema: input({ sessionId: SESSION_ID, limit: LIMIT(20, 100), cursor: CURSOR }, ["sessionId"]),
       outputSchema: { ...out({ count: I, topLevel: I, subagents: arr({ $ref: "#/$defs/node" }), nextCursor: S, truncated: B }, ["count", "subagents"]), $defs: { node: NODE_OUT } },
       annotations: READ,
@@ -1193,14 +1215,14 @@ function toolDefs(): PagedTool[] {
       name: "eval_from_session",
       title: "Turn a session into an eval",
       description:
-        "Draft an eval task from a session: its first prompt becomes the instruction, its start snapshot the starting repo, its end state the reference fix. Writes to the local coding.sh store, so ask the user first and pass confirm: true.",
+        "Draft an eval task from a session: its first prompt is the instruction, its start snapshot the starting repo, its end state the reference fix. Writes to the local coding.sh store: ask the user first, pass confirm: true.",
       inputSchema: input(
         {
           sessionId: SESSION_ID,
           confirm: { type: "boolean", description: "Must be true: the user agreed to create the task." },
-          verifier: { type: "string", description: "Shell command that exits 0 when the task is solved, e.g. npm test. Default: guessed from the session or repo." },
+          verifier: { type: "string", description: "Command that exits 0 when the task is solved, e.g. npm test. Default: guessed from the session or repo." },
           name: { type: "string", description: "Task name. Default: from the prompt." },
-          instruction: { type: "string", description: "What the agent is asked to do. Default: the session's first prompt; required when it has none." },
+          instruction: { type: "string", description: "The task for the agent. Default: the session's first prompt; required when it has none." },
           setup: { type: "array", items: { type: "string" }, maxItems: 20, description: "Setup commands run before the agent, e.g. npm ci. Default: guessed from lockfiles." },
           tags: { type: "array", items: { type: "string" }, maxItems: 20, description: "Extra tags." },
         },
@@ -1414,7 +1436,7 @@ function toolDefs(): PagedTool[] {
     {
       name: "experiments_list",
       title: "List experiments",
-      description: "List dataset experiments, newest first, with dataset, trials, pass rate with its interval, and weights (a run's checkpoint SHA-256). Compare two with experiment_compare.",
+      description: "Dataset experiments, newest first: dataset, trials, pass rate with its interval, weights (a run's checkpoint SHA-256). Compare two with experiment_compare.",
       inputSchema: input({ dataset: { type: "string", description: "Only experiments on this dataset id." }, name: { type: "string", description: "Only experiments with this exact name." }, limit: LIMIT(20, 100), cursor: CURSOR }),
       outputSchema: out(
         {
@@ -1462,7 +1484,7 @@ function toolDefs(): PagedTool[] {
       name: "experiment_compare",
       title: "Compare experiments",
       description:
-        "Paired comparison of two experiments on the same cases: pass-rate difference with a bootstrap CI, McNemar p-value, verdict, regressed and improved cases, cases gained and lost (passed in any trial), per-grader deltas, power warnings and a ship gate.",
+        "Paired comparison of two experiments on the same cases: pass-rate difference with a bootstrap CI, McNemar p, verdict, regressed and improved cases, cases gained and lost (passed in any trial), per-grader deltas, power warnings and a ship gate.",
       inputSchema: input(
         {
           baseline: { type: "string", minLength: 1, description: "Experiment id of the baseline (A)." },
@@ -1565,7 +1587,7 @@ function toolDefs(): PagedTool[] {
       name: "exp_session_summary",
       title: "Experiment session timeline",
       description:
-        "Experiment session timeline, oldest first: notes, commands, and runs with their delta vs the previous run (pass rates, CI, McNemar p, fixed/broke). Read it after a context reset.",
+        "Experiment session timeline, oldest first: notes, commands, runs with their delta vs the previous run (pass rates, CI, McNemar p, fixed/broke). Read it after a context reset.",
       inputSchema: input({ session: EXP_SESSION, limit: LIMIT(50, 200), cursor: CURSOR }),
       outputSchema: out({ session: out({ id: S }), blocks: arr(out({ kind: S })), total: I, nextCursor: S }),
       annotations: READ,
@@ -1640,7 +1662,7 @@ function toolDefs(): PagedTool[] {
       inputSchema: input({
         name: { type: "string", minLength: 1, description: "Benchmark name. Omit to list benchmarks." },
         run: { type: "string", description: "Run id or YYYY-MM-DD. Default latest counted run." },
-        metric: { type: "string", enum: ["pass", "score", "latency", "p95", "cost", "tokens", "tokens-in", "tokens-out", "errors"], description: "History of this metric, not one run: pass rate, mean score, p50 or p95 latency ms, USD per run, tokens (total, in, out) or errors." },
+        metric: { type: "string", enum: ["pass", "score", "latency", "p95", "cost", "tokens", "tokens-in", "tokens-out", "errors"], description: "History of this metric, not one run: pass rate, mean score, p50/p95 latency ms, USD per run, tokens (total, in, out) or errors." },
         anchor: { type: "boolean", description: "With metric: numbers from the fixed anchor set instead of the fresh cases." },
         limit: { type: "integer", minimum: 1, maximum: 365, description: "Max failures per contender (default 5), or runs of history (default 30)." },
       }),
