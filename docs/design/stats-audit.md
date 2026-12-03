@@ -47,7 +47,7 @@ one-sided.
 | `workflows/experiment.ts` `--select min-cost` | quality CI lower bound above a floor | selection | Left alone |
 | `workflows/experiment.ts` `pFront` (`frontierSupport`) | share of draws on the front, labelled as such; `--select pareto` keeps ≥ 0.5 | selection | OK |
 | `refine` loop, guard and `decideRound` | exact acceptance gate (SAGE) | yes | OK |
-| `refine/objectives.ts` quality and metric `better` | exact permutation test | yes | OK |
+| `refine/objectives.ts` quality and metric `better` | exact permutation test; metric `better` Holm-corrected across the listed measures | yes | Fixed: no correction before |
 | `refine/objectives.ts` efficiency branch | `nonInferiority` | yes | Fixed with `nonInferiority` |
 | `improve` | Fisher exact | yes | OK |
 | `judge` calibrate | kappa point estimate with n ≥ 20; CI reported | yes | OK |
