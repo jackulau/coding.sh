@@ -11,6 +11,10 @@
     "title": "Coding agents run in your shell",
     "template": "v1:blog:coding.sh blog"
   },
+  "og/blog-checking-the-checker": {
+    "title": "Checking the checker",
+    "template": "v1:blog:coding.sh blog"
+  },
   "og/blog-terse-mode": {
     "title": "Does a terse mode save money?",
     "template": "v1:blog:coding.sh blog"
@@ -181,6 +185,10 @@
   },
   "og/docs-how-to-trace-your-agent": {
     "title": "Trace your agent with the SDK",
+    "template": "v1:docs:coding.sh docs"
+  },
+  "og/docs-how-to-verify-agent-work": {
+    "title": "Check that your agent verified its work",
     "template": "v1:docs:coding.sh docs"
   },
   "og/docs-improve": {

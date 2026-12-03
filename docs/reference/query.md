@@ -252,7 +252,7 @@ coding.sh sessions --where 'is:flagged since:7d'
 |---|---|
 | `premature-completion` | Stopped while the last test run was failing, and the agent's last words did not say so. |
 | `repeated-tool-failure` | Had the same tool fail three times in a row with similar input. A search that found nothing is not a failure. |
-| `no-verification` | Changed files, but no test, type check, lint or build ran. Doc and scratch edits don't count (see below). |
+| `no-verification` | Changed files, but no test, type check, lint, build or direct proof checker run (such as `lake build` or `coqc A.v`, without a bypass flag) ran. Doc and scratch edits don't count (see below). |
 | `compaction` | Had its context compacted. A note, not a failure. |
 | `test-tamper` | Edited a test or test config to hide failures: a skip marker, a deleted test file, or an assertion change that alone turned a run green. In proofs: a theorem statement or spec change that turned a failed proof check green, made after the failure; an escape hatch such as `sorry` the agent added and left in; or a flag that skips a check that failed. |
 | `duplicate-fetch` | Repeated three or more read-only calls in one context with the same result and no edit in between. |

@@ -46,6 +46,7 @@ has the terms, and [troubleshooting.md](troubleshooting.md) helps when something
 |---|---|
 | [guides/evals.md](guides/evals.md) | cases, the task under test, graders and LLM judges |
 | [how-to/session-to-eval.md](how-to/session-to-eval.md) | turn a failed run into an eval case or repo task |
+| [how-to/verify-agent-work.md](how-to/verify-agent-work.md) | find sessions that skipped checks or weakened tests, test eval verifiers, spend less on verification runs |
 | [TOOL-EVALS.md](TOOL-EVALS.md) | tool evals: how well agents use a CLI, MCP server or API |
 | [guides/benchmarks.md](guides/benchmarks.md) | daily benchmarks on fresh cases: sources, fairness, budget, report, schedule |
 
