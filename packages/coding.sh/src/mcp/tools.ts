@@ -10,7 +10,7 @@ import type { Session } from "../core/types.ts";
 import { failureFlags } from "../core/sessions.ts";
 import { createRedactor } from "../core/redact.ts";
 import { loadReplay, snapshotBaseline, type Replay } from "../core/replay.ts";
-import { buildRunTree, buildSessionTree, isTop, pageTree, TREE_PAGE_NODES, worstFirst, worstNode, type Tree, type TreeNode } from "../core/tree.ts";
+import { buildRunTree, buildSessionTree, costliestNode, isTop, pageRanked, pageTree, rankNodes, TREE_PAGE_NODES, TREE_SORTS, worstFirst, worstNode, type Tree, type TreeNode, type TreeSort } from "../core/tree.ts";
 import { parseSince } from "../cli/args.ts";
 import { version } from "../cli/meta.ts";
 import { noSessionsHint } from "../cli/first-session.ts";
@@ -118,6 +118,9 @@ const TREE_NODE_OUT: Obj = out(
   ["sessionId", "depth", "children"],
 );
 
+/** A tree node's role: "root" for a top-level agent, else its subagent type. */
+const roleOf = (n: TreeNode): string => (isTop(n) ? "root" : (n.session.parent?.type ?? "subagent"));
+
 /**
  * One session_tree node: the session's own numbers plus its subagents. `top`: a page's top level, where a
  * subagent names its parent (it was on an earlier page). `short` gives each id as the shortest reference
@@ -131,7 +134,7 @@ function treeNodeJson(n: TreeNode, short: (id: string) => string, top = false): 
   if (n.outside) head.inRun = false; // the orchestrator above some of a run's agents, not in the run
   return {
     ...head,
-    role: isTop(n) ? "root" : (s.parent?.type ?? "subagent"),
+    role: roleOf(n),
     agent: s.agent,
     ...(s.model ? { model: s.model } : {}),
     ...(s.title ? { title: clip(s.title, 120) } : {}),
@@ -758,7 +761,7 @@ function toolDefs(): PagedTool[] {
           turn: { type: "integer", description: "Only this turn (1-based; -1 = last turn)." },
           limit: LIMIT(40, 200),
           cursor: CURSOR,
-          tail: { type: "boolean", default: false, description: "Show the last entries; nextCursor pages back. Default false." },
+          tail: { type: "boolean", default: false, description: "Show the last entries; nextCursor pages back." },
         },
         ["sessionId"],
       ),
@@ -821,7 +824,7 @@ function toolDefs(): PagedTool[] {
         },
         ["sessionId"],
       ),
-      outputSchema: out({ sessionId: S, steps: { description: "The step list, or (with step) how many steps there are." }, files: { type: "array" }, total: I, treeTotal: I, changesTotal: I, filesTotal: I, unchanged: arr(S), unchangedTotal: I, step: { type: "object" }, changes: { type: "array" }, tree: { type: "array" }, file: { type: "object" }, from: I, to: I, nextCursor: S, limitUsed: I, truncated: { type: "boolean" }, note: S, trials: { type: "array" } }, ["sessionId"]),
+      outputSchema: out({ sessionId: S, steps: { description: "Step list, or (with step) the step count." }, files: { type: "array" }, total: I, treeTotal: I, changesTotal: I, filesTotal: I, unchanged: arr(S), unchangedTotal: I, step: { type: "object" }, changes: { type: "array" }, tree: { type: "array" }, file: { type: "object" }, from: I, to: I, nextCursor: S, limitUsed: I, truncated: { type: "boolean" }, note: S, trials: { type: "array" } }, ["sessionId"]),
       // Not read-only: fork sends a step's stored model call to the provider again, with the user's key.
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       async run(a, c) {
@@ -951,7 +954,7 @@ function toolDefs(): PagedTool[] {
       name: "harness_audit",
       title: "Trim unused memory and skills",
       description:
-        "Audit the setup to trim it: each memory file, AGENTS.md, CLAUDE.md, rule and skill with the sessions that loaded and read it and its load tokens; unused first. After trimming, check: true finds deleted safety lines. Default 30d.",
+        "Audit the setup to trim it: each memory file, AGENTS.md, CLAUDE.md, rule and skill with the sessions that loaded and read it and its load tokens; unused first. After trimming, check: true finds deleted safety lines.",
       inputSchema: input({
         since: SINCE("30d"),
         agent: AGENT,
@@ -972,7 +975,7 @@ function toolDefs(): PagedTool[] {
       name: "failures",
       title: "What went wrong",
       description:
-        "Raw failure data: sessions with failure flags or failing tests, the most frequent tool errors (with a sample message), and prompts where the user pushed back. For what to fix first, call improve. Default 7d.",
+        "Raw failure data: sessions with failure flags or failing tests, the most frequent tool errors (with a sample message), and prompts where the user pushed back. For what to fix first, call improve.",
       inputSchema: input({ since: SINCE("7d"), until: UNTIL, agent: AGENT, repo: REPO, limit: LIMIT(10, 50) }),
       outputSchema: out(
         {
@@ -994,8 +997,8 @@ function toolDefs(): PagedTool[] {
       name: "latency",
       title: "Latency",
       description:
-        "Latency over a window: model-call p50/p95 and time to first token, overall and per model, plus the slowest tools (p50/p95/max) and slowest calls. Tools that wait on the user or a subagent (AskUserQuestion, Agent, wait_agent) go in waitingTools. Default 7d.",
-      inputSchema: input({ since: SINCE("7d"), until: UNTIL, agent: AGENT, repo: REPO, model: { type: "string", description: "Only model calls whose model name contains this." }, limit: LIMIT(10, 50) }),
+        "Latency over a window: model-call p50/p95 and time to first token, overall and per model, plus the slowest tools (p50/p95/max) and slowest calls. Tools that wait on the user or a subagent go in waitingTools.",
+      inputSchema: input({ since: SINCE("7d"), until: UNTIL, agent: AGENT, repo: REPO, model: { type: "string", description: "Only model calls whose model contains this." }, limit: LIMIT(10, 50) }),
       outputSchema: out(
         {
           window: out({ sessions: I, truncated: B, sessionsRead: I, eventsRead: I }),
@@ -1020,14 +1023,14 @@ function toolDefs(): PagedTool[] {
       name: "usage",
       title: "Token usage and cost",
       description:
-        "Tokens and cost over a window by day (local), agent, model, agent-model, repo: totals (subagents count), user turns, tokensPerTurn (top-level, no cache reads), cacheReadShare, top sessions. costUsd: reported, else tokens × list price (estimatedCostUsd); omitted if unknown, not $0. Default 7d by day.",
+        "Tokens and cost over a window by day (local), agent, model, agent-model, repo: totals (subagents count), user turns, tokensPerTurn (top-level, no cache reads), cacheReadShare, top sessions. costUsd: reported, else tokens × list price (estimatedCostUsd); omitted if unknown, not $0.",
       inputSchema: input({
         since: SINCE("7d"),
         until: UNTIL,
         agent: AGENT,
         repo: REPO,
         groupBy: { type: "string", enum: [...USAGE_GROUPS], default: "day", description: "Group rows by this; agent-model compares harnesses at a fixed model." },
-        baseline: { type: "boolean", default: false, description: "With groupBy agent or agent-model: rows of an agent a published dataset lists carry cacheBaseline {rate, source, period, delta} (delta = cacheReadShare - rate), plus a note on the source and its denominator." },
+        baseline: { type: "boolean", default: false, description: "With groupBy agent or agent-model: rows of an agent a published dataset lists carry cacheBaseline {rate, source, period, delta} (delta = cacheReadShare - rate), plus a note on source and denominator." },
         where: WHERE_SAME(""),
         limit: LIMIT(31, 100),
       }),
@@ -1082,16 +1085,26 @@ function toolDefs(): PagedTool[] {
     },
     {
       name: "session_tree",
-      title: "Whole multi-agent run as a tree",
+      title: "Multi-agent run tree",
       description:
-        "Multi-agent run tree: from any session, its top agent and every subagent; or with run:true a fan-out sharing a run id. Nodes: model, cost, tokens, duration, flags. Paged; totals and worst (node to fix first) exclude a run's orchestrator (inRun false).",
-      inputSchema: input({ sessionId: SESSION_ID, run: { type: "boolean", default: false, description: "Read sessionId as a run id (CODING_SH_RUN_ID)." }, limit: LIMIT(TREE_PAGE_NODES, 200), cursor: CURSOR }, ["sessionId"]),
+        "Multi-agent run tree: from any session, its top agent and every subagent; or with run:true a fan-out sharing a run id. Paged; totals, worst (node to fix first) and costliest exclude a run's orchestrator (inRun false).",
+      inputSchema: input(
+        {
+          sessionId: SESSION_ID,
+          run: { type: "boolean", description: "Read sessionId as a run id (CODING_SH_RUN_ID)." },
+          sort: { type: "string", enum: [...TREE_SORTS], description: "Flat, highest first." },
+          limit: LIMIT(TREE_PAGE_NODES, 200),
+          cursor: CURSOR,
+        },
+        ["sessionId"],
+      ),
       outputSchema: {
         ...out(
           {
             runId: S,
             totals: out({ sessions: I, costUsd: N, inputTokens: I, outputTokens: I, toolCalls: I, toolErrors: I, filesChanged: I, durationMs: N, flags: arr(S) }, ["sessions"]),
             worst: out({ sessionId: S, role: S, flags: arr(S) }),
+            costliest: out({ sessionId: S, role: S, costUsd: N }),
             tree: arr({ $ref: "#/$defs/treeNode" }),
             nextCursor: S,
             truncated: B,
@@ -1114,10 +1127,17 @@ function toolDefs(): PagedTool[] {
           if (!tree) throw new ToolError(`No tree for session ${JSON.stringify(arg)}.`);
         }
         const worst = worstNode(tree.roots);
+        const costliest = costliestNode(tree.roots);
         const t = tree.totals;
         const short = await shortIds(ctx);
+        const offset = cursorArg(a);
+        const limit = numArg(a, "limit", TREE_PAGE_NODES);
         // A page of nodes; a subagent whose parent was on an earlier page is at the top, with parentSessionId.
-        const page = pageTree(tree.roots, cursorArg(a), numArg(a, "limit", TREE_PAGE_NODES));
+        // With sort: the ranked nodes, each without its children and naming its parent.
+        const ranked = typeof a.sort === "string" ? rankNodes(tree.roots, a.sort as TreeSort) : undefined;
+        const page = ranked
+          ? pageRanked(ranked, offset, limit)
+          : pageTree(tree.roots, offset, limit);
         const doc: Obj = {
           ...(tree.runId ? { runId: tree.runId } : {}),
           totals: {
@@ -1132,9 +1152,10 @@ function toolDefs(): PagedTool[] {
             ...(t.wallMs !== undefined ? { durationMs: t.wallMs } : {}),
             flags: t.flags,
           },
-          ...(worst ? { worst: { sessionId: short(worst.session.id), role: isTop(worst) ? "root" : (worst.session.parent?.type ?? "subagent"), flags: worstFirst(worst.session.flags) } } : {}),
-          tree: page.roots.map((n) => treeNodeJson(n, short, true)),
+          ...(worst ? { worst: { sessionId: short(worst.session.id), role: roleOf(worst), flags: worstFirst(worst.session.flags) } } : {}),
         };
+        if (costliest) doc.costliest = { sessionId: short(costliest.session.id), role: roleOf(costliest), costUsd: round2(costliest.session.stats.usage!.costUsd!) };
+        doc.tree = page.roots.map((n) => treeNodeJson(n, short, true));
         if (page.next !== undefined) Object.assign(doc, { nextCursor: String(page.next), truncated: true });
         return doc;
       },
@@ -1412,7 +1433,7 @@ function toolDefs(): PagedTool[] {
       name: "experiment_compare",
       title: "Compare experiments",
       description:
-        "Paired comparison of two experiments on the same cases: pass-rate difference with a bootstrap CI, McNemar p-value, verdict (better/worse/inconclusive), regressed and improved cases, cases gained and lost (passed in any trial), per-grader deltas, power warnings and a ship/hold/dont-ship gate.",
+        "Paired comparison of two experiments on the same cases: pass-rate difference with a bootstrap CI, McNemar p-value, verdict, regressed and improved cases, cases gained and lost (passed in any trial), per-grader deltas, power warnings and a ship gate.",
       inputSchema: input(
         {
           baseline: { type: "string", minLength: 1, description: "Experiment id of the baseline (A)." },
@@ -1590,7 +1611,7 @@ function toolDefs(): PagedTool[] {
       inputSchema: input({
         name: { type: "string", minLength: 1, description: "Benchmark name. Omit to list benchmarks." },
         run: { type: "string", description: "Run id or YYYY-MM-DD. Default latest counted run." },
-        metric: { type: "string", enum: ["pass", "score", "latency", "p95", "cost", "tokens", "tokens-in", "tokens-out", "errors"], description: "Return history for this metric instead of one run: pass rate, mean score, p50 or p95 latency ms, USD per run, tokens (total, in, out) or errors." },
+        metric: { type: "string", enum: ["pass", "score", "latency", "p95", "cost", "tokens", "tokens-in", "tokens-out", "errors"], description: "History of this metric, not one run: pass rate, mean score, p50 or p95 latency ms, USD per run, tokens (total, in, out) or errors." },
         anchor: { type: "boolean", description: "With metric: numbers from the fixed anchor set instead of the fresh cases." },
         limit: { type: "integer", minimum: 1, maximum: 365, description: "Max failures per contender (default 5), or runs of history (default 30)." },
       }),

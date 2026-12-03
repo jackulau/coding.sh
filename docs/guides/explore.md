@@ -228,6 +228,10 @@ Apply each SQLite migration once when two processes open the index
 From a subagent, `tree` shows its part, and `--all` the whole run. `--run` takes a run id, so a
 fan-out shows as one tree.
 
+```sh
+coding.sh tree my-fanout-123 --run --sort cost   # every node flat, costliest first; or duration, tokens, toolErrors
+```
+
 ## Replay a session
 
 `coding.sh replay` lists a session as numbered steps and rebuilds the files the agent touched as of

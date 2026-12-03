@@ -6,7 +6,7 @@
 // agent processes that share a run id (CODING_SH_RUN_ID) groups into one run;
 // pass that id (or --run).
 import { costNote } from "../../core/pricing.ts";
-import { buildRunTree, buildSessionTree, buildSubtree, isTop, pageTree, TREE_PAGE_NODES, worstNode, worstFirst, type Tree, type TreeNode } from "../../core/tree.ts";
+import { buildRunTree, buildSessionTree, buildSubtree, costliestNode, isTop, pageRanked, pageTree, rankNodes, TREE_PAGE_NODES, worstNode, worstFirst, type Tree, type TreeNode, type TreeSort } from "../../core/tree.ts";
 import type { Session } from "../../core/types.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { printedRefs } from "../../core/session-ref.ts";
@@ -39,10 +39,17 @@ function nodeJson(n: TreeNode): Record<string, unknown> {
   return doc;
 }
 
-/** The whole tree's totals and worst node, and one page of its nodes (`limit` from `offset`, depth-first). */
-function treeJson(t: Tree, offset: number, limit: number) {
+/**
+ * The whole tree's totals, worst and costliest node, and one page of its nodes (`limit` from `offset`):
+ * depth-first, or with `sort` every node ranked highest first, each without its children.
+ */
+function treeJson(t: Tree, offset: number, limit: number, sort?: TreeSort) {
   const worst = worstNode(t.roots);
-  const page = pageTree(t.roots, offset, limit);
+  const costliest = costliestNode(t.roots);
+  const ranked = sort ? rankNodes(t.roots, sort) : undefined;
+  const page = ranked
+    ? pageRanked(ranked, offset, limit)
+    : pageTree(t.roots, offset, limit);
   const doc: Record<string, unknown> = { ...(t.runId ? { runId: t.runId } : {}) };
   if (t.ancestors?.length) doc.ancestors = t.ancestors.map((a, depth) => ({ id: a.id, agent: a.agent, role: roleOf(a, depth) }));
   Object.assign(doc, {
@@ -56,6 +63,7 @@ function treeJson(t: Tree, offset: number, limit: number) {
       flags: t.totals.flags,
     },
     worst: worst ? { id: worst.session.id, role: roleOf(worst.session, isTop(worst) ? 0 : worst.depth), flags: worstFirst(worst.session.flags) } : null,
+    costliest: costliest ? { id: costliest.session.id, role: roleOf(costliest.session, isTop(costliest) ? 0 : costliest.depth), costUsd: costliest.session.stats.usage!.costUsd! } : null,
     tree: page.roots.map(nodeJson),
   });
   if (page.next !== undefined) Object.assign(doc, { nextCursor: String(page.next), truncated: true });
@@ -99,6 +107,7 @@ export async function run(c: CommandContext): Promise<number> {
   const whole = c.flags.all === true;
   const limit = positiveInt(c.flags.limit, "limit") ?? TREE_PAGE_NODES;
   const cursor = typeof c.flags.cursor === "string" ? c.flags.cursor : undefined;
+  const sort = typeof c.flags.sort === "string" ? (c.flags.sort as TreeSort) : undefined;
   if (cursor !== undefined && !/^\d{1,9}$/.test(cursor)) throw new UsageError(`--cursor must be the nextCursor of the last page, got ${JSON.stringify(cursor)}`, { reason: "invalid_argument" });
   return withContext(c, async (ctx) => {
     const backlog = await autoIngest(ctx, readIngest(c));
@@ -132,7 +141,7 @@ export async function run(c: CommandContext): Promise<number> {
     }
 
     if (out.json) {
-      out.data({ ...treeJson(tree, Number(cursor ?? 0), limit), ...pendingField(backlog) });
+      out.data({ ...treeJson(tree, Number(cursor ?? 0), limit, sort), ...pendingField(backlog) });
       return 0;
     }
 
@@ -158,7 +167,9 @@ export async function run(c: CommandContext): Promise<number> {
     out.print();
 
     if (tree.ancestors?.length) out.print(out.style(ancestorsLine(tree.ancestors, refs.short), "faint"));
-    for (const r of tree.roots) printNode(out, r, true, r.depth, refs.whole);
+    // --sort: every node on its own line, highest first, in place of the tree.
+    if (sort) for (const n of rankNodes(tree.roots, sort)) printNode(out, { ...n, children: [] }, true, n.depth, refs.whole);
+    else for (const r of tree.roots) printNode(out, r, true, r.depth, refs.whole);
 
     // The Fix first line and the next steps name a session as the id column does (refs.whole), by a
     // reference that opens it when pasted (core/session-ref.ts): an id can hold a space or be `latest`.
