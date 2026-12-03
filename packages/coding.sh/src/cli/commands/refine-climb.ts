@@ -41,15 +41,16 @@ import {
 } from "../../refine/objectives.ts";
 import { refineMaxCostRise } from "../../refine/config.ts";
 import { checkProtected, protectedLines, type ProtectCheck } from "../../refine/protect.ts";
-import { skillOf, targetPath } from "../../refine/target.ts";
+import { defaultTarget, skillOf, targetLoad, targetLoadText, targetPath, withMemoryRoots } from "../../refine/target.ts";
+import { AGENT_NAMES } from "../../core/harness-paths.ts";
 import { SUITES_DIR } from "../../eval/suite-spec.ts";
 import type { ReuseOpts } from "../../runner/cells.ts";
 import { parseAge, positiveInt, UsageError } from "../args.ts";
 import { list, requireConsent, str } from "../common.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
-import { money, newSpend, type Arm, type Spend } from "./exp-ab.ts";
-import { applyCandidate, baseArm, defaultTarget, printApplied, propose, proposerName, proposerReply, resolveCandidate, spendJson, verdictReasons, type Candidate, type Env } from "./refine-loop.ts";
+import { money, newSpend, unloadedEdits, type Arm, type Spend } from "./exp-ab.ts";
+import { applyCandidate, baseArm, printApplied, propose, proposerName, proposerReply, resolveCandidate, spendJson, verdictReasons, type Candidate, type Env } from "./refine-loop.ts";
 import { armBundle, armDrivers, clearPending, infraRoundText, loadFitness, readPending, roundsText, runSuiteRound, writePending, type Fitness, type SuiteRound } from "./refine-suite.ts";
 
 const CLIMB_FLAGS = ["suite", "objective", "margin", "min-gain", "max-cost-rise", "until-plateau", "harness", "proposer-command", "reuse", "reuse-max-age", "canary", "canary-model", "canary-delta"] as const;
@@ -351,7 +352,7 @@ async function climbRound(c: CommandContext, e: Env, f: Fitness, o: ClimbOpts, b
 
 async function proposeCut(e: Env, f: Fitness, o: ClimbOpts, base: Arm, path: string, spend: Spend): Promise<{ cand: Candidate; edits: number; drivers: string[] }> {
   const target = base.files.find((x) => x.path === path);
-  if (!target) throw new UsageError(`${path} is not in this repo: a cut needs a file to cut`, { reason: "not_found", suggestion: "coding.sh refine run --suite <name> --objective cost --target AGENTS.md" });
+  if (!target) refuseNoFile(f, path, base);
   const { drivers } = await driversFor(e, f, o, base, path);
   const rejected = climbTests(readLedger(e.dir), { suite: o.suite, primary: o.primary, path })
     .filter((t) => t.verdict !== "keep")
@@ -376,6 +377,46 @@ async function proposeCut(e: Env, f: Fitness, o: ClimbOpts, base: Arm, path: str
   saveCandidate(e.dir, { id: made.id, files: [made.file], source: "proposal", ...(cut.rationale ? { rationale: cut.rationale } : {}) });
   const cand = await resolveCandidate(e, made.id, base, { source: "proposal", ...(cut.rationale ? { rationale: cut.rationale } : {}) });
   return { cand, edits: cut.edits.length, drivers };
+}
+
+/**
+ * The file a climb edits: --target, else the one the suite's agent loads (defaultTarget).
+ * Refuses a --target the agent never loads: every round would then compare two arms the
+ * agent sees as the same. With `cut` (a cost or time climb that proposes its own edits), also
+ * refuses a file the repo does not have: there is nothing to cut.
+ */
+function climbTarget(c: CommandContext, e: Env, f: Fitness, base: Arm, cut: boolean): string {
+  const agent = f.harness.agent;
+  const fallback = defaultTarget(e.root, base.files, [agent]);
+  const given = targetPath(str(c.flags.target), e.root);
+  if (!given || targetLoad(agent, given, withMemoryRoots(e.root, base.files)) !== "no") {
+    const path = given ?? fallback;
+    if (cut && !base.files.some((x) => x.path === path)) refuseNoFile(f, path, base);
+    return path;
+  }
+  const fix = agent === "claude-code" && given === "AGENTS.md" ? `Edit ${fallback}, or add a line \`@AGENTS.md\` to CLAUDE.md` : `Edit ${fallback}, the file it loads`;
+  throw new UsageError(`${AGENT_NAMES[agent] ?? agent} (the agent of suite ${f.suite.spec.name}) does not load ${given}, so every round would test an edit the agent never sees. ${fix}`, { reason: "no_arm_difference", suggestion: `--target ${fallback}` });
+}
+
+/** A cut climb on a file the repo does not have: say how to start one that can run. */
+function refuseNoFile(f: Fitness, path: string, base: Arm): never {
+  const agent = f.harness.agent;
+  const name = f.suite.spec.name;
+  const add = `climb with --objective pass to add lines to a new ${path}`;
+  const how =
+    agent === "claude-code" && path === "CLAUDE.md" && base.files.some((x) => x.path === "AGENTS.md")
+      ? `Claude Code (the agent of suite ${name}) loads CLAUDE.md, and this repo has none, so a cut has nothing to cut. To cut AGENTS.md, add a CLAUDE.md with the line \`@AGENTS.md\`; or ${add}`
+      : `${path} is not in this repo, so a cut has nothing to cut. Create it, or ${add}`;
+  throw new UsageError(how, { reason: "not_found", suggestion: `coding.sh refine run --suite ${name} --objective pass` });
+}
+
+/** Refuses a candidate that changes only files the suite's agent never loads: its round would be an A/A test. */
+function refuseUnseen(e: Env, f: Fitness, base: Arm, cand: Candidate): void {
+  const agent = f.harness.agent;
+  // The repo's CLAUDE.local.md and .claude/CLAUDE.md load in both arms: an `@AGENTS.md` there counts.
+  if (!unloadedEdits(withMemoryRoots(e.root, base.files), withMemoryRoots(e.root, cand.arm.files), [agent]).none) return;
+  const paths = cand.changed.map((x) => x.path).join(", ");
+  throw new UsageError(`${AGENT_NAMES[agent] ?? agent} (the agent of suite ${f.suite.spec.name}) does not load ${paths}, so the candidate would run with the same files as the base. Put the edit in ${defaultTarget(e.root, base.files, [agent])}, the file it loads`, { reason: "no_arm_difference" });
 }
 
 function climbTests(entries: readonly LedgerEntry[], key: ClimbKey): TestEntry[] {
@@ -411,6 +452,7 @@ export async function climbTest(c: CommandContext, e: Env): Promise<number> {
   const cands: Candidate[] = [];
   for (const v of c.positionals) {
     const k = await resolveCandidate(e, v, base);
+    refuseUnseen(e, f, base, k);
     if (!cands.some((x) => x.id === k.id)) cands.push(k);
   }
   const sessions = f.tasks.length * f.k * 2 * cands.length;
@@ -478,19 +520,21 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
   const f = await loadFitness(c, e.ctx, e.root, o.suite);
   checkCanary(o, f.harness);
   const start = baseArm(e.root);
-  const path = targetPath(str(c.flags.target), e.root) ?? defaultTarget(start.files);
   const mode = o.primary === "pass" ? "add" : "cut";
+  const path = climbTarget(c, e, f, start, mode === "cut" && !given.length);
+  const loads = withMemoryRoots(e.root, start.files);
+  const newFile = !start.files.some((x) => x.path === path);
   const key = { suite: o.suite, primary: o.primary, path };
   const before = climbPlateau(climbRounds(readLedger(e.dir), key));
   const perRound = f.tasks.length * f.k * 2;
   if (e.o.dryRun) {
     const { drivers, from } = given.length ? { drivers: [] as string[], from: undefined } : await driversFor(e, f, o, start, path);
-    const plan = { dryRun: true, ledger: ledgerFile(e.dir), suite: o.suite, tasks: f.tasks.length, k: f.k, sessionsPerRound: perRound, rounds: Number.isFinite(maxRounds) ? maxRounds : null, untilPlateau, target: path, mode, proposer: given.length ? null : proposerName(e), objectives: o.objectives, margin: o.margin, minGain: o.minGain, maxCostRise: limitJson(o.maxCostRise), reuse: o.reuse?.what ?? null, canary: canaryPlan(e, f, o), drivers, ...(from ? { driversFrom: from } : {}), plateau: before.status };
+    const plan = { dryRun: true, ledger: ledgerFile(e.dir), suite: o.suite, tasks: f.tasks.length, k: f.k, sessionsPerRound: perRound, rounds: Number.isFinite(maxRounds) ? maxRounds : null, untilPlateau, target: path, agent: f.harness.agent, targetLoad: targetLoad(f.harness.agent, path, loads) ?? null, newFile, mode, proposer: given.length ? null : proposerName(e), objectives: o.objectives, margin: o.margin, minGain: o.minGain, maxCostRise: limitJson(o.maxCostRise), reuse: o.reuse?.what ?? null, canary: canaryPlan(e, f, o), drivers, ...(from ? { driversFrom: from } : {}), plateau: before.status };
     if (out.json) {
       out.data(plan);
       return 0;
     }
-    out.print(`${untilPlateau ? "Until the e-detector says plateau" : `Up to ${plural(maxRounds, "round")}`}: ${given.length ? "test each --candidate" : `${mode === "cut" ? "cut" : "add to"} ${path} with ${proposerName(e)}`}, run ${o.suite} (${roundsText(f)} = ${plural(perRound, "agent session")} a round), apply what is kept`);
+    out.print(`${untilPlateau ? "Until the e-detector says plateau" : `Up to ${plural(maxRounds, "round")}`}: ${given.length ? "test each --candidate" : `${mode === "cut" ? "cut" : "add to"} ${path}${newFile ? " (new file)" : ""}${targetLoadText(f.harness.agent, path, loads)} with ${proposerName(e)}`}, run ${o.suite} (${roundsText(f)} = ${plural(perRound, "agent session")} a round), apply what is kept`);
     out.print(objectivesLine(o));
     if (o.reuse) out.print(`Reuse: copy earlier rounds' finished runs of ${o.reuse.what === "both" ? "both arms" : "the base arm"} instead of re-running them (the pair is then not interleaved; drift is not balanced)`);
     out.print(canaryPlanLine(canaryPlan(e, f, o)));
@@ -555,6 +599,7 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
         break;
       }
       cand = await resolveCandidate(e, given[rounds]!, base);
+      refuseUnseen(e, f, base, cand);
     } else {
       try {
         if (mode === "cut") {
@@ -562,7 +607,7 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
           cand = made.cand;
           if (!out.json) out.note(`Round ${rounds + 1}: proposed ${cand.id}, ${plural(made.edits, "cut")} to ${path}${cand.rationale ? `: ${cand.rationale}` : ""}`);
         } else {
-          const prop = await propose(e, base, spend);
+          const prop = await propose(e, base, spend, path);
           cand = prop.cand;
           if (!out.json) out.note(`Round ${rounds + 1}: proposed ${cand.id} (+${prop.lines.length} lines to ${cand.changed.map((x) => x.path).join(", ")})`);
         }

@@ -351,7 +351,7 @@ The command line was wrong. Nothing ran.
 | `too_short` | `1 value shorter than 8 characters; a short value would rewrite ordinary text` (purge) | Put the whole secret on its line, not a fragment. |
 | `read_only` | `only SELECT and WITH queries are allowed (got DELETE)`, `DELETE is not allowed: coding.sh sql is read-only`, `only one statement is allowed (found text after ';')` | `coding.sh sql` only reads. Change data with the command that owns it. |
 | `trace_incomplete` | `incomplete trace: 5 tool result(s) in the source but 3 reached the judge` (judge grade) | Tool calls in `--trace` did not reach the judge, a line was cut (`1 line(s) are not whole JSON`), a record is in no format the judge reads, or the file has no JSON records, so a grade would miss them. Fix the capture, or pass `--allow-partial-trace` to grade anyway. |
-| `no_arm_difference` | (exp ab) `No arm difference: Claude Code does not load AGENTS.md, so A and B give all 12 cases the same context` | Edit the file the sessions' agent loads, or import the edited file there (an `@AGENTS.md` line in the agent's own instructions file counts), or pick sessions of an agent that loads it with `--agent`. |
+| `no_arm_difference` | (exp ab) `No arm difference: Claude Code does not load AGENTS.md, so A and B give all 12 cases the same context`; (refine --suite) `Claude Code (the agent of suite chores) does not load AGENTS.md, so every round would test an edit the agent never sees` | Edit the file the sessions' or suite's agent loads, or import the edited file there (an `@AGENTS.md` line in the agent's own instructions file counts), or pick sessions of an agent that loads it with `--agent`. |
 
 ### Errors (exit 1)
 
