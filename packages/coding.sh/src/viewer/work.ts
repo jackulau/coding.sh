@@ -12,7 +12,7 @@ import { buildWorkTimeline, DEFAULT_MAX_WORK_SESSIONS, type WorkTimeline } from 
 import { createRedactor } from "../core/redact.ts";
 import { shortener } from "../core/session-ref.ts";
 import { indexAge, indexAgeField, indexAgeText, staleIndexText, type IndexAge } from "../core/ingest-health.ts";
-import { addAck, readOverlay, snoozeItem, writeOverlay, type WorkOverlay } from "../core/work-overlay.ts";
+import { ackCause, readOverlay, snoozeItem, writeOverlay, type WorkOverlay } from "../core/work-overlay.ts";
 import {
   BUCKET_LABELS,
   BUCKETS,
@@ -289,7 +289,7 @@ export async function workAck(index: IndexStore, src: WorkSource, q: URLSearchPa
   const cause = item.bucket ? item.cause : undefined;
   if (!cause) return { id: item.id, acked: false, hidden: item.hidden ?? null };
   const overlay = readOverlay(src.overlay);
-  addAck(overlay, cause.sessionId, cause.fingerprint);
+  ackCause(overlay, cause);
   writeOverlay(src.overlay, overlay, clock);
   const { item: after } = await findItem(index, src, item.id, q, asOf, { judged: asOf, shortId: await shortener(index) });
   return { id: item.id, acked: true, bucket: cause.bucket, label: BUCKET_LABELS[cause.bucket], now: workItemJson(after) };
@@ -359,7 +359,7 @@ export async function workAckBatch(index: IndexStore, src: WorkSource, q: URLSea
   });
   const targets = selectBatchAckTargets(queue.items, { probablyClosed, group, bucket, ids });
   if (!dryRun && targets.length) {
-    for (const item of targets) addAck(overlay, item.cause!.sessionId, item.cause!.fingerprint);
+    for (const item of targets) ackCause(overlay, item.cause!);
     writeOverlay(src.overlay, overlay, clock);
   }
   const out: Record<string, unknown> = { acked: targets.length, ids: targets.map((i) => i.id) };

@@ -711,6 +711,7 @@
     "payload": {
       "subagentId": "0193bbbb-1111-7222-8333-444455556666",
       "ok": true,
+      "status": "completed",
       "childSessionId": "0193bbbb-1111-7222-8333-444455556666"
     },
     "id": "8804597c3ac2aaf297595d68eaf27c3dcd9f8489702341cb86769dcc96c73062",

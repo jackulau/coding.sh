@@ -92,6 +92,20 @@ export function pruneOverlay(o: WorkOverlay, now = Date.now()): WorkOverlay {
 /** True when the cause with this fingerprint on this session was acknowledged. */
 export const ackedFingerprint = (o: WorkOverlay, sessionId: string, fingerprint: string): boolean => o.acks[sessionId]?.includes(fingerprint) ?? false;
 
+/** What ackCause reads of a cause (core/work.ts WorkCause). */
+export interface AckTarget {
+  sessionId: string;
+  fingerprint: string;
+  /** The causes it joins (WorkCause.parts). */
+  parts?: readonly { sessionId: string; fingerprint: string }[];
+}
+
+/** Records an ack of a cause and of each part it joins, so an ack of a part holds when the cause no longer joins it. */
+export function ackCause(o: WorkOverlay, c: AckTarget): void {
+  for (const p of c.parts ?? []) addAck(o, p.sessionId, p.fingerprint);
+  addAck(o, c.sessionId, c.fingerprint);
+}
+
 /** Records an ack of one cause. Re-adding moves the session to the end (most recent). */
 export function addAck(o: WorkOverlay, sessionId: string, fingerprint: string): void {
   const prev = (o.acks[sessionId] ?? []).filter((f) => f !== fingerprint);

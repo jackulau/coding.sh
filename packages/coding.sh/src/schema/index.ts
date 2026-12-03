@@ -501,6 +501,22 @@ export interface PullRequestRef {
   own?: true;
 }
 
+/**
+ * One entry of Session.stats.failedSubagents: a subagent this session started whose run failed. Its
+ * end said it failed (subagent.end ok false), or the Agent or Task call that started it failed for
+ * real (an error result, not a stop by the user) (core/subagent-failures.ts).
+ */
+export interface FailedSubagent {
+  /** The subagent's id in this session (subagent.start payload.subagentId). */
+  subagentId: string;
+  /** The subagent's own session (payload.childSessionId). Unset when it has none. */
+  sessionId?: string;
+  /** Its task as the call described it (payload.description), cut to 120 characters. Unset when none. */
+  description?: string;
+  /** When it failed (ms since the epoch): the failed call's end, or the subagent's end. */
+  at: number;
+}
+
 /** Session.stats.llmErrors: how many model calls failed, and why the first one did. */
 export interface LlmErrors {
   count: number;
@@ -726,6 +742,11 @@ export interface Session {
      * Unset in other sessions, and when the person sent no prompt.
      */
     turnsByModel?: Record<string, TurnTally>;
+    /**
+     * Subagents this session started whose run failed (core/subagent-failures.ts), in the order they
+     * failed: the 20 latest. `coding.sh work` puts the item in failed and names them. Unset when none failed.
+     */
+    failedSubagents?: FailedSubagent[];
     /** File-edit calls (write, edit, patch, delete) on every thread, and how many failed for real (core/turn-stats.ts). Unset when none ended. */
     edits?: CallTally;
     /** Shell calls on every thread, and how many failed for real (core/turn-stats.ts). Unset when none ended. */

@@ -18,6 +18,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Adapter, AgentRunOutput, DetectResult, FileChange, HarnessBundle, InstallOpts, NormalizeContext, RunSpec, SpoolLine } from "../../core/types.ts";
 import type { AgentEvent, Usage } from "../../schema/index.ts";
+import { isStopStatus } from "../../core/failures.ts";
 import {
   Emitter,
   addUsage,
@@ -185,8 +186,8 @@ export async function normalizeAmp(line: SpoolLine, ctx: NormalizeContext): Prom
       // Subagent tools (Task, oracle, librarian) run their own agent loop; the plugin only sees the
       // call and its result, so the subagent spans the tool call.
       if (sub) em.push("subagent.start", { subagentId: sub, type: tool, description: str(get(raw, "input", "description")) }, { subagentId: sub });
-      await emitToolEnd(em, ctx, { tool, toolUseId: id, input: raw.input, output: raw.output ?? raw.error, ok: status === "done", error: status === "done" ? undefined : (str(raw.error) ?? status) }, cwd);
-      if (sub) em.push("subagent.end", { subagentId: sub, type: tool, ok: status === "done" }, { subagentId: sub });
+      await emitToolEnd(em, ctx, { tool, toolUseId: id, input: raw.input, output: raw.output ?? raw.error, ok: status === "done", error: status === "done" ? undefined : (str(raw.error) ?? status), interrupted: isStopStatus(status) || undefined }, cwd);
+      if (sub) em.push("subagent.end", { subagentId: sub, type: tool, ok: status === "done", status }, { subagentId: sub });
       break;
     }
     case "agent.end": {
@@ -240,7 +241,9 @@ export const ampAdapter: Adapter = {
   // 5 (0.1.8): a time out of the Date range (more than 8.64e15 ms from 1970) is read as missing.
   // 6 (0.1.8): the input and output counts on an agent.end turn.end leave out a message's token count that is not a whole
   //    number from 0 to 2^53 - 1 (addUsage), so the other messages' counts still add up.
-  parseVersion: 6,
+  // 7 (0.1.9): a tool result whose status says it was stopped (cancelled, rejected-by-user) is an interrupted tool.end, and a
+  //    subagent tool's subagent.end carries the status (core/subagent-failures.ts).
+  parseVersion: 7,
   async detect(): Promise<DetectResult> {
     const binary = findBinary(["amp"]);
     const dir = ampConfigDir();

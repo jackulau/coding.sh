@@ -73,8 +73,9 @@ script's meta is named by the script's file name without its extension.
   phase for agents that named none. Each phase counts its agents by state and sums the cost of
   their sessions, subagents included.
 - An agent is running while it has no end (until it has been quiet for 12 hours), or while its
-  end is only its last event seen and that event is recent. It failed when it ended on API errors
-  or failing tests. Otherwise it is done.
+  end is only its last event seen and that event is recent.
+- An agent failed when it ended on API errors or failing tests, or when a subagent under it
+  failed: one it started, or one that a subagent of its own started. Otherwise it is done.
 - A run is not in the Failed bucket while an agent still runs. Once none runs, its failed agents
   give one failed cause, so one ack covers them. Another agent failing later brings it back.
 
@@ -143,6 +144,15 @@ through T3's store, whichever agent it runs.
    group ("api 529 x4"). Newest first. The reason gives the failed session's end ("ended 6h ago on api 529"). When the item has more than one session, it
    says whose end that is: "main session ended 6h ago", or in a workflow run "failed agent" (the
    newest failed agent when several failed: "last failed agent").
+   An item also fails when a subagent one of its sessions started failed
+   (`stats.failedSubagents`), though the main session went on and ended. The reason names
+   the subagent by its session's title, else the task its call gave ("main session ended 20m ago
+   on failed subagent: Audit fixture 064"), or the three newest when several failed ("4 failed
+   subagents: D, C, B, 1 more"). `next` shows the subagent's session, or else the session that
+   started it; in a workflow run it shows the failed agent's session. A subagent that was stopped (interrupted, cancelled or declined)
+   did not fail. An ack holds until another subagent fails, or until the main session ends again
+   on a failure of its own. An ack of both failures at once still holds after the main session
+   ends clean.
 3. **Stalled**: a session in the item has no end, waits on nothing, and has been quiet for the
    derail stall threshold (15 minutes) or longer. For agents that report no prompts, the row says
    it may be waiting on approval. Oldest first.
@@ -223,7 +233,8 @@ store read (`workStage` in `src/core/work.ts`). The first rule that matches wins
    `testsFailed` is set), and planning before that.
 3. **review**: nothing runs, and the item has a failed, your-turn or ready-for-review cause the
    person has not acknowledged. Those causes are the queue's own: the main session ended on API
-   errors or failing tests, waits for the next prompt, or the item changed files.
+   errors or failing tests or a subagent of the item failed, the main session waits for the next
+   prompt, or the item changed files.
 4. **done**: everything else, including an item whose failed, your-turn and review causes were
    all acknowledged.
 
@@ -248,6 +259,9 @@ Started row, so it can be later than the failed session's end in the reason.
 session ids and joined per item, so an item keeps them when its root falls out of the time window.
 An ack covers one cause: its fingerprint is the bucket, the session and the wait's tool call id or
 time, so acknowledging one prompt does not hide the next. Acking the top cause shows the next one.
+A failed cause that joins the main session's own failure and its subagents' failures has a part
+for each. An ack stores the cause and every part, so the subagents' part stays acked when the main
+session's failure clears.
 A snooze is stored on the item's main session and on the session behind its cause, with the bucket
 the item was in and the item's id. A new snooze of the item replaces the earlier one on all of its
 sessions, including one that a shorter time window leaves out.
@@ -424,6 +438,14 @@ done by a check command; budgets; cloud agents; dependencies between items; noti
   with kind research, and the stage counts include hidden items. A failed item with a child active
   after the failure says "main session ended 6h ago" in its reason and "last active 4h ago" in its
   stage; `test/core/work-workflow.test.ts` checks the same for a run's failed agents.
+- `test/core/subagent-failures.test.ts`: the Claude Code subagents fixture with the leaf's `Agent`
+  result turned into an error gives one failed item that names "Read c.txt"; as captured it is not
+  failed. A call that was stopped, a subagent whose end says it was interrupted or cancelled (also
+  from Codex, Amp and T3 Code), and a failed `Workflow` call record no failed subagent. An ack holds
+  until another subagent fails or the main session ends again on its own failure. An ack of the
+  main session's failure joined with a subagent's holds when the main session ends clean. A
+  workflow run fails on an agent whose subagent failed, and on one whose subagent's subagent
+  failed. `test/cli/work.test.ts` checks that `work ack` stores each part.
 - `test/cli/work.test.ts` also checks that `work --stage executing --json` lists only the running
   item that changed a file, that `--stage done` lists hidden items, and that `--stage reveiw` exits
   2 and suggests `review`.

@@ -24,7 +24,7 @@ thread, one trace from your own agent, or one `coding.sh run -- <command>`.
   failure in the header, or `F`, goes back to it. A link to a step opens on that step.
 - In the CLI: `coding.sh sessions` lists sessions, and `coding.sh show <id>` prints one.
 - [`stats`](reference/api.md#get-apisessionsid) adds `stats.prs`, `stats.retrieval`, `stats.waits`,
-  `stats.turnsByModel`, `stats.edits` and `stats.shells`.
+  `stats.turnsByModel`, `stats.edits`, `stats.shells` and `stats.failedSubagents`.
 - [`stats.verification`](reference/api.md#get-apisessionsid) and `stats.contextHygiene` track checks,
   unverified edits, proof loops, compactions, failed repeats, dead ends and risk.
 - `<id>` may be `latest`, a prefix or an `x_` alias; coding.sh prints the shortest id that works.
