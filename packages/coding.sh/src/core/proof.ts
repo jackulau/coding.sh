@@ -231,7 +231,7 @@ export function scanProof(text: string, sx: Syntax): { code: string; bare: strin
       }
       if (text[i] === '"') i++;
       blank(false, from, Math.min(i, text.length));
-    } else if (sx.chars && text[i] === "'" && !/[\w']/.test(text[i - 1] ?? "")) {
+    } else if (sx.chars && text[i] === "'" && !/[\w']/.test(bare[i - 1] ?? "")) {
       CHAR.lastIndex = i;
       if (CHAR.test(text)) {
         i = CHAR.lastIndex;
@@ -606,13 +606,16 @@ export function readProofDiff(path: string, lang: ProofLang | undefined, diff: s
   const hatches = new Map<string, number>();
   const list = lang ? HATCHES[lang] : CONFIG_HATCHES;
   const hint = lang ? HATCH_HINT[lang] : undefined;
-  for (const [ls, sign] of [[taken, -1], [fresh, 1]] as const)
+  for (const [ls, sign] of [[lines["-"], -1], [lines["+"], 1]] as const)
     for (const [c, b] of ls) {
       const target = lang ? b : c;
       if (hint && !hint.test(target)) continue;
       for (const [name, re] of list) {
         const n = target.match(re)?.length ?? 0;
-        if (n) hatches.set(name, (hatches.get(name) ?? 0) + sign * n);
+        if (!n) continue;
+        const next = (hatches.get(name) ?? 0) + sign * n;
+        if (next) hatches.set(name, next);
+        else hatches.delete(name);
       }
     }
   const key = ([c, , run]: [string, string, number]): [string, number] => [(lang === "tlc" && TLC_NARROW.test(c) ? NARROW : "") + strip(c), run];
@@ -1666,6 +1669,7 @@ export function proofHigh(ps: ProofState | undefined): boolean {
 
 /** What the session knows of `from` moves to `to`, over what it knew of `to`. */
 function moveFile(ps: ProofState, from: string, to: string, e: AgentEvent, note: Note): void {
+  if (from === to) return;
   const old = ps.files?.get(to);
   if (old) closeSites(old, to, e, note);
   ps.files?.delete(to);

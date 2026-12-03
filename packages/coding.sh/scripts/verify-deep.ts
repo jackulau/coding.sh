@@ -133,6 +133,7 @@ export const NIGHTLY: Readonly<Record<string, Knobs>> = {
   // At bound 1, the first number at each position set to each value: 469 requests. Then 1000 seeded node
   // edits. About 50 seconds.
   "otlp-store-2": { bound: 1, runs: 1000 },
+  "proof-prop": { runs: 2000 },
   // Its properties check forAll itself, each with an environment of its own, so no knob reaches them.
   prop: {},
   "pushback-prop": { runs: 10000 },

@@ -97,8 +97,11 @@ describe("scanProof", () => {
     assert.match(bare, /lemma x: {8}by simp/);
   });
 
-  it("tells a char literal from a prime in a name", () => {
+  it("tells a char literal from a prime in a name, including adjacent char literals", () => {
     assert.equal(scanProof("x' 'a' sorry", syntaxOf("A.lean", "lean")).bare, "x'     sorry");
+    assert.equal(scanProof("x'' 'a' sorry", syntaxOf("A.lean", "lean")).bare, "x''     sorry");
+    assert.equal(scanProof("'a''b' sorry", syntaxOf("A.lean", "lean")).bare, "       sorry");
+    assert.match(scanProof(`'a''"' sorry`, syntaxOf("A.lean", "lean")).bare, /\bsorry\b/);
   });
 
   it("blanks what comes before a close with no open: the hunk started inside a comment", () => {
@@ -183,6 +186,18 @@ describe("escape hatches", () => {
       hatches("A.thy", "isabelle", " text \\<open>", "-  sorry", " \\<close>", "+  sorry"),
       { sorry: 1 },
     );
+  });
+
+  it("computes net hatch deltas directly across +/- lines without whitespace-stripped false cancellation or stale zero entries", () => {
+    // Rewriting one hatch line into a different line with the same hatch nets to 0 and leaves no stale 0 key.
+    assert.deepEqual(hatches("A.v", "rocq", "-  Admitted.", "+  - Admitted."), {});
+    assert.deepEqual(hatches("A.lean", "lean", "-  theorem a : True := by sorry", "+  theorem b : True := by sorry"), {});
+    // Whitespace edits that create or change a hatch must never falsely cancel via stripped line keys.
+    assert.deepEqual(hatches("A.v", "rocq", "-Proof.Admitted.", "+Proof. Admitted."), { Admitted: 1 });
+    assert.deepEqual(hatches("src/lib.rs", "verus", "-  self.admit(x);", "+  self . admit(x);"), { admit: 1 });
+    assert.deepEqual(hatches("A.lean", "lean", "-  exact sorryAx _ false", "+  exact sorry Ax _ false"), { sorryAx: -1, sorry: 1 });
+    assert.deepEqual(hatches("A.lean", "lean", "-  sorry", "-  so rry", "+  sorry"), {});
+    assert.deepEqual(hatches("A.lean", "lean", "-  sorry", "+  sorry", "+  so rry"), {});
   });
 
   it("catches Lean sorryAx, bulleted/braced Rocq Admitted, Verus external/external_fn_specification, and Isabelle declare quick_and_dirty", () => {
@@ -606,6 +621,22 @@ describe("proofWrite", () => {
     assert.equal(files.filter((f) => /^[HF]/.test(f)).length, 997);
     for (const gone of ["H200.lean", "H300.lean", "F100.lean"]) assert.ok(!files.includes(gone), gone);
     assert.deepEqual(files.slice(-4), ["N4999.lean", "X.lean", "Y.lean", "Z.lean"]);
+  });
+
+  it("treats self-moves (mv A A and rename movedTo === path) as no-ops that preserve tracked hatches and statements", () => {
+    const h: HasProof = {};
+    const addSorry = ev("file.change", { path: "Proof/A.lean", op: "modify", tool: "Edit", toolUseId: "e1", diff: diff("Proof/A.lean", "-  trivial", "+  sorry") });
+    proofChange(h, addSorry, { path: "Proof/A.lean", origin: "edit", prot: false });
+    assert.equal(h.proof?.files?.get("Proof/A.lean")?.sites?.get("sorry"), 1);
+
+    const mvEv = ev("tool.start", { tool: "Bash", toolUseId: "m1", input: { command: "mv Proof/A.lean Proof/A.lean" } });
+    proofWrite(h, mvEv, { op: "delete" }, "Proof/A.lean", "Proof/A.lean", "m1");
+    proofWrite(h, mvEv, { op: "create" }, "Proof/A.lean", undefined, "m1");
+    assert.equal(h.proof?.files?.get("Proof/A.lean")?.sites?.get("sorry"), 1);
+
+    const renameEv = ev("file.change", { path: "Proof/A.lean", op: "rename", movedTo: "Proof/A.lean", tool: "apply_patch", toolUseId: "r1" });
+    proofChange(h, renameEv, { path: "Proof/A.lean", to: "Proof/A.lean", origin: "edit", prot: false });
+    assert.equal(h.proof?.files?.get("Proof/A.lean")?.sites?.get("sorry"), 1);
   });
 });
 
