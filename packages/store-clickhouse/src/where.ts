@@ -138,6 +138,11 @@ export const HAS_SQL: Record<string, string> = {
   error: `(ifNull(${stat("toolErrors")}, 0) > 0 OR ifNull(${stat("llmErrors.count")}, 0) > 0)`,
   title: "(ifNull(title, '') != '')",
 };
+/** ClickHouse boolean expression for whether a session row is an eval/exp/bench trial. Never NULL. */
+export function chTrialSql(t: (table: string) => string): string {
+  return `(has(flags, 'run:trial') OR (isNotNull(run_id) AND (ifNull(run_id, '') IN (SELECT id FROM ${t("runs")} FINAL) OR ifNull(run_id, '') IN (SELECT id FROM ${t("experiments")} FINAL) OR startsWith(ifNull(run_id, ''), 'bench_'))))`;
+}
+
 /** The context flags as an SQL array: like tags, they are not failures, so `is:flagged` skips them. */
 const CONTEXT_SQL = CONTEXT_FLAGS.map((f) => `'${f.replace(/[\\']/g, (c) => `\\${c}`)}'`).join(", ");
 export const IS_SQL: Record<string, string> = {
@@ -145,6 +150,7 @@ export const IS_SQL: Record<string, string> = {
   child: "isNotNull(parent_session_id)",
   flagged: `arrayExists(f -> position(f, ':') = 0${CONTEXT_SQL ? ` AND NOT has([${CONTEXT_SQL}], f)` : ""}, flags)`,
   run: "isNotNull(run_id)",
+  trial: chTrialSql((table) => table),
   ended: "isNotNull(ended_at)",
 };
 
@@ -189,6 +195,14 @@ class Compiler {
   constructor(bind: Bind, events: string) {
     this.bind = bind;
     this.events = events;
+  }
+
+  private table(name: string): string {
+    return this.events.endsWith(".events") ? `${this.events.slice(0, -".events".length)}.${name}` : name;
+  }
+
+  private isSql(name: string): string {
+    return name === "trial" ? chTrialSql((t) => this.table(t)) : IS_SQL[name]!;
   }
 
   private valueSql(def: KeyDef, c: Cmp, v: Value, expr: string): string {
@@ -252,7 +266,7 @@ class Compiler {
       case "has":
         return HAS_SQL[n.name]!;
       case "is":
-        return IS_SQL[n.name]!;
+        return this.isSql(n.name);
       case "not":
         return levelOf(n.item) === "event" ? `NOT (${this.exists(n.item)})` : `NOT (${this.session(n.item, !negated)})`;
       case "or":

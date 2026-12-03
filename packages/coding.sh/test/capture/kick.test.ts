@@ -37,9 +37,10 @@ describe("kickIngest", () => {
     assert.deepEqual(calls, [{ command: process.execPath, args: [join(root, "cli.mjs"), "ingest", "--background"], detached: true, stdio: "ignore" }]);
   });
 
-  it("does nothing for other events, eval runs, the opt-out, a held lock, or a missing CLI", () => {
+  it("does nothing for other events, eval trials, the opt-out, a held lock, or a missing CLI", () => {
     assert.equal(kickIngest("UserPromptSubmit", env, spawn), undefined);
-    assert.equal(kickIngest("Stop", { ...env, CODING_SH_RUN_ID: "run_1" }, spawn), undefined);
+    assert.equal(kickIngest("Stop", { ...env, CODING_SH_TRIAL: "1" }, spawn), undefined);
+    assert.equal(kickIngest("Stop", { ...env, CODING_SH_RUN_ID: "run_1", CODING_SH_TRIAL: "1" }, spawn), undefined);
     assert.equal(kickIngest("Stop", { ...env, CODING_SH_NO_AUTO_INGEST: "1" }, spawn), undefined);
     writeFileSync(join(root, "data", "spool", ".ingest.lock"), "{}");
     assert.equal(kickIngest("Stop", env, spawn), undefined, "an ingest is already running");
@@ -49,6 +50,14 @@ describe("kickIngest", () => {
     rmSync(join(root, "data", "bin", "cli-path"));
     assert.equal(kickIngest("Stop", env, spawn), undefined, "no pointer (init ran from source)");
     assert.deepEqual(calls, []);
+  });
+
+  it("fires for user fan-outs with CODING_SH_RUN_ID when CODING_SH_TRIAL is unset or falsy", () => {
+    assert.equal(kickIngest("Stop", { ...env, CODING_SH_RUN_ID: "fleet-1" }, spawn), join(root, "cli.mjs"));
+    assert.equal(kickIngest("Stop", { ...env, CODING_SH_RUN_ID: "fleet-1", CODING_SH_TRIAL: "0" }, spawn), join(root, "cli.mjs"));
+    assert.equal(kickIngest("Stop", { ...env, CODING_SH_RUN_ID: "fleet-1", CODING_SH_TRIAL: "false" }, spawn), join(root, "cli.mjs"));
+    assert.equal(kickIngest("Stop", { ...env, CODING_SH_RUN_ID: "fleet-1", CODING_SH_TRIAL: "  FALSE  " }, spawn), join(root, "cli.mjs"));
+    assert.equal(calls.length, 4);
   });
 
   it("a lock left by a dead holder does not block the kick; a live holder's does", () => {

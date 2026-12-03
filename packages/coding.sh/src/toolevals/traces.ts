@@ -322,8 +322,8 @@ export async function buildTraceWorkspace(o: TraceOpts): Promise<TraceWorkspace>
 
   if (o.sessions !== undefined) {
     const q = parseWhere(o.sessions, { now: o.now ?? Date.now() });
-    // Organic sessions only: trial sessions come in through --from with their checks.
-    const { sessions, truncated } = await findSessions(o.index, q, { filter: { runId: null } });
+    // Organic sessions (including user fan-outs) only: trial sessions come in through --from with their checks.
+    const { sessions, truncated } = await findSessions(o.index, q, { filter: { excludeTrials: true } });
     if (truncated) notes.push("the session scan stopped at its cap; narrow the filter");
     for (const s of [...sessions].sort((a, b) => a.id.localeCompare(b.id))) {
       const events = await o.index.listEvents(s.id);

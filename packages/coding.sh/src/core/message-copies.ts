@@ -182,7 +182,7 @@ export function copyFilter(index: IndexStore): CopyFilter {
   };
 }
 
-const MARKS = ["gateway", "via", "hostThreadId", "git"] as const;
+const MARKS = ["gateway", "via", "hostThreadId", "git", "trial", "scope"] as const;
 
 /** A live event that carries something only the live path knows (see the top of this file). */
 export function hasLiveMarks(e: AgentEvent): boolean {

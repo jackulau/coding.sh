@@ -13,9 +13,11 @@
 // It can be stale too (a shell that outlived the agent that started it keeps
 // the id in its env), so ingest keeps the link only when that session is in
 // the index and was open when the child started (core/ingest.ts childLinker).
-// Eval runs (CODING_SH_RUN_ID) are their own roots: the hook records no marker.
+// Eval trials (CODING_SH_TRIAL) are their own roots: the hook records no marker.
+// User fan-outs that set CODING_SH_RUN_ID without CODING_SH_TRIAL keep their parent link.
 //
-// Hot path: no imports, pure env lookups (linkSpawned runs at ingest).
+// Hot path: pure env lookups (linkSpawned runs at ingest).
+import { isTrialEnv } from "../core/trials.ts";
 import type { SpoolLine } from "../core/types.ts";
 
 export type SpawnedBy = NonNullable<SpoolLine["spawnedBy"]>[number];
@@ -25,7 +27,7 @@ const SAFE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** Parent-session markers in a hook's env, outermost agent first (Claude Code, then Codex). */
 export function spawnedByFromEnv(env: NodeJS.ProcessEnv): SpawnedBy[] | undefined {
-  if (env.CODING_SH_RUN_ID) return undefined;
+  if (isTrialEnv(env)) return undefined;
   const out: SpawnedBy[] = [];
   const claude = env.CLAUDE_CODE_SESSION_ID;
   if (claude && SAFE_ID.test(claude)) out.push({ agent: "claude-code", session: claude });

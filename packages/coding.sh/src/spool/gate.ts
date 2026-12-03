@@ -148,11 +148,13 @@ function readConfig(file: string): string | undefined {
 }
 
 /**
- * True when the hook must run the redaction engine on this payload: the text may hold a
- * secret, or the user's config sets other rules (`capture.redact`, `capture.redactPatterns`).
+ * True when the hook must run the redaction engine on this payload: the text (or optional extra
+ * string such as `CODING_SH_SCOPE`) may hold a secret, or the user's config sets other rules
+ * (`capture.redact`, `capture.redactPatterns`).
  */
-export function needsRedaction(text: string, env: NodeJS.ProcessEnv): boolean {
+export function needsRedaction(text: string, env: NodeJS.ProcessEnv, extra?: string): boolean {
   if (mayHoldSecret(text)) return true;
+  if (extra && mayHoldSecret(extra)) return true;
   // No config file is the default config: skip the check, which the hook would compile first.
   const config = readConfig(paths(env).config);
   return config !== undefined && !isDefaultCaptureConfig(config);

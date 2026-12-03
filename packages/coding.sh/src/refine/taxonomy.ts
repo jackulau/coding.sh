@@ -210,6 +210,8 @@ export const FLAG_DIAGNOSIS: Readonly<Record<string, FlagDiagnosis | "context-on
   "cache:low": "context-only",
   // coding.sh could not fold the session's events: a bug in coding.sh, nothing the agent did.
   "fold:error": "context-only",
+  // The session ran as an eval, experiment, or bench trial (CODING_SH_TRIAL): a fact about the run.
+  "run:trial": "context-only",
   // The session's source records model calls only, so its tools were not seen: a fact about the capture.
   "tools:unseen": "context-only",
   // The session recorded a weight edit: a fact about the run, not a behaviour.

@@ -129,8 +129,8 @@ async function sessionCases(s: SessionsSource, ctx: SourceCtx): Promise<Case[]> 
   if (!ctx.index) throw new SourceError("sessions source needs the coding.sh index");
   const since = parseSince(s.since ?? "7d", ctx.now);
   const select = s.select ?? "failed";
-  // runId null: organic sessions only, never the benchmark's own agent runs.
-  const sessions = await ctx.index.listSessions({ since, parentSessionId: null, runId: null, limit: s.limit ?? 500, ...(s.agent ? { agent: s.agent } : {}) });
+  // excludeTrials: organic sessions (including user fan-outs) only, never eval or bench trials.
+  const sessions = await ctx.index.listSessions({ since, parentSessionId: null, excludeTrials: true, limit: s.limit ?? 500, ...(s.agent ? { agent: s.agent } : {}) });
   const out: Case[] = [];
   for (const ses of sessions) {
     const flags = failureFlags(ses.flags);

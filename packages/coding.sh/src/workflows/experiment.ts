@@ -183,7 +183,7 @@ export async function runWorkflowExperiment(o: RunWorkflowExperimentOpts): Promi
     const tried = await withRetries(
       async (): Promise<WorkflowDriverResult> => {
         ourId = sortableId("wfr_");
-        const env = { CODING_SH_RUN_ID: ourId, CODING_SH_WORKFLOW_RUN_ID: ourId };
+        const env = { CODING_SH_RUN_ID: ourId, CODING_SH_WORKFLOW_RUN_ID: ourId, CODING_SH_TRIAL: String(job.attempt) };
         const started = Date.now();
         try {
           return await o.driver.run(job.variant, job.case, env);

@@ -87,7 +87,8 @@ describe("per-run OpenTelemetry", () => {
     const r = await runTask({ task: w.task, bundle: await w.mkBundle("fixer", "always fix bugs"), adapter, blobs: w.blobs, index: w.index, git: w.git, runsDir: w.runsDir });
     const spec = adapter.specs[0] as RunSpec;
     assert.deepEqual(Object.keys(spec.env).filter((k) => OTEL_KEYS.test(k)), []);
-    assert.deepEqual(Object.keys(spec.env).sort(), ["CODING_SH_RUN_ID", "FROM_BUNDLE"]);
+    assert.deepEqual(Object.keys(spec.env).sort(), ["CODING_SH_RUN_ID", "CODING_SH_TRIAL", "FROM_BUNDLE"]);
+    assert.equal(spec.env.CODING_SH_TRIAL, "1");
     assert.equal(r.traceId, undefined);
   });
 

@@ -56,7 +56,7 @@ function nameNodeAnyCase(name: string): Node {
 
 /** "1 of these 5 sessions is flagged", "2 of these 5 sessions are flagged", "This session is flagged". */
 /**
- * The query asks for trial sessions (`is:run`, `run:<id>`), so the list keeps them.
+ * The query asks for trial or run sessions (`is:trial`, `is:run`, `run:<id>`), so the list keeps them.
  * A negated clause asks to leave them out, which the default already does.
  */
 export function scopesRuns(n: Node | undefined, negated = false): boolean {
@@ -64,7 +64,7 @@ export function scopesRuns(n: Node | undefined, negated = false): boolean {
   if (n.t === "and" || n.t === "or") return n.items.some((x) => scopesRuns(x, negated));
   if (n.t === "not") return scopesRuns(n.item, !negated);
   if (negated) return false;
-  return (n.t === "is" && n.name === "run") || (n.t === "cmp" && n.key === "run");
+  return (n.t === "is" && (n.name === "run" || n.name === "trial")) || (n.t === "cmp" && n.key === "run");
 }
 
 export function flaggedText(flagged: number, total: number): string {
@@ -91,7 +91,7 @@ export async function run(c: CommandContext): Promise<number> {
     const scoped = withRepo(scope.where, repo, c);
     const backlog = await autoIngest(ctx, readIngest(c));
     const topOnly = !(c.flags.subagents === true || scopesSubagents(where?.root));
-    // Trial sessions (eval, compare and exp runs, CODING_SH_RUN_ID) stay out unless asked for.
+    // Trial sessions (eval, compare, exp and bench runs) stay out unless asked for; user fan-outs stay in.
     const organicOnly = !(c.flags["include-runs"] === true || scopesRuns(where?.root));
     const base: SessionFilter = {
       ...(scope.agent ? { agent: scope.agent } : {}),
@@ -99,7 +99,7 @@ export async function run(c: CommandContext): Promise<number> {
       ...(str(c.flags.project) ? { project: str(c.flags.project)! } : {}),
       ...(str(c.flags.flag) ? { flag: str(c.flags.flag)! } : {}),
     };
-    if (organicOnly) base.runId = null;
+    if (organicOnly) base.excludeTrials = true;
     const filter: SessionFilter = topOnly ? { ...base, parentSessionId: null } : base;
     windowNote(out, window);
     const facets = facetKeys(c.flags.facets, ctx.index.queryFacets !== undefined || ctx.index.kind === "memory");
@@ -259,12 +259,12 @@ async function childCount(index: IndexStore, scoped: Query | undefined, filter: 
 }
 
 /**
- * Trial sessions (a run id: eval, compare, exp) the same filters match, which the list leaves out:
+ * Trial sessions (eval, compare, exp, bench) the same filters match, which the list leaves out:
  * one facet query, as childCount. 0 when the store can't count them.
  */
 async function runCount(index: IndexStore, scoped: Query | undefined, filter: SessionFilter): Promise<number> {
-  const { runId: _organic, ...rest } = filter;
-  const root = andQuery(scoped?.root ? { root: { t: "or", items: [scoped.root] } } : {}, { t: "is", name: "run", at: 0 });
+  const { excludeTrials: _organic, ...rest } = filter;
+  const root = andQuery(scoped?.root ? { root: { t: "or", items: [scoped.root] } } : {}, { t: "is", name: "trial", at: 0 });
   try {
     const r = await facetCounts(index, root, ["agent"], { filter: rest, limit: 1000 });
     return (r.agent ?? []).reduce((n, x) => n + x.count, 0);

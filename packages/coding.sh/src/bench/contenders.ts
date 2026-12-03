@@ -169,7 +169,7 @@ function agentContender(spec: AgentContender & { name: string }, deps: Contender
           cwd: work,
           instruction,
           ...(model ? { model } : {}),
-          env: { ...b.env, ...overlay.env, CODING_SH_RUN_ID: `${ctx.runId}:${ctx.caseId}:${ctx.trial}` },
+          env: { ...b.env, ...overlay.env, CODING_SH_RUN_ID: `${ctx.runId}:${ctx.caseId}:${ctx.trial}`, CODING_SH_TRIAL: String(ctx.trial) },
           timeoutMs: deps.timeoutMs,
           flags: [...b.flags, ...overlay.flags, ...(spec.flags ?? [])],
           runId: ctx.runId,

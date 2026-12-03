@@ -22,8 +22,9 @@
 //                          formal error signatures
 //
 // A pattern counts when it is seen in at least `minSupport.sessions` sessions
-// over `minSupport.days` UTC days (default 3 and 2). Sessions with a runId
-// (coding.sh's own eval runs) are left out of the organic detectors. Under a repo
+// over `minSupport.days` UTC days (default 3 and 2). Eval, experiment, and bench
+// trials (CODING_SH_TRIAL / legacy trial runs) are left out of the organic detectors,
+// while user fan-outs with CODING_SH_RUN_ID count. Under a repo
 // filter an eval run counts by its task (the repo the task starts from, or a
 // suite in the repo), since its session runs in a scratch directory. Ranking:
 // sessions × (wasted tool calls, else 1), then severity, then evidence count,
@@ -36,6 +37,7 @@ import { createRedactor } from "../core/redact.ts";
 import { isSyntheticPrompt } from "../core/sessions.ts";
 import { shellCommand } from "../core/shell-diff.ts";
 import { isShellCall } from "../core/shell-tools.ts";
+import { isTrialSession, loadTrialSets } from "../core/trials.ts";
 import type { AgentEvent, IndexStore, RunResult } from "../core/types.ts";
 import type { Session } from "../schema/index.ts";
 import { flagFindings } from "./findings.ts";
@@ -580,7 +582,8 @@ export async function mineFindings(o: MineOptions): Promise<MineResult> {
   const ofAgent = (s: Session) => !o.agents?.length || o.agents.includes(String(s.agent));
   const inWindow = (s: Session) => inTime(s) && ofAgent(s);
   const inRepo = (s: Session) => !o.repo || under(o.repo, s.cwd) || under(o.repo, s.repo?.root);
-  const listed = (await o.index.listSessions({ parentSessionId: null, runId: null, ...(o.since !== undefined ? { since: o.since } : {}), limit: o.maxSessions ?? 2000 })).filter((s) => !s.runId && inTime(s) && inRepo(s));
+  const trialSets = await loadTrialSets(o.index);
+  const listed = (await o.index.listSessions({ parentSessionId: null, excludeTrials: true, ...(o.since !== undefined ? { since: o.since } : {}), limit: o.maxSessions ?? 2000 })).filter((s) => !isTrialSession(s, trialSets) && inTime(s) && inRepo(s));
   const sessions = listed.filter(ofAgent);
   const events = new Map<string, AgentEvent[]>();
   for (const s of sessions) events.set(s.id, await o.index.listEvents(s.id, { kinds: ["user.message", "tool.start", "tool.end"] }));

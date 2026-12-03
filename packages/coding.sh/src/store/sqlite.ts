@@ -34,6 +34,7 @@ import { acquireLock, LockBusyError, type Lock } from "../core/lock.ts";
 import type { Dataset, DatasetVersionInfo, ExperimentResult, JudgeVersion } from "../datasets/types.ts";
 import type { DatasetListing } from "../core/types.ts";
 import { CLIP_MARK, type McpCall } from "../core/mcp-usage.ts";
+import { sqliteTrialSql } from "../core/trials.ts";
 import { HARNESS_LOADED, MEMORY_INPUT_KEYS, MEMORY_PATH_TEXT, MEMORY_PAYLOAD_KEYS, pickSet, SKILL_TOOL, type MemoryEvent } from "../core/memory-events.ts";
 import { BLOB_REF_FIELDS, type BlobRefField, DatasetConflict, ERROR_SEARCH_KINDS, errorText, ftsQuery, searchableText, SEARCHABLE_KINDS, searchTerms, snippet, symbolQuery, symbolSnippet } from "./common.ts";
 import { isBusy, loadSqlite, mkdirPrivate, ownerOnly, retryOnBusy, switchToWal, withoutBusyRetry } from "./sqlite-open.ts";
@@ -810,6 +811,7 @@ function filterSql(f: Omit<SessionFilter, "limit" | "offset">, p: string): { whe
   if (f.repoRoot) where.push(`${p}repo_root = ?`), params.push(f.repoRoot);
   if (f.runId === null) where.push(`${p}run_id IS NULL`);
   else if (f.runId !== undefined) where.push(`${p}run_id = ?`), params.push(f.runId);
+  if (f.excludeTrials) where.push(`NOT ${sqliteTrialSql(p)}`);
   if (f.flag) where.push(`EXISTS (SELECT 1 FROM json_each(${p || "sessions."}flags) WHERE value = ?)`), params.push(f.flag);
   if (f.since !== undefined) where.push(`${p}started_at >= ?`), params.push(f.since);
   if (f.until !== undefined) where.push(`${p}started_at < ?`), params.push(f.until);

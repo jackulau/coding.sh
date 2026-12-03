@@ -18,6 +18,8 @@ export interface AgentTrialOpts {
   bundle?: HarnessBundle;
   blobs: BlobStore;
   trialId: string;
+  /** 1-based attempt number, exported as CODING_SH_TRIAL. */
+  trial?: number;
   /** Tapped MCP server to mount (MCP targets). */
   mcp?: McpServerMount;
   /** HTTP target: env var → tap URL. */
@@ -63,6 +65,7 @@ export async function runAgentTrial(o: AgentTrialOpts): Promise<AgentRunOutput> 
     ...sb.env,
     ...(o.extraEnv ?? {}),
     CODING_SH_RUN_ID: o.trialId,
+    CODING_SH_TRIAL: String(o.trial ?? 1),
   };
   return adapter.run({
     cwd: sb.work,

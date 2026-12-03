@@ -79,6 +79,21 @@ script's meta is named by the script's file name without its extension.
 - A run is not in the Failed bucket while an agent still runs. Once none runs, its failed agents
   give one failed cause, so one ack covers them. Another agent failing later brings it back.
 
+## Fan-out runs
+
+Separate agent processes that share a non-trial `CODING_SH_RUN_ID` (and no `parent.workflowId`) group
+into one work item keyed by `run/<runId>`:
+
+- The item id hashes `run/<runId>` from member #1 onward, so `work ack` and `work snooze` persist as
+  more agents join. Subagents below a fan-out member roll up into that member.
+- If top-level members share one external orchestrator parent, `startedBy` names that orchestrator
+  while the orchestrator stays its own item.
+- `WorkItem.run` carries `{ id, agents, blocked, failed, stalled, running, done }`, keeping
+  `work --json` compact on large fan-outs. `work show <runId>` matches `item.run.id` directly and
+  caps its JSON `sessions` list at 200 entries (`sessionsTruncated: true` when more).
+- Eval, compare, exp and bench trials (`CODING_SH_TRIAL` / `run:trial`, stored runs/experiments, or
+  `bench_*` run ids) are excluded from `loadWorkSessions`.
+
 ## Waiting state
 
 One new fold stat, `Session.stats.waiting` (`src/core/waiting.ts`), records what a session is

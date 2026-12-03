@@ -362,10 +362,11 @@ Read these in your agent or script to tie its output to a run.
 | Variable | Set by | What |
 |---|---|---|
 | `CODING_SH_SESSION_ID` | `run --` | The session id of the wrapped command. |
-| `CODING_SH_RUN_ID` | `exp run`, `compare`, `bench`, `workflows` | Run id. Hook events carrying it are tagged with the run, and the hook skips its own background ingest. You can set it yourself to tag a run. |
+| `CODING_SH_RUN_ID` | `exp run`, `compare`, `bench`, `workflows`, or you | Run id. Hook events carrying it are tagged with the run. Set it on a fan-out to group its agents in `coding.sh work` and `coding.sh tree --run`. |
+| `CODING_SH_SCOPE` | you | Optional scope tag recorded on hook and `run --` spool lines (trimmed, capped at 128 characters, redacted before writing) and carried onto the session's start event payload. |
 | `CODING_SH_AGENT`, `CODING_SH_AGENT_OUTPUT`, `CODING_SH_AGENT_STDOUT`, `CODING_SH_AGENT_DIFF` | `compare`, `exp run` eval tasks (verifier only) | The agent adapter id, a file with the agent's final answer, a file with its whole stdout (for Claude Code, stream-json with every tool call), and a file with its work-tree diff (taken before hidden files land; `judge grade` reads it for `agent-slop`). The files sit outside the work tree. `CODING_SH_SESSION_ID` is set too when the run produced a session. |
 | `CODING_SH_GRADER_USAGE` | `compare`, `exp run` eval tasks (verifier only) | A JSONL file. `judge grade` appends one row per model call (model, tokens, cost) so the run's judge spend counts in `compare`'s spend lines and `--max-cost`. |
-| `CODING_SH_CASE_ID`, `CODING_SH_TRIAL` | `exp run` command tasks | The case id and trial number. |
+| `CODING_SH_CASE_ID`, `CODING_SH_TRIAL` | `exp run`, `compare`, `bench`, `workflows`, `refine distill`, `exp fork`, tool-evals | The case id and trial number. Any non-empty `CODING_SH_TRIAL` other than `0` or `false` tags the session `run:trial`, keeps it as its own root, and tells hooks to skip background ingest (the runner ingests itself). |
 | `CODING_SH_ATTEMPT`, `CODING_SH_SEQ_K` | `exp run --seq K` command tasks | This attempt (from 1) and K, the most attempts a case gets. With `envelope = true` stdin carries them too, with the earlier attempts' feedback in `history`. See [Sequential attempts](https://coding.sh/docs/evals). |
 | `CODING_SH_WORKFLOW_RUN_ID` | `workflows run`, `workflows replay` | Workflow run id. |
 | `CODING_SH_BENCH`, `CODING_SH_BENCH_SEED`, `CODING_SH_BENCH_DATE`, `CODING_SH_BENCH_RUN_ID`, `CODING_SH_BENCH_CASES` | `bench run` command sources | Benchmark name, seed, date, run id and number of cases to print. |

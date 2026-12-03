@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { redactShown } from "../core/redact.ts";
+import { isTrialSession, loadTrialSets, type TrialSets } from "../core/trials.ts";
 import type { IndexStore } from "../core/types.ts";
 import { insideDir } from "../eval/decision.ts";
 import { extractTestCommand, guessVerifierFromEvents, guessVerifierFromRepo, inspectRepo } from "../eval/task.ts";
@@ -58,11 +59,18 @@ export async function readScope(index: IndexStore, s: ImproveScope, o: { match?:
   const agentOk = (x: Session) => !s.agents?.length || s.agents.includes(x.agent);
   const listed: Session[] = [];
   for (let offset = 0; ; offset += SCOPE_PAGE) {
-    const page = await index.listSessions({ runId: null, since: s.since, limit: SCOPE_PAGE, offset });
+    const page = await index.listSessions({ excludeTrials: true, since: s.since, limit: SCOPE_PAGE, offset });
     listed.push(...page);
     if (page.length < SCOPE_PAGE) break;
   }
   const byId = new Map(listed.map((x) => [x.id, x]));
+  let trialSets: TrialSets | undefined;
+  const isTrial = async (c: Session): Promise<boolean> => {
+    if (isTrialSession(c)) return true;
+    if (!c.runId) return false;
+    trialSets ??= await loadTrialSets(index);
+    return isTrialSession(c, trialSets);
+  };
   // The session a child hangs from, up the chain: from this listing, else from the store (it started before `since`).
   const fetched = new Map<string, Session | undefined>();
   const parentOf = async (x: Session): Promise<Session | undefined> => {
@@ -87,7 +95,14 @@ export async function readScope(index: IndexStore, s: ImproveScope, o: { match?:
     else {
       // The top of the chain: a top-level session, or a child whose parent the store no longer has (judged on its own).
       const top = chain.at(-1)!;
-      ok = chain.some((c) => c.runId) || !inPlace(top) ? "out" : s.headless || top.parent || !isHeadless(top) ? "in" : "headless";
+      let trialInChain = false;
+      for (const c of chain) {
+        if (await isTrial(c)) {
+          trialInChain = true;
+          break;
+        }
+      }
+      ok = trialInChain || !inPlace(top) ? "out" : s.headless || top.parent || !isHeadless(top) ? "in" : "headless";
     }
     for (const c of chain) rootKept.set(c.id, ok);
     return ok;
@@ -95,7 +110,7 @@ export async function readScope(index: IndexStore, s: ImproveScope, o: { match?:
   const kept: Session[] = [];
   let headlessLeftOut = 0;
   for (const x of listed) {
-    if (x.startedAt < s.since || x.runId || !agentOk(x)) continue;
+    if (x.startedAt < s.since || (await isTrial(x)) || !agentOk(x)) continue;
     const root = await keptRoot(x);
     if (root === "in") kept.push(x);
     else if (root === "headless" && !x.parent) headlessLeftOut++;

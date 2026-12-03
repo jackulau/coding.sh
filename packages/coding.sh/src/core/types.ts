@@ -23,6 +23,10 @@ export interface SpoolLine {
   cwd: string;
   /** CODING_SH_RUN_ID if set in the hook's environment. */
   runId?: string;
+  /** True when CODING_SH_TRIAL was non-empty in the hook's environment (eval/exp/bench trial). */
+  trial?: true;
+  /** CODING_SH_SCOPE if non-empty in the hook's environment. */
+  scope?: string;
   /** Host app that launched the agent (T3 Code), from its env marker (spool/host.ts). */
   host?: { id: string; thread?: string };
   /** "vercel" when the hook's env routed model calls through Vercel AI Gateway
@@ -62,7 +66,9 @@ export interface SessionFilter {
   /** Only children of this session (subagents); null = only top-level sessions. */
   parentSessionId?: string | null;
   repoRoot?: string;
-  runId?: string | null; // null = only non-run (organic) sessions
+  runId?: string | null; // null = only sessions with no runId
+  /** True = leave out eval/experiment/bench trials (run:trial tag, legacy run/experiment id, or bench_* prefix) while keeping user fan-outs. */
+  excludeTrials?: boolean;
   flag?: string;
   since?: number;
   until?: number;

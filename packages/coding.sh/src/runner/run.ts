@@ -206,7 +206,8 @@ async function runTaskInner(opts: RunTaskOpts): Promise<RunResult> {
     ...(opts.agentVersion ? { agentVersion: opts.agentVersion } : {}),
     ...(opts.sequence ? { sequence: opts.sequence } : {}),
   };
-  const baseEnv = commandEnv({ ...(opts.env ?? {}), CODING_SH_RUN_ID: runId });
+  const trial = String(opts.attempt ?? 1);
+  const baseEnv = commandEnv({ ...(opts.env ?? {}), CODING_SH_RUN_ID: runId, CODING_SH_TRIAL: trial });
   const redactor = opts.redactor ?? createRedactor();
 
   /** Stop here when interrupted; the catch below records it. */
@@ -275,7 +276,7 @@ async function runTaskInner(opts: RunTaskOpts): Promise<RunResult> {
     const run = adapter.run.bind(adapter);
     checkpoint();
     const route = opts.route?.(bundle);
-    const env: Record<string, string> = { ...bundle.env, ...(opts.env ?? {}), ...overlay.env, ...(route?.env ?? {}), CODING_SH_RUN_ID: runId };
+    const env: Record<string, string> = { ...bundle.env, ...(opts.env ?? {}), ...overlay.env, ...(route?.env ?? {}), CODING_SH_RUN_ID: runId, CODING_SH_TRIAL: trial };
     // Carried state lives in the run's HOME, so a sequential run always gets one.
     if ((applied.usesHome || opts.carry) && !overlay.env.HOME) {
       await mkdir(layout.home, { recursive: true });

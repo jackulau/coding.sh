@@ -231,15 +231,18 @@ describe("failures age out of needs-you, and leave it when a later item passes",
     assert.deepEqual(failedIds(spawned), ["w1", "w3", "w5"]);
     for (const i of spawned.items) assert.equal(i.supersededBy, undefined, i.primaryId);
     assert.equal(spawned.needYou, 3);
-    // Sharing a run id (CODING_SH_RUN_ID) with no parent link.
-    const run = queue(workers(() => ({ runId: "fleet-1" })));
-    assert.equal(run.needYou, 3);
     // A later sibling with the failed one's title is a retry, and supersedes it.
-    const retry = queue(workers((i) => ({ runId: "fleet-1", title: i === 2 ? "task 1" : `task ${i}` })));
+    const retry = queue([orch, ...workers((i) => ({ parent: { sessionId: "orch", type: "harness" }, title: i === 2 ? "task 1" : `task ${i}` }))]);
     assert.equal(retry.items.find((i) => i.primaryId === "w1")!.supersededBy, workItemId("w2"));
     assert.equal(retry.needYou, 2);
     // Untitled siblings have no title to match: none is a retry.
-    assert.equal(queue(workers(() => ({ runId: "fleet-1", title: undefined }))).needYou, 3);
+    assert.equal(queue([orch, ...workers(() => ({ parent: { sessionId: "orch", type: "harness" }, title: undefined }))]).needYou, 3);
+    // Sharing a run id (CODING_SH_RUN_ID) groups the whole fan-out into one WorkItem with agent counts.
+    const run = queue(workers(() => ({ runId: "fleet-1" })));
+    assert.equal(run.items.length, 1);
+    assert.equal(run.items[0]!.id, workItemId("run/fleet-1"));
+    assert.deepEqual(run.items[0]!.run, { id: "fleet-1", agents: 6, blocked: 0, failed: 3, stalled: 0, running: 0, done: 3 });
+    assert.equal(run.needYou, 1);
     // Unrelated items (no shared parent or run id) still supersede as before.
     assert.equal(queue(workers(() => ({}))).needYou, 0);
   });

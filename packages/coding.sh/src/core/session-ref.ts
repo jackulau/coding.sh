@@ -403,11 +403,11 @@ export async function findSessionRef(index: IndexStore, ref: string): Promise<Se
  * The newest top-level session worth looking at: the newest one that is not empty (a hook with
  * no work behind it), else the newest of all. When that session is an agent run under
  * `coding.sh run` (no snapshots of its own), the wrapper session around it, the one `run`
- * printed, which holds the start and end snapshots `eval new` needs. Sessions with a run id
- * (eval, compare and experiment trials carry one) count only when there are no others.
+ * printed, which holds the start and end snapshots `eval new` needs. Eval, experiment, and bench
+ * trials count only when there are no others; user fan-outs with `CODING_SH_RUN_ID` count as organic.
  */
 export async function latestSession(index: IndexStore): Promise<Session | undefined> {
-  return (await newestSession(index, { runId: null })) ?? (await newestSession(index, {}));
+  return (await newestSession(index, { excludeTrials: true })) ?? (await newestSession(index, {}));
 }
 
 /** {@link latestSession} among the top-level sessions `filter` keeps. */

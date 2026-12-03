@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 import { isoMs } from "../core/dates.ts";
 import { isFailureFlag } from "../core/failure-flags.ts";
 import { createRedactor, type Redactor } from "../core/redact.ts";
+import { isTrialSession, loadTrialSets } from "../core/trials.ts";
 import type { AgentEvent, IndexStore, RunResult, Session } from "../core/types.ts";
 import { eventText } from "../judge/prompt.ts";
 import { safePath } from "./ledger.ts";
@@ -295,8 +296,9 @@ async function runEpisodes(o: CorpusOptions, experimentId: string, r: Redactor, 
 const under = (dir: string, p: string | undefined): boolean => !!p && (p === dir || p.startsWith(`${dir.replace(/[\\/]+$/, "")}/`) || p.startsWith(`${dir.replace(/[\\/]+$/, "")}\\`));
 
 async function sessionEpisodes(o: CorpusOptions, src: Extract<CorpusSource, { kind: "sessions" }>, r: Redactor): Promise<Episode[]> {
-  const sessions = (await o.index.listSessions({ parentSessionId: null, runId: null, since: src.since, limit: src.limit ?? 2000 }))
-    .filter((s) => s.startedAt >= src.since && !s.runId)
+  const trialSets = await loadTrialSets(o.index);
+  const sessions = (await o.index.listSessions({ parentSessionId: null, excludeTrials: true, since: src.since, limit: src.limit ?? 2000 }))
+    .filter((s) => s.startedAt >= src.since && !isTrialSession(s, trialSets))
     .filter((s) => !src.agents?.length || src.agents.includes(String(s.agent)))
     .filter((s) => !src.repo || under(src.repo, s.repo?.root) || under(src.repo, s.cwd))
     .sort((a, b) => a.startedAt - b.startedAt || (a.id < b.id ? -1 : 1));

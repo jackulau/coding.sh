@@ -130,6 +130,11 @@ export const HAS_SQL: Record<string, string> = {
   error: `(coalesce(${stat("toolErrors")}, 0) > 0 OR coalesce(${stat("llmErrors,count")}, 0) > 0)`,
   title: "(s.title IS NOT NULL AND s.title <> '')",
 };
+/** Postgres boolean expression for whether a session row (`p` = `"s."` or `""`) is an eval/exp/bench trial. Never NULL. */
+export function pgTrialSql(t: (table: string) => string, p = ""): string {
+  return `(EXISTS (SELECT 1 FROM json_array_elements_text(${p}flags::json) AS f(v) WHERE f.v = 'run:trial') OR (${p}run_id IS NOT NULL AND (${p}run_id IN (SELECT id FROM ${t("runs")}) OR ${p}run_id IN (SELECT id FROM ${t("experiments")}) OR ${p}run_id LIKE 'bench\\_%' ESCAPE '\\')))`;
+}
+
 /** The context flags as an SQL list: like tags, they are not failures, so `is:flagged` skips them. */
 const CONTEXT_SQL = CONTEXT_FLAGS.map((f) => `'${f.replaceAll("'", "''")}'`).join(", ");
 export const IS_SQL: Record<string, string> = {
@@ -137,6 +142,7 @@ export const IS_SQL: Record<string, string> = {
   child: "(s.parent_session_id IS NOT NULL)",
   flagged: `EXISTS (SELECT 1 FROM json_array_elements_text(s.flags::json) AS f(v) WHERE strpos(f.v, ':') = 0${CONTEXT_SQL ? ` AND f.v NOT IN (${CONTEXT_SQL})` : ""})`,
   run: "(s.run_id IS NOT NULL)",
+  trial: pgTrialSql((table) => table, "s."),
   ended: "(s.ended_at IS NOT NULL)",
 };
 
@@ -180,6 +186,14 @@ class Compiler {
   constructor(bind: Bind, events: string) {
     this.bind = bind;
     this.events = events;
+  }
+
+  private table(name: string): string {
+    return this.events.endsWith(".events") ? `${this.events.slice(0, -".events".length)}.${name}` : name;
+  }
+
+  private isSql(name: string): string {
+    return name === "trial" ? pgTrialSql((t) => this.table(t), "s.") : IS_SQL[name]!;
   }
 
   private valueSql(def: KeyDef, c: Cmp, v: Value, expr: string): string {
@@ -227,7 +241,7 @@ class Compiler {
       case "has":
         return HAS_SQL[n.name]!;
       case "is":
-        return IS_SQL[n.name]!;
+        return this.isSql(n.name);
       case "text":
         // levelOf() keeps text out of event groups; it is matched per session.
         throw new Error("text inside an event clause");
@@ -248,7 +262,7 @@ class Compiler {
       case "has":
         return HAS_SQL[n.name]!;
       case "is":
-        return IS_SQL[n.name]!;
+        return this.isSql(n.name);
       case "not":
         return levelOf(n.item) === "event" ? `NOT ${this.exists(n.item)}` : `NOT (${this.session(n.item, !negated)})`;
       case "or":

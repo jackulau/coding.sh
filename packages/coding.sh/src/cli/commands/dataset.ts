@@ -352,7 +352,7 @@ export async function run(c: CommandContext): Promise<number> {
         if (scope.agent) filter.agent = scope.agent;
         if (sinceWhen !== undefined) filter.since = sinceWhen.ms;
         if (!scopesSubagents(typed?.root)) filter.parentSessionId = null;
-        if (!scopesRuns(typed?.root)) filter.runId = null;
+        if (!scopesRuns(typed?.root)) filter.excludeTrials = true;
 
         let found;
         try {
@@ -539,7 +539,7 @@ export async function run(c: CommandContext): Promise<number> {
         if (scope.agent) filter.agent = scope.agent;
         if (sinceWhen !== undefined) filter.since = sinceWhen.ms;
         if (!scopesSubagents(typed?.root)) filter.parentSessionId = null;
-        if (!scopesRuns(typed?.root)) filter.runId = null;
+        if (!scopesRuns(typed?.root)) filter.excludeTrials = true;
 
         let found;
         try {

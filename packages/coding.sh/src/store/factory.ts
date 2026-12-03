@@ -17,6 +17,7 @@ import { version } from "../cli/meta.ts";
 import { ingestCli } from "../mcp/launch.ts";
 import { spawnBackgroundIngest } from "../spool/kick.ts";
 import { ownerGuard } from "../core/store-guard.ts";
+import { isTrialEnv } from "../core/trials.ts";
 import { createHttpSink } from "../sinks/http.ts";
 import { createOtlpSink } from "../sinks/otlp.ts";
 import { sinceSink } from "../sinks/since.ts";
@@ -217,7 +218,7 @@ async function repriceOnOpen(store: IndexStore, url: string, config: Config, o: 
  * with those reads its store as is and never ingests this machine's spool into it.
  */
 function ingestKick(config: Config, env: NodeJS.ProcessEnv): (() => boolean) | undefined {
-  if (env.CODING_SH_NO_AUTO_INGEST === "1" || env.CODING_SH_RUN_ID || env.CODING_SH_STORE_URL?.trim() || env.CODING_SH_BLOB_URL?.trim()) return undefined;
+  if (env.CODING_SH_NO_AUTO_INGEST === "1" || isTrialEnv(env) || env.CODING_SH_STORE_URL?.trim() || env.CODING_SH_BLOB_URL?.trim()) return undefined;
   return () => !!spawnBackgroundIngest(ingestCli(join(config.home, "bin", "cli-path")), env);
 }
 

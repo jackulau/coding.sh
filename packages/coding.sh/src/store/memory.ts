@@ -25,6 +25,7 @@ import type {
   WriterLock,
 } from "../core/types.ts";
 import { sha256Hex } from "../core/ids.ts";
+import { isTrialSession } from "../core/trials.ts";
 import { memoryEventOf, type MemoryEvent } from "../core/memory-events.ts";
 import { labelToScore, scoreToLabel } from "../scores/labels.ts";
 import {
@@ -311,12 +312,14 @@ export class MemoryIndexStore implements IndexStore {
   }
 
   async listSessions(f: SessionFilter = {}): Promise<Session[]> {
+    const trialSets = f.excludeTrials ? { runIds: this.runs, expIds: this.experiments } : undefined;
     const rows = [...this.sessions.values()]
       .filter((s) =>
         (!f.agent || s.agent === f.agent || s.host === f.agent) &&
         (f.parentSessionId === undefined || (f.parentSessionId === null ? !s.parent : s.parent?.sessionId === f.parentSessionId)) &&
         (!f.repoRoot || s.repo?.root === f.repoRoot) &&
         (f.runId === undefined || (f.runId === null ? s.runId === undefined : s.runId === f.runId)) &&
+        (!trialSets || !isTrialSession(s, trialSets)) &&
         (!f.flag || s.flags.includes(f.flag)) &&
         (f.since === undefined || s.startedAt >= f.since) &&
         (f.until === undefined || s.startedAt < f.until) &&

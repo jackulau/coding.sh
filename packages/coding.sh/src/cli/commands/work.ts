@@ -40,6 +40,7 @@ import {
   type WorkPhase,
   type WorkProof,
   type WorkQueue,
+  type WorkRun,
 } from "../../core/work.ts";
 import { parseAge, parseSinceWhen, positiveInt, suggest, UsageError } from "../args.ts";
 import { agentsFlag, agentsWithoutSessions, autoIngest, emptyStateNext, list as listFlag, num, oneLine, pendingField, readIngest, rejectAgentTypos, resolveSession, str, withContext, type IngestBacklog } from "../common.ts";
@@ -328,6 +329,7 @@ function printRow(c: CommandContext, i: WorkItem): void {
   const meta = [agents, where ? short(where) : undefined, i.sessionIds.length > 1 ? plural(i.sessionIds.length, "session") : undefined, i.startedBy ? `started by ${i.startedBy}` : undefined, i.prs ? prsText(i.prs, i.repoMain ?? i.repo ?? i.cwd) : undefined].filter(Boolean).join("  ");
   out.print(`  ${out.style(i.id, "cyan")}  ${oneLine(i.title ?? "(untitled)", 60)}  ${stageTag(i)}  ${out.style(meta, "faint")}`);
   if (i.workflow) out.print(`          ${out.style("phases:", "faint")} ${i.workflow.phases.map(phaseText).join(" · ")}`);
+  if (i.run) out.print(`          ${out.style("run:", "faint")} ${runText(i.run)}`);
   out.print(`          ${badge}${i.reason}`);
   out.print(`          ${out.style("next:", "faint")} ${nextText(i.next)}`);
 }
@@ -363,6 +365,12 @@ export function prsText(prs: readonly PullRequestRef[], itemRepo?: string): stri
 export function phaseText(p: WorkPhase): string {
   const states = (["running", "failed", "done"] as const).filter((k) => p[k]).map((k) => `${p[k]} ${k}`);
   return `${p.name ?? "no phase"}: ${states.join(", ")}`;
+}
+
+/** "fleet-1: 200 agents (3 blocked, 2 failed, 195 done)", a fan-out run's agents by state. */
+export function runText(r: WorkRun): string {
+  const states = (["blocked", "failed", "stalled", "running", "done"] as const).filter((k) => r[k]).map((k) => `${r[k]} ${k}`);
+  return `${r.id}: ${plural(r.agents, "agent")}${states.length ? ` (${states.join(", ")})` : ""}`;
 }
 
 /**
@@ -405,8 +413,9 @@ export async function matchItem(ctx: Context, ref: string, since: number, overla
   const { sessions } = await loadWorkSessions(ctx.index, { since });
   const shortId = await shortener(ctx.index);
   const queue = (ss: Session[]) => buildWorkQueue(ss, { all: true, overlay, now, shortId }).items;
-  // A session id names the item it is in before a run item it started (whose rootId it is).
-  const pick = (items: WorkItem[], id: string) => items.find((i) => i.id === id) ?? items.find((i) => i.sessionIds.includes(id)) ?? items.find((i) => i.rootId === id);
+  // A session id names the item it is in before a run item it started (whose rootId it is); a run id matches its fan-out item.
+  const pick = (items: WorkItem[], id: string) =>
+    items.find((i) => i.id === id) ?? items.find((i) => i.sessionIds.includes(id)) ?? items.find((i) => i.rootId === id) ?? items.find((i) => i.run?.id === id);
   const items = queue(sessions);
   let item = pick(items, ref);
   const m = item ? undefined : matchRef(new IdSet(items.map((i) => i.id)), ref);
@@ -514,6 +523,8 @@ async function show(c: CommandContext): Promise<number> {
       timeline = buildWorkTimeline(item, memberSessions, eventsBySession, { shortId, redact: redactor });
     }
     if (out.json) {
+      const allIds = [item.primaryId, ...children.map((s) => s.id)];
+      const maxSessions = 200;
       out.data({
         ...workItemJson(item),
         // JSON.stringify drops an undefined field: no sessionFilesChanged without a count, and an item that is
@@ -521,13 +532,14 @@ async function show(c: CommandContext): Promise<number> {
         sessionFilesChanged: own,
         workflowAgents: item.workflow ? agents.map(({ startedAt, ...a }) => ({ ...a, startedAt: isoMs(startedAt) ?? null })) : undefined,
         files: [...files].slice(0, 200),
-        sessions: [item.primaryId, ...children.map((s) => s.id)].map((id) => {
+        sessions: allIds.slice(0, maxSessions).map((id) => {
           const s = byId.get(id);
           if (!s) return { id };
           const row: Record<string, unknown> = { id: s.id, agent: s.agent, title: s.title ?? null, parentSessionId: s.parent?.sessionId ?? null };
           if (s.stats.waiting) row.waiting = s.stats.waiting.kind;
           return row;
         }),
+        sessionsTruncated: allIds.length > maxSessions ? true : undefined,
         spanDays: timeline ? timeline.spanDays : undefined,
         timeline: timeline ? timeline.entries : undefined,
         ...staleIndexField(stale),
@@ -556,6 +568,7 @@ async function show(c: CommandContext): Promise<number> {
     out.row("Started", `${ago(item.startedAt)}, last active ${ago(item.lastActivity)}${item.running ? " (running)" : ""}`, "none", true);
     if (item.costUsd !== undefined) out.row("Cost", usd(item.costUsd), "none", true);
     if (item.startedBy) out.row("Started by", item.startedBy, "none", true);
+    if (item.run) out.row("Run", runText(item.run), "none", true);
     if (item.workflow) {
       out.row("Workflow", `${item.workflow.name ? `${item.workflow.name}, ` : ""}run ${item.workflow.id}, ${plural(agents.length, "agent")}`, "none", true);
       for (const p of item.workflow.phases) {
@@ -582,6 +595,11 @@ async function show(c: CommandContext): Promise<number> {
       // orchestrator's tree holds every run it made: the item's own --json lists exactly these.
       const members = [byId.get(item.primaryId), ...children].filter((s): s is Session => !!s);
       out.row("Sessions", `${plural(item.sessionIds.length, "agent")} of run ${item.workflow.id}`, "none", true);
+      for (const s of members.slice(0, 10)) out.print(`    ${shortId(s.id)}  ${s.agent}  ${oneLine(s.title, 50)}`);
+      if (members.length > 10) out.print(out.style(`    and ${members.length - 10} more: ${out.command(`coding.sh work show ${item.id} --json`)}`, "faint"));
+    } else if (item.run) {
+      const members = [byId.get(item.primaryId), ...children].filter((s): s is Session => !!s);
+      out.row("Sessions", `${plural(item.sessionIds.length, "session")} in run ${item.run.id}`, "none", true);
       for (const s of members.slice(0, 10)) out.print(`    ${shortId(s.id)}  ${s.agent}  ${oneLine(s.title, 50)}`);
       if (members.length > 10) out.print(out.style(`    and ${members.length - 10} more: ${out.command(`coding.sh work show ${item.id} --json`)}`, "faint"));
     } else {

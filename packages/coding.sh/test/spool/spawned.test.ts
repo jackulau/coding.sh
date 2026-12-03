@@ -25,14 +25,19 @@ const roots: string[] = [];
 after(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
 
 describe("spawnedByFromEnv", () => {
-  it("reads Claude Code's and Codex's session ids, Codex's call id, and nothing in an eval run or for unsafe ids", () => {
+  it("reads Claude Code's and Codex's session ids, Codex's call id, keeps them for fan-out CODING_SH_RUN_ID, and drops them in eval trials or for unsafe ids", () => {
     assert.equal(spawnedByFromEnv({}), undefined);
     assert.deepEqual(spawnedByFromEnv({ CLAUDE_CODE_SESSION_ID: "c-1", CODEX_THREAD_ID: "t-1", CODEX_TOOL_CALL_ID: "call_1" }), [
       { agent: "claude-code", session: "c-1" },
       { agent: "codex", session: "t-1", toolCallId: "call_1" },
     ]);
     assert.deepEqual(spawnedByFromEnv({ CODEX_THREAD_ID: "t-1", CODEX_TOOL_CALL_ID: "bad id" }), [{ agent: "codex", session: "t-1" }]);
-    assert.equal(spawnedByFromEnv({ CLAUDE_CODE_SESSION_ID: "c-1", CODING_SH_RUN_ID: "r" }), undefined);
+    // Fan-outs that set CODING_SH_RUN_ID without CODING_SH_TRIAL keep their parent marker.
+    assert.deepEqual(spawnedByFromEnv({ CLAUDE_CODE_SESSION_ID: "c-1", CODING_SH_RUN_ID: "fleet-42" }), [{ agent: "claude-code", session: "c-1" }]);
+    assert.deepEqual(spawnedByFromEnv({ CLAUDE_CODE_SESSION_ID: "c-1", CODING_SH_RUN_ID: "fleet-42", CODING_SH_TRIAL: "0" }), [{ agent: "claude-code", session: "c-1" }]);
+    // Eval trials (CODING_SH_TRIAL) are their own roots.
+    assert.equal(spawnedByFromEnv({ CLAUDE_CODE_SESSION_ID: "c-1", CODING_SH_RUN_ID: "r", CODING_SH_TRIAL: "1" }), undefined);
+    assert.equal(spawnedByFromEnv({ CLAUDE_CODE_SESSION_ID: "c-1", CODING_SH_TRIAL: "1" }), undefined);
     assert.equal(spawnedByFromEnv({ CLAUDE_CODE_SESSION_ID: 'a"b' }), undefined);
     assert.equal(spawnedByFromEnv({ CLAUDE_CODE_SESSION_ID: "x".repeat(129) }), undefined);
   });
@@ -114,7 +119,10 @@ describe("matchSpawnedParent", () => {
     assert.equal(await matchSpawnedParent(index, session("early", "codex", 1_999)), undefined, "started before the call");
     assert.equal(await matchSpawnedParent(index, session("away", "codex", 3_000, { cwd: "/work" })), undefined, "a parent directory of the call's");
     assert.equal(await matchSpawnedParent(index, session("gem", "gemini-cli", 3_000)), undefined);
-    assert.equal(await matchSpawnedParent(index, session("run", "codex", 3_000, { runId: "r1" })), undefined, "eval runs are roots");
+    assert.equal(await matchSpawnedParent(index, session("trial", "codex", 3_000, { runId: "r1", flags: ["run:trial"] })), undefined, "eval trials are roots");
+    assert.equal(await matchSpawnedParent(index, session("bench", "codex", 3_000, { runId: "bench_1:c1:1" })), undefined, "bench trials are roots");
+    // Fan-out sessions with CODING_SH_RUN_ID (not a trial) still link to their orchestrator parent.
+    assert.equal((await matchSpawnedParent(index, session("fanout", "codex", 3_000, { runId: "fleet-42" })))?.sessionId, "claude-1");
     assert.equal(await matchSpawnedParent(index, session("linked", "codex", 3_000, { parent: { sessionId: "x" } })), undefined);
   });
 

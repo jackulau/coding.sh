@@ -20,6 +20,7 @@ import { sha256Hex } from "../core/ids.ts";
 import { createRedactor, type Redactor } from "../core/redact.ts";
 import { isRealPrompt } from "../core/sessions.ts";
 import { SKILL_TAG_PREFIX } from "../core/skills-use.ts";
+import { isTrialSession, loadTrialSets } from "../core/trials.ts";
 import type { IndexStore, Session } from "../core/types.ts";
 import type { JudgeCache } from "../judge/cache.ts";
 import { extractJson } from "../judge/extract.ts";
@@ -93,7 +94,10 @@ export async function mineTriggerPrompts(
   const limit = o.limit ?? MINE_LIMIT;
   const red = o.redactor ?? createRedactor();
   const here = (s: Session) => o.repo === ALL_REPOS || insideDir(o.repo, s.cwd) || insideDir(o.repo, s.repo?.root);
-  const sessions = (await index.listSessions({ parentSessionId: null, runId: null, since })).filter((s) => !s.parent && !s.runId && s.startedAt >= since && here(s)).sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id));
+  const trialSets = await loadTrialSets(index);
+  const sessions = (await index.listSessions({ parentSessionId: null, excludeTrials: true, since }))
+    .filter((s) => !s.parent && !isTrialSession(s, trialSets) && s.startedAt >= since && here(s))
+    .sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id));
   const out: MinedPrompts = { should: [], shouldNot: [], sessions: sessions.length };
   const seen = new Set<string>();
   for (const s of sessions) {

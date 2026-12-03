@@ -204,10 +204,10 @@ function addTally(into: RedactionTally, from: RedactionTally): void {
 }
 
 /**
- * The line with its payload redacted, and the side-file text when the payload came
- * as text too long to inline (the hook parses only a payload that fits, so it is
- * parsed here, as a reader parses the side file). A payload with nothing to redact
- * comes back as it was, so its side file keeps the bytes the agent sent.
+ * The line with its payload (and optional `scope` tag) redacted, and the side-file text when the
+ * payload came as text too long to inline (the hook parses only a payload that fits, so it is
+ * parsed here, as a reader parses the side file). A payload with nothing to redact comes back as it
+ * was, so its side file keeps the bytes the agent sent.
  */
 export function redactLine(line: SpoolLine, rawText: string | undefined, r: Redactor): { line: SpoolLine; rawText: string | undefined } {
   if (!r.rules.length) return { line, rawText };
@@ -224,13 +224,26 @@ export function redactLine(line: SpoolLine, rawText: string | undefined, r: Reda
   }
   const tally = redactionTally();
   const clean = redactPayload(r, value, tally);
-  if (!Object.keys(tally.kinds).length) return { line, rawText };
+  const rawChanged = Object.keys(tally.kinds).length > 0;
+  let cleanScope = line.scope;
+  let scopeChanged = false;
+  if (line.scope) {
+    const scopeTally = redactionTally();
+    cleanScope = redactPayload(r, line.scope, scopeTally) as string;
+    if (Object.keys(scopeTally.kinds).length > 0) {
+      scopeChanged = true;
+      addTally(tally, scopeTally);
+    }
+  }
+  if (!rawChanged && !scopeChanged) return { line, rawText };
   const out: SpoolLine = { ...line, redactions: { ...tally.kinds } };
+  if (scopeChanged) out.scope = cleanScope;
   if (!fromText) {
-    out.raw = clean;
-    return { line: out, rawText: undefined };
+    if (rawChanged) out.raw = clean;
+    return { line: out, rawText: rawChanged ? undefined : rawText };
   }
   // A payload that came as text stays text, also when the rules leave text that would parse as JSON.
+  if (!rawChanged) return { line: out, rawText };
   return { line: out, rawText: json ? JSON.stringify(clean) : sideFileText(String(clean)) };
 }
 

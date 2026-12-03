@@ -167,7 +167,7 @@ describe("buildDecisionDataset", () => {
     await putSession(index, failingSession("f1", { cwd: CWD, startedAt: T0 + 1000_000 }));
     await putSession(index, claimSession("other", { cwd: "/elsewhere", startedAt: T0 + 4000_000 }));
     await putSession(index, claimSession("old", { cwd: CWD, startedAt: T0 - 86400_000 * 60 }));
-    await putSession(index, claimSession("run1", { cwd: CWD, startedAt: T0 + 5000_000, runId: "run_x" }), { runId: "run_x" });
+    await putSession(index, claimSession("run1", { cwd: CWD, startedAt: T0 + 5000_000, runId: "run_x" }), { runId: "run_x", flags: ["run:trial"] });
     return { index, blobs };
   }
 

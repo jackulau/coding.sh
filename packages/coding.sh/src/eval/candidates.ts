@@ -42,7 +42,8 @@ import { isAbsolute, join } from "node:path";
 import { isPlumbing, shellParts } from "../core/failing-command.ts";
 import { isPushback } from "../core/pushback.ts";
 import { failureFlags, FLAGS } from "../core/sessions.ts";
-import type { AgentEvent, Session, SessionFilter } from "../core/types.ts";
+import { isBenchRunId, isTrialSession, loadTrialSets, type TrialSets } from "../core/trials.ts";
+import type { AgentEvent, IndexStore, Session, SessionFilter } from "../core/types.ts";
 import { isTestPath } from "./impossible.ts";
 import { extractTestCommand, guessVerifierFromEvents, instructionFromArgs, shellCommandOf } from "./task.ts";
 
@@ -120,6 +121,8 @@ export interface CandidateItem {
   gone?: string;
   /** Set by rankSessions: the session another agent recorded inside this `coding.sh run --` wrapper. */
   wrapped?: string;
+  /** Set by rankSessions: true when the session is an eval, experiment, or bench trial (including legacy runs/experiments). */
+  trial?: boolean;
 }
 
 export interface Candidate {
@@ -265,7 +268,7 @@ export function scoreCandidate(item: CandidateItem, now = Date.now()): Candidate
     return c;
   };
   if (s.parent) return reject("subagent");
-  if (s.runId || events.some((e) => e.runId)) return reject("run");
+  if (item.trial ?? (isTrialSession(s) || events.some((e) => e.payload.trial === true || isBenchRunId(e.runId)))) return reject("run");
   if (item.wrapped) return reject("wrapped");
   if (!startRepo(s, events)) return reject("no-git-start");
   if (item.gone) return reject("repo-gone");
@@ -387,6 +390,8 @@ export async function startReadable(root: string, env: NodeJS.ProcessEnv = proce
 export interface RankIndex {
   listEvents(sessionId: string): Promise<AgentEvent[]>;
   listSessions?(filter: SessionFilter): Promise<Session[]>;
+  listRuns?: IndexStore["listRuns"];
+  listExperiments?: IndexStore["listExperiments"];
 }
 
 /** How long a `coding.sh run --` wrapper with no recorded end is taken to have run. */
@@ -411,10 +416,20 @@ async function sessionInside(listSessions: (filter: SessionFilter) => Promise<Se
 export async function rankSessions(index: RankIndex, sessions: readonly Session[], opts: RankOpts = {}): Promise<Candidate[]> {
   const readable = opts.startReadable ?? ((root: string) => startReadable(root));
   const listSessions = index.listSessions?.bind(index);
+  let trialSets: TrialSets | undefined;
+  const loadTrials = async (): Promise<TrialSets> => (trialSets ??= await loadTrialSets(index));
   const items: CandidateItem[] = [];
   for (const session of sessions) {
     const events = await index.listEvents(session.id);
     const item: CandidateItem = { session, events };
+    if (isTrialSession(session) || events.some((e) => e.payload.trial === true || isBenchRunId(e.runId))) {
+      item.trial = true;
+    } else if (session.runId || events.some((e) => e.runId)) {
+      const sets = await loadTrials();
+      if (isTrialSession(session, sets) || events.some((e) => e.runId !== undefined && (sets.runIds.has(e.runId) || sets.expIds.has(e.runId)))) {
+        item.trial = true;
+      }
+    }
     const changed = await snapshotsDiffer(session, events, opts);
     if (changed !== undefined) item.snapshotChanged = changed;
     // The folder a start state is read through, picked as eval/task.ts startOf picks it, else where the session ran.

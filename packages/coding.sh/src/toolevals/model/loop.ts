@@ -101,7 +101,7 @@ export async function runModelLoop(o: LoopOpts): Promise<LoopResult> {
   if (cancelled()) ctrl.abort();
   else o.signal?.addEventListener("abort", onCancel, { once: true });
 
-  ev("session.start", { driver: `model:${o.driver.provider}/${o.driver.model}` });
+  ev("session.start", { driver: `model:${o.driver.provider}/${o.driver.model}`, trial: true });
   ev("user.message", { text: o.instruction });
   const conv = createConversation(o);
   const usage: Usage = {};

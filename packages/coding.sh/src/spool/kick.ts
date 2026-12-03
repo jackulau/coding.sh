@@ -16,13 +16,15 @@
 // (core/context.ts). A lock left by a dead holder (crash, SIGKILL) is stale
 // and does not block.
 //
-// Skipped for eval runs (CODING_SH_RUN_ID: the runner ingests itself) and when
-// CODING_SH_NO_AUTO_INGEST=1.
+// Skipped for eval trials (CODING_SH_TRIAL: the runner ingests itself) and when
+// CODING_SH_NO_AUTO_INGEST=1. User fan-outs that set CODING_SH_RUN_ID without
+// CODING_SH_TRIAL trigger normal background ingest.
 //
 // On the hook's hot path: it takes node:fs, and node:child_process when it starts an ingest,
 // from process.getBuiltinModule as ./hook.ts says.
 import { isLocked, wakeMarker } from "../core/lock.ts";
 import { paths } from "../core/paths.ts";
+import { isTrialEnv } from "../core/trials.ts";
 
 const fs = process.getBuiltinModule("node:fs");
 
@@ -33,7 +35,7 @@ export type KickSpawner = (command: string, args: string[], options: { detached:
 
 /** Returns the CLI path a background ingest was started with, or undefined when skipped. */
 export function kickIngest(event: string, env: NodeJS.ProcessEnv = process.env, spawn?: KickSpawner): string | undefined {
-  if (!END_EVENT.test(event) || env.CODING_SH_RUN_ID || env.CODING_SH_NO_AUTO_INGEST === "1") return undefined;
+  if (!END_EVENT.test(event) || isTrialEnv(env) || env.CODING_SH_NO_AUTO_INGEST === "1") return undefined;
   const p = paths(env);
   try {
     fs.writeFileSync(wakeMarker(p.ingestLock), "", { mode: 0o600 });

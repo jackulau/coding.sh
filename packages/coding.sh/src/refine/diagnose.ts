@@ -20,6 +20,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isTrialSession, loadTrialSets } from "../core/trials.ts";
 import type { AgentEvent, IndexStore } from "../core/types.ts";
 import type { Citation } from "../datasets/types.ts";
 import { mapPool } from "../judge/limit.ts";
@@ -279,7 +280,7 @@ export interface DiagnoseRunResult {
 const under = (dir: string, p: string | undefined): boolean => !!p && (p === dir || p.startsWith(`${dir.replace(/[\\/]+$/, "")}/`) || p.startsWith(`${dir.replace(/[\\/]+$/, "")}\\`));
 
 /** The sessions a run looks at, newest first; pending ones from the cursor go first. */
-export async function selectSessions(index: Pick<IndexStore, "listSessions" | "getSession">, f: DiagnoseFilter, maxSessions: number): Promise<Session[]> {
+export async function selectSessions(index: Pick<IndexStore, "listSessions" | "getSession"> & Partial<Pick<IndexStore, "listRuns" | "listExperiments">>, f: DiagnoseFilter, maxSessions: number): Promise<Session[]> {
   if (f.sessionIds?.length) {
     const out: Session[] = [];
     for (const id of f.sessionIds) {
@@ -290,9 +291,10 @@ export async function selectSessions(index: Pick<IndexStore, "listSessions" | "g
     }
     return out;
   }
-  const all = await index.listSessions({ parentSessionId: null, ...(f.includeRuns ? {} : { runId: null }), ...(f.since !== undefined ? { since: f.since } : {}), limit: 5000 });
+  const all = await index.listSessions({ parentSessionId: null, ...(f.includeRuns ? {} : { excludeTrials: true }), ...(f.since !== undefined ? { since: f.since } : {}), limit: 5000 });
+  const trialSets = !f.includeRuns && all.some((s) => s.runId && !isTrialSession(s)) ? await loadTrialSets(index) : undefined;
   return all
-    .filter((s) => (f.includeRuns || !s.runId) && (!f.agents?.length || f.agents.includes(String(s.agent))) && (!f.repo || under(f.repo, s.cwd) || under(f.repo, s.repo?.root)))
+    .filter((s) => (f.includeRuns || !isTrialSession(s, trialSets)) && (!f.agents?.length || f.agents.includes(String(s.agent))) && (!f.repo || under(f.repo, s.cwd) || under(f.repo, s.repo?.root)))
     .slice(0, maxSessions);
 }
 

@@ -17,6 +17,7 @@ import type { Session } from "../schema/index.ts";
 import type { IndexStore } from "../core/types.ts";
 import { shellCommandOf } from "../adapters/_shared/tools.ts";
 import { shellWorkdir } from "../core/shell-files.ts";
+import { isBenchRunId, isTrialSession, loadTrialSets, RUN_TRIAL_FLAG, type TrialSets } from "../core/trials.ts";
 
 /** A folder named from the root: `/x`, `C:\x` or `C:/x`. */
 const ABSOLUTE_DIR = /^(?:[\\/]|[A-Za-z]:[\\/])/;
@@ -73,10 +74,22 @@ export function openAt(s: Pick<Session, "startedAt" | "endedAt">, ts: number): b
 }
 
 /** The parent link for a new session started from another session's shell call, if one matches. */
-export async function matchSpawnedParent(index: Pick<IndexStore, "listSessions" | "listEvents">, child: Session): Promise<NonNullable<Session["parent"]> | undefined> {
-  if (child.parent || child.runId || !AGENT_CLI[child.agent] || !child.cwd) return undefined;
+export async function matchSpawnedParent(
+  index: Pick<IndexStore, "listSessions" | "listEvents"> & Partial<Pick<IndexStore, "listRuns" | "listExperiments">>,
+  child: Session,
+): Promise<NonNullable<Session["parent"]> | undefined> {
+  if (child.parent || !AGENT_CLI[child.agent] || !child.cwd) return undefined;
+  let trialSets: TrialSets | undefined;
+  if (child.runId && !child.flags?.includes(RUN_TRIAL_FLAG) && !isBenchRunId(child.runId)) {
+    trialSets = await loadTrialSets(index);
+  }
+  if (isTrialSession(child, trialSets)) return undefined;
   const start = child.startedAt;
-  const candidates = (await index.listSessions({ since: start - LOOKBACK_MS, until: start + 1, limit: MAX_CANDIDATES })).filter((s) => s.id !== child.id && !s.runId && s.parent?.sessionId !== child.id);
+  const rawCandidates = await index.listSessions({ excludeTrials: true, since: start - LOOKBACK_MS, until: start + 1, limit: MAX_CANDIDATES });
+  if (!trialSets && rawCandidates.some((s) => s.runId && !s.flags?.includes(RUN_TRIAL_FLAG) && !isBenchRunId(s.runId))) {
+    trialSets = await loadTrialSets(index);
+  }
+  const candidates = rawCandidates.filter((s) => s.id !== child.id && !isTrialSession(s, trialSets) && s.parent?.sessionId !== child.id);
   let best: { link: NonNullable<Session["parent"]>; ts: number } | undefined;
   for (const s of candidates) {
     if (!openAt(s, start)) continue;

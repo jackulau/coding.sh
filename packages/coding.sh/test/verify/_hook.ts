@@ -33,6 +33,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { redactionTally } from "../../src/core/redact.ts";
 import { listSpoolFiles, readSpoolFile, resolveRawFile } from "../../src/core/spool-read.ts";
+import { isTrialEnv, normalizeScopeEnv } from "../../src/core/trials.ts";
 import type { SpoolLine } from "../../src/core/types.ts";
 import { gatewayFromEnv } from "../../src/integrations/gateway/ids.ts";
 import { needsRedaction } from "../../src/spool/gate.ts";
@@ -202,21 +203,42 @@ export function expectedLine(argv: readonly string[], stdin: Buffer, env: NodeJS
     const transcript = isPlainObject(hookRaw) ? hookRaw.transcript_path : sniff("transcript_path", text);
     if (!(typeof transcript === "string" && transcript && CLAUDE_TRANSCRIPT.test(transcript))) agent = "devin";
   }
+  const redactor = spoolRedactor(env);
   const tally = redactionTally();
-  const clean = redactPayload(spoolRedactor(env), payload, tally);
+  const clean = redactPayload(redactor, payload, tally);
+  const rawKinds = Object.keys(tally.kinds);
+  const scope = normalizeScopeEnv(env);
+  let cleanScope = scope;
+  let scopeChanged = false;
+  if (scope) {
+    const scopeTally = redactionTally();
+    cleanScope = redactPayload(redactor, scope, scopeTally) as string;
+    if (Object.keys(scopeTally.kinds).length) {
+      scopeChanged = true;
+      for (const [k, n] of Object.entries(scopeTally.kinds)) tally.kinds[k] = (tally.kinds[k] ?? 0) + n;
+    }
+  }
   const kinds = Object.keys(tally.kinds);
   const secrets = kinds.filter((k) => !RULE_LIMITS.has(k));
-  const gate = needsRedaction(text, env);
+  const gate = needsRedaction(text, env, scope);
   let redactions: Record<string, number> | undefined;
-  if (kinds.length && (gate || secrets.length)) [payload, redactions] = [clean, { ...tally.kinds }];
+  let finalScope = scope;
+  const rawRedacted = rawKinds.length > 0 && (gate || secrets.length > 0);
+  if (kinds.length && (gate || secrets.length)) {
+    if (rawKinds.length) payload = clean;
+    if (scopeChanged) finalScope = cleanScope;
+    redactions = { ...tally.kinds };
+  }
   let raw: unknown;
   let rawText: string | undefined;
   // A payload the hook left unparsed goes to the side file as the hook read it, unless redaction changed it.
-  if (!inlineable && !redactions) rawText = text;
+  if (!inlineable && !rawRedacted) rawText = text;
   else raw = JSON.parse(JSON.stringify(payload));
   const [pid, ppid] = a.pids ?? [PID, PPID];
   const line: Record<string, unknown> = { v: 0, agent, event: a.event, pid, ppid, cwd, raw };
   if (env.CODING_SH_RUN_ID) line.runId = env.CODING_SH_RUN_ID;
+  if (isTrialEnv(env)) line.trial = true;
+  if (finalScope) line.scope = finalScope;
   const host = hostOf(env);
   if (host) line.host = host;
   const gateway = gatewayFromEnv(env);
@@ -254,7 +276,7 @@ export function expectedDisabledId(stdin: Buffer, truncated = false): string | u
   return typeof id === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(id) ? id : undefined;
 }
 
-const LINE_KEYS = ["v", "agent", "event", "pid", "ppid", "cwd", "raw", "runId", "host", "gateway", "entrypoint", "spawnedBy", "redactions"] as const;
+const LINE_KEYS = ["v", "agent", "event", "pid", "ppid", "cwd", "raw", "runId", "trial", "scope", "host", "gateway", "entrypoint", "spawnedBy", "redactions"] as const;
 /** A line's fields in one order, for comparing a read-back line with an expected one. */
 const comparable = (line: Record<string, unknown>): string => JSON.stringify(LINE_KEYS.map((k) => (line[k] === undefined ? "<absent>" : line[k])));
 
