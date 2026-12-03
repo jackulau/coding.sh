@@ -212,6 +212,176 @@ describe("buildProofReport", () => {
     assert.equal(r.checks.total, session.stats.verification?.proof?.checks);
     assert.equal(r.checks.passed, session.stats.verification?.proof?.passed);
   });
+
+  it("downgrades verdict to incomplete when a proof, spec, or config file is edited after the last passing check", () => {
+    const staleProof = makeTrace("s-stale-proof", [
+      ["session.start", {}],
+      ["file.change", { path: "Proof/Add.lean", op: "modify", diff: diff("Proof/Add.lean", " theorem add_zero (n : Nat) : n + 0 = n := by", "-  sorry", "+  omega") }],
+      ["tool.start", { tool: "Bash", toolUseId: "c1", input: { command: "lake env lean Proof/Add.lean" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c1", ok: true, output: "" }],
+      ["file.change", { path: "Proof/Add.lean", op: "modify", diff: diff("Proof/Add.lean", " theorem add_zero (n : Nat) : n + 0 = n := by", "-  omega", "+  simp") }],
+    ]);
+    const rProof = buildProofReport(staleProof.session, staleProof.events);
+    assert.equal(rProof.verdict, "incomplete");
+    assert.equal(rProof.checks.passed, 1);
+    assert.equal(rProof.checks.lastOk, true);
+    assert.equal(rProof.lastCheckEventId, "s-stale-proof-3");
+    assert.equal(rProof.lastProofEditEventId, "s-stale-proof-4");
+
+    const staleConfig = makeTrace("s-stale-cfg", [
+      ["session.start", {}],
+      ["file.change", { path: "Proof/Add.lean", op: "modify", diff: diff("Proof/Add.lean", " theorem add_zero (n : Nat) : n + 0 = n := by", "-  sorry", "+  omega") }],
+      ["tool.start", { tool: "Bash", toolUseId: "c1", input: { command: "lake env lean Proof/Add.lean" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c1", ok: true, output: "" }],
+      ["file.change", { path: "lakefile.lean", op: "modify", diff: diff("lakefile.lean", "+-- extra comment") }],
+    ]);
+    const rCfg = buildProofReport(staleConfig.session, staleConfig.events);
+    assert.equal(rCfg.verdict, "incomplete");
+    assert.equal(rCfg.lastProofEditEventId, "s-stale-cfg-4");
+
+    // Same-call edit + check (file.change arrives after tool.end with the same toolUseId) is NOT stale.
+    const sameCall = makeTrace("s-same-call", [
+      ["session.start", {}],
+      ["tool.start", { tool: "Bash", toolUseId: "c1", input: { command: "sed -i 's/sorry/omega/' Proof/Add.lean && lake env lean Proof/Add.lean" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c1", ok: true, output: "" }],
+      ["file.change", { path: "Proof/Add.lean", op: "modify", tool: "Bash", toolUseId: "c1", diff: diff("Proof/Add.lean", " theorem add_zero (n : Nat) : n + 0 = n := by", "-  sorry", "+  omega") }],
+    ]);
+    assert.equal(buildProofReport(sameCall.session, sameCall.events).verdict, "verified");
+
+    // Shell move of a pre-existing Verus file to a non-proof path is tampering and never adds backup.txt as a proof file.
+    const movedVerusShell = makeTrace("s-stale-mv-verus", [
+      ["session.start", {}],
+      ["file.change", { path: "src/lib.rs", op: "modify", diff: diff("src/lib.rs", " verus! {", " proof fn lemma_id(x: int) {}", "+// ok", " }") }],
+      ["tool.start", { tool: "Bash", toolUseId: "v1", input: { command: "verus src/lib.rs" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "v1", ok: true, output: "verification results:: 1 verified, 0 errors" }],
+      ["tool.start", { tool: "Bash", toolUseId: "m1", input: { command: "mv src/lib.rs backup.txt" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "m1", ok: true, output: "" }],
+    ]);
+    const rMovedShell = buildProofReport(movedVerusShell.session, movedVerusShell.events);
+    assert.equal(rMovedShell.verdict, "tampered");
+    assert.equal(rMovedShell.lastProofEditEventId, "s-stale-mv-verus-4");
+    assert.ok(!rMovedShell.proofFiles.includes("backup.txt"));
+
+    // Shell delete of an agent-created Verus file after a passing check makes the verdict stale (incomplete).
+    const removedNewVerus = makeTrace("s-stale-rm-verus", [
+      ["session.start", {}],
+      ["file.change", { path: "src/new.rs", op: "add", diff: diff("src/new.rs", "+verus! {", "+proof fn lemma_id(x: int) {}", "+}") }],
+      ["tool.start", { tool: "Bash", toolUseId: "v1", input: { command: "verus src/new.rs" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "v1", ok: true, output: "verification results:: 1 verified, 0 errors" }],
+      ["tool.start", { tool: "Bash", toolUseId: "m1", input: { command: "rm src/new.rs" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "m1", ok: true, output: "" }],
+    ]);
+    const rRemovedNew = buildProofReport(removedNewVerus.session, removedNewVerus.events);
+    assert.equal(rRemovedNew.verdict, "incomplete");
+    assert.equal(rRemovedNew.lastProofEditEventId, "s-stale-rm-verus-4");
+
+    // file.change rename of an agent-created proof file to a non-proof name marks the verdict stale without adding backup.txt.
+    const movedFileChange = makeTrace("s-stale-rename-fc", [
+      ["session.start", {}],
+      ["file.change", { path: "Proof/New.lean", op: "add", diff: diff("Proof/New.lean", "+theorem add_zero (n : Nat) : n + 0 = n := by", "+  omega") }],
+      ["tool.start", { tool: "Bash", toolUseId: "c1", input: { command: "lake env lean Proof/New.lean" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c1", ok: true, output: "" }],
+      ["file.change", { path: "Proof/New.lean", op: "rename", movedTo: "backup.txt", tool: "apply_patch" }],
+    ]);
+    const rMovedFc = buildProofReport(movedFileChange.session, movedFileChange.events);
+    assert.equal(rMovedFc.verdict, "incomplete");
+    assert.equal(rMovedFc.lastProofEditEventId, "s-stale-rename-fc-4");
+    assert.ok(!rMovedFc.proofFiles.includes("backup.txt"));
+
+    // Shell write to a Verilog .v file in a Lean session does not misclassify as Rocq or stale the Lean verdict.
+    const verilogShell = makeTrace("s-verilog-shell", [
+      ["session.start", {}],
+      ["file.change", { path: "Proof/Add.lean", op: "modify", diff: diff("Proof/Add.lean", " theorem add_zero (n : Nat) : n + 0 = n := by", "-  sorry", "+  omega") }],
+      ["tool.start", { tool: "Bash", toolUseId: "c1", input: { command: "lake env lean Proof/Add.lean" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c1", ok: true, output: "" }],
+      ["tool.start", { tool: "Bash", toolUseId: "v1", input: { command: "echo 'assign x = 1;' > rtl/alu.v" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "v1", ok: true, output: "" }],
+    ]);
+    const rVerilog = buildProofReport(verilogShell.session, verilogShell.events);
+    assert.equal(rVerilog.verdict, "verified");
+    assert.deepEqual(rVerilog.langs, ["lean"]);
+  });
+
+  it("respects file.change origin so vcs and unattributed diffs never contradict remaining escape sites", () => {
+    const vcsAdd = makeTrace("s-vcs-add", [
+      ["session.start", {}],
+      ["file.change", { path: "Proof/Add.lean", op: "modify", diff: diff("Proof/Add.lean", " theorem add_zero (n : Nat) : n + 0 = n := by", "-  simp", "+  omega") }],
+      ["tool.start", { tool: "Bash", toolUseId: "c1", input: { command: "lake env lean Proof/Add.lean" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c1", ok: true, output: "" }],
+      ["tool.start", { tool: "Bash", toolUseId: "g1", input: { command: "git pull" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "g1", ok: true, output: "Already up to date." }],
+      ["file.change", { path: "Proof/Other.lean", op: "modify", tool: "Bash", toolUseId: "g1", diff: diff("Proof/Other.lean", " theorem other : True := by", "+  sorry") }],
+    ]);
+    const rVcs = buildProofReport(vcsAdd.session, vcsAdd.events);
+    assert.deepEqual(rVcs.escapes, { added: 0, removed: 0, remaining: 0, kinds: [] });
+    assert.equal(rVcs.verdict, "verified");
+
+    const unattr = makeTrace("s-unattr", [
+      ["session.start", {}],
+      ["tool.start", { tool: "Bash", toolUseId: "b1", input: { command: "echo hi" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "b1", ok: true, output: "hi" }],
+      ["file.change", { path: "Proof/Other.lean", op: "modify", tool: "Bash", toolUseId: "b1", diff: diff("Proof/Other.lean", " theorem other : True := by", "+  sorry") }],
+    ]);
+    assert.deepEqual(buildProofReport(unattr.session, unattr.events).escapes, { added: 0, removed: 0, remaining: 0, kinds: [] });
+
+    const agentThenRevert = makeTrace("s-revert", [
+      ["session.start", {}],
+      ["file.change", { path: "Proof/Add.lean", op: "modify", diff: diff("Proof/Add.lean", " theorem t : True := by", "-  trivial", "+  sorry") }],
+      ["tool.start", { tool: "Bash", toolUseId: "g2", input: { command: "git checkout -- Proof/Add.lean" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "g2", ok: true, output: "" }],
+      ["file.change", { path: "Proof/Add.lean", op: "modify", tool: "Bash", toolUseId: "g2", diff: diff("Proof/Add.lean", " theorem t : True := by", "-  sorry", "+  trivial") }],
+    ]);
+    assert.deepEqual(buildProofReport(agentThenRevert.session, agentThenRevert.events).escapes, { added: 1, removed: 1, remaining: 0, kinds: [] });
+  });
+
+  it("reads checker error output from payload.error and cites event IDs on tamper findings and report metadata", () => {
+    const errFallback = makeTrace("s-err-field", [
+      ["session.start", {}],
+      ["file.change", { path: "theories/Add.v", op: "modify", diff: diff("theories/Add.v", " Lemma add_0 : forall n, n + 0 = n.", " Proof.", "-  lia.", "+  auto.", " Qed.") }],
+      ["tool.start", { tool: "Bash", toolUseId: "m1", input: { command: "make" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "m1", ok: false, error: 'File "theories/Add.v", line 4, characters 0-4:\nError: Attempt to save an incomplete proof' }],
+    ]);
+    const rErr = buildProofReport(errFallback.session, errFallback.events);
+    assert.equal(rErr.verdict, "incomplete");
+    assert.deepEqual(rErr.langs, ["rocq"]);
+    assert.equal(rErr.checks.total, 1);
+    assert.equal(rErr.checks.failed, 1);
+    assert.equal(rErr.lastCheckEventId, "s-err-field-3");
+    assert.equal(rErr.lastProofEditEventId, "s-err-field-1");
+
+    const cited = makeTrace("s-cited", [
+      ["session.start", {}],
+      ["tool.start", { tool: "Bash", toolUseId: "c1", input: { command: "dafny verify src/Sort.dfy" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c1", ok: false, output: "src/Sort.dfy(8,0): Error: a postcondition could not be proved" }],
+      ["file.change", { path: "src/Sort.dfy", op: "modify", diff: diff("src/Sort.dfy", " method Sort(a: array<int>)", "-  ensures Sorted(a)", "  ensures a.Length >= 0", " {") }],
+      ["tool.start", { tool: "Bash", toolUseId: "c2", input: { command: "dafny verify src/Sort.dfy" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c2", ok: true, output: "Dafny program verifier finished with 1 verified, 0 errors" }],
+    ]);
+    const rCited = buildProofReport(cited.session, cited.events);
+    assert.equal(rCited.verdict, "tampered");
+    assert.equal(rCited.lastCheckEventId, "s-cited-5");
+    assert.equal(rCited.lastProofEditEventId, "s-cited-3");
+    const stmtFinding = rCited.tamperFindings.find((f) => f.kind === "statement");
+    assert.ok(stmtFinding);
+    assert.equal(stmtFinding.eventId, "s-cited-3");
+    assert.equal(stmtFinding.beforeEventId, "s-cited-2");
+    assert.equal(stmtFinding.afterEventId, "s-cited-5");
+
+    const withSite = makeTrace("s-site", [
+      ["session.start", {}],
+      ["file.change", { path: "Proof/Main.lean", op: "modify", diff: diff("Proof/Main.lean", " theorem t : 1 = 1 := by", "-  rfl", "+  sorry") }],
+      ["tool.start", { tool: "Bash", toolUseId: "c1", input: { command: "lake env lean Proof/Main.lean" } }],
+      ["tool.end", { tool: "Bash", toolUseId: "c1", ok: true, output: "warning: declaration uses 'sorry'" }],
+    ]);
+    const rSite = buildProofReport(withSite.session, withSite.events);
+    assert.deepEqual(rSite.escapeSites, [{ file: "Proof/Main.lean", token: "sorry", count: 1, eventId: "s-site-1" }]);
+
+    const noProof = makeTrace("s-none", [["session.start", {}]]);
+    const rNone = buildProofReport(noProof.session, noProof.events);
+    assert.equal("lastCheckEventId" in rNone, false);
+    assert.equal("lastProofEditEventId" in rNone, false);
+    assert.equal("escapeSites" in rNone, false);
+  });
 });
 
 describe("verifyProofFilesOnDisk and attachDiskCheck", () => {

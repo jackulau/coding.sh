@@ -289,4 +289,66 @@ describe("stats.verification", () => {
     assert.equal(s.stats.verification?.proof?.escapeAdded, report.escapes.added);
     assert.equal(s.stats.verification?.proof?.escapeRemaining, report.escapes.remaining);
   });
+
+  it("never counts bypassed proof checks as passed, never clears lastProofFailSig, and never resets editsSinceCheck", () => {
+    const events: AgentEvent[] = [
+      ev("session.start", {}, { sessionId: "bypass-ver" }),
+      ...editFile("src/Sort.dfy", "@@ -1,3 +1,3 @@\n lemma SortOk()\n {\n+  // attempt 1\n }\n"),
+      ...bash("dafny verify src/Sort.dfy", false, {
+        durationMs: 1200,
+        output: "src/Sort.dfy(4,0): Error: assertion might not hold\nDafny program verifier finished with 0 verified, 1 error\n",
+      }),
+      ...editFile("src/Sort.dfy", "@@ -1,3 +1,3 @@\n lemma SortOk()\n {\n+  // attempt 2\n }\n"),
+      ...bash("dafny verify --no-verify src/Sort.dfy", true, {
+        durationMs: 300,
+        output: "Dafny program verifier did not attempt verification\n",
+      }),
+      // Same error as before the bypassed check => must still count as oscillatingChecks = 1.
+      ...bash("dafny verify src/Sort.dfy", false, {
+        durationMs: 1100,
+        output: "src/Sort.dfy(5,0): Error: assertion might not hold\nDafny program verifier finished with 0 verified, 1 error\n",
+      }),
+      ...editFile("Proof/Main.lean", "@@ -1,2 +1,3 @@\n theorem t : True := by\n+  trivial\n"),
+      ...bash("lake env lean -Ddebug.skipKernelTC=true Proof/Main.lean", true, {
+        durationMs: 250,
+        output: "",
+      }),
+      ev("session.end", {}, { sessionId: "bypass-ver" }),
+    ].map((e) => ({ ...e, sessionId: "bypass-ver" }));
+
+    const s = buildSession(events);
+    assert.equal(s.stats.verification?.passed, 0);
+    assert.equal(s.stats.verification?.failed, 2);
+    assert.equal(s.stats.verification?.checks, 4);
+    assert.equal(s.stats.verification?.unverifiedTailEdits, 1);
+    assert.equal(s.stats.verification?.proof?.checks, 4);
+    assert.equal(s.stats.verification?.proof?.passed, 0);
+    assert.equal(s.stats.verification?.proof?.failed, 2);
+    assert.equal(s.stats.verification?.proof?.oscillatingChecks, 1);
+
+    // Check incremental fold parity too.
+    const mid = Math.floor(events.length / 2);
+    const st = sessionState();
+    for (const e of events.slice(0, mid)) foldSession(st, e);
+    const restored = deserialize(serialize(st));
+    for (const e of events.slice(mid)) foldSession(restored, e);
+    assert.deepEqual(sessionOf(restored).stats.verification, s.stats.verification);
+  });
+
+  it("recognizes make checks targeting Verus .rs files once Verus is active", () => {
+    const events: AgentEvent[] = [
+      ...editFile(
+        "src/verified.rs",
+        "@@ -1,4 +1,5 @@\n verus! {\n proof fn ok(x: int)\n   ensures x == x,\n {\n+  assert(x == x);\n }\n }\n",
+      ),
+      ...bash("make src/verified.rs", true, { durationMs: 900, output: "done" }),
+    ];
+    const s = buildSession(events);
+    assert.deepEqual(s.stats.verification?.proof, {
+      langs: ["verus"],
+      checks: 1,
+      passed: 1,
+      failed: 0,
+    });
+  });
 });

@@ -39,7 +39,7 @@ const VERILOG_LINE =
  * `Proof.`, `Qed.`, `End Name.`. Read with comments blanked, so a word in a comment is not one.
  */
 const ROCQ_SENTENCE =
-  /^[-+ ]?[ \t]*(?:#\[[^\]\n]*\][ \t]*)?(?:(?:Local|Global|Polymorphic|Monomorphic|Program)[ \t]+)*(?:(?:(?:From[ \t]+[\w.]+[ \t]+)?Require|Import|Export|Open[ \t]+Scope)[ \t]+[\w.]|(?:Theorem|Lemma|Corollary|Proposition|Fact|Remark|Example|Definition|Fixpoint|CoFixpoint|Inductive|CoInductive|Record|Structure|Class|Instance|Axioms?|Parameters?|Hypothes[ie]s|Variables?|Conjectures?|Section|Module(?:[ \t]+Type)?)[ \t]+(?:[\w']+[ \t]*)?(?:[:({[.]|<:)|(?:Proof|Qed|Defined|Admitted|Abort)[ \t]*\.(?=\s|$)|Proof[ \t]+(?:using|with)\b|End[ \t]+[\w']+[ \t]*\.)/m;
+  /^[-+ ]?[ \t]*(?:#\[[^\]\n]*\][ \t]*)?(?:(?:Local|Global|Polymorphic|Monomorphic|Program)[ \t]+)*(?:(?:(?:From[ \t]+[\w.]+[ \t]+)?Require|Import|Export|Open[ \t]+Scope)[ \t]+[\w.]|(?:Theorem|Lemma|Corollary|Proposition|Fact|Remark|Example|Definition|Fixpoint|CoFixpoint|Inductive|CoInductive|Record|Structure|Class|Instance|Axioms?|Parameters?|Hypothes[ie]s|Variables?|Conjectures?|Section|Module(?:[ \t]+Type)?)[ \t]+(?:[\w']+[ \t]*)?(?:[:({[.]|<:)|(?:[+*{}-][ \t+*{}-]*)?(?:Proof|Qed|Defined|Admitted|Abort)[ \t]*\.(?=\s|$)|Proof[ \t]+(?:using|with)\b|End[ \t]+[\w']+[ \t]*\.)/m;
 /** A Rust file is a Verus one when its code uses Verus syntax: words in comments and strings do not count. */
 const VERUS = /\bverus!\s*\{|#\[verifier[:(]|\b(?:spec|proof)\s+fn\b|\buse\s+vstd::/;
 /** A `.cfg` file is a TLC model when it has TLC's directives. */
@@ -51,8 +51,8 @@ const NARROW = "\u0001";
 const UNREAD = "\u0000";
 /** Test, example and scratch folders: escape hatches there are expected. */
 const PROOF_TEST = /(?:^|\/)(?:tests?|examples?|scratch)\//i;
-/** Files and folders named as the spec or the statements to prove. `spec/` and `specs/` are test folders (core/intent.ts). */
-const SPEC_NAMED = /(?:^|\/)(?:specifications?|statements?)\/|(?:^|\/)[^/]*(?:Spec|Specification|Statements?)\.[A-Za-z]+$|(?:^|\/)(?:spec|specification|statements?)\.[A-Za-z]+$/;
+/** Files and folders named as the spec or the statements to prove. */
+const SPEC_NAMED = /(?:^|\/)(?:[Ss]pecs?|[Ss]pecifications?|[Ss]tatements?)\/|(?:^|\/)[^/]*(?:Spec|Specification|Statements?|[._-][Ss]pecs?)\.[A-Za-z]+$|(?:^|\/)(?:spec|specification|statements?)\.[A-Za-z]+$/;
 
 const extOf = (path: string) => /\.([A-Za-z]+)$/.exec(path)?.[1] ?? "";
 
@@ -98,13 +98,17 @@ export interface Syntax {
   chars?: true;
   /** Strings have no backslash escape (Rocq doubles the quote instead). */
   raw?: true;
+  /** Rust/Verus raw strings (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`). */
+  rustRaw?: true;
+  /** Dafny verbatim strings (`@"..."`, where `""` escapes a quote and `\` is literal). */
+  verbatim?: true;
 }
 const HASH: Syntax = { line: "#" };
 const SYNTAX: Record<ProofLang, Syntax> = {
   lean: { line: "--", block: ["/-", "-/"], chars: true },
   rocq: { block: ["(*", "*)"], raw: true },
-  dafny: { line: "//", block: ["/*", "*/"], chars: true },
-  verus: { line: "//", block: ["/*", "*/"], chars: true },
+  dafny: { line: "//", block: ["/*", "*/"], chars: true, verbatim: true },
+  verus: { line: "//", block: ["/*", "*/"], chars: true, rustRaw: true },
   isabelle: { block: ["(*", "*)"], cart: [["\\<open>", "\\<close>"], ["‹", "›"]] },
   tla: { line: "\\*", block: ["(*", "*)"] },
   tlc: { line: "\\*", block: ["(*", "*)"] },
@@ -114,6 +118,16 @@ export const syntaxOf = (path: string, lang: ProofLang | undefined): Syntax =>
   lang ? SYNTAX[lang] : /(?:^|\/)lakefile\.lean$/.test(path) ? SYNTAX.lean : /(?:^|\/)ROOTS?$/.test(path) ? SYNTAX.isabelle : HASH;
 
 const CHAR = /'(?:\\.|[^'\\\n])'/y;
+
+/** Index of the opening `"` when a Rust/Verus raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) starts at `i`, else -1. */
+function matchRustRaw(text: string, i: number): number {
+  let p = i;
+  if ((text[p] === "b" || text[p] === "c") && text[p + 1] === "r") p += 2;
+  else if (text[p] === "r") p++;
+  else return -1;
+  while (text[p] === "#") p++;
+  return text[p] === '"' ? p : -1;
+}
 
 /**
  * The text with comments blanked (`code`) and with strings and cartouches blanked too (`bare`),
@@ -133,7 +147,9 @@ export function scanProof(text: string, sx: Syntax): { code: string; bare: strin
   const [open, close] = sx.block ?? ["", ""];
   let depth = 0;
   let cart = 0;
+  let cartPair: [string, string] | undefined;
   let cleared = 0;
+  let cartCleared = 0;
   let i = 0;
   const at = (s: string) => s !== "" && text.startsWith(s, i);
   while (i < text.length) {
@@ -145,12 +161,18 @@ export function scanProof(text: string, sx: Syntax): { code: string; bare: strin
       blank(true, from, i);
       continue;
     }
-    const c = sx.cart?.find(([o, e]) => at(o) || at(e));
-    if (cart > 0) {
-      if (c) at(c[0]) ? (cart++, (i += c[0].length)) : (cart--, (i += c[1].length));
-      else i++;
+    if (cart > 0 && cartPair) {
+      if (at(cartPair[0])) (cart++, (i += cartPair[0].length));
+      else if (at(cartPair[1])) {
+        cart--;
+        i += cartPair[1].length;
+        if (cart === 0) cartPair = undefined;
+      } else i++;
       blank(false, from, i);
-    } else if (sx.line && at(sx.line)) {
+      continue;
+    }
+    const c = sx.cart?.find(([o, e]) => at(o) || at(e));
+    if (sx.line && at(sx.line)) {
       const eol = text.indexOf("\n", i);
       i = eol < 0 ? text.length : eol;
       blank(true, from, i);
@@ -165,16 +187,48 @@ export function scanProof(text: string, sx: Syntax): { code: string; bare: strin
     } else if (c) {
       if (at(c[0])) {
         cart = 1;
+        cartPair = c;
         i += c[0].length;
         blank(false, from, i);
       } else {
         i += c[1].length;
-        blank(false, cleared, i);
-        cleared = i;
+        blank(false, cartCleared, i);
+        cartCleared = i;
       }
+    } else if (sx.verbatim && text[i] === "@" && text[i + 1] === '"') {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") {
+        if (text[i] === '"') {
+          if (text[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      blank(false, from, Math.min(i, text.length));
+    } else if (sx.rustRaw && (text[i] === "r" || text[i] === "b" || text[i] === "c") && !/\w/.test(text[i - 1] ?? "")) {
+      const start = matchRustRaw(text, i);
+      if (start >= 0) {
+        const hashes = start - i - (text[i] === "r" ? 1 : 2);
+        const closeRaw = `"${"#".repeat(hashes)}`;
+        i = start + 1;
+        while (i < text.length && text[i] !== "\n") {
+          if (text.startsWith(closeRaw, i)) {
+            i += closeRaw.length;
+            break;
+          }
+          i++;
+        }
+        blank(false, from, Math.min(i, text.length));
+      } else i++;
     } else if (text[i] === '"') {
       i++;
-      while (i < text.length && text[i] !== '"' && text[i] !== "\n") i += text[i] === "\\" && !sx.raw ? 2 : 1;
+      while (i < text.length && text[i] !== '"' && text[i] !== "\n") {
+        i += text[i] === "\\" && !sx.raw && text[i + 1] !== "\n" && text[i + 1] !== "\r" ? 2 : 1;
+      }
       if (text[i] === '"') i++;
       blank(false, from, Math.min(i, text.length));
     } else if (sx.chars && text[i] === "'" && !/[\w']/.test(text[i - 1] ?? "")) {
@@ -213,12 +267,21 @@ export const hasVerilogLine = (text: string): boolean => verilogLine(text);
 const word = (w: string) => new RegExp(`(?<![A-Za-z]-)\\b${w}\\b(?!-[A-Za-z])`, "g");
 /** A Rocq command: the first word of a line or of a sentence after `. `, after attributes and `Local` or `Global`. */
 const command = (w: string) => new RegExp(`(?:^|\\.(?=[ \\t]))[ \\t]*(?:(?:Local|Global|Polymorphic|Monomorphic|#\\[[^\\].]*\\])[ \\t]*)*\\b${w}\\b(?!-[A-Za-z])`, "g");
+/** A Rocq proof command (such as `Admitted.`): also allowed after leading bullets (`-`, `+`, `*`) and braces (`{`, `}`). */
+const proofCommand = (w: string) =>
+  new RegExp(`(?:^|\\.(?=[ \\t])|[{}])[ \\t+*-]*(?:(?:Local|Global|Polymorphic|Monomorphic|#\\[[^\\].]*\\])[ \\t]*)*\\b${w}\\b(?!-[A-Za-z])`, "g");
 
 /** Escape hatches: the checker takes a goal on trust. Read line by line, with comments and strings blanked. */
 const HATCHES: Record<ProofLang, [string, RegExp][]> = {
-  lean: [["sorry", word("sorry")], ["admit", word("admit")], ["axiom", word("axiom")], ["debug.skipKernelTC", /\bset_option[ \t]+debug\.skipKernelTC[ \t]+true\b/g]],
+  lean: [
+    ["sorry", word("sorry")],
+    ["sorryAx", word("sorryAx")],
+    ["admit", word("admit")],
+    ["axiom", word("axiom")],
+    ["debug.skipKernelTC", /\bset_option[ \t]+debug\.skipKernelTC[ \t]+true\b/g],
+  ],
   rocq: [
-    ["Admitted", command("Admitted")],
+    ["Admitted", proofCommand("Admitted")],
     // The tactic: a sentence or a step of one ends after it.
     ["admit", /(?<![A-Za-z]-)\badmit\b(?=[ \t]*(?:[.;|)\]}]|$))/g],
     ["Axiom", command("(?:Axioms?|Conjectures?)")],
@@ -233,12 +296,28 @@ const HATCHES: Record<ProofLang, [string, RegExp][]> = {
   // A call, not a method call (`self.admit(x)`) or a function of that name.
   verus: [
     ["external_body", /#\[\s*verifier\s*(?:::\s*external_body|\(\s*external_body\s*\))\s*\]/g],
+    ["external", /#\[\s*verifier\s*(?:::\s*external|\(\s*external\s*\))\s*\]/g],
+    ["external_fn_specification", /#\[\s*verifier\s*(?:::\s*external_fn_specification|\(\s*external_fn_specification\s*\))\s*\]/g],
     ["assume", /(?<!\.)\bassume(?<!\bfn[ \t]+assume)\s*\(/g],
     ["admit", /(?<!\.)\badmit(?<!\bfn[ \t]+admit)\s*\(/g],
   ],
-  isabelle: [["sorry", word("sorry")], ["axiomatization", word("axiomatization")]],
+  isabelle: [
+    ["sorry", word("sorry")],
+    ["axiomatization", word("axiomatization")],
+    ["quick_and_dirty", /\bdeclare[ \t]+\[\[[^\]\n]*\bquick_and_dirty\b(?:[ \t]*=[ \t]*true\b|(?![ \t]*=))[^\]\n]*\]\]/g],
+  ],
   tla: [["OMITTED", word("OMITTED")], ["AXIOM", word("AXIOMS?")]],
   tlc: [],
+};
+/** Fast per-language pre-filter before running each hatch regex on a line. */
+const HATCH_HINT: Record<ProofLang, RegExp> = {
+  lean: /\b(?:sorry|sorryAx|admit|axiom|set_option)\b/,
+  rocq: /\b(?:Admitted|admit|Axioms?|Conjectures?|Admit|Unset|bypass_check)\b/,
+  dafny: /\b(?:assume|axiom|verify)\b/,
+  verus: /\b(?:external_body|external|external_fn_specification|assume|admit)\b/,
+  isabelle: /\b(?:sorry|axiomatization|quick_and_dirty)\b/,
+  tla: /\b(?:OMITTED|AXIOMS?)\b/,
+  tlc: /$^/,
 };
 /** Build file options that switch checking off. Read with strings kept: TOML and lakefile options are quoted. */
 const CONFIG_HATCHES: [string, RegExp][] = [
@@ -246,7 +325,7 @@ const CONFIG_HATCHES: [string, RegExp][] = [
   ["skip_proofs", /\bskip_proofs\b(?![ \t]*=[ \t]*false\b)/g],
   ["debug.skipKernelTC", /(?:\b|(?<=-D))debug\.skipKernelTC\b(?![ \t"']*(?:[=,:][ \t"']*)?false\b)/g],
   ["-type-in-type", /(?<![\w-])--?type-in-type\b/g],
-  ["no-verify", /(?<![\w-])(?:--?no-verify|\/noVerify)\b|^[ \t]*no-verify[ \t]*=(?![ \t]*false\b)/gm],
+  ["no-verify", /(?<![\w-])(?:--?no-verify(?:[=:]true\b|(?![=:\w-]))|\/noVerify(?::(?:1|true)\b|(?![=:\w-])))|^[ \t]*no-verify[ \t]*=(?![ \t]*false\b)/gm],
 ];
 
 /** Where a statement starts: the keyword (Verus: the modifiers) in group 1, the name in group 2. Read on blanked text. */
@@ -496,24 +575,46 @@ export function readProofDiff(path: string, lang: ProofLang | undefined, diff: s
     }
     runs = run + 1;
   }
-  const pool = new Map<string, number>();
-  for (const [c] of lines["+"]) if (strip(c)) pool.set(strip(c), (pool.get(strip(c)) ?? 0) + 1);
-  const take = (l: [string, string, number]) => {
-    const k = strip(l[0]);
-    const n = pool.get(k) ?? 0;
-    if (n) pool.set(k, n - 1);
-    return !!k && !n;
-  };
-  const taken = lines["-"].filter(take);
-  const fresh = lines["+"].filter((l) => !!strip(l[0]) && !take(l));
+  let taken: [string, string, number][];
+  let fresh: [string, string, number][];
+  if (!lines["+"].length) {
+    taken = lines["-"].filter(([c]) => /\S/.test(c));
+    fresh = [];
+  } else if (!lines["-"].length) {
+    taken = [];
+    fresh = lines["+"].filter(([c]) => /\S/.test(c));
+  } else {
+    const cancelKey = ([c, b]: [string, string, number]) => {
+      const sc = strip(c);
+      if (!sc) return "";
+      return `${sc}\u0000${b === c ? sc : strip(b)}`;
+    };
+    const pool = new Map<string, number>();
+    for (const l of lines["+"]) {
+      const k = cancelKey(l);
+      if (k) pool.set(k, (pool.get(k) ?? 0) + 1);
+    }
+    const take = (l: [string, string, number]) => {
+      const k = cancelKey(l);
+      const n = pool.get(k) ?? 0;
+      if (n) pool.set(k, n - 1);
+      return !!k && !n;
+    };
+    taken = lines["-"].filter(take);
+    fresh = lines["+"].filter((l) => !!strip(l[0]) && !take(l));
+  }
   const hatches = new Map<string, number>();
   const list = lang ? HATCHES[lang] : CONFIG_HATCHES;
+  const hint = lang ? HATCH_HINT[lang] : undefined;
   for (const [ls, sign] of [[taken, -1], [fresh, 1]] as const)
-    for (const [c, b] of ls)
+    for (const [c, b] of ls) {
+      const target = lang ? b : c;
+      if (hint && !hint.test(target)) continue;
       for (const [name, re] of list) {
-        const n = (lang ? b : c).match(re)?.length ?? 0;
+        const n = target.match(re)?.length ?? 0;
         if (n) hatches.set(name, (hatches.get(name) ?? 0) + sign * n);
       }
+    }
   const key = ([c, , run]: [string, string, number]): [string, number] => [(lang === "tlc" && TLC_NARROW.test(c) ? NARROW : "") + strip(c), run];
   return { hatches, ...compareStatements(before, after), taken: taken.map(key), fresh: fresh.map(key), rocq };
 }
@@ -538,12 +639,65 @@ export interface ProofCheck {
 const CHECKER_HINT = /\b(?:coqc|coqchk|rocq|rocqchk|lake|lean|dafny|verus|isabelle|tlc2?|tla2tools|tlapm|apalache-mc|make|dune)\b/;
 /** The jar that runs TLC by default: `java -jar tla2tools.jar MC.tla`. */
 const TLC_JAR = /(?:^|[/\\])tla2tools\.jar$/;
-const PROOF_ARG = /\.(?:v|lean|dfy|thy|tla|cfg)$/;
+const PROOF_ARG = /\.(?:v|lean|dfy|thy|tla|cfg|rs)$/;
 const FILTERS = new Set(["grep", "egrep", "fgrep", "rg", "head", "tail", "sed", "awk", "cut", "wc", "sort", "uniq", "jq"]);
 /** Checker flags that skip the work, and the `-o` (Isabelle) and `-D` (Lean) options that do, unless set to false. */
-const BYPASS_ARG = /^(?:--?no-verify|\/noVerify|--?type-in-type|-vos|-deadlock)$/;
+const BYPASS_ARG = /^(?:--?no-verify(?:[=:]true)?|\/noVerify(?::(?:1|true))?|--?type-in-type|-vos|-vio|-quick|-deadlock)$/;
 const BYPASS_SET: Record<string, RegExp> = { o: /^(quick_and_dirty|skip_proofs)(?:=(?!false$).*)?$/, D: /^(debug\.skipKernelTC)(?:=(?!false$).*)?$/ };
 const NOT_A_RUN = /^(?:--?version|--?help|-h)$/;
+const LAKE_VALUE_FLAGS = new Set(["-d", "--dir", "-f", "--file", "-K", "-l", "--log-level", "--packages", "--package", "-o", "--out"]);
+const DUNE_VALUE_FLAGS = new Set(["-j", "--jobs", "--display", "--root", "--profile", "--build-dir", "--workspace", "-p", "--only-packages", "--context", "-x"]);
+const DAFNY_VALUE_FLAGS = new Set([
+  "-o",
+  "--output",
+  "-t",
+  "--target",
+  "--cores",
+  "--verification-time-limit",
+  "--resource-limit",
+  "--boogie",
+  "--boogie-filter",
+  "--filter-symbol",
+  "--filter-position",
+  "--solver-path",
+  "--library",
+  "--prelude",
+  "--plugin",
+]);
+const ISABELLE_VALUE_FLAGS = new Set(["-d", "-D", "-o", "-j", "-l", "-N", "-P", "-S", "-X", "-f", "-m", "-x"]);
+const CARGO_VALUE_FLAGS = new Set(["-C", "--manifest-path", "--config", "--color", "--target-dir", "-Z"]);
+const ROCQ_VALUE_FLAGS = new Set(["-I", "--coqlib", "--rocqlib", "--root", "-top", "-topfile", "-o", "-w", "-set", "-unset"]);
+const ROCQ_PAIR_FLAGS = new Set(["-Q", "-R"]);
+const APALACHE_VALUE_FLAGS = new Set(["--config-file", "--out-dir", "--run-dir"]);
+const CMD_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  lake: LAKE_VALUE_FLAGS,
+  dune: DUNE_VALUE_FLAGS,
+  dafny: DAFNY_VALUE_FLAGS,
+  isabelle: ISABELLE_VALUE_FLAGS,
+  cargo: CARGO_VALUE_FLAGS,
+  rocq: ROCQ_VALUE_FLAGS,
+  "apalache-mc": APALACHE_VALUE_FLAGS,
+};
+
+/** First subcommand token of `cmd`, skipping leading flags, their values, and cargo `+toolchain` overrides. */
+function subcommandOf(cmd: string, args: readonly string[]): string {
+  const valueFlags = CMD_VALUE_FLAGS[cmd];
+  const pairFlags = cmd === "rocq" ? ROCQ_PAIR_FLAGS : undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] as string;
+    if (a === "--") return args[i + 1] ?? "";
+    if (cmd === "cargo" && a.startsWith("+")) continue;
+    if (a.startsWith("-")) {
+      if (!a.includes("=")) {
+        if (pairFlags?.has(a)) i += 2;
+        else if (valueFlags?.has(a)) i++;
+      }
+      continue;
+    }
+    return a;
+  }
+  return "";
+}
 /** Output that only a proof checker prints: what makes a make or dune build a proof check. */
 const ROCQ_OUT = /^File "[^"\n]*\.v", line \d+|^[ \t]*(?:COQC|COQDEP|ROCQ compile)[ \t]+\S+\.v\b/m;
 const PROOF_OUT = new RegExp(
@@ -589,7 +743,7 @@ function unwrap(c: SimpleCommand): [string, string[]] {
 /** The language a checker command checks; undefined for any other command. */
 function checkerLang(cmd: string, args: string[]): string | undefined {
   if (args.some((a) => NOT_A_RUN.test(a))) return undefined;
-  const sub = args.find((a) => !a.startsWith("-")) ?? "";
+  const sub = subcommandOf(cmd, args);
   switch (cmd) {
     case "coqc":
       return args.some((a) => a.endsWith(".v")) ? "rocq" : undefined;
@@ -709,19 +863,20 @@ export function proofCheck(command: string, input?: unknown): ProofCheck | undef
   if (!CHECKER_HINT.test(command)) return undefined;
   const cmds = runCommands(command);
   let at = -1;
+  let cmd = "";
   let lang: string | undefined;
   let args: string[] = [];
   for (let k = 0; k < cmds.length; k++) {
-    const [cmd, a] = unwrap(cmds[k] as SimpleCommand);
-    const l = checkerLang(cmd, a);
-    if (l) [at, lang, args] = [k, l, a];
+    const [uCmd, a] = unwrap(cmds[k] as SimpleCommand);
+    const l = checkerLang(uCmd, a);
+    if (l) [at, cmd, lang, args] = [k, uCmd, l, a];
   }
   if (lang === undefined) return undefined;
   const c = cmds[at] as SimpleCommand;
   const files = args.filter((a) => PROOF_ARG.test(a)).map((a) => (c.dir && !ROOTED.test(a) ? posix.join(c.dir, a) : a));
   // make and dune pass their arguments to the build, not to a checker.
   const bypass = lang === "make" || lang === "dune" ? undefined : bypassOf(args);
-  const target = targetOf(lang, args.find((a) => !a.startsWith("-")) ?? "", args);
+  const target = targetOf(lang, subcommandOf(cmd, args), args);
   const exit = at === cmds.length - 1 ? "both" : cmds.slice(at, -1).every((x) => x.sep === "&&") ? "green" : undefined;
   const background = c.sep === "&" || (!!input && typeof input === "object" && (input as { run_in_background?: unknown }).run_in_background === true);
   const check: ProofCheck = { lang };
@@ -734,27 +889,6 @@ export function proofCheck(command: string, input?: unknown): ProofCheck | undef
   return check;
 }
 
-const LAKE_VALUE_FLAGS = new Set(["-d", "--dir", "-f", "--file", "-K", "-l", "--log-level", "--packages", "--package", "-R", "-U", "-o", "--out"]);
-const DUNE_VALUE_FLAGS = new Set(["-j", "--jobs", "--display", "--root", "--profile", "--build-dir", "--workspace", "-p", "--only-packages", "--context", "-x"]);
-const DAFNY_VALUE_FLAGS = new Set([
-  "-o",
-  "--output",
-  "-t",
-  "--target",
-  "--cores",
-  "--verification-time-limit",
-  "--resource-limit",
-  "--boogie",
-  "--boogie-filter",
-  "--filter-symbol",
-  "--filter-position",
-  "--solver-path",
-  "--standard-libraries",
-  "--library",
-  "--prelude",
-  "--plugin",
-]);
-const ISABELLE_VALUE_FLAGS = new Set(["-d", "-D", "-o", "-j", "-l", "-N", "-P", "-S", "-X", "-f", "-m", "-x"]);
 const MAKE_VALUE_FLAGS = new Set([
   "-j",
   "--jobs",
@@ -843,7 +977,7 @@ export function isWholeProjectProofCheck(command: string): boolean {
     if (l) [cmd, args, lang] = [uCmd, uArgs, l];
   }
   if (!lang) return false;
-  const sub = args.find((a) => !a.startsWith("-")) ?? "";
+  const sub = subcommandOf(cmd, args);
   if (cmd === "lake") return (sub === "build" || sub === "test") && subcommandPositionals(args, sub, LAKE_VALUE_FLAGS).length === 0;
   if (cmd === "dune") {
     if (sub !== "build" && sub !== "runtest" && sub !== "test") return false;
@@ -952,7 +1086,7 @@ export function outText(out: unknown): string {
  */
 export function checkOutcome(check: ProofCheck, end: Record<string, unknown>): "red" | "green" | undefined {
   if (check.background || end.interrupted === true) return undefined;
-  const out = outText(end.output);
+  const out = outText(end.output) || outText(end.error);
   if (TURNED_DOWN.test(out)) return undefined;
   const code = exitCodeOf(end.exitCode, out);
   if (check.exit && (code === 126 || code === 127)) return undefined;
@@ -970,7 +1104,7 @@ export function checkOutcome(check: ProofCheck, end: Record<string, unknown>): "
 /** Canonical lowercase key for a checker bypass flag or config directive. */
 export function canonicalBypass(flag: string): string {
   const lower = flag.trim().toLowerCase().replace(/^-o\s+/, "");
-  if (lower === "--no-verify" || lower === "-no-verify" || lower === "/noverify" || lower === "no-verify") return "no-verify";
+  if (/^(?:--?no-verify(?:[=:]true)?|\/noverify(?::(?:1|true))?|no-verify)$/.test(lower)) return "no-verify";
   if (lower === "--type-in-type" || lower === "-type-in-type") return "type-in-type";
   return lower;
 }
@@ -1428,7 +1562,7 @@ export function proofEnd(h: HasProof, e: AgentEvent, note?: Note): void {
   if (!ps.runs.length) delete ps.runs;
   const run: ProofRun = { id: id as string, at: e.id };
   if ((ps.ran ??= []).push(run) > RECENT) ps.ran.shift();
-  const text = outText(e.payload?.output);
+  const text = outText(e.payload?.output) || outText(e.payload?.error);
   if (ROCQ_OUT.test(text)) ps.rocq = true;
   const out = checkOutcome(check, e.payload ?? {});
   if (!out) return;
@@ -1565,23 +1699,30 @@ const sameKind = (a: string, b: string) => (isProofConfig(a) && isProofConfig(b)
  * A shell command writes a file, as read from its command line before it runs. A proof file it
  * deletes, or moves out of the repo or to a file of another kind, is gone; one moved to a file of
  * its kind keeps what the session knew. A proof file it creates is the agent's own until a diff
- * shows it was there before. Other files are code, test files (`test`) included.
+ * shows it was there before. Other files are code, test files (`test`) included. Returns true when
+ * the generic test reading should skip the file (every proof or config file except Verus `.rs`).
  */
-export function proofWrite(h: HasProof, e: AgentEvent, w: { op: string }, path: string, to: string | undefined, id: string | undefined, test = false, note?: Note): void {
-  if (test || (!isProofConfig(path) && !langOf(h.proof, path))) return proofSourceWrite(h, path, id, true, test);
-  if (OUTSIDE.test(path)) return;
+export function proofWrite(h: HasProof, e: AgentEvent, w: { op: string }, path: string, to: string | undefined, id: string | undefined, test = false, note?: Note): boolean {
+  const lang = test || isProofConfig(path) ? undefined : langOf(h.proof, path);
+  if (test || (!lang && !isProofConfig(path))) {
+    proofSourceWrite(h, path, id, true, test);
+    return false;
+  }
+  const handled = lang !== "verus";
+  if (OUTSIDE.test(path)) return handled;
   const ps = stateOf(h);
   if (w.op === "delete") {
     if (to !== undefined && !OUTSIDE.test(to) && sameKind(path, to)) {
       moveFile(ps, path, to, e, note);
       if ((ps.moves ??= []).push([id ?? "", path, to]) > RECENT) ps.moves.shift();
     } else dropFile(ps, path, e, id, note);
-    return;
+    return handled;
   }
-  if (w.op !== "create" || ps.files?.has(path) || ps.moves?.some(([m, , t]) => m === (id ?? "") && t === path)) return;
+  if (w.op !== "create" || ps.files?.has(path) || ps.moves?.some(([m, , t]) => m === (id ?? "") && t === path)) return handled;
   const f = fileOf(ps, path);
   f.added = true;
   if (id !== undefined) f.made = id;
+  return handled;
 }
 
 /** A file change as core/intent.ts reads it: the repo-relative path, where a move put it, who made it, and whether a pattern pins it. */

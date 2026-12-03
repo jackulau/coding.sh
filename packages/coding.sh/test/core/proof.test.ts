@@ -104,6 +104,35 @@ describe("scanProof", () => {
   it("blanks what comes before a close with no open: the hunk started inside a comment", () => {
     assert.equal(scanProof("sorry inside -/ sorry", syntaxOf("A.lean", "lean")).bare.trim(), "sorry");
   });
+
+  it("stops string scanning at newlines even immediately after a trailing backslash", () => {
+    for (const eol of ["\n", "\r\n"]) {
+      const text = `"foo\\${eol}sorry`;
+      assert.match(scanProof(text, syntaxOf("A.lean", "lean")).bare, /\bsorry\b/);
+    }
+  });
+
+  it("reads Verus raw strings and Dafny verbatim strings without letting backslashes swallow trailing code", () => {
+    assert.match(scanProof('let _ = r"\\"; assume(false);', syntaxOf("lib.rs", "verus")).bare, /\bassume\(false\)/);
+    const hashed = scanProof('let _ = r#"say "assume(false)" inside"#; assume(false);', syntaxOf("lib.rs", "verus")).bare;
+    assert.equal(hashed.match(/\bassume\(/g)?.length, 1);
+    const dblHashed = scanProof('let _ = r##"has "# inside"##; assume(false);', syntaxOf("lib.rs", "verus")).bare;
+    assert.match(dblHashed, /\bassume\(false\)/);
+    assert.match(scanProof('let _ = br#"\\""#; assume(false);', syntaxOf("lib.rs", "verus")).bare, /\bassume\(false\)/);
+
+    assert.match(scanProof('var s := @"C:\\"; assume false;', syntaxOf("A.dfy", "dafny")).bare, /\bassume false/);
+    const quoted = scanProof('var s := @"say ""assume false"" here"; assume false;', syntaxOf("A.dfy", "dafny")).bare;
+    assert.equal(quoted.match(/\bassume\b/g)?.length, 1);
+    assert.match(scanProof('var s := @"C:\\"""; assume false;', syntaxOf("A.dfy", "dafny")).bare, /\bassume false/);
+  });
+
+  it("tracks Isabelle cartouche delimiter kinds separately and keeps block-comment clearing separate", () => {
+    assert.doesNotMatch(scanProof("text \\<open> foo › sorry \\<close>", syntaxOf("A.thy", "isabelle")).bare, /sorry/);
+    assert.doesNotMatch(scanProof("text ‹ foo \\<close> sorry ›", syntaxOf("A.thy", "isabelle")).bare, /sorry/);
+    assert.match(scanProof('lemma bad: "False" sorry text \\<open> x › \\<close>', syntaxOf("A.thy", "isabelle")).bare, /\bsorry\b/);
+    const afterCartClose = scanProof('inner \\<close> more *) lemma ok: "True"', syntaxOf("A.thy", "isabelle"));
+    assert.equal(afterCartClose.code.trim(), 'lemma ok: "True"');
+  });
 });
 
 describe("escape hatches", () => {
@@ -141,6 +170,39 @@ describe("escape hatches", () => {
     assert.deepEqual(hatches("A.v", "rocq", ...lines.map((l) => l + String.fromCharCode(13))), { Axiom: 1 });
   });
 
+  it("does not cancel an Axiom moved out of a Rocq Module Type or sorry moved out of an Isabelle cartouche", () => {
+    assert.deepEqual(
+      hatches("A.v", "rocq", " Module Type SIG.", "-  Axiom x : False.", " End SIG.", "+Axiom x : False."),
+      { Axiom: 1 },
+    );
+    assert.deepEqual(
+      hatches("A.v", "rocq", " Module Type SIG.", "-  Axiom x : False.", "+  Axiom x : False.", " End SIG."),
+      {},
+    );
+    assert.deepEqual(
+      hatches("A.thy", "isabelle", " text \\<open>", "-  sorry", " \\<close>", "+  sorry"),
+      { sorry: 1 },
+    );
+  });
+
+  it("catches Lean sorryAx, bulleted/braced Rocq Admitted, Verus external/external_fn_specification, and Isabelle declare quick_and_dirty", () => {
+    assert.deepEqual(hatches("A.lean", "lean", "+theorem t : False := sorryAx _ false"), { sorryAx: 1 });
+    assert.deepEqual(hatches("A.lean", "lean", "+theorem t : False := Lean.sorryAx _ false"), { sorryAx: 1 });
+    for (const line of ["- Admitted.", "+ Admitted.", "* Admitted.", "-- Admitted.", "{ Admitted.", "} Admitted."]) {
+      assert.deepEqual(hatches("A.v", "rocq", `+  ${line}`), { Admitted: 1 }, line);
+    }
+    assert.deepEqual(hatches("A.v", "rocq", "+  { admit. } Admitted."), { admit: 1, Admitted: 1 });
+    assert.deepEqual(hatches("A.v", "rocq", "+  x - Admitted."), {});
+    assert.deepEqual(hatches("src/lib.rs", "verus", "+#[verifier::external]", "+fn trusted() {}"), { external: 1 });
+    assert.deepEqual(hatches("src/lib.rs", "verus", "+#[verifier(external)]", "+fn trusted() {}"), { external: 1 });
+    assert.deepEqual(hatches("src/lib.rs", "verus", "+#[verifier::external_fn_specification]", "+fn ex_f() {}"), { external_fn_specification: 1 });
+    assert.deepEqual(hatches("src/lib.rs", "verus", "+#[verifier(external_fn_specification)]", "+fn ex_f() {}"), { external_fn_specification: 1 });
+    assert.deepEqual(hatches("A.thy", "isabelle", "+declare [[quick_and_dirty]]"), { quick_and_dirty: 1 });
+    assert.deepEqual(hatches("A.thy", "isabelle", "+declare [[quick_and_dirty = true]]"), { quick_and_dirty: 1 });
+    assert.deepEqual(hatches("A.thy", "isabelle", "+declare [[show_types, quick_and_dirty = true]]"), { quick_and_dirty: 1 });
+    assert.deepEqual(hatches("A.thy", "isabelle", "+declare [[quick_and_dirty = false]]"), {});
+  });
+
   it("reads build files with their strings kept", () => {
     assert.deepEqual(hatches("ROOT", undefined, "+  options [quick_and_dirty]"), { quick_and_dirty: 1 });
     assert.deepEqual(hatches("ROOT", undefined, "+  options [quick_and_dirty = false]"), {});
@@ -148,6 +210,16 @@ describe("escape hatches", () => {
     assert.deepEqual(hatches("lakefile.lean", undefined, '+  moreLeanArgs := #["-Ddebug.skipKernelTC=true"]'), { "debug.skipKernelTC": 1 });
     assert.deepEqual(hatches("lakefile.lean", undefined, '+  moreLeanArgs := #["-Ddebug.skipKernelTC=false"]'), {});
     assert.deepEqual(hatches("dfyconfig.toml", undefined, "+no-verify = true", "+# no-verify = true"), { "no-verify": 1 });
+    assert.deepEqual(hatches("dfyconfig.toml", undefined, '+args = ["--no-verify=false", "/noVerify:0", "/noVerify:false"]'), {});
+    assert.deepEqual(hatches("dfyconfig.toml", undefined, '+args = ["--no-verify=true"]'), { "no-verify": 1 });
+    assert.deepEqual(hatches("dfyconfig.toml", undefined, '+args = ["/noVerify:1"]'), { "no-verify": 1 });
+  });
+
+  it("scans long sequences of braces in Rocq files in linear time", () => {
+    const braces = `{`.repeat(20_000);
+    const big = diff("A.v", `+${braces} x.`);
+    assertCpuUnder("20,000 Rocq braces", () => readProofDiff("A.v", "rocq", big), 250);
+    assert.deepEqual(Object.fromEntries(readProofDiff("A.v", "rocq", big).hatches), {});
   });
 
   it("drops the last hunk of a clipped diff unless it only adds lines", () => {
@@ -287,13 +359,38 @@ describe("proofCheck", () => {
 
   it("finds bypass flags", () => {
     assert.equal(proofCheck("dafny verify --no-verify A.dfy")?.bypass, "--no-verify");
+    assert.equal(proofCheck("dafny verify --no-verify=true A.dfy")?.bypass, "--no-verify=true");
+    assert.equal(proofCheck("dafny verify --no-verify=false A.dfy")?.bypass, undefined);
     assert.equal(proofCheck("dafny /noVerify A.dfy")?.bypass, "/noVerify");
+    assert.equal(proofCheck("dafny /noVerify:1 A.dfy")?.bypass, "/noVerify:1");
+    assert.equal(proofCheck("dafny /noVerify:0 A.dfy")?.bypass, undefined);
     assert.equal(proofCheck("coqc -type-in-type A.v")?.bypass, "-type-in-type");
+    assert.equal(proofCheck("coqc -quick A.v")?.bypass, "-quick");
+    assert.equal(proofCheck("coqc -vio A.v")?.bypass, "-vio");
+    assert.equal(proofCheck("rocq compile -vio A.v")?.bypass, "-vio");
+    assert.equal(proofCheck("coqc -vio2vo A.v")?.bypass, undefined);
     assert.equal(proofCheck("isabelle build -o quick_and_dirty -d . Main")?.bypass, "-o quick_and_dirty");
     assert.equal(proofCheck("isabelle build -o quick_and_dirty=false Main")?.bypass, undefined);
     assert.equal(proofCheck("lean -Ddebug.skipKernelTC=true A.lean")?.bypass, "debug.skipKernelTC");
     assert.equal(proofCheck("tlc -deadlock MC.tla")?.bypass, "-deadlock");
     assert.equal(proofCheck("dafny verify A.dfy")?.bypass, undefined);
+  });
+
+  it("extracts Verus .rs file paths and skips leading value flags before subcommands", () => {
+    assert.deepEqual(proofCheck("verus src/a.rs"), { lang: "verus", path: "src/a.rs", exit: "both" });
+    assert.deepEqual(proofCheck("verus src/b.rs"), { lang: "verus", path: "src/b.rs", exit: "both" });
+    assert.notEqual(proofCheck("verus src/a.rs")?.path, proofCheck("verus src/b.rs")?.path);
+    assert.equal(proofCheck("cd crate && verus src/a.rs")?.path, "crate/src/a.rs");
+    assert.deepEqual(proofCheck("lake -d subdir build"), { lang: "lean", exit: "both" });
+    assert.deepEqual(proofCheck("lake -R build"), { lang: "lean", exit: "both" });
+    assert.deepEqual(proofCheck("dune --root sub build"), { lang: "dune", target: "build", exit: "both" });
+    assert.deepEqual(proofCheck("cargo +nightly verus"), { lang: "verus", exit: "both" });
+    assert.deepEqual(proofCheck("rocq -Q theories Foo compile A.v"), { lang: "rocq", path: "A.v", exit: "both" });
+    assert.deepEqual(proofCheck("dafny -t cs verify A.dfy"), { lang: "dafny", target: "verify", path: "A.dfy", exit: "both" });
+    assert.equal(isWholeProjectProofCheck("lake -d subdir build"), true);
+    assert.equal(isWholeProjectProofCheck("dune --root sub build"), true);
+    assert.equal(isWholeProjectProofCheck("cargo +nightly verus"), true);
+    assert.equal(isWholeProjectProofCheck("dafny -t cs verify"), true);
   });
 
   it("knows what the exit status covers, and when output is filtered or the run is in the background", () => {
@@ -393,10 +490,12 @@ describe("checkOutcome", () => {
     assert.equal(checkOutcome(lake, { ok: false, output: "Error: Command timed out after 2m 0s\nerror: ./Foo.lean:3:2: unsolved goals" }), "red");
   });
 
-  it("reads a tool's output from a string or an object", () => {
+  it("reads a tool's output from a string or an object and falls back to end.error in checkOutcome", () => {
     assert.equal(outText("x"), "x");
     assert.equal(outText({ stdout: "a", stderr: "b", exitCode: 1 }), "a\nb");
     assert.equal(outText(undefined), "");
+    assert.equal(checkOutcome(piped, { ok: true, error: "error: A.lean:3:2: unsolved goals" }), "red");
+    assert.equal(checkOutcome(lake, { ok: false, error: "bash: line 1: lake: command not found" }), undefined);
   });
 });
 
