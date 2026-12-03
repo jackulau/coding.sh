@@ -24,7 +24,13 @@ export function cliError(e: unknown): unknown {
   return new CliError(e.message, { reason: "error" });
 }
 
-const TARGET_HELP = "session:<id>, event:<id>, case:<id> or run:<id> (an eval run, run_…)";
+const TARGET_HELP = "session:<id>, event:<id>, case:<id> or run:<id> (an eval run or fan-out run id)";
+
+/** Whether `id` names a stored eval run or any session's fan-out runId. */
+async function runExists(ctx: Context, id: string): Promise<boolean> {
+  if ((await ctx.index.listRuns()).some((r) => r.id === id)) return true;
+  return (await ctx.index.listSessions({ runId: id, limit: 1 })).length > 0;
+}
 
 /** Whether any version of any dataset has a case with this id. */
 async function caseExists(ctx: Context, id: string): Promise<boolean> {
@@ -44,8 +50,11 @@ async function resolveTarget(ctx: Context, raw: string, exists = false): Promise
   if ((SCORE_TARGETS as readonly string[]).includes(kind)) {
     const id = raw.slice(colon + 1);
     if (!id) throw new UsageError(`${kind}: needs an id, e.g. ${kind}:abc123`, { reason: "bad_arg" });
-    if (kind === "run" && exists && !(await ctx.index.listRuns()).some((r) => r.id === id)) {
-      throw new CliError(`run not found: ${id}`, { reason: "not_found", next: ["A run id is an eval run's run_… id. Score a session instead:", "coding.sh score add latest outcome true"] });
+    if (kind === "run" && exists && !(await runExists(ctx, id))) {
+      throw new CliError(`run not found: ${id}`, {
+        reason: "not_found",
+        next: ["A run id is an eval run's run_… id or a fan-out run's id (CODING_SH_RUN_ID). Score a session instead:", "coding.sh score add latest outcome true"],
+      });
     }
     if (kind === "case" && exists && !(await caseExists(ctx, id))) {
       throw new CliError(`case not found: ${id}`, { reason: "not_found", next: ["A case id is the id of a case in a dataset. List the datasets:", "coding.sh dataset list"] });

@@ -258,11 +258,22 @@ export interface ScoreFilter {
   sessionId?: string;
   name?: string;
   source?: ScoreSource;
+  by?: string;
   /** ts >= since, ts < until. */
   since?: number;
   until?: number;
   /** The newest this many. */
   limit?: number;
+}
+
+/** IndexStore.deleteScores filter. At least one field must be set; every set field narrows. */
+export interface ScoreDeleteFilter {
+  id?: string;
+  target?: ScoreTarget;
+  targetId?: string;
+  name?: string;
+  source?: ScoreSource;
+  by?: string;
 }
 
 /**
@@ -557,6 +568,8 @@ export interface IndexStore {
    */
   putScore?(score: Score): Promise<void>;
   listScores?(filter?: ScoreFilter): Promise<Score[]>;
+  /** Deletes scores matching every set field of `filter` and returns how many rows were removed. Throws when every field is undefined. */
+  deleteScores?(filter: ScoreDeleteFilter): Promise<number>;
   /** Upsert by id. Sorted by name, then id. */
   putScoreConfig?(config: ScoreConfig): Promise<void>;
   listScoreConfigs?(): Promise<ScoreConfig[]>;

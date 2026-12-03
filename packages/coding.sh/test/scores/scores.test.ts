@@ -5,10 +5,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
-import type { ScoreConfig } from "../../src/core/types.ts";
+import type { IndexStore, Score, ScoreConfig } from "../../src/core/types.ts";
+import { findSessions } from "../../src/query/run.ts";
+import { parseWhere } from "../../src/query/where.ts";
 import { addScore, addScoreConfig, checkValue, defaultScoreId, parseScore, parseScoreConfig, ScoreError, scoreFilter, whoami } from "../../src/scores/scores.ts";
 import { fixtureSession } from "../../src/store/conformance.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { startViewer } from "../../src/viewer/server.ts";
 
 const d = { by: "me", source: "api" as const, now: 1000 };
@@ -166,5 +169,60 @@ describe("scores", () => {
         await v2.close();
       }
     });
+  });
+
+  describe("ScoreFilter.by and IndexStore.deleteScores", () => {
+    for (const [kind, open] of [
+      ["sqlite", () => SqliteIndexStore.open(":memory:")],
+      ["memory", async () => new MemoryIndexStore()],
+    ] as const) {
+      it(`filters by author and deletes matching scores cleanly (${kind})`, async () => {
+        const store: IndexStore = await open();
+        try {
+          await store.upsertSession(fixtureSession({ id: "s1" }));
+          await store.upsertSession(fixtureSession({ id: "s2", runId: "r-fanout" }));
+          const rows: Score[] = [
+            { id: "a1", target: "session", targetId: "s1", sessionId: "s1", name: "tests-before-done", dataType: "boolean", value: false, source: "monitor", by: "invariant", ts: 10 },
+            { id: "a2", target: "session", targetId: "s1", sessionId: "s1", name: "no-sorry", dataType: "boolean", value: false, source: "monitor", by: "invariant", ts: 20 },
+            { id: "a3", target: "session", targetId: "s1", sessionId: "s1", name: "tests-before-done", dataType: "boolean", value: false, source: "monitor", by: "other-mon", ts: 30 },
+            { id: "a4", target: "run", targetId: "r-fanout", name: "run-budget", dataType: "boolean", value: false, source: "monitor", by: "invariant", ts: 40 },
+            { id: "a5", target: "session", targetId: "s1", sessionId: "s1", name: "tests-before-done", dataType: "boolean", value: false, source: "human", by: "alice", ts: 50 },
+          ];
+          for (const r of rows) await store.putScore!(r);
+
+          // ScoreFilter.by narrows listScores.
+          assert.deepEqual((await store.listScores!({ by: "invariant" })).map((r) => r.id), ["a4", "a2", "a1"]);
+          assert.deepEqual((await store.listScores!({ source: "monitor", by: "invariant", target: "session", targetId: "s1" })).map((r) => r.id), ["a2", "a1"]);
+          assert.deepEqual((await store.listScores!({ by: "other-mon" })).map((r) => r.id), ["a3"]);
+          assert.deepEqual((await store.listScores!({ by: "nobody" })).map((r) => r.id), []);
+
+          // Empty filter is refused so deleteScores can never wipe the table.
+          await assert.rejects(() => store.deleteScores!({}), /at least one filter/);
+          assert.equal((await store.listScores!()).length, 5);
+
+          // Delete by id.
+          assert.equal(await store.deleteScores!({ id: "a2" }), 1);
+          assert.equal(await store.deleteScores!({ id: "a2" }), 0);
+          assert.deepEqual((await store.listScores!({ by: "invariant" })).map((r) => r.id), ["a4", "a1"]);
+
+          // Delete by target + targetId + source + by removes only matching invariant score on s1, updating --where immediately.
+          assert.deepEqual((await findSessions(store, parseWhere("is:violating"))).sessions.map((s) => s.id).sort(), ["s1", "s2"]);
+          assert.equal(await store.deleteScores!({ target: "session", targetId: "s1", source: "monitor", by: "invariant" }), 1);
+          assert.deepEqual((await findSessions(store, parseWhere("is:violating"))).sessions.map((s) => s.id), ["s2"]);
+          assert.deepEqual((await store.listScores!()).map((r) => r.id), ["a5", "a4", "a3"]);
+
+          // Delete by name removes matching scores across sources/authors.
+          assert.equal(await store.deleteScores!({ name: "tests-before-done" }), 2);
+          assert.deepEqual((await store.listScores!()).map((r) => r.id), ["a4"]);
+
+          // Delete remaining run invariant score.
+          assert.equal(await store.deleteScores!({ target: "run", targetId: "r-fanout", by: "invariant" }), 1);
+          assert.deepEqual(await store.listScores!(), []);
+          assert.deepEqual((await findSessions(store, parseWhere("is:violating"))).sessions, []);
+        } finally {
+          await store.close();
+        }
+      });
+    }
   });
 });

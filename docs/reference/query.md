@@ -89,6 +89,7 @@ test each hit.
 | `proof.escapes` | session | Remaining proof escape hatches (`sorry`, `Admitted`, …) in proof sessions | `proof.escapes>0` |
 | `proof.oscillating` | session | Consecutive repeated failing proof checks in proof sessions | `proof.oscillating>=2` |
 | `unverified.edits` | session | Longest streak of file edits with no mechanical check in between | `unverified.edits>=5` |
+| `invariant` | session | Violated invariant name (on the session or its run; boolean `monitor` scores with `by: "invariant"` and value `false`) | `invariant:tests-before-done` |
 
 ### Cost and token keys
 
@@ -137,7 +138,7 @@ Beside other event keys they match on their own:
 | Key | Level | Matches | Example |
 |---|---|---|---|
 | `has` | session | Has `tests` (test results seen), `cost`, `repo` (a git repo), `error` (a failed tool or model call) or `title` | `has:tests` |
-| `is` | session | Is `root` (top level), `child` (a subagent), `flagged` (a failure flag: no colon, and not `compaction`, `step-retried` or `resumed`), `run` (has a `CODING_SH_RUN_ID`, fan-out or trial), `trial` (from an eval, compare, exp or bench trial) or `ended` | `is:root` |
+| `is` | session | Is `root` (top level), `child` (a subagent), `flagged` (a failure flag: no colon, and not `compaction`, `step-retried` or `resumed`), `run` (has a `CODING_SH_RUN_ID`, fan-out or trial), `trial` (from an eval, compare, exp or bench trial), `ended` or `violating` (has a violated invariant on the session or its run) | `is:root` |
 | `sort` | query | Order by `started` or any number key above; `-` for descending | `sort:-cost` |
 | `limit` | query | Maximum rows | `limit:50` |
 
@@ -197,8 +198,9 @@ On the SQLite index a query becomes one SQL statement, with every value bound as
 `kind`, `tool`, `ok`, `mcp`, `event.duration` and `error` read indexes. Bare words read every
 candidate event, so pair them with an indexed key (`kind:tool.end timeout`) on a large store.
 
-The Postgres and ClickHouse store plugins run every key, `has:`, `is:`, bare words, `sort:`,
-`limit:` and `--facets` in their own database. A plugin older than coding.sh fails on a key it
+The Postgres and ClickHouse store plugins run every session and event key, `has:`, `is:`, bare words,
+`sort:`, `limit:` and `--facets` in their own database, except `invariant:` and `is:violating` (which
+read `scores` and need the SQLite or memory store). A plugin older than coding.sh fails on a key it
 does not know, with reason `unsupported_store`. Event rows (`GET /api/events`) need the SQLite
 store.
 

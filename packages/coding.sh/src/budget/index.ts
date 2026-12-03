@@ -11,7 +11,7 @@ import type { IndexStore, Session } from "../core/types.ts";
 import { paths } from "../core/paths.ts";
 import { matchesPlace, pathKey, pathPlace, scanSessions, TOTALS_SCAN_CAP, type Place, type ScanQuery } from "../mcp/data.ts";
 import { matchesSession } from "../query/match.ts";
-import { needsEvents, parseWhere, type Node } from "../query/where.ts";
+import { needsEvents, needsScores, parseWhere, type Node } from "../query/where.ts";
 
 export const PERIODS = ["day", "week", "month"] as const;
 export type Period = (typeof PERIODS)[number];
@@ -265,8 +265,8 @@ async function whereStatus(index: IndexStore, b: Budget, root: Node, now: number
   const place = placeOf(b);
   const rows: SpendRow[] = [];
   const hits = new Set<string>();
-  // Session keys are answered on the rows the scan reads; event keys and text ask the store's query path.
-  const inMemory = !needsEvents(root);
+  // Session keys are answered on the rows the scan reads; event keys, scores and text ask the store's query path.
+  const inMemory = !needsEvents(root) && !needsScores(root);
   const all = scanSessions(index, { since, topLevel: false }, TOTALS_SCAN_CAP);
   let truncated = false;
   for (;;) {
@@ -373,7 +373,7 @@ export function statuslineWhereStatus(b: Budget, today: readonly Session[], now 
   } catch {
     return undefined;
   }
-  if (!root || b.period !== "day" || needsEvents(root)) return undefined;
+  if (!root || b.period !== "day" || needsEvents(root) || needsScores(root)) return undefined;
   const since = periodStart(b.period, now);
   const inPeriod = today.filter((s) => s.startedAt >= since);
   const place = placeOf(b);
