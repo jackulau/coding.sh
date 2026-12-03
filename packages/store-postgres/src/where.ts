@@ -111,8 +111,8 @@ export const KEY_SQL: Record<string, string[]> = {
   tool: ["e.tool"],
   ok: ["e.ok"],
   mcp: [jstr("e.payload", "server")],
-  // payload.error of a failed call, or the message of an error event.
-  error: [jstr("e.payload", "error"), `(CASE WHEN e.kind = 'error' THEN ${jstr("e.payload", "message")} END)`],
+  // payload.error of a failed call, the message of an error event, or the output of a failed tool call.
+  error: [jstr("e.payload", "error"), `(CASE WHEN e.kind = 'error' THEN ${jstr("e.payload", "message")} END)`, `(CASE WHEN e.kind = 'tool.end' AND e.ok = false THEN ${jstr("e.payload", "output")} END)`],
   "event.duration": ["e.duration_ms"],
   // Read from the session's start event; the SDKs' trace() records its user as userId.
   user: ["user", "userId"].map((f) => `(CASE WHEN e.kind = 'session.start' THEN ${jstr("e.payload", f)} END)`),

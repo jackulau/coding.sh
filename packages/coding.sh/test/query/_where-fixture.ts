@@ -29,9 +29,11 @@ export function fixture(): { sessions: Session[]; events: AgentEvent[] } {
     tool("s2", 3, "tool.end", { tool: "mcp__github__search", ok: true }, { durationMs: 1200 }),
     tool("s2", 4, "tool.end", { tool: "Read", ok: true }),
     event("s3", 1, { payload: { text: "hello there migration" } }),
-    tool("s3", 2, "tool.end", { tool: "Bash", ok: true }, { durationMs: 10 }),
+    // A call that succeeded: its output is not error text.
+    tool("s3", 2, "tool.end", { tool: "Bash", ok: true, output: "no TypeError here" }, { durationMs: 10 }),
     tool("s4", 1, "tool.end", { tool: "Bash", ok: false, error: "permission denied" }),
-    tool("s4", 2, "tool.end", { tool: "Grep", ok: false }),
+    // Claude Code, Codex, Cursor, OpenCode and T3 Code put a failed call's text in output, with no error.
+    tool("s4", 2, "tool.end", { tool: "Grep", ok: false, output: "TypeError: cannot read properties of undefined" }),
     { ...event("s4", 3, { agent: "codex", kind: "llm.call", payload: { ok: false, statusCode: 429 } }) },
     // An error event carries its text in payload.message, not payload.error.
     event("s2", 9, { agent: "claude-code", kind: "error", payload: { message: "Quota exceeded for this model" } }),
@@ -194,6 +196,9 @@ export const QUERIES = [
   "error:*denied",
   "error:quota",
   'error:"*exceeded for*"',
+  "error:typeerror",
+  "-error:typeerror",
+  "error:*properties* tool:Grep",
   'dir:"/work/*"',
   'dir:"/work/\\*"',
   'title:"done*now"',

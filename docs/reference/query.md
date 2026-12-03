@@ -111,11 +111,19 @@ test each hit.
 | `tool` | event | Tool name | `tool:Bash` |
 | `ok` | event | The tool call or model call succeeded | `ok:false` |
 | `mcp` | event | MCP server of a tool call | `mcp:github` |
-| `error` | event | Error text of a failed call, or an error event's message, contains (case-insensitive) | `error:ENOENT` |
+| `error` | event | Error text of a failed call (its error, or a failed tool call's output), or an error event's message, contains (case-insensitive) | `error:ENOENT` |
 | `event.duration` | event | Event duration | `event.duration>30s` |
 | `user` | event | User the app named (the SDKs' `trace()` user id, `langfuse.user.id`, `user.id` or `enduser.id`) | `user:alice` |
 | `env` | event | Deployment environment (`langfuse.environment` or `deployment.environment.name`) | `env:production` |
 | `release` | event | Release or app version (`langfuse.release` or `service.version`) | `release:v1.4.*` |
+
+`error` reads a failed tool call's output as well as its error. Claude Code, Codex, Cursor, OpenCode,
+pi and T3 Code keep a failed call's text in its output, so `error:TypeError` finds a Bash call that
+failed with a TypeError.
+
+Only the start of the output that is stored with the event is read (1 to 1.5 KB; the rest is in a
+blob), so text further into a long output does not match. The output of a call that succeeded never
+matches.
 
 `user`, `env` and `release` read a session's start events, where the OpenTelemetry receiver puts the
 attributes of a trace's root span or resource, and the SDKs' `trace()` puts its user id. An SDK
