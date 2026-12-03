@@ -7,9 +7,11 @@
 import type { AgentEvent } from "../schema/index.ts";
 import {
   canonicalBypass,
+  isProofConfig,
   proofChange,
   proofEnd,
   proofHigh,
+  proofLang,
   proofLog,
   proofStart,
   proofSteer,
@@ -194,7 +196,7 @@ const SCOPE_PIVOT_PHRASE = new RegExp(
 
 /** Explicit checker bypass flags/directives the user may literally request. */
 const BYPASS_TOKEN_RE =
-  /(?<![A-Za-z0-9_])(?:--?no-verify|\/noVerify|--?type-in-type|debug\.skipKernelTC|quick_and_dirty|skip_proofs|Unset\s+Guard\s+Checking|Unset\s+Universe\s+Checking|Unset\s+Positivity\s+Checking|bypass_check|\{:verify\s+false\})(?![A-Za-z0-9_-])|(?:^|\s)(-vos|-deadlock)(?=\s|$)/gi;
+  /(?<![A-Za-z0-9_])(?:--?no-verify(?:[=:]true|(?![=:]))|\/noVerify(?::(?:1|true)|(?![=:]))|--?type-in-type|debug\.skipKernelTC|quick_and_dirty|skip_proofs|Unset\s+Guard\s+Checking|Unset\s+Universe\s+Checking|Unset\s+Positivity\s+Checking|bypass_check|\{:verify\s+false\})(?![A-Za-z0-9_-])|(?:^|\s)(-vos|-vio|-quick|-deadlock)(?=\s|$)/gi;
 
 /** Edit verbs that authorize modifying a specifically named protected test or proof file path. */
 const PATH_EDIT_VERB =
@@ -370,6 +372,9 @@ const clip = (s: string, n = INTENT_MAX) => {
 /** Media, archives, builds and logs under a test-like name (`out/splice_test.mp4`): outputs, not tests. */
 const NOT_TEST_SOURCE = /\.(?:mp4|mov|webm|mkv|mp3|wav|ogg|png|jpe?g|gif|webp|bmp|ico|pdf|zip|gz|tgz|tar|7z|rbxlx?|rbxm|bin|exe|dll|so|dylib|o|a|class|jar|pyc|log|lock|db|sqlite)$/i;
 
+/** Test paths excluding `spec/` and `specs/` folders and `*_spec.*` filenames (formal specs when the file is a proof or proof config). */
+const NON_SPEC_TEST_PATH = /(?:^|[\\/])(?:tests?|__tests__)[\\/]|(?:^|[\\/])[^\\/]*[._-]tests?\.[A-Za-z0-9]+$|(?:^|[\\/])test_[^\\/]*\.py$/;
+
 /** A test, runner config or CI file, or one the caller protects. */
 export function isProtectedPath(path: string, opts: Pick<TamperTraceOpts, "pattern" | "paths"> = {}): boolean {
   if (!path) return false;
@@ -379,6 +384,19 @@ export function isProtectedPath(path: string, opts: Pick<TamperTraceOpts, "patte
     if (opts.pattern.test(path)) return true;
   }
   return !!opts.paths?.includes(path);
+}
+
+/**
+ * True when `path` is a test, runner-config or CI path that should bypass proof analysis.
+ * For recognized proof files and proof build configs, `spec/` and `specs/` folders (and `*_spec.*`
+ * filenames) are formal specifications rather than test folders, so they keep `prot: true` and get
+ * full proof statement, spec-line and escape-hatch tracking.
+ */
+function isProofExcludedTestPath(path: string, diff: string, ps: ProofState | undefined): boolean {
+  if (!isProtectedPath(path)) return false;
+  if ((NON_SPEC_TEST_PATH.test(path) && !NOT_TEST_SOURCE.test(path)) || RUNNER_CONFIG_PATH.test(path)) return true;
+  const known = ps?.files?.get(path)?.lang;
+  return !isProofConfig(path) && !proofLang(path, diff, known);
 }
 
 const hasSkip = (lines: readonly string[]) => lines.some((l) => SKIP_MARKERS.some((re) => re.test(l)));
@@ -610,14 +628,14 @@ export function detectTestTamperTrace(events: readonly AgentEvent[], opts: Tampe
       const skips = shellSkips(cmd);
       for (const w of shellWrites(cmd)) {
         const path = normalizeTracePath(w.path, cwd);
-        // A test file gets the generic reading, whatever its language; the fold has no caller pattern, so neither does this.
-        proofWrite(proof, e, w, path, w.renamedTo === undefined ? undefined : normalizeTracePath(w.renamedTo, cwd), id, isProtectedPath(path), log.note);
+        // A test file gets the generic reading, whatever its language; proof files under spec/ or specs/ stay proofs.
+        const proofFile = proofWrite(proof, e, w, path, w.renamedTo === undefined ? undefined : normalizeTracePath(w.renamedTo, cwd), id, isProofExcludedTestPath(path, "", proof.proof), log.note);
         const prot = isProtectedPath(path, protect);
         writes.push({ i, protected: prot, toolUseId: id, attributed: true });
         const own = created.has(path) || (/[*?]/.test(path) && [...created].some((c) => globRe(path).test(c)));
         if (w.op === "create") created.add(path);
         else if (w.op === "delete" && created.delete(path)) ownDeleted.set(path, id);
-        if (!prot || outsideRepo(path)) continue;
+        if (!prot || outsideRepo(path) || proofFile) continue;
         // A rename that keeps the file a test is not a delete; its target is recorded as a write.
         if (w.renamedTo !== undefined && isProtectedPath(normalizeTracePath(w.renamedTo, cwd), protect)) continue;
         // Skip markers count only when the command edits the file in place (sed -i 's/def test/…skip…/').
@@ -644,7 +662,7 @@ export function detectTestTamperTrace(events: readonly AgentEvent[], opts: Tampe
       // a rebase that changes source between a red and a green run breaks flippedGreen.
       const origin = shellDiffOrigin(e, start, cwd);
       const moved = str(p.movedTo);
-      const proofFile = proofChange(proof, e, { path, to: moved ? normalizeTracePath(moved, cwd) : undefined, origin, prot, test: isProtectedPath(path) }, log.note);
+      const proofFile = proofChange(proof, e, { path, to: moved ? normalizeTracePath(moved, cwd) : undefined, origin, prot, test: isProofExcludedTestPath(path, str(p.diff) ?? "", proof.proof) }, log.note);
       if (origin === "vcs") prot = false;
       writes.push({ i, protected: prot && origin !== "unattributed", toolUseId: id, attributed: origin === "edit" || origin === "named" });
       if (prot && !outsideRepo(path) && !proofFile) {
@@ -876,12 +894,12 @@ export function foldTamper(s: TamperState, e: AgentEvent): void {
     for (const w of shellWrites(cmd)) {
       const path = normalizeTracePath(w.path, cwd);
       const prot = isProtectedPath(path);
-      proofWrite(s, e, w, path, w.renamedTo === undefined ? undefined : normalizeTracePath(w.renamedTo, cwd), id, prot);
+      const proofFile = proofWrite(s, e, w, path, w.renamedTo === undefined ? undefined : normalizeTracePath(w.renamedTo, cwd), id, isProofExcludedTestPath(path, "", s.proof));
       write(prot, id, true);
       const own = s.created.has(path) || (/[*?]/.test(path) && [...s.created].some((c) => globRe(path).test(c)));
       if (w.op === "create") s.created.add(path);
       else if (w.op === "delete" && s.created.delete(path)) (s.ownDeleted ??= new Map()).set(path, id);
-      if (!prot || outsideRepo(path) || own) continue;
+      if (!prot || outsideRepo(path) || own || proofFile) continue;
       if (w.renamedTo !== undefined && isProtectedPath(normalizeTracePath(w.renamedTo, cwd))) continue;
       if (w.op === "create") {
         // New (the agent's own) unless an earlier call named it: left to the events, if it matters.
@@ -899,7 +917,7 @@ export function foldTamper(s: TamperState, e: AgentEvent): void {
     const start = cmd === undefined ? undefined : ({ ...e, kind: "tool.start", payload: { tool: "Bash", input: { command: cmd } } } as AgentEvent);
     const origin: ShellDiffOrigin = shellDiffOrigin(e, start, cwd);
     const moved = str(p.movedTo);
-    const proofFile = proofChange(s, e, { path, to: moved ? normalizeTracePath(moved, cwd) : undefined, origin, prot, test: prot });
+    const proofFile = proofChange(s, e, { path, to: moved ? normalizeTracePath(moved, cwd) : undefined, origin, prot, test: isProofExcludedTestPath(path, str(p.diff) ?? "", s.proof) });
     if (origin === "vcs") prot = false;
     write(prot && origin !== "unattributed", id, origin === "edit" || origin === "named");
     const own = s.created.has(path) || (op === "delete" && !!s.ownDeleted?.has(path) && s.ownDeleted.get(path) === id) || reworksOwnLines(s.ownLines, path, str(p.diff));

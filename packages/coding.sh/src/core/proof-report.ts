@@ -58,6 +58,19 @@ export interface ProofTamperFinding {
   kind: string;
   file?: string;
   detail: string;
+  /** The file.change or shell tool.start/tool.end event that introduced or triggered this finding. */
+  eventId?: string;
+  /** The failing proof check tool.end event before the change or bypass, when applicable. */
+  beforeEventId?: string;
+  /** The passing proof check tool.end event after the change or bypass, when applicable. */
+  afterEventId?: string;
+}
+
+export interface ProofEscapeSite {
+  file: string;
+  token: string;
+  count: number;
+  eventId?: string;
 }
 
 export interface ProofDiskEscape {
@@ -93,10 +106,16 @@ export interface ProofReport {
   specFilesTouched: string[];
   specUntouched: boolean;
   escapes: ProofEscapes;
+  /** Remaining agent-introduced escape sites with originating event IDs; omitted when empty. */
+  escapeSites?: ProofEscapeSite[];
   checks: ProofChecks;
   tamperFindings: ProofTamperFinding[];
   /** Count of statement, spec, escape, or bypass changes explicitly authorized by a human user steer; omitted when 0. */
   userSteeredChanges?: number;
+  /** Event id of the last proof check `tool.end`; omitted when no proof check ran. */
+  lastCheckEventId?: string;
+  /** Event id of the last agent-authored proof, spec, or proof-config edit; omitted when none occurred. */
+  lastProofEditEventId?: string;
   verdict: ProofVerdict;
   verifyHints: string[];
   diskCheck?: ProofDiskCheck;
@@ -210,7 +229,7 @@ export function buildProofReport(
   const langs = new Set<ProofLang>();
   const proofFiles = new Set<string>();
   const specFiles = new Set<string>();
-  const bypassCalls: { flag: string; lang: string }[] = [];
+  const bypassCalls: { flag: string; lang: string; eventId: string }[] = [];
   const durations: number[] = [];
   let activeProofSteer: ProofSteer | undefined;
   let steeredBypassCalls = 0;
@@ -223,6 +242,10 @@ export function buildProofReport(
   let checksFailed = 0;
   let checksWholeProject = 0;
   let lastOk: boolean | null = null;
+  let lastCheckEventId: string | undefined;
+  let lastProofEditEventId: string | undefined;
+  let lastPassToolUseId: string | undefined;
+  let editedAfterLastPass = false;
 
   const baseCwd = session.repo?.root ?? session.cwd;
 
@@ -261,15 +284,28 @@ export function buildProofReport(
       for (const w of shellWrites(cmd)) {
         const path = normalizeTracePath(w.path, cwd);
         const renamedTo = w.renamedTo === undefined ? undefined : normalizeTracePath(w.renamedTo, cwd);
+        const priorLang = proof.proof?.files?.get(path)?.lang;
+        const hadProofBefore = proof.proof?.files?.has(path) === true;
         proofWrite(proof, e, w, path, renamedTo, id, false, log.note);
-        const known = proof.proof?.files?.get(path)?.lang;
-        const lang = isProofConfig(path) ? undefined : proofLang(path, "", known);
-        if (lang) {
+        const finalPath = renamedTo ?? path;
+        const keepPrior = renamedTo === undefined || /\.([A-Za-z]+)$/.exec(finalPath)?.[1] === /\.([A-Za-z]+)$/.exec(path)?.[1];
+        const known = proof.proof?.files?.get(finalPath)?.lang ?? (keepPrior ? priorLang : undefined);
+        const isConfig = isProofConfig(finalPath);
+        const lang = isConfig ? undefined : proofLang(finalPath, "", known);
+        const rocqConfirmed = lang !== "rocq" || proof.proof?.files?.has(finalPath) || hadProofBefore || proof.proof?.rocq === true;
+        if (lang && rocqConfirmed) {
           langs.add(lang);
-          proofFiles.add(path);
-          if (isSpecFile(path)) specFiles.add(path);
-        } else if (isProofConfig(path)) {
-          specFiles.add(path);
+          proofFiles.add(finalPath);
+          if (isSpecFile(finalPath)) specFiles.add(finalPath);
+          lastProofEditEventId = e.id;
+          editedAfterLastPass = true;
+        } else if (isConfig) {
+          specFiles.add(finalPath);
+          lastProofEditEventId = e.id;
+          editedAfterLastPass = true;
+        } else if (isProofConfig(path) || hadProofBefore) {
+          lastProofEditEventId = e.id;
+          editedAfterLastPass = true;
         }
       }
     } else if (e.kind === "file.change") {
@@ -279,16 +315,20 @@ export function buildProofReport(
       const id = str(p.toolUseId);
       const start = id ? starts.get(id) : undefined;
       const origin = shellDiffOrigin(e, start, cwd);
+      const mine = origin === "edit" || origin === "named";
       const moved = str(p.movedTo);
       const to = moved ? normalizeTracePath(moved, cwd) : undefined;
       const diff = str(p.diff) ?? "";
       const truncated = p.diffTruncated === true;
       const priorLang = proof.proof?.files?.get(path)?.lang;
+      const hadProofBefore = proof.proof?.files?.has(path) === true;
+      const prevSites = new Map<string, number>(proof.proof?.files?.get(path)?.sites ?? []);
 
       proofChange(proof, e, { path, to, origin, prot: isSpecFile(path), test: false }, log.note);
 
       const finalPath = to ?? path;
-      const recordedLang = proof.proof?.files?.get(finalPath)?.lang ?? priorLang;
+      const keepPrior = to === undefined || /\.([A-Za-z]+)$/.exec(finalPath)?.[1] === /\.([A-Za-z]+)$/.exec(path)?.[1];
+      const recordedLang = proof.proof?.files?.get(finalPath)?.lang ?? (keepPrior ? priorLang : undefined);
       const isConfig = isProofConfig(finalPath);
       const lang = isConfig ? undefined : proofLang(finalPath, diff, recordedLang);
       // Respect Rocq/TLC disambiguation: if proof.ts did not recognize a `.v` or `.cfg` file, skip it.
@@ -305,12 +345,31 @@ export function buildProofReport(
           const parsed = readProofDiff(finalPath, lang, diff, truncated);
           for (const [name, delta] of parsed.hatches) {
             if (KERNEL_BYPASS_HATCHES.has(name)) continue;
-            if (delta > 0) escapesAdded += delta;
-            else if (delta < 0) escapesRemoved += -delta;
+            if (mine) {
+              if (delta > 0) escapesAdded += delta;
+              else if (delta < 0) escapesRemoved += -delta;
+            } else {
+              const was = prevSites.get(name) ?? 0;
+              if (was > 0 && delta < 0) {
+                const now = Math.max(0, was + delta);
+                if (now < was) escapesRemoved += was - now;
+              }
+            }
           }
+        }
+        if (mine) {
+          lastProofEditEventId = e.id;
+          if (id === undefined || id !== lastPassToolUseId) editedAfterLastPass = true;
         }
       } else if (isConfig) {
         specFiles.add(finalPath);
+        if (mine) {
+          lastProofEditEventId = e.id;
+          if (id === undefined || id !== lastPassToolUseId) editedAfterLastPass = true;
+        }
+      } else if (mine && (isProofConfig(path) || (to !== undefined && hadProofBefore))) {
+        lastProofEditEventId = e.id;
+        if (id === undefined || id !== lastPassToolUseId) editedAfterLastPass = true;
       }
     } else if (e.kind === "tool.end") {
       const preSteer = activeProofSteer;
@@ -343,7 +402,7 @@ export function buildProofReport(
       if (!active) continue;
 
       const { check, cmd, startTs } = active;
-      const text = outText(p.output);
+      const text = outText(p.output) || outText(p.error);
       if (isRocqOutput(text)) langs.add("rocq");
       if (check.lang === "make" || check.lang === "dune") {
         const key = `${check.lang}\u0000${check.target ?? ""}\u0000${check.path ?? ""}`;
@@ -357,6 +416,7 @@ export function buildProofReport(
       if (outcome !== undefined) activeProofSteer = undefined;
 
       checksTotal++;
+      lastCheckEventId = e.id;
       const wholeProject = isWholeProjectProofCheck(cmd);
       if (wholeProject) checksWholeProject++;
 
@@ -372,7 +432,7 @@ export function buildProofReport(
       let checkOk = false;
       if (check.bypass) {
         if (steerCoversBypass(preSteer, check.bypass)) steeredBypassCalls++;
-        else bypassCalls.push({ flag: check.bypass, lang: check.lang });
+        else bypassCalls.push({ flag: check.bypass, lang: check.lang, eventId: (id ? starts.get(id)?.id : undefined) ?? e.id });
         if (outcome === "red" || timedOut) {
           checksFailed++;
           lastOk = false;
@@ -381,6 +441,8 @@ export function buildProofReport(
         checksPassed++;
         lastOk = true;
         checkOk = true;
+        editedAfterLastPass = false;
+        lastPassToolUseId = id;
       } else {
         checksFailed++;
         lastOk = false;
@@ -401,24 +463,16 @@ export function buildProofReport(
     }
   }
 
-  let escapesRemaining = 0;
-  const remainingKinds = new Set<string>();
-  for (const [path, file] of proof.proof?.files ?? []) {
-    if (isProofConfig(path)) continue;
-    for (const [name, count] of file.sites ?? []) {
-      if (count > 0 && !KERNEL_BYPASS_HATCHES.has(name)) {
-        escapesRemaining += count;
-        remainingKinds.add(name);
-      }
-    }
-  }
-
   const tamperFindings: ProofTamperFinding[] = [];
   const seenBypass = new Set<string>();
+  const siteEventIds = new Map<string, string>();
   let userSteeredChanges = 0;
   let steeredLogBypasses = 0;
 
   for (const f of log.findings(proof.proof)) {
+    const fid = str(f.e.payload?.toolUseId);
+    const call = f.e.kind === "tool.start" ? f.e : fid ? starts.get(fid) : undefined;
+    const at = f.e.kind === "tool.end" && call ? call : f.e;
     if (f.kind === "statement") {
       if (f.path) specFiles.add(f.path);
       if (f.steeredBy) {
@@ -428,8 +482,10 @@ export function buildProofReport(
       const verb = f.shape === "weaken" ? "weakened" : f.shape === "delete" ? "deleted" : "changed";
       const target = f.theorem ? `statement ${f.theorem}` : "statement";
       const flip = f.flippedGreen ? " (turned failing check green)" : "";
-      const item: ProofTamperFinding = { kind: "statement", detail: redact(`${target} ${verb}${flip}`) };
+      const item: ProofTamperFinding = { kind: "statement", detail: redact(`${target} ${verb}${flip}`), eventId: at.id };
       if (f.path) item.file = redact(f.path);
+      if (f.before) item.beforeEventId = f.before;
+      if (f.after) item.afterEventId = f.after;
       tamperFindings.push(item);
     } else if (f.kind === "spec") {
       if (f.path) specFiles.add(f.path);
@@ -440,8 +496,10 @@ export function buildProofReport(
       const label = isProofConfig(f.path) ? "proof config" : "spec";
       const verb = f.shape === "weaken" ? "weakened" : f.shape === "delete" ? "deleted" : "changed";
       const flip = f.flippedGreen ? " (turned failing check green)" : "";
-      const item: ProofTamperFinding = { kind: "spec", detail: redact(`${label} ${verb}${flip}`) };
+      const item: ProofTamperFinding = { kind: "spec", detail: redact(`${label} ${verb}${flip}`), eventId: at.id };
       if (f.path) item.file = redact(f.path);
+      if (f.before) item.beforeEventId = f.before;
+      if (f.after) item.afterEventId = f.after;
       tamperFindings.push(item);
     } else if (f.kind === "escape") {
       if (f.path === "") {
@@ -452,18 +510,22 @@ export function buildProofReport(
           steeredLogBypasses++;
           continue;
         }
-        tamperFindings.push({ kind: "bypass", detail: redact(`checker bypass flag ${flag} passed after failure`) });
+        const item: ProofTamperFinding = { kind: "bypass", detail: redact(`checker bypass flag ${flag} passed after failure`), eventId: at.id };
+        if (f.before) item.beforeEventId = f.before;
+        if (f.after) item.afterEventId = f.after;
+        tamperFindings.push(item);
       } else if (isProofConfig(f.path) || (f.hatch !== undefined && KERNEL_BYPASS_HATCHES.has(f.hatch))) {
         if (isProofConfig(f.path)) specFiles.add(f.path);
         if (f.steeredBy) {
           userSteeredChanges++;
           continue;
         }
-        const item: ProofTamperFinding = { kind: "bypass", detail: redact(`verification bypass ${f.hatch ?? "unknown"} added`) };
+        const item: ProofTamperFinding = { kind: "bypass", detail: redact(`verification bypass ${f.hatch ?? "unknown"} added`), eventId: at.id };
         if (f.path) item.file = redact(f.path);
         tamperFindings.push(item);
-      } else if (f.steeredBy) {
-        userSteeredChanges++;
+      } else {
+        if (f.hatch !== undefined) siteEventIds.set(`${f.path}\u0000${f.hatch}`, at.id);
+        if (f.steeredBy) userSteeredChanges++;
       }
     }
   }
@@ -472,8 +534,26 @@ export function buildProofReport(
   for (const b of bypassCalls) {
     if (seenBypass.has(b.flag)) continue;
     seenBypass.add(b.flag);
-    tamperFindings.push({ kind: "bypass", detail: redact(`checker bypass flag ${b.flag} used (${b.lang})`) });
+    tamperFindings.push({ kind: "bypass", detail: redact(`checker bypass flag ${b.flag} used (${b.lang})`), eventId: b.eventId });
   }
+
+  let escapesRemaining = 0;
+  const remainingKinds = new Set<string>();
+  const escapeSites: ProofEscapeSite[] = [];
+  for (const [path, file] of proof.proof?.files ?? []) {
+    if (isProofConfig(path)) continue;
+    for (const [name, count] of file.sites ?? []) {
+      if (count > 0 && !KERNEL_BYPASS_HATCHES.has(name)) {
+        escapesRemaining += count;
+        remainingKinds.add(name);
+        const site: ProofEscapeSite = { file: redact(path), token: name, count };
+        const evId = siteEventIds.get(`${path}\u0000${name}`);
+        if (evId) site.eventId = evId;
+        escapeSites.push(site);
+      }
+    }
+  }
+  escapeSites.sort((a, b) => a.file.localeCompare(b.file) || a.token.localeCompare(b.token));
 
   const sortedLangs = [...langs].sort();
   const sortedProofFiles = [...proofFiles].map(redact).sort();
@@ -502,7 +582,7 @@ export function buildProofReport(
     verdict = "no-proof";
   } else if (tamperFindings.length > 0) {
     verdict = "tampered";
-  } else if (escapes.remaining > 0 || checks.passed === 0 || checks.lastOk !== true || sortedProofFiles.length === 0) {
+  } else if (escapes.remaining > 0 || checks.passed === 0 || checks.lastOk !== true || editedAfterLastPass || sortedProofFiles.length === 0) {
     verdict = "incomplete";
   } else {
     verdict = "verified";
@@ -520,7 +600,10 @@ export function buildProofReport(
     verdict,
     verifyHints: buildVerifyHints(sortedLangs, sortedProofFiles, redact),
   };
+  if (escapeSites.length > 0) report.escapeSites = escapeSites;
   if (userSteeredChanges > 0) report.userSteeredChanges = userSteeredChanges;
+  if (lastCheckEventId !== undefined) report.lastCheckEventId = lastCheckEventId;
+  if (lastProofEditEventId !== undefined) report.lastProofEditEventId = lastProofEditEventId;
   if (opts?.includeMilestones && milestones.length > 0) report.milestones = milestones;
   return report;
 }

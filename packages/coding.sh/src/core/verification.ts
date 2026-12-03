@@ -227,9 +227,12 @@ function resolveProofLang(s: VerificationState, check: ProofCheck, out: string):
   const fromOut = proofOutputLang(out);
   if (fromOut) return fromOut;
   if (check.lang === "dune" && s.proofLangs.has("rocq")) return "rocq";
-  if (check.lang === "make" && s.proofLangs.size > 0 && check.path && /\.(?:v|lean|dfy|thy|tla|cfg)$/.test(check.path)) {
-    const first = s.proofLangs.values().next().value;
-    if (first) return first;
+  if (check.lang === "make" && s.proofLangs.size > 0 && check.path) {
+    if (/(?:^|\s)\S+\.rs(?=\s|$)/.test(check.path) && s.proofLangs.has("verus")) return "verus";
+    if (/(?:^|\s)\S+\.(?:v|lean|dfy|thy|tla|cfg)(?=\s|$)/.test(check.path)) {
+      const first = s.proofLangs.values().next().value;
+      if (first) return first;
+    }
   }
   return undefined;
 }
@@ -268,7 +271,7 @@ function recordVerusCommandFiles(s: VerificationState, cmd: string, cwd: string 
 function applyCheckOutcome(s: VerificationState, open: OpenCheck, e: AgentEvent, id: string | undefined, failure: ToolFailure | undefined): void {
   const p = e.payload;
   const dur = num(e.durationMs) ?? num(p.durationMs) ?? (open.ts !== undefined && e.ts > open.ts ? e.ts - open.ts : undefined);
-  const out = outText(p.output ?? p.error);
+  const out = outText(p.output) || outText(p.error);
   const alreadyCounted = id !== undefined && s.countedCheckIds.has(id);
   const pLang = open.proof ? resolveProofLang(s, open.proof, out) : undefined;
 
@@ -278,6 +281,21 @@ function applyCheckOutcome(s: VerificationState, open: OpenCheck, e: AgentEvent,
     s.proofLangs.add(pLang);
     s.proofChecks++;
     if (open.wholeProject) s.wholeProjectChecks++;
+    if (open.proof.bypass) {
+      if (outcome === "red") {
+        s.proofFailed++;
+        const sig = normalizeProofErrorSig(pLang, open.proof, out);
+        if (s.lastProofFailSig !== undefined && s.lastProofFailSig === sig) s.oscillatingChecks++;
+        s.lastProofFailSig = sig;
+      }
+      if (!alreadyCounted) {
+        s.checks++;
+        if (outcome === "red") s.failed++;
+        if (id !== undefined) addBoundedSet(s.countedCheckIds, id, RECENT_IDS_MAX);
+      }
+      recordDuration(s, dur);
+      return;
+    }
     if (outcome === "green") {
       s.proofPassed++;
       delete s.lastProofFailSig;
