@@ -644,14 +644,14 @@ describe("compareExperiments on a few cases", () => {
     }
   });
 
-  it("--margin: 4 cases with no change are not shown non-inferior (sign-flip p 1/16 ≥ 0.025)", async () => {
+  it("--margin: 4 cases with no change are not shown non-inferior (the bound for 4 values in [−1, 1] is −100pp)", async () => {
     const d = few(4);
     const all = new Set(ids);
     const c = compareExperiments(await run("a", all, { dataset: d }), await run("b", all, { dataset: d }), { margin: 0.05 });
-    assert.equal(c.nonInferiority!.lower, 0);
-    assert.equal(c.nonInferiority!.p, 0.0625);
+    assert.equal(c.nonInferiority!.lower, -1);
+    assert.equal(c.nonInferiority!.p, 1);
     assert.equal(c.nonInferiority!.nonInferior, false);
-    assert.match(renderComparison(c, { color: false }), /^non-inf B − A ≥ -5\.0pp: no \(95% CI lower bound 0\.0pp > -5\.0pp, sign-flip p=0\.063 ≥ 0\.025 over 4 units\)$/m);
+    assert.match(renderComparison(c, { color: false }), /^non-inf B − A ≥ -5\.0pp: no \(97\.5% lower bound -100\.0pp ≤ -5\.0pp, p=1\.000 ≥ 0\.025 over 4 units\)$/m);
   });
 });
 

@@ -614,18 +614,19 @@ errors unevenly, the gate notes that a task error counts as a failure.
 
 `coding.sh exp compare A B --margin 0.03` is a paired non-inferiority check: is B at most 3pp worse
 than A? Use it to keep a cheaper or faster config only when it gives up no more than the margin.
-B is non-inferior when the lower end of the 95% paired bootstrap interval of B − A (the one the
-`B − A` line prints, over clusters with `--cluster`) lies above −0.03, a one-sided test at 2.5%
-(the confidence-interval form in the CONSORT non-inferiority extension), and an exact one-sided
-sign-flip test of "B − A ≤ −0.03" over the same units (cases, or clusters) also has p below 2.5%.
-A bootstrap bound is too narrow on a few units (4 cases with no change give a bound of exactly 0),
-while the exact test needs at least 6 units to reach 2.5%, so a smaller suite is never shown
-non-inferior. On larger suites the two agree. The report prints `non-inf B − A ≥ -3.0pp: yes (95%
-CI lower bound -1.2pp > -3.0pp, sign-flip p=0.004 < 0.025 over 40 units)` or `no`, and lists cases
+B is non-inferior when a one-sided 97.5% lower bound on the mean of B − A lies above −0.03 (the
+confidence-interval form in the CONSORT non-inferiority extension). The bound is empirical
+Bernstein (`pairedLcb` in `src/stats/reuse.ts`). It holds at any number of units (cases, or
+clusters with `--cluster`), because each difference lies between −1 and 1, and it is wider than the
+bootstrap interval the `B − A` line prints. Cases with no change are weak evidence on their own:
+with no change on any case, a hold within 3pp needs 326 cases, and within 5pp 195. The report
+prints `non-inf B − A ≥ -3.0pp: yes (97.5% lower bound -2.5pp > -3.0pp, p=0.009 < 0.025 over 600
+units)` or `no`, and lists cases
 A passed on every trial that B now passes at most a third of the time, which a mean within the
 margin can hide. It exits 1 unless B is non-inferior; `--json` carries
 `comparison.nonInferiority` (`mean`, `lower`, `p`, `units`, `delta`, `nonInferior`, `n`, `alpha`,
-`hardRegressions`). The test itself is `nonInferiority(diffs, delta)` in `src/stats/tests.ts`.
+`hardRegressions`). `p` is below `alpha` exactly when B is non-inferior. The test itself is
+`nonInferiority(diffs, delta)` in `src/stats/tests.ts`.
 
 ### Grader fields
 
@@ -3039,15 +3040,16 @@ agent loads). The pass rate is always judged. A candidate is:
   `--max-cost-rise none` removes the limit. Only a rise that is itself significant counts, and it
   is compared with the limit by its point estimate;
 - **kept on efficiency** when the pass rate holds within `--margin` (default 2pp: the one-sided
-  95% bootstrap lower bound of the per-task difference is above minus the margin, and an exact
-  one-sided sign-flip test over tasks of "it fell by the margin or more" has p below 0.05, the
-  `hold p` in the reason) and a listed
+  95% empirical-Bernstein lower bound of the per-task difference is above minus the margin, so the
+  `hold p` in the reason is below 0.05) and a listed
   objective is significantly better by at least `--min-gain` (default 10%). Cost, tokens, times and
   turns are compared as per-task log ratios with a one-sided permutation test; size is a byte count.
   Any one of them can keep the candidate, so their p-values are Holm-corrected across the sampled
   measures listed, as `exp metrics` does. The reason prints each kept measure's corrected p
   (`cost / run -40% [-40%, -40%], p 0.004 (Holm over 3 measures: p 0.012)`), and names a measure
   that was significant alone but not after the correction;
+  Tasks with no change are weak evidence: with no change on any task, a hold within 2pp needs 411
+  tasks. On a smaller suite a round that does not hold warns with that count.
 - **rejected** when the pass rate fell and did not hold within the margin, however much cheaper or
   faster it got;
 - **inconclusive** otherwise.
@@ -3118,8 +3120,10 @@ Pareto front (pass rate vs cost / run): r_5f83c31fad (round 1, not kept): 0% pas
 climb: still gaining after 3 rounds (log wealth -0.17 of 3.00; a flat plateau needs at least 21 rounds to show at this suite size)
 ```
 
-This climb ran before the Holm correction. Round 2 was kept on cost / run alone at p 0.031. Now
-that p is corrected across the other measures listed, so round 2 may be inconclusive.
+This log was recorded before the hold test changed and before the Holm correction. It held
+quality on 6 tied tasks (`hold p 0.016`), which says nothing about a task that lost by chance in a
+tie, and kept round 2 on cost / run alone at p 0.031. On 6 tasks the climb now reports rounds 2 and
+3 as `inconclusive`, with a warning that a hold within 2 pts needs 411 tasks.
 
 ### Canary re-test
 

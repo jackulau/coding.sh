@@ -30,6 +30,10 @@ genuine efficiency wins because it cannot prove quality stayed within the margin
 previous message for that hold wrongly implied a quality loss; this round fixes the
 message and adds a note that says the hold is a sample-size problem and names the fix.
 
+Correction: the margin guard was not valid on tied tasks, so §2's "a real loss is never kept" was
+wrong. A candidate 8.3 pts worse was held 23.6% of the time on 6 tasks. The guard now uses a valid
+bound, and a hold on ties alone needs 411 tasks (§2).
+
 ## 1. Does it find real wins?
 
 Promote precision and recall over a mixed population of candidates with known ground truth
@@ -49,13 +53,13 @@ a 5–10 pt edit needs more tasks or trials.
 
 ## 2. Does it avoid regressions?
 
-Yes, on every axis tested.
+Yes for the forgetting guard and the hard-regression screen. The margin guard was not valid on
+tied tasks until a later fix; see the margin guard section below.
 
-- **Margin guard.** A candidate 40% cheaper whose quality drops by a growing amount is kept
-  less and less often, and a real loss is never kept: keep rate **4.4% → 3.6% → 2.0% →
-  0.6% → 0.0%** as the quality drop goes 0 → 2 → 5 → 10 → 20 pts (objectives `cost,pass`,
-  N = 500). The efficiency branch (`judgeObjectives`) requires the quality lower bound to
-  clear `−margin`, so a gain that costs quality is refused.
+- **Margin guard.** A candidate 40% cheaper whose quality drops by a growing amount was kept
+  less and less often: keep rate **4.4% → 3.6% → 2.0% → 0.6% → 0.0%** as the quality drop goes
+  0 → 2 → 5 → 10 → 20 pts (objectives `cost,pass`, N = 500). That study spread the drop over
+  half the tasks, so few tasks tied. It did not test a loss that hides in ties.
 - **Forgetting guard (K8, `checkGuard`).** A candidate that drops even one of 16 tasks an
   earlier kept edit won is blocked 100% of the time; a candidate that holds all of them
   passes. The guard runs the earlier wins through the acceptance gate, so losing solved
@@ -63,6 +67,45 @@ Yes, on every axis tested.
 - **Hard-regression screen.** A task the base solved on every attempt that the candidate
   now mostly fails is caught directly (`hardRegressions`), rejecting the round regardless
   of the net score.
+
+### The margin guard on tied tasks
+
+The guard held quality when a one-sided bootstrap lower bound cleared `−margin` and a sign-flip
+test on `d + margin` gave p below α. Pass-rate differences are mostly exact ties. Each tie became
+`+margin`, which a sign-flip test reads as a gain, so T tied tasks gave p = 2^−T. Its comments
+called it exact; it was not a valid level-α test.
+
+`nonInferiority` (`src/stats/tests.ts`) now uses the empirical-Bernstein lower bound
+(`pairedLcb` in `src/stats/reuse.ts`) at L = ln(2/α). It is valid at any number of tasks for
+differences in [−1, 1], and needs no resampling. A trial-level paired-proportion score test was the
+other option. It treats a task's trials as independent, which they are not, and it has no
+variance when no trial changes, the case that matters here.
+
+The price is power. No valid test can hold quality on a few ties: with all differences 0, any
+level-α bound needs (1 − margin)^n ≤ α, 149 tasks at 2 pts. Empirical Bernstein needs 411
+(`nonInferiorityTasksNeeded`). A climb on a saturated suite of a few dozen tasks keeps nothing on
+efficiency, and its warning names the count.
+
+Hold rates with the real `judgeObjectives`, objectives `cost`, a candidate 30% cheaper, margin
+2 pts, α 0.05, the acceptance gate on. One task in six varies and the rest always pass. Held means
+non-inferior with no hard regression; every held round was kept on efficiency. 4,000 draws per
+cell, seeded `mulberry32(0x5eed2 + 1000·T + k)`.
+
+| Candidate | Code | T=6 k=2 | T=6 k=3 | T=12 k=2 | T=12 k=3 | T=24 k=2 | T=24 k=3 |
+|---|---|---|---|---|---|---|---|
+| Worse: one task 100% → 50% (−8.3 pts) | before | 23.6% | 11.6% | 6.5% | 1.6% | 0.3% | 0.0% |
+| | after | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| Equal, every task always passes | before | 100% | 100% | 100% | 100% | 100% | 100% |
+| | after | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| Equal, one task at 50% in both | before | 68.0% | 65.6% | 48.3% | 43.0% | 22.4% | 18.7% |
+| | after | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+| Better: one task 50% → 100% (+8.3 pts) | before | 100% | 100% | 100% | 100% | 100% | 100% |
+| | after | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% | 0.0% |
+
+The worse row should be at most 5%. Before the fix it was above that at T = 6 and at T = 12,
+k = 2. `test/refine/metaeval.test.ts` keeps the T = 6, k = 2 case (300 seeded rounds, objectives
+`pass`): it held 26.3% before the fix. After the fix, an equal or better cheaper candidate is
+never held at T ≤ 24, so these climbs keep nothing on efficiency.
 
 ## 3. Does it converge?
 
@@ -97,14 +140,10 @@ Mostly yes, with one small-sample caveat worth knowing.
   below the nominal 5%, even though the composite ORs two one-sided tests.
 - **The percentile bootstrap undercovers a little at small n.** The 95% paired-bootstrap CI
   covers 89.3% at n=8, 91.3% at n=12, and 93.3% at n=30 — the known shortfall of the
-  percentile method on small samples. Because the non-inferiority test inverts that same
-  bound, its one-sided size at the margin boundary is 8.3% at n=12, above the nominal 5%.
-  The margin guard is therefore slightly anti-conservative on a tiny suite: it can declare
-  "quality held within the margin" a little more readily than its α claims. This did not
-  translate into over-promotion in the composite decision (§2), because the efficiency
-  branch also requires a separately significant efficiency gain and no hard regression. It
-  is called out here so the number is on record, not hidden; the fix is more tasks or
-  trials, which the climb now says.
+  percentile method on small samples. The non-inferiority test inverted that same bound, and
+  its one-sided size at the margin boundary was 8.3% at n=12, above the nominal 5%. On tied
+  tasks it was far worse (§2). The test now uses an empirical-Bernstein bound instead, which
+  does not undercover at any n.
 
 ## The one weakness, and what changed
 
@@ -123,6 +162,10 @@ interval is too wide to adopt it within the margin at N tasks: add tasks or tria
 the round carries a warning that names the quality lower bound against the margin and the
 fix. The verdict is unchanged — the round is still correctly inconclusive — only the
 explanation is now honest and actionable, which is what keeps the loop moving.
+
+The 4.4% above came from the old hold test. With the valid bound, a cheaper candidate with no
+change in quality is held 0% of the time at 12 tasks, and the warning names the 411 tasks a hold
+within 2 pts needs.
 
 ## Reproduce
 

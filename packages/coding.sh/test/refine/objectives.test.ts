@@ -18,7 +18,8 @@ const opts = { margin: 0.05, minGain: 0.1, seed: 7 };
 
 describe("judgeObjectives", () => {
   it("keeps a cheaper and faster candidate whose pass rate holds (efficiency branch)", () => {
-    const pairs = suite(8, (i) => runs(3, 3, { cost: 0.1 + i * 0.01, wall: 20_000 }), (i) => runs(3, 3, { cost: (0.1 + i * 0.01) * 0.6, wall: 14_000 }));
+    // 165 tied tasks: the fewest that show a hold within 5 pts (nonInferiorityTasksNeeded).
+    const pairs = suite(165, (i) => runs(3, 3, { cost: 0.1 + i * 0.01, wall: 20_000 }), (i) => runs(3, 3, { cost: (0.1 + i * 0.01) * 0.6, wall: 14_000 }));
     const d = judgeObjectives(pairs, { ...opts, objectives: ["cost", "wall"] });
     assert.equal(d.verdict, "keep");
     assert.equal(d.branch, "efficiency");
@@ -31,6 +32,17 @@ describe("judgeObjectives", () => {
     assert.deepEqual(d.warnings, []);
     // The e-detector's per-task gains are the primary objective's relative cut.
     for (const g of d.gains) assert.ok(Math.abs(g - 0.4) < 1e-9);
+    assert.equal(judgeObjectives(pairs.slice(1), { ...opts, objectives: ["cost", "wall"] }).verdict, "inconclusive");
+  });
+
+  it("does not hold quality on 6 tied tasks: the one that lost 8 pts may have tied by chance", () => {
+    // Each task passes 2 of 2 in both arms, as a candidate that drops one task
+    // from 100% to 50% does a quarter of the time. Ties are no evidence of a hold.
+    const pairs = suite(6, () => runs(2, 2, { cost: 0.2 }), () => runs(2, 2, { cost: 0.1 }));
+    const d = judgeObjectives(pairs, { ...opts, margin: 0.02, objectives: ["cost"] });
+    assert.equal(d.quality.nonInferior, false);
+    assert.equal(d.verdict, "inconclusive");
+    assert.match(d.warnings.join("\n"), /with no change on any task, a hold within 2\.0 pts needs 411 tasks/);
   });
 
   it("rejects a much cheaper candidate that loses quality beyond the margin", () => {
@@ -98,7 +110,7 @@ describe("judgeObjectives", () => {
   });
 
   it("is inconclusive when quality holds and nothing got cheaper by the minimum gain", () => {
-    const pairs = suite(8, () => runs(3, 3, { cost: 0.1 }), () => runs(3, 3, { cost: 0.095 }));
+    const pairs = suite(165, () => runs(3, 3, { cost: 0.1 }), () => runs(3, 3, { cost: 0.095 }));
     const d = judgeObjectives(pairs, { ...opts, objectives: ["cost"] });
     assert.equal(d.verdict, "inconclusive");
     assert.match(d.reasons[0]!, /nothing listed got significantly better by 10%/);
@@ -120,22 +132,22 @@ describe("judgeObjectives", () => {
   });
 
   it("judges size from the byte counts and keeps a smaller file of equal quality", () => {
-    const pairs = suite(6, () => runs(2, 2), () => runs(2, 2));
+    const pairs = suite(165, () => runs(2, 2), () => runs(2, 2));
     const d = judgeObjectives(pairs, { ...opts, objectives: ["size"], size: { base: 4000, cand: 1000 } });
     assert.equal(d.verdict, "keep");
     assert.equal(d.branch, "efficiency");
     assert.equal(d.metrics[0]!.relative, -0.75);
-    assert.deepEqual(taskGains(pairs, "size", { base: 4000, cand: 1000 }), Array(6).fill(0.75));
+    assert.deepEqual(taskGains(pairs, "size", { base: 4000, cand: 1000 }), Array(165).fill(0.75));
   });
 
-  it("does not keep a smaller file on 2 tasks: holding quality needs an exact test, not a bootstrap bound of 0", () => {
+  it("does not keep a smaller file on 2 tied tasks: the bound for 2 values in [−1, 1] is −100 pts", () => {
     const pairs = suite(2, () => runs(1, 1), () => runs(1, 1));
     const d = judgeObjectives(pairs, { ...opts, objectives: ["size"], size: { base: 4000, cand: 1000 } });
-    assert.equal(d.quality.lower, 0);
-    assert.equal(d.quality.pHold, 0.25);
+    assert.equal(d.quality.lower, -1);
+    assert.equal(d.quality.pHold, 1);
     assert.equal(d.quality.nonInferior, false);
     assert.equal(d.verdict, "inconclusive");
-    assert.match(d.warnings.join("\n"), /the exact hold test over 2 tasks gives p 0\.250 ≥ α 0\.05/);
+    assert.match(d.warnings.join("\n"), /quality lower bound -100\.0 pts is below the −5\.0 pt margin \(with no change on any task, a hold within 5\.0 pts needs 165 tasks\)/);
   });
 
   // DF-3: a beyond-noise pass-rate gain outranks a cost rise up to --max-cost-rise.
@@ -198,11 +210,13 @@ describe("judgeObjectives", () => {
   // Any one listed measure can keep the candidate, so "better" is Holm-adjusted across them.
   describe("the Holm correction across efficiency measures", () => {
     // Per-task log ratio of tokens: 6 tasks −0.3, 2 tasks +0.2 (−16%, one-sided p 10/256 = 0.039 alone).
+    // The hold is tested above. A margin this wide holds tied tasks, so these cases test the correction.
+    const held = { ...opts, margin: 0.99 };
     const tokenLog = (i: number) => (i < 6 ? -0.3 : 0.2);
     const pairs = suite(8, (i) => runs(3, 3, { cost: 0.1 + i * 0.01, tokens: 1000, wall: 10_000 }), (i) => runs(3, 3, { cost: (0.1 + i * 0.01) * 0.6, tokens: 1000 * Math.exp(tokenLog(i)), wall: 10_000 }));
 
     it("keeps on the measures that survive it and names the ones that do not", () => {
-      const d = judgeObjectives(pairs, { ...opts, objectives: ["cost", "tokens", "wall"] });
+      const d = judgeObjectives(pairs, { ...held, objectives: ["cost", "tokens", "wall"] });
       assert.equal(d.verdict, "keep", d.reasons.join("\n"));
       assert.equal(d.branch, "efficiency");
       const [cost, tokens, wall] = d.metrics;
@@ -217,12 +231,12 @@ describe("judgeObjectives", () => {
     });
 
     it("does not keep on a measure that is significant only before the correction", () => {
-      const d = judgeObjectives(pairs, { ...opts, objectives: ["tokens", "wall"] });
+      const d = judgeObjectives(pairs, { ...held, objectives: ["tokens", "wall"] });
       assert.equal(d.verdict, "inconclusive", d.reasons.join("\n"));
       assert.match(d.reasons[0]!, /^quality held but nothing listed got significantly better by 10% after Holm over 2 measures: /);
       assert.match(d.reasons.at(-1)!, /^tokens \/ run -16% .*: significant alone, not after Holm over 2 measures \(p 0\.078\)$/);
       // One measure alone is not corrected.
-      const alone = judgeObjectives(pairs, { ...opts, objectives: ["tokens"] });
+      const alone = judgeObjectives(pairs, { ...held, objectives: ["tokens"] });
       assert.equal(alone.verdict, "keep");
       assert.equal(alone.metrics[0]!.pHolm, undefined);
       assert.match(alone.reasons[0]!, /^tokens \/ run -16% \[-26%, \+1\.3%\], p 0\.039 with quality held/);
@@ -230,22 +244,24 @@ describe("judgeObjectives", () => {
 
     it("leaves size out of the family and warns when the suite is too small for any measure to survive", () => {
       const six = suite(6, () => runs(3, 3, { cost: 0.2, tokens: 1000, wall: 10_000, turns: 8 }), () => runs(3, 3, { cost: 0.1, tokens: 500, wall: 5_000, turns: 4 }));
-      const d = judgeObjectives(six, { ...opts, objectives: ["pass", "cost", "tokens", "wall", "turns", "size"], size: { base: 1000, cand: 1000 } });
+      const d = judgeObjectives(six, { ...held, objectives: ["pass", "cost", "tokens", "wall", "turns", "size"], size: { base: 1000, cand: 1000 } });
       // Every measure halved on every task: p 1/64 each, 4 × 1/64 = 0.0625 after Holm.
       assert.equal(d.verdict, "inconclusive");
       assert.ok(d.metrics.filter((m) => m.objective !== "size").every((m) => m.pHolm === 4 / 64 && !m.better));
       assert.equal(d.metrics.find((m) => m.objective === "size")!.pHolm, undefined);
       assert.match(d.warnings.join("\n"), /4 efficiency measures listed: after the Holm correction the smallest p over 6 tasks is 4 × 2\^-6 = 0\.063 ≥ α 0\.05, so none can keep the candidate: list fewer measures or use at least 7 tasks/);
-      // Three measures fit at 6 tasks (3/64 < 0.05), so there is no warning and the cut is kept.
-      const three = judgeObjectives(six, { ...opts, objectives: ["pass", "cost", "tokens", "wall"] });
-      assert.equal(three.verdict, "keep");
-      assert.deepEqual(three.warnings, []);
+      // Three measures fit at 6 tasks (3/64 < 0.05), so there is no Holm warning and each survives it.
+      // 6 tied tasks cannot show a hold at any margin, so the verdict stays inconclusive.
+      const three = judgeObjectives(six, { ...held, objectives: ["pass", "cost", "tokens", "wall"] });
+      assert.ok(three.metrics.every((m) => m.pHolm === 3 / 64 && m.better), JSON.stringify(three.metrics));
+      assert.doesNotMatch(three.warnings.join("\n"), /Holm/);
     });
 
     it("caps the false-keep rate of a neutral candidate across five listed measures (seeded simulation)", () => {
       // Identical arms, independent log-normal noise (sd 0.35) per measure and run, 12 tasks x 3 runs,
-      // every run passing. This seed keeps 9 of 200 (4.5%); without the correction it kept 33 (16.5%).
-      const rate = keepRate({ objectives: ["pass", "cost", "tokens", "wall", "turns"], tasks: 12, k: 3, noise: "independent", draws: 200, seed: 20261203 });
+      // every run passing, at a 99 pt margin so the hold passes and the efficiency keep decides.
+      // This seed keeps 9 of 200 (4.5%); without the correction it kept 33 (16.5%).
+      const rate = keepRate({ objectives: ["pass", "cost", "tokens", "wall", "turns"], tasks: 12, k: 3, noise: "independent", draws: 200, seed: 20261203, margin: 0.99 });
       assert.ok(rate <= 0.08, `false-keep rate ${(rate * 100).toFixed(1)}%`);
     });
   });

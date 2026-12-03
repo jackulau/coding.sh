@@ -20,7 +20,9 @@ const REREAD = "RE-READ: read the task twice.";
 const BLOAT = Array.from({ length: 20 }, (_, i) => `- Style note ${i}: prefer clear names and small modules.`).join("\n");
 const BASE_MD = `# Project\n${ESSENTIAL}\n${REREAD}\n\n## Style\n${BLOAT}\n`;
 const CUT_MD = `# Project\n${ESSENTIAL}\n`;
-const TASKS = 5;
+// A hold on tasks that all tie needs 8 of them even at a 99-point margin, so
+// the loop passes --margin 99pp to keep the cut and reach the canary.
+const TASKS = 8;
 
 let root = "";
 let home = "";
@@ -121,7 +123,7 @@ describe("refine --suite --canary-model", () => {
     assert.deepEqual(plan.canary, { policy: "subtractive", model: "small", sessions: TASKS * 2 });
     assert.equal(plan.candidates[0]!.removed, 22, "RE-READ, the Style heading and 20 notes");
     const text = cli(["refine", "test", draft("cut", CUT_MD), "--suite", "chores", "--objective", "size", "--canary-model", "small", "--dry-run"]);
-    assert.match(text.stdout, /Canary: a kept candidate that removes lines runs again under small, up to 10 agent sessions/);
+    assert.match(text.stdout, /Canary: a kept candidate that removes lines runs again under small, up to 16 agent sessions/);
     const log = JSON.parse(cli(["refine", "log", "--json"]).stdout) as { entries: unknown[] };
     assert.equal(log.entries.length, 0, "nothing ran or was ledgered");
   });
@@ -135,12 +137,12 @@ describe("refine --suite --canary-model", () => {
 
   it("rejects a cut that passes the loop but fails a 1/1 baseline task under the canary, then recheck records it", (t) => {
     if (!gitBin) return t.skip("needs git");
-    const r = cli(["refine", "test", draft("cut", CUT_MD), "--suite", "chores", "--objective", "size", "--canary-model", "small", "--yes", "--json"]);
+    const r = cli(["refine", "test", draft("cut", CUT_MD), "--suite", "chores", "--objective", "size", "--margin", "99pp", "--canary-model", "small", "--yes", "--json"]);
     assert.equal(r.status, 1, r.stdout + r.stderr);
     const round = (JSON.parse(r.stdout) as { rounds: Round[] }).rounds[0]!;
     assert.equal(round.verdict, "reject", round.reasons.join("\n"));
     assert.equal(round.stage, "canary");
-    assert.match(round.reasons.at(-1)!, /^canary-regression: small: hard regression on chore-0, chore-1, chore-2, chore-3, chore-4/);
+    assert.match(round.reasons.at(-1)!, /^canary-regression: small: hard regression on chore-0, chore-1, chore-2, chore-3, chore-4 \+3 more/);
     assert.equal(round.canary?.verdict, "regression");
     assert.notEqual(round.canary!.experiment, round.suite.experiment);
     assert.notEqual(round.canary!.base, round.suite.base);

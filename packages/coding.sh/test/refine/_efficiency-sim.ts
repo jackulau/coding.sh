@@ -20,6 +20,8 @@ export interface EfficiencySim {
   /** Candidate cost over base cost (1: no real change). */
   costRatio?: number;
   sd?: number;
+  /** The hold margin; the default margin holds no saturated suite under 411 tasks. */
+  margin?: number;
 }
 
 const MEASURES = ["cost", "tokens", "wall", "llm", "turns"] as const;
@@ -45,7 +47,7 @@ export function keepRate(s: EfficiencySim): number {
         });
       pairs.push({ task: `t${t}`, base: arm(1), cand: arm(ratio) });
     }
-    const decision = judgeObjectives(pairs, { objectives: s.objectives, margin: DEFAULT_MARGIN, minGain: DEFAULT_MIN_GAIN, seed: s.seed + d });
+    const decision = judgeObjectives(pairs, { objectives: s.objectives, margin: s.margin ?? DEFAULT_MARGIN, minGain: DEFAULT_MIN_GAIN, seed: s.seed + d });
     if (decision.verdict === "keep") kept++;
   }
   return kept / s.draws;

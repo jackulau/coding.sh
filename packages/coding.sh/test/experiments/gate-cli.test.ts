@@ -87,10 +87,12 @@ describe("exp compare --gate from the CLI", () => {
   });
 
   it("--margin: non-inferiority line, exit 1 unless B is within the margin, hard regressions listed (R2-3)", () => {
-    // c gains 8 of a's failures and loses 4: mean +13pp, comfortably within −20pp.
-    const ok = cli(["exp", "compare", "a", "c", "--margin", "0.2"]);
+    // c gains 8 of a's failures and loses 4: mean +13pp. Over 30 cases the
+    // 97.5% bound is −41.5pp, so it holds within 50pp but not within 20pp.
+    const ok = cli(["exp", "compare", "a", "c", "--margin", "0.5"]);
     assert.equal(ok.status, 0, ok.stderr);
-    assert.match(ok.stdout, /^non-inf B − A ≥ -20\.0pp: yes \(95% CI lower bound [+-]\d+\.\dpp > -20\.0pp, sign-flip p=[\d.<]+ < 0\.025 over 30 units\)$/m);
+    assert.match(ok.stdout, /^non-inf B − A ≥ -50\.0pp: yes \(97\.5% lower bound -41\.5pp > -50\.0pp, p=0\.009 < 0\.025 over 30 units\)$/m);
+    assert.equal(cli(["exp", "compare", "a", "c", "--margin", "0.2"]).status, 1);
     assert.match(ok.stdout, /^! B now mostly fails 4 case\(s\) A passed on every trial: c10, c20, c25, c5$/m);
     // b solves all 30; c breaks the 6 multiples of 5: −20pp is not within 5pp.
     const bad = cli(["exp", "compare", "b", "c", "--margin", "0.05", "--json"]);
@@ -99,8 +101,8 @@ describe("exp compare --gate from the CLI", () => {
     assert.equal(cmp.nonInferiority.nonInferior, false);
     assert.equal(cmp.nonInferiority.delta, 0.05);
     assert.equal(cmp.nonInferiority.n, 30);
-    // The bound is the lower end of the printed 95% CI.
-    assert.equal(cmp.nonInferiority.lower, cmp.diff.lo);
+    // The empirical-Bernstein bound is wider than the printed 95% bootstrap CI.
+    assert.ok(cmp.nonInferiority.lower < cmp.diff.lo);
     assert.equal(cmp.nonInferiority.hardRegressions.length, 6);
     assert.equal("nonInferiority" in JSON.parse(cli(["exp", "compare", "a", "c", "--json"]).stdout).comparison, false);
     const usage = cli(["exp", "compare", "a", "c", "--margin", "1.5"]);
