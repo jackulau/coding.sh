@@ -11,7 +11,7 @@ import { backfill, backfillCursorKey, ingest } from "../../src/core/ingest.ts";
 import { applyPricing, pricesFor } from "../../src/core/pricing.ts";
 import { toMetadata } from "../../src/core/redact.ts";
 import { reparse } from "../../src/core/reparse.ts";
-import { buildSession } from "../../src/core/sessions.ts";
+import { buildSession, FLAGS } from "../../src/core/sessions.ts";
 import type { Adapter, SpoolLine } from "../../src/core/types.ts";
 import type { AgentEvent, Usage } from "../../src/schema/index.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
@@ -422,6 +422,32 @@ describe("claude-code backfill", () => {
       // Metadata-only capture keeps the status, class and limit, not the message.
       const meta = toMetadata(errors[0]!).payload;
       assert.deepEqual([meta.statusCode, meta.errorClass, meta.rateLimitType, meta.message], [429, "rate_limit", "seven_day", undefined]);
+    } finally {
+      process.env.CLAUDE_CONFIG_DIR = prev;
+    }
+  });
+
+  it("keeps the status and error class of server errors and lost connections Claude Code retried, and flags api-stall", async () => {
+    // Real capture (scripts/e2e/claude-outage-capture.mjs): two 500s, a Bash call, then two dropped connections.
+    const prev = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(FIXTURES, "claude-code", "outage", "config");
+    try {
+      const events = await collect(claudeCode.backfill!(testCtx().ctx));
+      const errors = events.filter((e) => e.kind === "error");
+      assert.deepEqual(
+        errors.map(({ payload }) => payload),
+        [
+          { message: "500 Internal server error", source: "api", statusCode: 500, errorType: "api_error", errorClass: "server", retryAfterMs: 526, retryAttempt: 1, maxRetries: 10 },
+          { message: "500 Internal server error", source: "api", statusCode: 500, errorType: "api_error", errorClass: "server", retryAfterMs: 1120, retryAttempt: 2, maxRetries: 10 },
+          { message: "Connection dropped (ECONNRESET)", source: "api", errorClass: "network", retryAfterMs: 553, retryAttempt: 1, maxRetries: 10 },
+          { message: "Connection dropped (ECONNRESET)", source: "api", errorClass: "network", retryAfterMs: 1236, retryAttempt: 2, maxRetries: 10 },
+        ],
+      );
+      // Four retried errors, each got past: api-stall (three or more), not llm-error.
+      const s = buildSession(events);
+      assert.ok(s.flags.includes(FLAGS.apiStall), s.flags.join(","));
+      assert.ok(!s.flags.includes(FLAGS.llmError), s.flags.join(","));
+      assert.deepEqual(s.stats.llmErrors, { count: 4, statusCode: 500, error: "500 Internal server error" });
     } finally {
       process.env.CLAUDE_CONFIG_DIR = prev;
     }

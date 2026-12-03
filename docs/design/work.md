@@ -138,9 +138,9 @@ through T3's store, whichever agent it runs.
 1. **Blocked on you**: a session in the item waits on a permission, a question or a plan. Oldest
    first.
 2. **Failed**: no session in the item is running or waiting, and its main session ended on API
-   errors (the `api-stall` flag, shown as "api 529") or with failing tests. Items that failed on
-   one API cause are also counted as a group ("api 529 x4"). Newest first. The reason gives the
-   failed session's end ("ended 6h ago on api 529"). When the item has more than one session, it
+   errors (the `api-stall` flag with no model call, reply or tool call after the last error, shown
+   as "api 529") or with failing tests. Items that failed on one API cause are also counted as a
+   group ("api 529 x4"). Newest first. The reason gives the failed session's end ("ended 6h ago on api 529"). When the item has more than one session, it
    says whose end that is: "main session ended 6h ago", or in a workflow run "failed agent" (the
    newest failed agent when several failed: "last failed agent").
 3. **Stalled**: a session in the item has no end, waits on nothing, and has been quiet for the

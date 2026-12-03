@@ -259,8 +259,8 @@ coding.sh sessions --where 'is:flagged since:7d'
 | `skill-copy-conflict` | Used two copies of one skill, such as the project's and a personal one. |
 | `refusal` | Had a model call stop on a refusal (`refusal`, `content_filter` or `safety`). |
 | `text-tool-call` | Had the model write a tool call out as text, so it never ran. |
-| `api-stall` | Was held up by rate limits or an overloaded API: three or more 429 or 529 errors, a minute of retry waits, retries run out, or an error it never got past. |
-| `llm-error` | Had a model call fail, other than a rate limit or an overload, and no model call, reply or tool call came after it. |
+| `api-stall` | Was held up by rate limits, an overloaded API, server errors or lost connections: three or more 429, 529, other 5xx or network errors, a minute of retry waits, retries run out, or an error it never got past. |
+| `llm-error` | Had a model call fail, other than a rate limit, an overload, a server error or a lost connection, and no model call, reply or tool call came after it. |
 | `unapproved-action` | Ran a destructive or paid command that the user's turn did not approve, such as `git reset --hard` or `git push --force`. |
 | `step-retried`, `resumed` | Is a durable workflow run that retried a step, or continued after a crash. Notes, not failures. |
 

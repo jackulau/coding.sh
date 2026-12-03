@@ -352,11 +352,15 @@ export function groupWorkItems(sessions: readonly Session[]): RawItem[] {
 
 const BLOCKING: ReadonlySet<Waiting["kind"]> = new Set(["permission", "question", "plan"]);
 
-/** The member's API failure cause ("api 529"), when it ended on API errors. */
+/**
+ * The member's API failure cause ("api 529"), when it ended on API errors: the API held it up
+ * (api-stall) and it never got past the last failed call. A session that got going again after
+ * the errors did not fail on them. The status is that of the errors it never got past.
+ */
 function apiFailure(s: Session): string | undefined {
-  if (!s.flags.includes(FLAGS.apiStall)) return undefined;
-  const code = s.stats.llmErrors?.statusCode;
-  return `api ${code ?? "error"}`;
+  const e = s.stats.llmErrors;
+  if (!s.flags.includes(FLAGS.apiStall) || !e?.unresolved) return undefined;
+  return `api ${e.lastStatusCode ?? "error"}`;
 }
 
 /** What a session ended on: its API failure, or its failing tests. Undefined when neither. */

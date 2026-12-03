@@ -82,7 +82,7 @@ describe("SDK sessions: a failed model call, and tools the source cannot see", (
   const sdkEvents = [
     sdk("s0", "session.start", { name: "chat" }, 0),
     sdk("s1", "llm.call", { ok: true, model: "claude-x" }, 10),
-    sdk("s2", "llm.call", { ok: false, statusCode: 500, error: "HTTP 500: internal error", model: "claude-x" }, 20),
+    sdk("s2", "llm.call", { ok: false, statusCode: 400, error: "HTTP 400: invalid request", model: "claude-x" }, 20),
   ];
   // Inside trace(): the calls have a parent span, so the source could have seen tools.
   const traced = [ev(TRACED, "r0", "session.start", { name: "agent" }, T0, { agent: "sdk", source: "sdk" } as Partial<AgentEvent>), ev(TRACED, "r1", "llm.call", { ok: true }, T0 + 5, { agent: "sdk", source: "sdk", parentId: "r0" } as Partial<AgentEvent>)];
@@ -106,7 +106,7 @@ describe("SDK sessions: a failed model call, and tools the source cannot see", (
   it("show's timeline prints the failed call with its error, and the summary says the source records model calls only", async () => {
     const r = await runCmd(show, sb, { positionals: [SDK], flags: { events: true } });
     assert.equal(r.error, undefined, String(r.error));
-    assert.match(r.stdout, /llm .*failed 500: HTTP 500: internal error/);
+    assert.match(r.stdout, /llm .*failed 400: HTTP 400: invalid request/);
     assert.match(r.stdout, /Model errors\s+1 failed model call, first: /);
     assert.match(r.stdout, /tool calls not recorded \(the source records model calls only\)/);
   });

@@ -13,6 +13,7 @@ import {
   isSyntheticPrompt,
   isVerifyCommand,
   latencyStats,
+  outageError,
   percentile,
   rollupUsage,
   sessionOf,
@@ -570,12 +571,132 @@ describe("failure detectors", () => {
     const call = (p: Record<string, unknown>) => ev("llm.call", p);
     assert.deepEqual(detectFlags([call({ ok: false, statusCode: 429 }), call({ ok: true })]), []);
     assert.deepEqual(detectFlags([call({ ok: false, statusCode: 429 }), call({ ok: false, statusCode: 429 }), call({ ok: false, statusCode: 529 }), call({ ok: true })]), [FLAGS.apiStall]);
-    // Not capacity: a bad request, a 500, an auth error, a refusal message. No api-stall; the last one
-    // was never got past, so llm-error.
-    assert.deepEqual(detectFlags([call({ ok: false, statusCode: 400 }), call({ ok: false, statusCode: 500 }), call({ ok: false, statusCode: 401 }), call({ ok: false, statusCode: 500 })]), [FLAGS.llmError]);
+    // Not a stall: a bad request, an auth error, a refusal message. No api-stall; the last one was
+    // never got past, so llm-error.
+    assert.deepEqual(detectFlags([call({ ok: false, statusCode: 400 }), call({ ok: false, statusCode: 401 }), call({ ok: false, statusCode: 400 })]), [FLAGS.llmError]);
+    assert.deepEqual(detectFlags([call({ ok: false, statusCode: 400, error: "max_tokens: 500 > 400" }), call({ ok: true })]), [], "a 400 that names a 5xx number");
     assert.deepEqual(detectFlags([call({ ok: false, statusCode: 500 }), call({ ok: true })]), [], "a 500 a later call got past");
+    // A server error or a lost connection is api-stall's, not llm-error's: an unrecovered 500 after an auth error
+    // flags both, each for its own error.
+    assert.deepEqual(detectFlags([call({ ok: false, statusCode: 401 }), call({ ok: false, statusCode: 500 })]), [FLAGS.apiStall, FLAGS.llmError]);
+    assert.deepEqual(detectFlags([call({ ok: false, statusCode: 500 })]), [FLAGS.apiStall], "a last 500 never got past");
     assert.deepEqual(detectFlags([ev("error", { message: "Claude Code can't respond to this message", source: "api" })]), [FLAGS.llmError]);
     assert.deepEqual(detectFlags([ev("error", { message: "stop hook failed: rate limit" })]), [], "not an API error");
+  });
+
+  it("api-stall: a retry storm of server errors or lost connections", () => {
+    // Claude Code's system/api_error lines for a 500 and a dropped connection (claude-transcript.ts apiError).
+    const server = (retryAttempt: number) =>
+      ev("error", { message: "500 Internal server error", source: "api", statusCode: 500, errorType: "api_error", errorClass: "server", retryAfterMs: 500, retryAttempt, maxRetries: 10 });
+    const dropped = (retryAttempt: number) => ev("error", { message: "Connection error.", source: "api", errorClass: "network", retryAfterMs: 500, retryAttempt, maxRetries: 10 });
+    const reply = () => ev("assistant.message", { text: "done" });
+    const storm = [ev("user.message", { text: "fix it" }), server(1), server(2), dropped(3), reply()];
+    assert.deepEqual(buildSession(storm).flags, [FLAGS.apiStall]);
+    assert.equal(buildSession(storm).stats.llmErrors?.count, 3);
+    assert.deepEqual(detectFlags([server(1), reply()]), [], "one 500 a retry got past");
+    assert.deepEqual(detectFlags([dropped(1), reply(), dropped(1), reply()]), [], "two lost connections, each got past");
+    assert.deepEqual(detectFlags([server(1), reply(), dropped(1), reply(), server(1), reply()]), [FLAGS.apiStall], "three across the session");
+    assert.deepEqual(detectFlags([ev("error", { ...server(1).payload, retryAfterMs: 61_000 }), reply()]), [FLAGS.apiStall], "a long wait");
+    // Sources with no status: Claude Code's surfaced API Error message, a Codex turn failure, an OTel api_error call.
+    assert.deepEqual(detectFlags([reply(), ev("error", { message: "API Error: Connection error.", source: "api" })]), [FLAGS.apiStall]);
+    assert.deepEqual(detectFlags([reply(), ev("error", { message: "API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\"}}", source: "api" })]), [FLAGS.apiStall]);
+    assert.deepEqual(detectFlags([ev("error", { message: "stream disconnected", source: "api", errorType: "response_stream_disconnected", errorClass: "network" })]), [FLAGS.apiStall]);
+    const failedCall = (error: string) => ev("llm.call", { ok: false, error });
+    assert.deepEqual(detectFlags([failedCall("getaddrinfo ENOTFOUND api.anthropic.com"), failedCall("read ECONNRESET"), failedCall("fetch failed"), ev("llm.call", { ok: true })]), [FLAGS.apiStall]);
+    assert.deepEqual(detectFlags([failedCall("invalid x-api-key"), ev("llm.call", { ok: true })]), [], "an auth error a later call got past");
+  });
+
+  it("api-stall: a 5xx or 408 written into the error text of a source with no status field", () => {
+    const failed = (error: string) => ev("llm.call", { ok: false, error });
+    const ok = () => ev("llm.call", { ok: true });
+    // The TypeScript SDK's fetch wrapper: "HTTP <status>: <detail>" (packages/sdk/src/fetch.ts errorText).
+    for (const error of ["HTTP 500: something went wrong", "HTTP 503", "HTTP 408: request took too long"]) assert.ok(outageError({ error }), error);
+    assert.deepEqual(detectFlags([failed("HTTP 500: something went wrong"), failed("HTTP 503"), failed("HTTP 502: upstream"), ok()]), [FLAGS.apiStall]);
+    // OpenCode's failed message: JSON.stringify(data.error) (adapters/opencode.ts).
+    const opencode = JSON.stringify({ name: "APIError", data: { message: "upstream went away", statusCode: 500, isRetryable: true } });
+    assert.ok(outageError({ error: opencode }));
+    assert.ok(outageError({ error: '{"error": {"status": 502}}' }));
+    assert.deepEqual(detectFlags([failed(opencode), failed(opencode), failed(opencode), ok()]), [FLAGS.apiStall]);
+    // Claude Code's surfaced error text: "API Error: <status> <detail>".
+    for (const error of ["API Error: 503 no healthy upstream", "API Error: 500 Internal error", "API Error: 408"]) assert.ok(outageError({ error }), error);
+    const upstream = () => failed("API Error: 503 no healthy upstream");
+    assert.deepEqual(detectFlags([upstream(), upstream(), upstream(), ok()]), [FLAGS.apiStall]);
+    // A status that is not an outage.
+    for (const error of ["HTTP 200: unexpected body", "HTTP 404: model not found", "status: 404", '{"statusCode":404}', "HTTP 5000 bytes", "API Error: 400 bad request", "API Error: 404", "API Error: 5000"]) assert.equal(outageError({ error }), false, error);
+    assert.deepEqual(detectFlags([failed("HTTP 200: unexpected body"), failed("status: 404"), failed("HTTP 404: model not found"), ok()]), []);
+    assert.deepEqual(detectFlags([failed("HTTP 404: model not found")]), [FLAGS.llmError], "a 404 it never got past is llm-error's");
+  });
+
+  it("api-stall: an attempt the transcript, the OTel spans, the OTel logs and the proxy each record counts once", () => {
+    // One failed attempt as Claude Code's transcript (an api_error line), its OTLP spans (a failed
+    // claude_code.llm_request span), its OTLP logs (an api_error log record) and the proxy each record it.
+    const transcript = () => ev("error", { message: "500 Internal server error", source: "api", statusCode: 500, errorClass: "server", retryAttempt: 1, maxRetries: 10 }, { source: "transcript" });
+    const span = () => ev("llm.call", { ok: false, error: "API Error: 500 Internal server error" }, { source: "otel-span" });
+    const copies = () => [
+      transcript(),
+      span(),
+      ev("llm.call", { ok: false, statusCode: 500, error: "Internal server error" }, { source: "otel-log" }),
+      ev("llm.call", { ok: false, statusCode: 500, error: "Internal server error" }, { source: "proxy" }),
+    ];
+    const reply = () => ev("assistant.message", { text: "done" }, { source: "transcript" });
+    assert.deepEqual(detectFlags([...copies(), reply(), ...copies(), reply()]), [], "two attempts, three copies of each");
+    assert.deepEqual(detectFlags([...copies(), reply(), ...copies(), reply(), ...copies(), reply()]), [FLAGS.apiStall], "three attempts");
+    assert.deepEqual(detectFlags([transcript(), span(), reply(), transcript(), span(), reply()]), [], "two attempts, a transcript and spans");
+    assert.deepEqual(detectFlags([span(), reply(), span(), reply(), span(), reply()]), [FLAGS.apiStall], "three attempts, spans only");
+    // Waits add up within one origin only.
+    const wait = (source: string) => ev("error", { message: "500", source: "api", statusCode: 500, retryAfterMs: 40_000 }, { source });
+    assert.deepEqual(detectFlags([wait("transcript"), wait("otel-log"), reply()]), [], "40 s, seen twice");
+    assert.deepEqual(detectFlags([wait("transcript"), reply(), wait("transcript"), reply()]), [FLAGS.apiStall], "80 s");
+  });
+
+  it("stats.llmErrors.unresolved: only while the session never got past its last failed call", () => {
+    const server = () => ev("error", { message: "500 Internal server error", source: "api", statusCode: 500, errorClass: "server" });
+    const reply = () => ev("assistant.message", { text: "done" });
+    const recovered = buildSession([server(), server(), server(), reply()]);
+    assert.ok(recovered.flags.includes(FLAGS.apiStall));
+    assert.deepEqual(recovered.stats.llmErrors, { count: 3, statusCode: 500, error: "500 Internal server error" }, "a stall it got past");
+    assert.equal(buildSession([reply(), server(), server(), server()]).stats.llmErrors?.unresolved, true, "a stall it never got past");
+    assert.equal(buildSession([server(), reply(), ev("llm.call", { ok: false, statusCode: 400 })]).stats.llmErrors?.unresolved, true, "a bad request it never got past");
+    assert.equal(buildSession([ev("llm.call", { ok: false, statusCode: 400 }), ev("llm.call", { ok: true })]).stats.llmErrors?.unresolved, undefined);
+    assert.equal(buildSession([reply()]).stats.llmErrors, undefined, "no failed call");
+    // lastStatusCode: the status of the errors it never got past, not the first one's.
+    assert.equal(buildSession([reply(), server(), server(), server()]).stats.llmErrors?.lastStatusCode, 500);
+    const overloaded = () => ev("error", { message: "529 Overloaded", source: "api", statusCode: 529 });
+    const afterStorm = buildSession([overloaded(), overloaded(), overloaded(), reply(), ev("llm.call", { ok: false, statusCode: 400 })]);
+    assert.deepEqual(afterStorm.stats.llmErrors, { count: 4, statusCode: 529, error: "529 Overloaded", unresolved: true, lastStatusCode: 400 }, "a 400 after a 529 storm it got past");
+    const statusless = buildSession([reply(), overloaded(), ev("llm.call", { ok: false, error: "overloaded" }), ev("llm.call", { ok: false, error: "overloaded" })]);
+    assert.equal(statusless.stats.llmErrors?.lastStatusCode, 529, "a copy with no status keeps the run's status");
+    assert.equal(buildSession([overloaded(), reply(), ev("llm.call", { ok: false, error: "overloaded" })]).stats.llmErrors?.lastStatusCode, undefined, "no status since it last got going");
+  });
+
+  it("stats.llmErrors.lastStatusCode: Claude Code's surfaced API error after its retries", () => {
+    // Claude Code retries, writing a system api_error line for each, then gives up and writes an
+    // assistant line with isApiErrorMessage, which the adapter turns into an assistant.message and an
+    // error at the same ts (adapters/_shared/claude-transcript.ts).
+    let ts = 5000;
+    const cc = (kind: EventKind, payload: Record<string, unknown>, at = (ts += 1000)) => ev(kind, payload, { agent: "claude-code", source: "transcript", ts: at });
+    const retry = (status: number, errorClass: string, retryAttempt: number) => cc("error", { message: `${status} ${errorClass}`, source: "api", statusCode: status, errorClass, retryAttempt, maxRetries: 10 });
+    const surfaced = (text: string) => {
+      const at = (ts += 1000);
+      return [cc("assistant.message", { text }, at), cc("error", { message: text, source: "api" }, at)];
+    };
+    const prompt = () => cc("user.message", { text: "fix it" });
+    const overloaded = buildSession([prompt(), retry(529, "overloaded", 1), retry(529, "overloaded", 2), retry(529, "overloaded", 3), ...surfaced("API Error: Repeated 529 Overloaded errors")]);
+    assert.ok(overloaded.flags.includes(FLAGS.apiStall));
+    assert.deepEqual(overloaded.stats.llmErrors, { count: 4, statusCode: 529, error: "529 overloaded", unresolved: true, lastStatusCode: 529 });
+    const server = buildSession([prompt(), retry(500, "server", 1), retry(500, "server", 2), ...surfaced('API Error: 500 {"type":"error","error":{"type":"api_error","message":"Internal server error"}}')]);
+    assert.equal(server.stats.llmErrors?.lastStatusCode, 500);
+    // Only the surfaced text names the status.
+    const bad = buildSession([prompt(), cc("assistant.message", { text: "on it" }), ...surfaced('API Error: 400 {"type":"error","error":{"type":"invalid_request_error"}}')]);
+    assert.deepEqual([bad.flags, bad.stats.llmErrors?.lastStatusCode], [[FLAGS.llmError], 400]);
+    // A reply after the surfaced error is a real one.
+    assert.equal(buildSession([prompt(), retry(529, "overloaded", 1), ...surfaced("API Error: Repeated 529 Overloaded errors"), prompt(), cc("assistant.message", { text: "done" })]).stats.llmErrors?.unresolved, undefined);
+  });
+
+  it("stats.llmErrors.lastStatusCode: the last status among the errors it never got past, of either kind", () => {
+    const failed = (payload: Record<string, unknown>) => ev("llm.call", { ok: false, ...payload });
+    const s = buildSession([ev("assistant.message", { text: "on it" }), failed({ statusCode: 529, error: "overloaded" }), failed({ statusCode: 400, error: "bad request" }), failed({ error: "Connection error." })]);
+    assert.deepEqual(s.stats.llmErrors, { count: 3, statusCode: 529, error: "overloaded", unresolved: true, lastStatusCode: 400 });
   });
 
   it("filesChanged counts files a shell call writes, keyed with edit-tool paths", () => {

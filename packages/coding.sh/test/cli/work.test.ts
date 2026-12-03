@@ -428,7 +428,7 @@ describe("work high-scale filters and batch ack", () => {
           repo: { root: "/work/backend", head: "", branch: `fix/auth-${i}` } as Extra["repo"],
           title: `retry auth endpoint ${i}`,
           flags: [FLAGS.apiStall],
-          stats: { llmErrors: { count: 4, statusCode: 529 } } as Extra["stats"],
+          stats: { llmErrors: { count: 4, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as Extra["stats"],
         }),
       );
     }

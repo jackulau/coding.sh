@@ -27,7 +27,7 @@ describe("work on a workflow run", () => {
     const agents = [
       agent("a", "research", 50 * MIN, { stats: { usage: { estimatedCostUsd: 0.25 } } as Extra["stats"] }),
       agent("b", "research", 49 * MIN),
-      agent("c", "build", 40 * MIN, { flags: ["api-stall"], stats: { llmErrors: { count: 2, statusCode: 529 } } as Extra["stats"] }),
+      agent("c", "build", 40 * MIN, { flags: ["api-stall"], stats: { llmErrors: { count: 2, statusCode: 529, unresolved: true, lastStatusCode: 529 } } as Extra["stats"] }),
       agent("d", "build", 2 * MIN, { endedAt: undefined, stats: { latency: { wallMs: MIN } } as Extra["stats"] }),
     ];
     // A session that edited one file from the repo root and again from the package folder.

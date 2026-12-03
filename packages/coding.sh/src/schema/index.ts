@@ -508,6 +508,10 @@ export interface LlmErrors {
   statusCode?: number;
   /** The first failed call's error message, up to 300 characters. */
   error?: string;
+  /** The session never got past its last failed call: no model call that worked, reply or tool call came after it. */
+  unresolved?: true;
+  /** With unresolved: the HTTP status of the errors the session never got past (the last of them that had one, in a status field or written as "API Error: 400"). */
+  lastStatusCode?: number;
 }
 
 export interface AgentEvent {
