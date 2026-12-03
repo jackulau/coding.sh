@@ -29,6 +29,7 @@ grouped by area, with links to the docs for the details.
 - **MCP.** `sessions_list` orders by a `sort:` in `where` (`sort:-cost` lists the most expensive sessions first) instead of ignoring it. A `limit:` there, and a `sort:` or `limit:` given to `search` or `usage`, now adds a note that it does not apply. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#has-is-sort-and-limit))
 - **Query.** The `error:` key now matches the output of a failed tool call, so `error:TypeError` finds Claude Code, Codex, Cursor, OpenCode, pi and T3 Code tool failures in the CLI, MCP, viewer and the Postgres and ClickHouse stores. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#tool-and-event-keys))
 - **Sessions.** Routine automatic compaction in a long session no longer sets supervision risk. `compaction-churn` now needs compactions back to back (under 3 minutes apart, or fewer than 15 tool calls and under 15 minutes apart) or 3 or more re-reads per compaction. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/api.md#get-apisessionsid))
+- **Viewer.** An `Agent` or `Task` step now links to the subagent session it started, including when the call failed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/viewer.md#10-status-against-the-code))
 
 ## [0.1.8] - 2026-11-28
 

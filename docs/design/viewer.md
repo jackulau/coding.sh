@@ -448,7 +448,9 @@ events API still pages by offset (viewer/server.ts:682–689), and MCP still nam
 **Session page: still open**
 
 - Subagent cards. A subagent shows as "Subagent starts" and "Subagent ends" steps, and the pane links to the child
-  session (index.html:4020–4025, 6409–6421). Nothing opens in place.
+  session (index.html:4020–4025, 6409–6421). So does the step of the `Agent` or `Task` call that started it, whether
+  the call passed or failed, in a live capture or a backfill (`subagentStartsByCall`, index.html:7555). Nothing opens
+  in place.
 - Compaction divider. `context.compact` is an ordinary muted "Context compacted" step (index.html:4042), not a
   full-width divider with tokens before and after.
 - Context-fill track per turn. Not built.
