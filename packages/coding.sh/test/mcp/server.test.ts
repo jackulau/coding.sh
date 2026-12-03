@@ -155,16 +155,18 @@ describe("tools", () => {
     const d = await call("session_get", { sessionId: SEED.a });
     assert.equal(d.turnCount, 2);
     assert.equal((d.session as { id: string }).id, SEED.a);
-    const lines = (d.timeline as { kind: string; text: string }[]).map((e) => `${e.kind} ${e.text}`);
-    assert.ok(lines.some((l) => /^tool Bash npm test → FAILED 4\.0s: Error: expected 3/.test(l)), lines.join("\n"));
+    const lines = (d.timeline as { kind: string; text: string; repeat?: number }[]).map((e) => `${e.kind} ${e.text}${e.repeat ? ` x${e.repeat}` : ""}`);
+    // The three failed runs differ only in duration: one row, without the durations.
+    assert.ok(lines.includes("tool Bash npm test → FAILED: Error: expected 3 to equal 4 in parse.test.ts x3"), lines.join("\n"));
     assert.ok(lines.some((l) => /^subagent start Explore Find every caller/.test(l)));
-    assert.deepEqual(d.subagents, { childSessions: 1, spawned: 1 });
+    assert.deepEqual(d.subagents, { childSessions: 1, spawned: 1, costliest: { sessionId: SEED.c, title: "Search for TODO comments in src", costUsd: 0.001 } });
     const t2 = await call("session_get", { sessionId: SEED.a, turn: -1 });
     assert.equal(t2.turn, 2);
     assert.match((t2.timeline as { text: string }[])[0]!.text, /No, that's wrong/);
     const paged = await call("session_get", { sessionId: SEED.a, limit: 3 });
     assert.equal((paged.timeline as unknown[]).length, 3);
-    assert.equal(paged.nextCursor, "3");
+    assert.equal(paged.nextCursor, "5", "the cursor counts the three runs the folded row holds");
+    assert.match((await call("session_get", { sessionId: SEED.a, limit: 1, cursor: "5" }) as { timeline: { text: string }[] }).timeline[0]!.text, /^claude-opus-4-5 2\.5s/);
     assert.equal((await call("session_get", { sessionId: "latest" }) as { session: { id: string } }).session.id, SEED.d);
     assert.match(await callError("session_get", { sessionId: SEED.a, turn: 5 }), /has 2 turn/);
     assert.match(await callError("session_get", { sessionId: "nope" }), /No session with id "nope"/);

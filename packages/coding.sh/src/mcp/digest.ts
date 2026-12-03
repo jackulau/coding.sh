@@ -2,11 +2,46 @@
 // one the codingsh://session/<id> resource serves.
 import { costNote } from "../core/pricing.ts";
 import { SKILL_EVENT_KINDS, SKILL_TAG_PREFIX, skillUse } from "../core/skills-use.ts";
+import { worstFirst, worstSessions } from "../core/tree.ts";
 import type { IndexStore, Session } from "../core/types.ts";
 import { weightsSummaryText } from "../core/weights.ts";
 import { clip, countNodes, fmtMs, isRunning, iso, lastActivity, lastTurnOpen, sessionSummary, splitTurns, subagentTree, timeline, turnIndex, type SubagentNode, type TimelineEntry, type TurnInfo } from "./data.ts";
 
 type Obj = Record<string, unknown>;
+
+/** Flagged child sessions a digest names; `flaggedMore` counts the rest. */
+export const DIGEST_FLAGGED_CHILDREN = 5;
+
+const round4 = (n: number) => Math.round(n * 10_000) / 10_000;
+
+/**
+ * A session's subagents at a glance: how many, the flagged child sessions worst first (at most
+ * DIGEST_FLAGGED_CHILDREN, with the first derail's detail), the costliest child and the children's
+ * tool errors. Each part is absent when there is nothing to report. Only direct children are read.
+ */
+function subagentRollup(kids: Session[], spawned: number): Obj | undefined {
+  if (!kids.length && !spawned) return undefined;
+  const roll: Obj = { childSessions: kids.length, spawned };
+  const flagged = worstSessions(kids);
+  if (flagged.length) {
+    roll.flagged = flagged.slice(0, DIGEST_FLAGGED_CHILDREN).map((k) => {
+      const row: Obj = { sessionId: k.id, title: clip(k.title, 80), flags: worstFirst(k.flags) };
+      const cost = k.stats.usage?.costUsd;
+      const detail = k.stats.derails?.[0]?.detail;
+      if (detail) row.detail = clip(detail, 160);
+      if (k.stats.toolErrors) row.toolErrors = k.stats.toolErrors;
+      if (cost !== undefined) row.costUsd = round4(cost);
+      return row;
+    });
+    if (flagged.length > DIGEST_FLAGGED_CHILDREN) roll.flaggedMore = flagged.length - DIGEST_FLAGGED_CHILDREN;
+  }
+  let top: Session | undefined;
+  for (const k of kids) if ((k.stats.usage?.costUsd ?? 0) > (top?.stats.usage?.costUsd ?? 0)) top = k;
+  if (top) roll.costliest = { sessionId: top.id, title: clip(top.title, 80), costUsd: round4(top.stats.usage!.costUsd!) };
+  const toolErrors = kids.reduce((n, k) => n + k.stats.toolErrors, 0);
+  if (toolErrors) roll.toolErrors = toolErrors;
+  return roll;
+}
 
 /** Events read per session for a digest. Longer sessions say `eventsTruncated`. */
 export const DIGEST_EVENT_CAP = 20_000;
@@ -66,7 +101,8 @@ export async function sessionDigest(index: IndexStore, s: Session, o: DigestOpts
   const all = timeline(scope, s.startedAt);
   const start = o.from === "tail" ? Math.max(0, all.length - o.limit) : o.offset;
   const page = all.slice(start, start + o.limit);
-  const kids = await index.listSessions({ parentSessionId: s.id, limit: 500 });
+  // Every child is read, so the rollup's worst and costliest hold for a fan-out of any size.
+  const kids = await index.listSessions({ parentSessionId: s.id });
   const subagentEvents = events.filter((e) => e.kind === "subagent.start").length;
   // Only the skill: tags are stored; the rollup is recomputed from the events that feed it.
   const skills = s.flags.some((f) => f.startsWith(SKILL_TAG_PREFIX)) ? skillUse(await index.listEvents(s.id, { kinds: SKILL_EVENT_KINDS }), { cwd: s.cwd }).used : [];
@@ -74,6 +110,8 @@ export async function sessionDigest(index: IndexStore, s: Session, o: DigestOpts
   const TURN_CAP = 40;
   return {
     session: sessionSummary(s, o.now ?? Date.now()),
+    // Before the timeline, so an orchestrator's answer leads with its children.
+    subagents: subagentRollup(kids, subagentEvents),
     ...(turnNo !== undefined ? { turn: turnNo + shift } : {}),
     turnCount: closed + shift,
     turns: turnNo !== undefined ? idx.slice(turnNo - 1, turnNo) : idx.length > TURN_CAP ? [...idx.slice(0, 10), ...idx.slice(-(TURN_CAP - 10))] : idx,
@@ -82,7 +120,6 @@ export async function sessionDigest(index: IndexStore, s: Session, o: DigestOpts
     timelineTotal: all.length,
     ...(o.from !== "tail" && start + o.limit < all.length ? { nextCursor: String(start + o.limit) } : {}),
     ...(events.length >= DIGEST_EVENT_CAP || windowStart > 0 ? { eventsTruncated: true } : {}),
-    subagents: kids.length + subagentEvents ? { childSessions: kids.length, spawned: subagentEvents } : undefined,
     ...(skills.length ? { skills } : {}),
   };
 }

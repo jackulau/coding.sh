@@ -393,8 +393,12 @@ export function timeline(events: AgentEvent[], startedAt: number): TimelineEntry
   for (const e of mergeCallCopies(events)) {
     const p = e.payload;
     const at = Math.max(0, e.ts - startedAt);
-    const push = (kind: string, text: string | undefined) => {
-      if (text) out.push({ at, kind, text });
+    // `steady`: the text without what changes from one repeat to the next, as foldRepeats compares rows.
+    const push = (kind: string, text: string | undefined, steady?: string) => {
+      if (!text) return;
+      const row = { at, kind, text };
+      if (steady !== undefined) steadyText.set(row, steady);
+      out.push(row);
     };
     switch (e.kind) {
       case "user.message":
@@ -420,17 +424,21 @@ export function timeline(events: AgentEvent[], startedAt: number): TimelineEntry
         const ok = p.ok !== false;
         const d = toolDuration(e, start);
         const err = ok ? undefined : toolErrorText(e);
-        push("tool", `${tool}${arg ? ` ${arg}` : ""} → ${ok ? "ok" : "FAILED"}${d !== undefined ? ` ${fmtMs(d)}` : ""}${err ? `: ${err}` : ""}`);
+        const head = `${tool}${arg ? ` ${arg}` : ""} → ${ok ? "ok" : "FAILED"}`;
+        push("tool", `${head}${d !== undefined ? ` ${fmtMs(d)}` : ""}${err ? `: ${err}` : ""}`, `${head}${err ? `: ${err}` : ""}`);
         break;
       }
-      case "llm.call":
-        push("llm", `${e.model ?? str(p.responseModel) ?? str(p.requestModel) ?? "model"} ${fmtMs(e.durationMs)}${e.usage?.outputTokens !== undefined ? ` out ${e.usage.outputTokens} tok` : ""}${p.ok === false ? " FAILED" : ""}`);
+      case "llm.call": {
+        const model = e.model ?? str(p.responseModel) ?? str(p.requestModel) ?? "model";
+        const failed = p.ok === false ? " FAILED" : "";
+        push("llm", `${model} ${fmtMs(e.durationMs)}${e.usage?.outputTokens !== undefined ? ` out ${e.usage.outputTokens} tok` : ""}${failed}`, `${model}${failed}`);
         break;
+      }
       case "subagent.start":
         push("subagent", `start ${str(p.type) ?? str(p.subagentType) ?? ""} ${clip(str(p.description) ?? str(p.prompt), 120) ?? ""}`.replace(/\s+/g, " ").trim());
         break;
       case "subagent.end":
-        push("subagent", `end${e.durationMs !== undefined ? ` ${fmtMs(e.durationMs)}` : ""}${p.ok === false ? " FAILED" : ""}`);
+        push("subagent", `end${e.durationMs !== undefined ? ` ${fmtMs(e.durationMs)}` : ""}${p.ok === false ? " FAILED" : ""}`, `end${p.ok === false ? " FAILED" : ""}`);
         break;
       case "file.change":
         push("file", `${str(p.op) ?? "change"} ${str(p.path) ?? ""}`.trim());
@@ -463,6 +471,62 @@ export function timeline(events: AgentEvent[], startedAt: number): TimelineEntry
   }
   out.sort((a, b) => a.at - b.at);
   return out;
+}
+
+/** A timeline row's text without its duration and token count, for the rows that have them. */
+const steadyText = new WeakMap<TimelineEntry, string>();
+
+/** What two rows must share to fold: kind, and text apart from durations and token counts. ok and FAILED, the error and the command stay. */
+const foldKey = (r: TimelineEntry): string => `${r.kind}
+${steadyText.get(r) ?? r.text}`;
+
+/** A folded row: `repeat` rows in a row alike, or with `then`, `repeat` pairs of this row and `then` in turn. */
+export interface FoldedEntry extends TimelineEntry {
+  repeat?: number;
+  then?: { kind: string; text: string };
+}
+
+/** The text a folded row shows: the rows' text when they all have the same, else the part they share. */
+function foldedText(rows: TimelineEntry[]): string {
+  const t = rows[0]!.text;
+  return rows.every((r) => r.text === t) ? t : (steadyText.get(rows[0]!) ?? t);
+}
+
+/**
+ * Timeline rows with each run of alike rows (foldKey) folded into one row with `repeat`, and each run of
+ * two rows that alternate (llm, tool, llm, tool) into one row with `repeat` and `then`. A run must be at
+ * least two rows, or two pairs. A failed row never folds into an ok one, nor one error into another.
+ * `spans[i]` is how many rows of `rows` the i-th folded row stands for, so a cursor counts unfolded rows.
+ */
+export function foldRepeats(rows: TimelineEntry[]): { rows: FoldedEntry[]; spans: number[] } {
+  const keys = rows.map(foldKey);
+  const out: FoldedEntry[] = [];
+  const spans: number[] = [];
+  for (let i = 0; i < rows.length; ) {
+    let run = 1;
+    while (i + run < rows.length && keys[i + run] === keys[i]) run++;
+    if (run > 1) {
+      out.push({ at: rows[i]!.at, kind: rows[i]!.kind, text: foldedText(rows.slice(i, i + run)), repeat: run });
+      spans.push(run);
+      i += run;
+      continue;
+    }
+    let pairs = 1;
+    while (i + 2 * pairs + 1 < rows.length && keys[i + 2 * pairs] === keys[i] && keys[i + 2 * pairs + 1] === keys[i + 1]) pairs++;
+    if (pairs > 1) {
+      const span = rows.slice(i, i + 2 * pairs);
+      const first = span.filter((_, k) => k % 2 === 0);
+      const second = span.filter((_, k) => k % 2 === 1);
+      out.push({ at: rows[i]!.at, kind: rows[i]!.kind, text: foldedText(first), repeat: pairs, then: { kind: rows[i + 1]!.kind, text: foldedText(second) } });
+      spans.push(2 * pairs);
+      i += 2 * pairs;
+      continue;
+    }
+    out.push(rows[i]!);
+    spans.push(1);
+    i++;
+  }
+  return { rows: out, spans };
 }
 
 export interface TurnInfo extends Obj {
