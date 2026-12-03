@@ -183,12 +183,14 @@ test("site.yml redeploys on a schedule to refresh the star count, and names a re
   assert.match(site, /\n  schedule:\n    - cron: "[^"]+"\n/);
   // With no count, a scheduled run stops: its deploy would take the count off the live nav.
   assert.match(step("Star count").body, /elif \[ "\$GITHUB_EVENT_NAME" = schedule \]; then\n(?: +#.*\n)* +echo "::error [^\n]*\n +exit 1\n/);
-  // The token is tried on the project before the deploy. An expired one fails with what to do,
-  // not with the CLI's "Could not retrieve Project Settings".
+  // The token is tried on the project before the deploy. A refused one fails with Vercel's reason
+  // and what to do, not with the CLI's "Could not retrieve Project Settings".
   const token = step("Deploy token");
   assert.ok(token.at < step("Deploy").at, "the token check comes before the deploy");
   assert.match(token.body, /https:\/\/api\.vercel\.com\/v9\/projects\/\$VERCEL_PROJECT_ID\?teamId=\$VERCEL_ORG_ID/);
   assert.match(token.body, /grep -q '"invalidToken":true'/);
+  assert.match(token.body, /\[e\.code, e\.message\]/, "the error carries Vercel's code and message");
+  assert.match(token.body, /why="\$why Vercel answered HTTP \$code\$\{said:\+ \(\$said\)\}\."/);
   assert.match(token.body, /gh secret set VERCEL_TOKEN/);
   assert.match(site, /\n    env:\n      VERCEL_ORG_ID: team_\w+\n      VERCEL_PROJECT_ID: prj_\w+\n/, "both steps see the project IDs");
   // A scheduled run changes no page, so it pings no search engine.
