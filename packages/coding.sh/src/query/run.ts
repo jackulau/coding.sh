@@ -7,7 +7,7 @@
 import type { EventPage, EventQueryOpts, FacetCount, IndexStore, QueryOpts, SearchHit, SearchOpts } from "../core/types.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { matchesEvent, matchesSession, sortSessions } from "./match.ts";
-import { FACET_KEYS, KEYS, needsEvents, QueryUnsupported, withoutKey, type Node, type Query } from "./where.ts";
+import { assertTextHasTerms, FACET_KEYS, KEYS, needsEvents, QueryUnsupported, withoutKey, type Node, type Query } from "./where.ts";
 
 /** Most sessions the scan fallback reads per query. */
 export const QUERY_SCAN_CAP = 20_000;
@@ -29,6 +29,7 @@ function unsupported(index: IndexStore, what: string): QueryUnsupported {
 /** A predicate for one session; loads its events once, only when a clause needs them. */
 export function sessionMatcher(index: IndexStore, root: Node | undefined): (s: Session) => Promise<boolean> {
   if (!root) return async () => true;
+  assertTextHasTerms(root);
   if (!needsEvents(root)) return async (s) => matchesSession(root, s, () => []);
   if (!SCAN_EVENTS.has(index.kind)) throw unsupported(index, "Event keys and free text");
   return async (s) => {
@@ -71,7 +72,7 @@ function facetValues(key: string, s: Session, events: () => AgentEvent[]): strin
   for (const v of raw) {
     if (typeof v !== "string" || v === "") continue;
     if (prefix) {
-      if (v.toLowerCase().startsWith(prefix) && v.length > prefix.length) out.add(v.slice(prefix.length));
+      if (v.startsWith(prefix) && v.length > prefix.length) out.add(v.slice(prefix.length));
     } else out.add(v);
   }
   return [...out];
@@ -127,6 +128,7 @@ export async function findEvents(index: IndexStore, q: Query, o: EventQueryOpts 
   if (!SCAN_EVENTS.has(index.kind)) {
     throw new QueryUnsupported(`Event results need the event index: the ${index.kind} store has no event query path. Use the Sessions results, or query the SQLite store.`);
   }
+  if (q.root) assertTextHasTerms(q.root);
   const hits: AgentEvent[] = [];
   for (let offset = 0; offset < QUERY_SCAN_CAP; offset += 500) {
     const rows = await index.listSessions({ ...o.filter, limit: 500, offset });
@@ -163,6 +165,7 @@ export async function findEvents(index: IndexStore, q: Query, o: EventQueryOpts 
 export async function searchWhere(index: IndexStore, text: string, q: Query, opts: SearchOpts = {}): Promise<SearchHit[]> {
   if (!q.root) return index.search(text, opts);
   if (index.searchWhere) return index.searchWhere(text, q, opts);
+  assertTextHasTerms(q.root);
   const limit = opts.limit ?? 50;
   const hits = await index.search(text, { ...opts, limit: Math.min(2000, limit * 10) });
   const sessions = new Map<string, Session | undefined>();

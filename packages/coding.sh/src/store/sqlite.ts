@@ -1592,7 +1592,7 @@ export class SqliteIndexStore implements IndexStore {
       params.push(...c.params);
     }
     const like = (x: string) => x.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-    if (src.prefix) where.push("j.value LIKE ? ESCAPE '\\'"), params.push(`${like(src.prefix)}%`);
+    if (src.prefix) where.push(`substr(j.value, 1, ${src.prefix.length}) = ?`), params.push(src.prefix);
     if (src.facetKey) where.unshift("f.key = ?"), params.unshift(src.facetKey);
     // Autocomplete: values starting with what was typed (LIKE folds ASCII case, as match.ts).
     const typed = o.prefix ? " AND v LIKE ? ESCAPE '\\'" : "";

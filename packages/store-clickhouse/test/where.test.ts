@@ -34,13 +34,19 @@ describe("clickhouse --where compiler", () => {
     const c = compile("agent:codex -title:Fix cost>0.5 tool:Bash ok:false");
     const cost = "if(JSONType(stats, 'usage', 'costUsd') IN ('Int64', 'UInt64', 'Double'), JSONExtractFloat(stats, 'usage', 'costUsd'), NULL)";
     // agent: matches the agent that ran or the host app that drove it (stats.host).
-    const host = "ifNull(if(JSONType(stats, 'host') = 'String', JSONExtractString(stats, 'host'), NULL), '')";
+    const host = "if(JSONType(stats, 'host') = 'String', JSONExtractString(stats, 'host'), NULL)";
     assert.equal(
       c.sql,
       "(id IN (SELECT session_id FROM `t`.events FINAL WHERE (tool = {p0:String} AND ok = {p1:Bool})) AND (agent = {p2:String} OR " + host + " = {p3:String})" +
         ` AND NOT (ifNull(lower(title) LIKE {p4:String}, 0)) AND ${cost} > {p5:Float64})`,
     );
     assert.deepEqual(c.params, { p0: "Bash", p1: "false", p2: "codex", p3: "codex", p4: "%fix%", p5: "0.5" });
+    assert.equal(compile("-agent:codex").sql, `NOT (ifNull((agent = {p0:String} OR ${host} = {p1:String}), 0))`);
+    assert.equal(compile("-(-tool:Bash)").sql, "NOT (NOT (id IN (SELECT session_id FROM `t`.events FINAL WHERE tool = {p0:String})))");
+    assert.equal(
+      compile("-(tool:Bash -ok:true)").sql,
+      "NOT ((id IN (SELECT session_id FROM `t`.events FINAL WHERE tool = {p0:String}) AND NOT (id IN (SELECT session_id FROM `t`.events FINAL WHERE ok = {p1:Bool}))))",
+    );
     assert.equal(orderBy(p("sort:-cost").sort), `isNull(${cost}), ${cost} DESC, started_at DESC, id`);
     assert.equal(orderBy(undefined), "started_at DESC, id");
     const words = compile("migration flaky");
@@ -78,14 +84,15 @@ describe("clickhouse --where compiler", () => {
     const node = (n: unknown) => n as Node;
     assert.throws(() => compileWhere(node({ t: "cmp", key: "nope", op: ":", values: [{ raw: "x", quoted: false, kind: "eq" }], at: 0 }), bind, "e"), QueryUnsupported);
     assert.throws(() => compileWhere(node({ t: "not", item: { t: "has", name: "nope", at: 0 } }), bind, "e"), /can't filter on has:nope/);
-    assert.throws(() => compileWhere(p('"#!"').root!, bind, "e"), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
+    assert.throws(() => compileWhere(node({ t: "text", words: ["#!"], quoted: [true], at: 0 }), bind, "e"), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
+    assert.throws(() => p('"#!"'), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
   });
 
   it("facet rows: flags through arrayJoin, event keys over the selected sessions", () => {
     const params = new Params();
     assert.equal(
       facetRows("skill", (t, v) => params.bind(t, v), "S", "E", "WHERE x"),
-      "SELECT arrayJoin(arrayMap(f -> substring(f, 7), arrayFilter(f -> lower(f) LIKE {p0:String}, flags))) AS fv, id AS sid FROM S FINAL WHERE x",
+      "SELECT arrayJoin(arrayMap(f -> substring(f, 7), arrayFilter(f -> f LIKE {p0:String}, flags))) AS fv, id AS sid FROM S FINAL WHERE x",
     );
     assert.deepEqual(params.values, { p0: "skill:%" });
     assert.equal(facetRows("tool", () => "", "S", "E", ""), "SELECT tool AS fv, session_id AS sid FROM E FINAL WHERE session_id IN (SELECT id FROM S FINAL )");

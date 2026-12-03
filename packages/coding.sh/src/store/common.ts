@@ -162,7 +162,7 @@ export function foldTerm(word: string): string {
  * "vision", "connector", "py".
  */
 export function searchTerms(text: string): string[] {
-  return (text.match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).map(foldTerm);
+  return (text.match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).map(foldTerm).filter((t) => /[\p{L}\p{N}]/u.test(t));
 }
 
 /**

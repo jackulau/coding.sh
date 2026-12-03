@@ -136,6 +136,7 @@ export const NIGHTLY: Readonly<Record<string, Knobs>> = {
   // Its properties check forAll itself, each with an environment of its own, so no knob reaches them.
   prop: {},
   "pushback-prop": { runs: 10000 },
+  "query-prop": { runs: 1500 },
   // Bound 1: every string up to length 4, about 3 minutes.
   "quoting-proof": { bound: 1 },
   "redact-counted-prop": { runs: 10000 },

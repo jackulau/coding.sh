@@ -69,7 +69,7 @@ const tokens = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTok
  */
 export const KEY_SQL: Record<string, string[]> = {
   // An agent, or the host app that drove the session (Session.host), as in the SQLite store.
-  agent: ["agent", `ifNull(${jstr("stats", "host")}, '')`],
+  agent: ["agent", jstr("stats", "host")],
   model: ["model"],
   provider: [jstr("stats", "provider")],
   launch: [jstr("stats", "launch")],
@@ -148,6 +148,9 @@ export const IS_SQL: Record<string, string> = {
   ended: "isNotNull(ended_at)",
 };
 
+/** Keys whose SQL expression in KEY_SQL is guaranteed non-NULL (derived locally so plugin SQL cannot drift from coding.sh/store). */
+const NOT_NULL = new Set(["id", "since", "until", "kind"]);
+
 const OPS: Record<string, string> = { ">": ">", ">=": ">=", "<": "<", "<=": "<=", ":": "=" };
 
 const unknown = (what: string) =>
@@ -208,7 +211,7 @@ class Compiler {
     if (def.multi) return `arrayExists(f -> ${c.values.map((v) => this.valueSql(def, c, v, "f")).join(" OR ")}, ${multiFrom(c.key)})`;
     const parts = KEY_SQL[c.key]!.flatMap((expr) => c.values.map((v) => this.valueSql(def, c, v, expr)));
     const sql = parts.length === 1 ? parts[0]! : `(${parts.join(" OR ")})`;
-    return negated && !def.notNull ? `ifNull(${sql}, 0)` : sql;
+    return negated && !NOT_NULL.has(c.key) ? `ifNull(${sql}, 0)` : sql;
   }
 
   /** Every word is a word, and the last a word prefix, in one event's search text (the store's search()). */
@@ -289,7 +292,7 @@ export function facetRows(key: string, bind: Bind, sessions: string, events: str
   if (def.multi) {
     const p = def.multi.prefix;
     const from = multiFrom(key);
-    const value = p ? `arrayJoin(arrayMap(f -> substring(f, ${p.length + 1}), arrayFilter(f -> lower(f) LIKE ${bind("String", `${esc(asciiLower(p))}%`)}, ${from})))` : `arrayJoin(${from})`;
+    const value = p ? `arrayJoin(arrayMap(f -> substring(f, ${p.length + 1}), arrayFilter(f -> f LIKE ${bind("String", `${esc(p)}%`)}, ${from})))` : `arrayJoin(${from})`;
     return `SELECT ${value} AS fv, id AS sid FROM ${sessions} FINAL ${where}`;
   }
   const value = FACET_SQL[key] ?? KEY_SQL[key]![0]!;

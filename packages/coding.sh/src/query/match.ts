@@ -7,24 +7,68 @@
 // negated one means "no such event". Text means one event holds every word.
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { searchableText, searchTerms, termMatches } from "../store/common.ts";
-import { globParts, HAS, IS, KEYS, levelOf, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
+import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
 
 /** ASCII-only lower case, as SQLite's LIKE folds case. */
-const asciiLower = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+function asciiLower(s: string): string {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 65 && c <= 90) {
+      let out = s.slice(0, i);
+      for (let j = i; j < s.length; j++) {
+        const ch = s.charCodeAt(j);
+        out += ch >= 65 && ch <= 90 ? String.fromCharCode(ch + 32) : s[j];
+      }
+      return out;
+    }
+  }
+  return s;
+}
 
-/** A LIKE-style pattern as a regex over ASCII-lowered text: `parts` are the literal pieces between wildcards. */
-function likeRegex(parts: string[], contains: boolean): RegExp {
-  const esc = (p: string) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const body = parts.map((p) => esc(asciiLower(p))).join("[\\s\\S]*");
-  return new RegExp(contains ? body : `^${body}$`);
+/**
+ * Linear-time glob / LIKE matcher over ASCII-lowered text: `parts` are the literal pieces between
+ * wildcards. Greedy earliest-match is exact for `*`-only patterns and avoids per-row RegExp
+ * compilation and catastrophic backtracking.
+ */
+function matchWildcard(text: string, parts: readonly string[], contains: boolean): boolean {
+  const hay = asciiLower(text);
+  if (contains) {
+    let pos = 0;
+    for (let i = 0; i < parts.length; i++) {
+      const p = asciiLower(parts[i]!);
+      if (p.length === 0) continue;
+      const at = hay.indexOf(p, pos);
+      if (at < 0) return false;
+      pos = at + p.length;
+    }
+    return true;
+  }
+  if (parts.length === 1) return hay === asciiLower(parts[0]!);
+  const first = asciiLower(parts[0]!);
+  const last = asciiLower(parts[parts.length - 1]!);
+  if (first.length + last.length > hay.length) return false;
+  if (first.length > 0 && !hay.startsWith(first)) return false;
+  if (last.length > 0 && !hay.endsWith(last)) return false;
+  let pos = first.length;
+  const end = hay.length - last.length;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const p = asciiLower(parts[i]!);
+    if (p.length === 0) continue;
+    const at = hay.indexOf(p, pos);
+    if (at < 0 || at + p.length > end) return false;
+    pos = at + p.length;
+  }
+  return true;
 }
 
 function textValueMatches(def: KeyDef, v: Value, x: unknown): boolean {
   if (typeof x !== "string") return false;
-  const parts = v.kind === "glob" ? globParts(v) : [v.raw];
   const p = def.multi?.prefix ?? "";
-  if (def.match === "contains") return likeRegex(parts, true).test(asciiLower(x));
-  if (v.kind === "glob") return likeRegex([p + parts[0]!, ...parts.slice(1)], false).test(asciiLower(x));
+  if (def.match === "contains") return matchWildcard(x, v.kind === "glob" ? globParts(v) : [v.raw], true);
+  if (v.kind === "glob") {
+    const parts = globParts(v);
+    return matchWildcard(x, p ? [p + parts[0]!, ...parts.slice(1)] : parts, false);
+  }
   return x === p + v.raw;
 }
 
@@ -49,7 +93,10 @@ function numberMatches(c: Cmp, v: Value, x: unknown): boolean {
 /** One clause on one row (a session for session keys, an event for event keys). */
 export function leafMatches(n: Leaf, row: Session | AgentEvent): boolean {
   if (n.t === "has" || n.t === "is") return (n.t === "has" ? HAS : IS)[n.name]!.get(row as Session);
-  if (n.t === "text") return textMatches(n.words, row as AgentEvent);
+  if (n.t === "text") {
+    assertTextHasTerms(n);
+    return textMatches(n.words, row as AgentEvent);
+  }
   const def = KEYS.get(n.key)!;
   const xs = def.get(row as Session & AgentEvent);
   return n.values.some((v) => {
@@ -81,6 +128,7 @@ export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | un
     case "not":
       return !matchesEvent(n.item, e, s);
     case "text":
+      assertTextHasTerms(n);
       return textMatches(n.words, e);
     case "cmp":
       if (KEYS.get(n.key)!.level === "event") return leafMatches(n, e);
@@ -99,6 +147,7 @@ export function matchesSession(n: Node | undefined, s: Session, events: () => Ag
   const anyEvent = (node: Node) => events().some((e) => matchesEvent(node, e, undefined));
   switch (n.t) {
     case "text":
+      assertTextHasTerms(n);
       return events().some((e) => textMatches(n.words, e));
     case "cmp":
       return KEYS.get(n.key)!.level === "event" ? anyEvent(n) : leafMatches(n, s);
@@ -106,7 +155,7 @@ export function matchesSession(n: Node | undefined, s: Session, events: () => Ag
     case "is":
       return leafMatches(n, s);
     case "not":
-      return levelOf(n.item) === "event" ? !anyEvent(n.item) : !matchesSession(n.item, s, events);
+      return !matchesSession(n.item, s, events);
     case "or":
       return levelOf(n) === "event" ? anyEvent(n) : n.items.some((x) => matchesSession(x, s, events));
     case "and": {
