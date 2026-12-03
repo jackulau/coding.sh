@@ -29,7 +29,7 @@ one-sided.
 | Location | What it computes | Gate | Verdict |
 |---|---|---|---|
 | `stats/tests.ts`: `mcnemar`, `signTest`, `fisherExact`, `acceptanceGate`, `pairedPermutation`, `holm` | exact tests | various | OK |
-| `stats/tests.ts` `nonInferiority` (`exp compare --margin`, refine efficiency keeps) | bootstrap lower bound against −δ | yes | Gate bug, fixed |
+| `stats/tests.ts` `nonInferiority` (`exp compare --margin`, refine efficiency keeps) | empirical-Bernstein lower bound against −δ (`pairedLcb`) | yes | Gate bug, fixed |
 | `experiments/compare.ts` verdict (`exp compare`, A/A, sweeps, session replays, MCP `compare`) | CI excludes 0 | yes | Gate bug, fixed |
 | `experiments/pairwise.ts` verdict (`exp compare --pairwise`) | win-rate CI excludes 50% | yes | Gate bug, fixed |
 | `eval/trigger.ts` delta (`eval trigger --fail-on regression`) | CI over prompts below 0 | yes | Gate bug, fixed |
@@ -76,6 +76,10 @@ exactly up to 20 units that changed and uses seeded Monte Carlo above that.
 
 - `nonInferiority` needs the one-sided p of "B − A ≤ −δ" to be below α, after shifting each unit by
   δ times its size. The result carries `p` and `units`.
+- Later fix: that shift made each tie +δ, so T ties gave p = 2^-T and a candidate 8.3 pts worse
+  on 6 tasks was held about a quarter of the time. `nonInferiority` now uses the
+  empirical-Bernstein lower bound (`pairedLcb`), valid at any n. A hold within 2 pts on ties alone
+  needs 411 tasks.
 - The `exp compare` verdict needs the two-sided p, over cases or clusters, below α
   (`comparison.signFlip`).
 - The pairwise verdict needs the same test over decisive cases or clusters (`pairwise.signFlip`).

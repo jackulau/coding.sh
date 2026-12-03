@@ -1,7 +1,6 @@
 // Hypothesis tests.
-import { clusteredBootstrap } from "./cluster.ts";
-import { pairedBootstrap } from "./interval.ts";
 import { mulberry32 } from "./prng.ts";
+import { pairedLcb } from "./reuse.ts";
 
 /** ln C(n, k) via a running sum of logs — exact enough for n up to ~1e6. */
 function logChoose(n: number, k: number, logFact: Float64Array): number {
@@ -372,7 +371,10 @@ export function pairedPermutation(diffs: readonly number[], opts: PermutationOpt
 export interface SignFlipOpts extends PermutationOpts {
   /** Flip whole clusters, not single pairs (`clusterIds[i]` is the cluster of `diffs[i]`). */
   clusterIds?: readonly string[];
-  /** Added to every difference before flipping: δ tests "B − A ≤ −δ" (a non-inferiority margin). Default 0. */
+  /**
+   * Added to every difference before flipping. Default 0. Not a non-inferiority
+   * test: a tie shifted by δ is +δ, not symmetric about 0 (see `nonInferiority`).
+   */
   shift?: number;
 }
 
@@ -411,29 +413,27 @@ export function clusterSignFlip(diffs: readonly number[], opts: SignFlipOpts = {
 }
 
 export interface NonInferiorityOpts {
-  /** One-sided level: the bound is the α percentile of the bootstrap means. Default 0.05 (the lower end of the 90% two-sided interval). */
+  /** One-sided level of the test. Default 0.05. */
   alpha?: number;
-  iters?: number;
-  seed?: number;
-  /** Resample these clusters instead of single pairs (`clusterIds[i]` is the cluster of `diffs[i]`). */
+  /** Bound over these clusters instead of single pairs (`clusterIds[i]` is the cluster of `diffs[i]`). */
   clusterIds?: readonly string[];
 }
 
 export interface NonInferiorityResult {
   /** Mean of the per-pair differences (B − A). */
   mean: number;
-  /** One-sided (1 − α) lower confidence bound on the mean difference; NaN with no pairs. */
+  /** One-sided (1 − α) empirical-Bernstein lower bound on the mean difference, never below −1; NaN with no pairs. */
   lower: number;
   /** The margin δ ≥ 0: how much worse B may be. */
   delta: number;
   /**
-   * Exact one-sided sign-flip p of H0 "B − A ≤ −δ": each unit's (pair's, or
-   * cluster's) summed difference plus δ times its size, signs flipped. 1 with no pairs.
+   * p of H0 "B − A ≤ −δ": the smallest α at which the bound clears −δ. 1 with
+   * no pairs or a mean at or below −δ.
    */
   p: number;
-  /** Units the sign-flip test flipped: pairs, or clusters with `clusterIds`. */
+  /** Units the bound treats as independent: pairs, or clusters with `clusterIds`. */
   units: number;
-  /** lower > −δ and p < α. False with no pairs. */
+  /** lower > −δ (so p < α). False with no pairs. */
   nonInferior: boolean;
   n: number;
   alpha: number;
@@ -441,30 +441,93 @@ export interface NonInferiorityResult {
 
 /**
  * Paired non-inferiority: is B at most δ worse than A? H0: μ_B − μ_A ≤ −δ
- * against H1: μ_B − μ_A > −δ, rejected at one-sided α when the (1 − α) lower
- * confidence bound of the mean paired difference lies above −δ. This is the
- * confidence-interval form of the test (CONSORT non-inferiority extension,
- * Piaggio et al., JAMA 308(24), 2012; FDA, "Non-Inferiority Clinical Trials to
- * Establish Effectiveness", 2016). The bound is the α percentile of the paired
- * bootstrap (pairs, or whole clusters, resampled), so it is the interval
- * `exp compare` already reports, read one-sided.
+ * against H1: μ_B − μ_A > −δ, rejected at one-sided α when a (1 − α) lower
+ * confidence bound on the mean paired difference lies above −δ (the
+ * confidence-interval form: CONSORT non-inferiority extension, Piaggio et al.,
+ * JAMA 308(24), 2012).
  *
- * A percentile bound is too narrow at a few units (3 tied pairs give a bound
- * of exactly 0), so the exact one-sided sign-flip test at the margin, at the
- * same unit, must reject too. It can only reject from ⌈log2(1/α)⌉ units: 5 at α 0.05,
- * 6 at 0.025. With many units the two agree, so the verdict is the bound's.
+ * The bound is the empirical-Bernstein bound for a mean of independent values
+ * in [−1, 1] (`pairedLcb`, Lemma A1 of arXiv 2609.33180; Maurer and Pontil,
+ * COLT 2009) at L = ln(2/α): one share of α for the second moment, one for the
+ * mean. It holds at level α for any distribution of the differences, so it
+ * needs no symmetry and no large sample. Each difference must be in [−1, 1]: a
+ * difference of pass rates or of scores in [0, 1].
+ *
+ * It replaces a bootstrap bound plus a sign-flip test on d + δ, which was not a
+ * valid test: pass-rate differences are mostly exact zeros, each became +δ, so
+ * T tied tasks gave p = 2^−T and a candidate that lost 8 points on one task in
+ * six was held whenever that task happened to tie. No valid test can call a
+ * handful of ties a hold: with every difference 0 this bound clears −δ only
+ * from `nonInferiorityTasksNeeded(δ, α)` units (411 at δ 0.02, α 0.05).
+ *
+ * With `clusterIds` the units are clusters (sizes taken as fixed): each
+ * cluster's summed difference divided by the largest cluster's size, so each
+ * unit stays in [−1, 1], and the bound is scaled back to a per-pair mean.
  */
 export function nonInferiority(diffs: readonly number[], delta: number, opts: NonInferiorityOpts = {}): NonInferiorityResult {
   const alpha = opts.alpha ?? 0.05;
   if (!(delta >= 0 && Number.isFinite(delta))) throw new RangeError(`nonInferiority: delta must be a finite number ≥ 0 (got ${delta})`);
   if (!(alpha > 0 && alpha < 0.5)) throw new RangeError(`nonInferiority: alpha must be in (0, 0.5) (got ${alpha})`);
+  for (const d of diffs) if (!(d >= -1 && d <= 1)) throw new RangeError(`nonInferiority: differences must be in [−1, 1] (got ${d})`);
   const n = diffs.length;
   if (n === 0) return { mean: NaN, lower: NaN, delta, p: 1, units: 0, nonInferior: false, n, alpha };
-  const seed = opts.seed ?? 0x5eed;
-  const boot = { iters: opts.iters ?? 10_000, seed, alpha: 2 * alpha };
-  const b = opts.clusterIds ? clusteredBootstrap(diffs, opts.clusterIds, boot) : pairedBootstrap(diffs, boot);
-  const sf = clusterSignFlip(diffs, { shift: delta, alternative: "greater", seed, ...(opts.clusterIds ? { clusterIds: opts.clusterIds } : {}) });
-  return { mean: b.mean, lower: b.lo, delta, p: sf.p, units: sf.units, nonInferior: b.lo > -delta && sf.p < alpha, n, alpha };
+  const { clusterIds } = opts;
+  if (clusterIds && clusterIds.length !== n) throw new RangeError("nonInferiority: diffs and clusterIds differ in length");
+  let z: number[] = [...diffs];
+  let scale = 1;
+  if (clusterIds) {
+    const sums = new Map<string, { s: number; m: number }>();
+    diffs.forEach((d, i) => {
+      const c = sums.get(clusterIds[i] as string) ?? { s: 0, m: 0 };
+      c.s += d;
+      c.m++;
+      sums.set(clusterIds[i] as string, c);
+    });
+    const size = Math.max(...[...sums.values()].map((c) => c.m));
+    z = [...sums.values()].map((c) => c.s / size);
+    // mean over pairs = (Σ s) / n = (units · size / n) · mean(z)
+    scale = (z.length * size) / n;
+  }
+  const bound = (L: number) => scale * pairedLcb(z, L);
+  const atAlpha = bound(Math.log(2 / alpha));
+  // p: the bound falls as L = ln(2/α) grows, from the mean at L = 0, so find
+  // the L where it reaches −δ and turn it back into α.
+  let p = 1;
+  if (bound(0) > -delta) {
+    let lo = 0;
+    let hi = 1;
+    while (bound(hi) > -delta && hi < 1400) hi *= 2;
+    for (let i = 0; i < 60; i++) {
+      const mid = (lo + hi) / 2;
+      if (bound(mid) > -delta) lo = mid;
+      else hi = mid;
+    }
+    p = Math.min(1, 2 * Math.exp(-lo));
+  }
+  const mean = diffs.reduce((s, d) => s + d, 0) / n;
+  return { mean, lower: Math.max(-1, atAlpha), delta, p, units: z.length, nonInferior: atAlpha > -delta, n, alpha };
+}
+
+/**
+ * Units with no change at all that `nonInferiority` needs to show a hold within
+ * δ at one-sided α. Infinity when δ is 0 or the count is over 2^20.
+ */
+export function nonInferiorityTasksNeeded(delta: number, alpha = 0.05): number {
+  if (!(delta > 0 && Number.isFinite(delta))) return Infinity;
+  const L = Math.log(2 / alpha);
+  const clears = (n: number) => pairedLcb(new Array<number>(n).fill(0), L) > -delta;
+  let hi = 1;
+  while (!clears(hi)) {
+    if (hi >= 2 ** 20) return Infinity;
+    hi *= 2;
+  }
+  let lo = Math.floor(hi / 2);
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (clears(mid)) hi = mid;
+    else lo = mid;
+  }
+  return hi;
 }
 
 /**

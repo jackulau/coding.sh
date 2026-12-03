@@ -178,7 +178,7 @@ never writes to the runner's home.
 | Symptom | Check |
 |---|---|
 | No comment on the pull request | The job needs `pull-requests: write`. Pull requests from forks get a read-only token, so the report is only in the step summary. |
-| `--margin` fails with no real change | The suite is small or noisy: add cases or trials. Below 6 cases it always fails. |
+| `--margin` fails with no real change | The suite is small or noisy: add cases or trials. With no change on any case, `--margin 0.05` needs 195 cases. |
 | `exp run` exits 1 | Every case errored, which usually means the task command is broken. Run it locally. |
 | The base run uses the new code | The base step must run in `../base`, the worktree of the base branch. |
 

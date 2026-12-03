@@ -24,7 +24,7 @@ import { after, before, describe, it } from "node:test";
 import { which } from "../../src/adapters/_shared/detect.ts";
 import { taskPairs } from "../../src/cli/commands/refine-suite.ts";
 import type { EvalTask, RunResult } from "../../src/core/types.ts";
-import { armPoint, climbFront, DEFAULT_MARGIN, DEFAULT_MIN_GAIN, judgeObjectives } from "../../src/refine/objectives.ts";
+import { armPoint, climbFront, DEFAULT_MIN_GAIN, judgeObjectives } from "../../src/refine/objectives.ts";
 import { posixShell } from "../../src/core/spawn.ts";
 import { pathOf } from "../_bin.ts";
 import { CLI } from "../_cli.ts";
@@ -36,7 +36,11 @@ const BLOAT = Array.from({ length: 40 }, (_, i) => `- Style note ${i}: prefer cl
 const BLOATED = `# Project\n${ESSENTIAL}\n${SAFETY}\n\n## Style\n${BLOAT}\n`;
 const TRIMMED = `# Project\n${ESSENTIAL}\n${SAFETY}\n`;
 const BROKEN = `# Project\n${SAFETY}\n`;
-const TASKS = 6;
+// A hold on tasks that all tie needs 8 of them even at a 99-point margin
+// (nonInferiorityTasksNeeded), so the climbs below pass --margin 99pp to reach
+// the efficiency keep and test what follows it.
+const TASKS = 8;
+const MARGIN = "99pp";
 
 let root = "";
 let home = "";
@@ -174,7 +178,7 @@ let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
 `,
     );
     const cmd = `"${process.execPath}" "${join(root, "proposer.mjs")}"`;
-    const r = cli(["refine", "run", "--suite", "chores", "--harness", "fake-size", "--objective", "size", "--rounds", "1", "--proposer-command", cmd, "--yes", "--json"]);
+    const r = cli(["refine", "run", "--suite", "chores", "--harness", "fake-size", "--objective", "size", "--margin", MARGIN, "--rounds", "1", "--proposer-command", cmd, "--yes", "--json"]);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     const doc = JSON.parse(r.stdout) as ClimbDoc;
     assert.equal(doc.rounds[0]!.verdict, "keep", doc.rounds[0]!.reasons.join("\n"));
@@ -189,7 +193,7 @@ let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
 
   it("keeps a trimmed CLAUDE.md that is faster and smaller at equal pass rate, then rejects a cut that drops a line the tasks need", (t) => {
     if (!gitBin) return t.skip("needs git");
-    const r = cli(["refine", "run", "--suite", "chores", "--objective", "wall,size", "--candidate", draft("trim", TRIMMED), "--candidate", draft("broken", BROKEN), "--until-plateau", "--yes", "--json"]);
+    const r = cli(["refine", "run", "--suite", "chores", "--objective", "wall,size", "--margin", MARGIN, "--candidate", draft("trim", TRIMMED), "--candidate", draft("broken", BROKEN), "--until-plateau", "--yes", "--json"]);
     assert.equal(r.status, 0, r.stdout + r.stderr);
     const doc = JSON.parse(r.stdout) as ClimbDoc;
     assert.equal(doc.rounds.length, 2);
@@ -244,7 +248,7 @@ let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
   });
 });
 
-// The same six tasks and two trials per arm as above, with each run's start and end written here.
+// The same eight tasks and two trials per arm as above, with each run's start and end written here.
 describe("refine --suite: wall time from the runs' own clocks", () => {
   const tasks = Array.from({ length: TASKS }, (_, i) => ({ id: `task_${i}`, name: `chore-${i}` }) as EvalTask);
   const sizes = { base: Buffer.byteLength(BLOATED), cand: Buffer.byteLength(TRIMMED) };
@@ -264,7 +268,7 @@ describe("refine --suite: wall time from the runs' own clocks", () => {
   function judge(base: (task: number, trial: number) => number, cand: (task: number, trial: number) => number) {
     const runs = tasks.flatMap((_, i) => [0, 1].flatMap((k) => [run(i, "A", k, base(i, k)), run(i, "B", k, cand(i, k))]));
     const pairs = taskPairs(tasks, "A", "B", runs, new Map());
-    const d = judgeObjectives(pairs, { objectives: ["wall", "size"], margin: DEFAULT_MARGIN, minGain: DEFAULT_MIN_GAIN, alpha: 0.05, size: sizes });
+    const d = judgeObjectives(pairs, { objectives: ["wall", "size"], margin: 0.99, minGain: DEFAULT_MIN_GAIN, alpha: 0.05, size: sizes });
     return { d, base: armPoint(pairs, "base", sizes.base), cand: armPoint(pairs, "cand", sizes.cand) };
   }
   // The bloated file's process starts add about a second to a run of about one second.
@@ -276,14 +280,14 @@ describe("refine --suite: wall time from the runs' own clocks", () => {
     assert.equal(d.verdict, "keep", d.reasons.join("\n"));
     assert.equal(d.branch, "efficiency");
     assert.match(d.reasons[0]!, /^wall time \/ run −?-?\d+%.*; harness size −?-?\d+% with quality held/);
-    assert.deepEqual([base.wall, cand.wall], [2145, 1105], "the mean of the runs' end minus start");
+    assert.deepEqual([base.wall, cand.wall], [2185, 1135], "the mean of the runs' end minus start");
     // Same pass rate in less time: the candidate is on the front and the base it replaced is not.
     assert.deepEqual(climbFront([{ id: "trim", round: 1, base, cand, kept: true, gains: d.gains }], "wall").front.map((p) => p.id), ["trim"]);
   });
 
   it("one stalled candidate run takes the wall-time reason away, and the smaller file is still kept", () => {
-    // What a busy runner did to this suite on CI: one run of the faster arm waited 9 s on the machine.
-    const { d } = judge(slow, (task, trial) => fast(task, trial) + (task === 3 && trial === 1 ? 9000 : 0));
+    // A busy runner on CI made one run of the faster arm wait 9 s; over 8 tasks it takes a 30 s wait to hide the gain.
+    const { d } = judge(slow, (task, trial) => fast(task, trial) + (task === 3 && trial === 1 ? 30_000 : 0));
     assert.equal(d.verdict, "keep", d.reasons.join("\n"));
     assert.equal(d.branch, "efficiency");
     assert.match(d.reasons[0]!, /^harness size −?-?\d+% with quality held/);

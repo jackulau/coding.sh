@@ -825,7 +825,7 @@ export function compareExperiments(a: ExperimentResult, b: ExperimentResult, opt
     const ni = nonInferiority(
       deltas.map((x) => x.delta),
       opts.margin,
-      { iters: boot.iters, seed: boot.seed, alpha: boot.alpha / 2, ...(cl ? { clusterIds: ids.map(clusterOf) } : {}) },
+      { alpha: boot.alpha / 2, ...(cl ? { clusterIds: ids.map(clusterOf) } : {}) },
     );
     out.nonInferiority = { ...ni, hardRegressions: hardRegressions(outcomesByCase(a.runs), outcomesByCase(b.runs)) };
   }

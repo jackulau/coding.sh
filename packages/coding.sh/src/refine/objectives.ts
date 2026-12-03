@@ -4,8 +4,9 @@
 // harness file size. Every test is paired by task and reuses src/stats:
 //
 //   quality      per-task pass-rate difference (candidate − base);
-//                nonInferiority (one-sided bootstrap lower bound) against
-//                --margin, pairedPermutation (one-sided) for "better", and
+//                nonInferiority (one-sided empirical-Bernstein lower bound,
+//                valid at any number of tasks) against --margin,
+//                pairedPermutation (one-sided) for "better", and
 //                hardRegressions for tasks the base always solved and the
 //                candidate now mostly fails.
 //   efficiency   per-task log ratio ln(mean_cand / mean_base) of the metric
@@ -30,11 +31,14 @@
 // It is rejected when quality fell (mean below 0 and not non-inferior), a hard
 // regression, the gate says don't ship, a listed objective got worse with no
 // quality gain, or got worse past the limit with one; else it is inconclusive.
-// So a faster candidate that loses quality beyond the margin is never kept.
+// So a faster candidate that loses quality beyond the margin is kept at most
+// α of the time. The price: with no change on any task, a hold within the
+// default 2-point margin takes 411 tasks (`nonInferiorityTasksNeeded`), so on a
+// suite of a few dozen tasks the efficiency branch keeps nothing.
 //
 // Pure: the CLI gathers runs and sizes and writes the result to the ledger.
 import { pairedBootstrap } from "../stats/interval.ts";
-import { hardRegressions, holm, nonInferiority, pairedPermutation } from "../stats/tests.ts";
+import { hardRegressions, holm, nonInferiority, nonInferiorityTasksNeeded, pairedPermutation } from "../stats/tests.ts";
 import { createEDetector, plateauRoundsNeeded, type EDetectorResult } from "../stats/edetector.ts";
 import { dominates } from "../stats/pareto.ts";
 
@@ -53,7 +57,7 @@ export const OBJECTIVE_LABEL: Record<Objective, string> = {
   size: "harness size",
 };
 
-/** Defaults: quality may drop at most 5 points; an efficiency gain must be at least 10%. */
+/** Defaults: quality may drop at most 2 points; an efficiency gain must be at least 10%. */
 export const DEFAULT_MARGIN = 0.02;
 export const DEFAULT_MIN_GAIN = 0.1;
 /** How far a listed efficiency objective may rise for a significant pass-rate gain (0.5 = +50%). */
@@ -102,11 +106,11 @@ export interface QualityResult {
   mean: number;
   lo: number;
   hi: number;
-  /** One-sided (1 − α) lower bound, for non-inferiority. */
+  /** One-sided (1 − α) empirical-Bernstein lower bound, for non-inferiority. */
   lower: number;
-  /** Exact one-sided sign-flip p over tasks of "the pass rate fell by the margin or more". */
+  /** p over tasks of "the pass rate fell by the margin or more": the smallest α at which `lower` clears −margin. */
   pHold: number;
-  /** lower > −margin and pHold < α. */
+  /** lower > −margin (so pHold < α). */
   nonInferior: boolean;
   /** One-sided permutation p for "better". */
   p: number;
@@ -176,7 +180,7 @@ function quality(pairs: readonly TaskPair[], o: ObjectiveOpts, alpha: number): Q
   const diffs = usable.map((t) => rate(t.cand) - rate(t.base));
   const all = (k: "base" | "cand") => usable.flatMap((t) => t[k]);
   const boot = pairedBootstrap(diffs, { seed: o.seed ?? 0x5eed });
-  const ni = nonInferiority(diffs, o.margin, { alpha, seed: o.seed ?? 0x5eed });
+  const ni = nonInferiority(diffs, o.margin, { alpha });
   const perm = pairedPermutation(diffs, { alternative: "greater" });
   const base = new Map(usable.map((t) => [t.task, t.base.map((r) => r.pass)]));
   const cand = new Map(usable.map((t) => [t.task, t.cand.map((r) => r.pass)]));
@@ -366,10 +370,9 @@ export function judgeObjectives(pairs: readonly TaskPair[], o: ObjectiveOpts): O
       `quality not shown to hold: ${qText}`,
       ...better.map((m) => `${mText(m)}, but the quality interval is too wide to adopt it within the margin at ${q.n} task${q.n === 1 ? "" : "s"}: add tasks or trials`),
     );
-    const why =
-      q.lower > -o.margin
-        ? `the exact hold test over ${q.n} task${q.n === 1 ? "" : "s"} gives p ${q.pHold.toFixed(3)} ≥ α ${alpha}`
-        : `the quality lower bound ${pts(q.lower)} is below the −${(o.margin * 100).toFixed(1)} pt margin`;
+    const need = nonInferiorityTasksNeeded(o.margin, alpha);
+    const floor = q.n < need ? ` (with no change on any task, a hold within ${(o.margin * 100).toFixed(1)} pts needs ${Number.isFinite(need) ? need : "over a million"} tasks)` : "";
+    const why = `the quality lower bound ${pts(q.lower)} is below the −${(o.margin * 100).toFixed(1)} pt margin${floor}`;
     if (better.length) warnings.push(`${why}, so this cheaper or faster candidate can't be adopted yet: add tasks or trials to narrow the interval, or raise --margin if the drop is acceptable`);
     return out("inconclusive");
   }

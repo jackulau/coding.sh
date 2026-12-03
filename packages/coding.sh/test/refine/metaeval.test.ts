@@ -72,6 +72,22 @@ describe("hill-climb meta-eval", () => {
     assert.ok(big <= 0.02, `a cheaper candidate that loses 20pts of quality should almost never be kept (got ${(big * 100).toFixed(1)}%)`);
   });
 
+  it("holds a candidate 8 pts worse at most α of the time, even when its loss hides in tied tasks", () => {
+    // 5 tasks always pass; the sixth drops from 100% to 50%, 2 trials per arm:
+    // the true change is −8.3 pts against a 2-pt margin. Its trials tie a
+    // quarter of the time. A sign-flip on d + δ called 6 ties a hold (p 2^-6),
+    // so it held this candidate in about 25% of rounds.
+    const N = 300;
+    const rand = mulberry32(0x5eed2);
+    let held = 0;
+    for (let s = 0; s < N; s++) {
+      const pairs = suitePairs([[1, 1], [1, 1], [1, 1], [1, 1], [1, 1], [1, 0.5]], 2, rand);
+      const d = judgeObjectives(pairs, { objectives: ["pass"], margin: 0.02, minGain: 0.1, alpha: ALPHA, seed: s, gate: gateOf(pairs) });
+      if (d.quality.nonInferior && !d.quality.regressions.length) held++;
+    }
+    assert.ok(held / N <= ALPHA, `held ${((held / N) * 100).toFixed(1)}% of ${N} rounds, nominal ${ALPHA * 100}%`);
+  });
+
   it("names a wide-interval hold as a data problem, not a quality loss", () => {
     const runs = (k: number, passes: number, m: Partial<RunPoint> = {}) => Array.from({ length: k }, (_, i) => ({ pass: i < passes, ...m }) as RunPoint);
     const pairs = Array.from({ length: 8 }, (_, i): TaskPair => ({ task: `t${i}`, base: runs(3, 2, { cost: 0.2 }), cand: runs(3, i < 4 ? 3 : 1, { cost: 0.1 }) }));

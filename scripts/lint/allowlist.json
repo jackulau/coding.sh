@@ -2144,12 +2144,6 @@
     },
     {
       "rule": "conditional-empty-spread",
-      "path": "packages/coding.sh/src/stats/tests.ts",
-      "max": 1,
-      "reason": "baseline 2026-11-09: existing code, do not add more"
-    },
-    {
-      "rule": "conditional-empty-spread",
       "path": "packages/coding.sh/src/store/memory.ts",
       "max": 2,
       "reason": "baseline 2026-11-09: existing code, do not add more"

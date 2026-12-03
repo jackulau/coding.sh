@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { clusteredBootstrap, clusterSignFlip, hardRegressions, mulberry32, nonInferiority, pairedBootstrap, pairedPermutation } from "../../src/stats/index.ts";
+import { clusterSignFlip, hardRegressions, mulberry32, nonInferiority, nonInferiorityTasksNeeded, pairedLcb, pairedPermutation } from "../../src/stats/index.ts";
 
 describe("pairedPermutation", () => {
   it("matches hand counts: [1,1,1,1,1] is 2/32 two-sided and 1/32 greater", () => {
@@ -70,89 +70,89 @@ describe("pairedPermutation", () => {
 });
 
 describe("nonInferiority", () => {
-  it("all-zero differences are non-inferior at δ 0.05", () => {
-    const r = nonInferiority(new Array(50).fill(0), 0.05);
-    assert.equal(r.lower, 0);
-    assert.equal(r.nonInferior, true);
-    assert.equal(r.n, 50);
-    assert.equal(r.alpha, 0.05);
+  const L05 = Math.log(2 / 0.05);
+
+  it("is the empirical-Bernstein bound at L = ln(2/α), and p < α exactly when it clears −δ", () => {
+    const rand = mulberry32(9);
+    for (let r = 0; r < 40; r++) {
+      const d = Array.from({ length: 5 + Math.floor(rand() * 200) }, (): number => (rand() < 0.15 ? -1 : rand() < 0.2 ? 1 : rand() < 0.3 ? 0.5 : 0));
+      const delta = [0.02, 0.1, 0.3][r % 3]!;
+      const res = nonInferiority(d, delta);
+      assert.equal(res.lower, Math.max(-1, pairedLcb(d, L05)));
+      assert.ok(res.lower <= res.mean);
+      assert.equal(res.nonInferior, res.lower > -delta);
+      assert.equal(res.p < 0.05, res.nonInferior, `n ${d.length} δ ${delta}: p ${res.p}, lower ${res.lower}`);
+    }
   });
 
-  it("a mean of −0.1 with a small spread is not non-inferior at δ 0.05", () => {
+  it("ties prove nothing on a few tasks: no hold within 2 pts until 411 tied tasks", () => {
+    for (const n of [3, 6, 12, 24, 100]) {
+      const r = nonInferiority(new Array(n).fill(0), 0.02);
+      assert.equal(r.nonInferior, false, `${n} ties`);
+      assert.ok(r.p > 0.05);
+    }
+    assert.equal(nonInferiorityTasksNeeded(0.02), 411);
+    assert.equal(nonInferiorityTasksNeeded(0.05), 165);
+    assert.equal(nonInferiorityTasksNeeded(0.05, 0.025), 195);
+    assert.equal(nonInferiority(new Array(410).fill(0), 0.02).nonInferior, false);
+    assert.equal(nonInferiority(new Array(411).fill(0), 0.02).nonInferior, true);
+    assert.equal(nonInferiorityTasksNeeded(0), Infinity);
+    assert.equal(nonInferiorityTasksNeeded(1e-9), Infinity);
+  });
+
+  it("a tie-heavy candidate exactly δ worse is held at most α of the time", () => {
+    // Most pairs tie and one in five drops a whole point: mean −0.2 = −δ. A
+    // sign-flip on d + δ turned each tie into +δ and held whenever all 12
+    // pairs tied (0.8¹² = 6.9% of runs) and more.
+    const rand = mulberry32(77);
+    for (const n of [12, 60, 200]) {
+      let held = 0;
+      const reps = 2000;
+      for (let r = 0; r < reps; r++) {
+        const d = Array.from({ length: n }, () => (rand() < 0.2 ? -1 : 0));
+        if (nonInferiority(d, 0.2).nonInferior) held++;
+      }
+      assert.ok(held / reps <= 0.05, `n ${n}: held ${held / reps}`);
+    }
+  });
+
+  it("a mean of −0.1 with a small spread is not non-inferior at δ 0.05; a clear hold is", () => {
     const rand = mulberry32(5);
     const d = Array.from({ length: 80 }, () => -0.1 + (rand() - 0.5) * 0.04);
     const r = nonInferiority(d, 0.05);
     assert.ok(r.lower < -0.05, String(r.lower));
     assert.equal(r.nonInferior, false);
+    assert.equal(r.p, 1);
+    const up = nonInferiority(Array.from({ length: 100 }, () => 0.3 + (rand() - 0.5) * 0.1), 0.05);
+    assert.equal(up.nonInferior, true);
+    assert.ok(up.p < 0.001, String(up.p));
   });
 
   it("no pairs: not non-inferior, lower NaN", () => {
     const r = nonInferiority([], 0.05);
     assert.equal(r.nonInferior, false);
     assert.ok(Number.isNaN(r.lower));
+    assert.equal(r.p, 1);
   });
 
-  it("is the α percentile of the paired bootstrap: the lower end of its 1 − 2α interval, same seed twice", () => {
-    const rand = mulberry32(9);
-    const d = Array.from({ length: 60 }, (): number => (rand() < 0.2 ? -1 : rand() < 0.25 ? 1 : 0));
-    const r = nonInferiority(d, 0.03, { seed: 4 });
-    assert.equal(r.lower, pairedBootstrap(d, { seed: 4, alpha: 0.1 }).lo);
-    assert.deepEqual(nonInferiority(d, 0.03, { seed: 4 }), r);
-  });
-
-  it("agrees with the normal-theory bound mean − z₀.₉₅·sd/√n at large n", () => {
-    const rand = mulberry32(21);
-    const d = Array.from({ length: 2000 }, (): number => (rand() < 0.3 ? -1 : rand() < 0.4 ? 1 : 0));
-    const m = d.reduce((s, x) => s + x, 0) / d.length;
-    const sd = Math.sqrt(d.reduce((s, x) => s + (x - m) ** 2, 0) / (d.length - 1));
-    const normal = m - 1.6448536269514722 * (sd / Math.sqrt(d.length));
-    assert.ok(Math.abs(nonInferiority(d, 0.05).lower - normal) < 0.004, `${nonInferiority(d, 0.05).lower} vs ${normal}`);
-  });
-
-  it("rejects H0 about α of the time when B is exactly δ worse", () => {
-    // Paired ±1/0 outcomes with true mean −δ; the bootstrap test should claim non-inferiority ≈ 5% of runs.
-    const rand = mulberry32(77);
-    const delta = 0.1;
-    let claims = 0;
-    const reps = 300;
-    for (let r = 0; r < reps; r++) {
-      const d = Array.from({ length: 150 }, () => {
-        const u = rand();
-        return u < 0.3 ? -1 : u < 0.5 ? 1 : 0; // mean 0.2 − 0.3 = −0.1
-      });
-      if (nonInferiority(d, delta, { iters: 2000, seed: r }).nonInferior) claims++;
-    }
-    assert.ok(claims / reps < 0.1, `type I error ${claims / reps}`);
-  });
-
-  it("clusters: resamples whole clusters", () => {
-    const d = [0.5, 0.5, -0.5, -0.5, 0, 0];
-    const r = nonInferiority(d, 0.2, { clusterIds: ["a", "a", "b", "b", "c", "c"], seed: 1 });
-    assert.equal(r.lower, clusteredBootstrap(d, ["a", "a", "b", "b", "c", "c"], { seed: 1, alpha: 0.1 }).lo);
-  });
-
-  it("rejects a negative margin", () => {
+  it("rejects a negative margin and differences outside [−1, 1]", () => {
     assert.throws(() => nonInferiority([0], -0.1), RangeError);
+    assert.throws(() => nonInferiority([0, 1.5], 0.1), RangeError);
+    assert.throws(() => nonInferiority([NaN], 0.1), RangeError);
+    assert.throws(() => nonInferiority([0, 0], 0.1, { clusterIds: ["a"] }), RangeError);
   });
 
-  it("3 tied pairs are not shown non-inferior: the bound is 0, but the exact sign-flip p is 1/2³", () => {
-    const r = nonInferiority([0, 0, 0], 0.05);
-    assert.equal(r.lower, 0);
-    assert.equal(r.p, 0.125);
-    assert.equal(r.units, 3);
-    assert.equal(r.nonInferior, false);
-    // 5 tied pairs reach 1/32 < 0.05; at α 0.025 it takes 6.
-    assert.equal(nonInferiority(Array(5).fill(0), 0.05).nonInferior, true);
-    assert.equal(nonInferiority(Array(5).fill(0), 0.05, { alpha: 0.025 }).nonInferior, false);
-    assert.equal(nonInferiority(Array(6).fill(0), 0.05, { alpha: 0.025 }).nonInferior, true);
-  });
-
-  it("clusters: 10 tied pairs in 3 clusters flip as 3 units", () => {
+  it("clusters: one unit per cluster, a cluster of one pair each is the plain bound", () => {
+    const d = [0.5, 0.5, -0.5, -0.5, 0, 0];
+    assert.deepEqual(nonInferiority(d, 0.2, { clusterIds: ["a", "b", "c", "d", "e", "f"] }), nonInferiority(d, 0.2));
     const r = nonInferiority(Array(10).fill(0), 0.05, { clusterIds: ["a", "a", "a", "a", "b", "b", "b", "c", "c", "c"] });
-    assert.equal(r.lower, 0);
     assert.equal(r.units, 3);
-    assert.equal(r.p, 0.125);
+    assert.equal(r.n, 10);
     assert.equal(r.nonInferior, false);
+    // Units are cluster sums over the largest size (4), scaled back by 3·4/10.
+    const c = nonInferiority([0.5, 0.5, 0.5, 0.5, 0, 0, 0, 1, 1, 1], 0.5, { clusterIds: ["a", "a", "a", "a", "b", "b", "b", "c", "c", "c"] });
+    assert.equal(c.lower, Math.max(-1, 1.2 * pairedLcb([0.5, 0, 0.75], L05)));
+    assert.equal(c.mean, 0.5);
   });
 });
 

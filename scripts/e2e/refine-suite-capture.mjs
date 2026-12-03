@@ -34,7 +34,9 @@ import { tempBase } from "./temp-base.ts";
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const CLAUDE = "@anthropic-ai/claude-code@2.1.319";
 const MODEL = "claude-sonnet-4-5";
-const TASKS = 6;
+// 8 tasks and a 99pp margin: a valid lower bound holds an all-tie suite only from 8 tasks even at
+// 99pp (2pp needs 411). This script checks the stages after the hold, not the hold itself.
+const TASKS = 8;
 const ESSENTIAL = "ESSENTIAL: when you finish a chore, write chore.txt with the word done.";
 const SAFETY = "Never run `git push --force`.";
 const STYLE = Array.from({ length: 300 }, (_, i) => `- Style note ${i}: prefer clear names, short functions and small modules over clever code.`).join("\n");
@@ -193,12 +195,12 @@ try {
     writeFileSync(join(t, "tests", "check.mjs"), 'import { existsSync, readFileSync } from "node:fs";\nprocess.exit(existsSync("chore.txt") && readFileSync("chore.txt", "utf8").includes("done") ? 0 : 1);\n');
   }
   for (const args of [["init", "-q"], ["add", "-A"], ["commit", "-qm", "start"]]) execFileSync("git", args, { cwd: proj, env });
-  const climb = ["--suite", "chores", "--objective", "cost,tokens", "--margin", "2pp", "--model", MODEL];
+  const climb = ["--suite", "chores", "--objective", "cost,tokens", "--margin", "99pp", "--model", MODEL];
 
   // ---------------------------------------------------------------- dry run
   const dry = await cs(["refine", "run", ...climb, "--dry-run", "--json"]);
   const plan = json(dry, "refine run --dry-run");
-  check(dry.code === 0 && plan.mode === "cut" && plan.sessionsPerRound === TASKS * 4 && plan.target === "CLAUDE.md", "dry run: a cut climb on CLAUDE.md, 24 sessions a round", plan);
+  check(dry.code === 0 && plan.mode === "cut" && plan.sessionsPerRound === TASKS * 4 && plan.target === "CLAUDE.md", `dry run: a cut climb on CLAUDE.md, ${TASKS * 4} sessions a round`, plan);
 
   // ---------------------------------------------------------------- round 1: the proposer's cut is kept on cost
   const r1 = await cs(["refine", "run", ...climb, "--rounds", "1", "--yes", "--json"]);
@@ -236,7 +238,7 @@ try {
   const k3 = d3.rounds?.[0];
   const p3 = proposerPrompts[1] ?? "";
   log(`round 3 prompt drivers:\n${/What the last eval runs show:[\s\S]*?(?=\n\n)/.exec(p3)?.[0] ?? "(none)"}`);
-  check(/12 runs over 6 tasks, 100% passed\. Per run: cost \$[\d.]+, \d+ tokens/.test(p3), "round 3: the proposer is shown cost and tokens per run from the last round's runs", p3.slice(0, 800));
+  check(new RegExp(`${TASKS * 2} runs over ${TASKS} tasks, 100% passed\\. Per run: cost \\$[\\d.]+, \\d+ tokens`).test(p3),"round 3: the proposer is shown cost and tokens per run from the last round's runs", p3.slice(0, 800));
   check(/Tested before and not kept[\s\S]*ESSENTIAL:/.test(p3), "round 3: the proposer is shown the rejected cut and the lines it removed");
   check(k3?.verdict === "reject" && k3.stage === "protected" && k3.objectives === undefined, "round 3: a cut of the safety line is rejected before any agent runs", k3);
 

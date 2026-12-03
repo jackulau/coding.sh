@@ -529,10 +529,10 @@ function renderGate(g: ComparisonGate, color: boolean): string[] {
 
 /** `exp compare --margin`: is B at most δ worse, and which pass^k cases it now mostly fails. */
 function renderNonInferiority(ni: ComparisonNonInferiority, color: boolean): string[] {
-  const level = `${Math.round((1 - 2 * ni.alpha) * 100)}% CI`;
+  const level = `${Number(((1 - ni.alpha) * 100).toFixed(1))}%`;
   const head = `non-inf B − A ≥ ${signedPct(-ni.delta)}: `;
   const bound = `${level} lower bound ${signedPct(ni.lower)} ${ni.lower > -ni.delta ? ">" : "≤"} ${signedPct(-ni.delta)}`;
-  const exact = `sign-flip p=${pValue(ni.p)} ${ni.p < ni.alpha ? "<" : "≥"} ${ni.alpha} over ${ni.units} unit${ni.units === 1 ? "" : "s"}`;
+  const exact = `p=${pValue(ni.p)} ${ni.nonInferior ? "<" : "≥"} ${ni.alpha} over ${ni.units} unit${ni.units === 1 ? "" : "s"}`;
   const out = [
     !ni.n
       ? `${head}${paint("unknown (no paired cases)", "yellow", color)}`
