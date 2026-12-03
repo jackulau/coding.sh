@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { buildSession } from "../../src/core/sessions.ts";
-import { buildRunTree, buildSessionTree, buildSubtree, rootOf, subagentsOf, treeTotals, worstFirst, worstNode } from "../../src/core/tree.ts";
+import { buildRunTree, buildSessionTree, buildSubtree, isTop, pageTree, rootOf, subagentsOf, treeTotals, worstFirst, worstNode } from "../../src/core/tree.ts";
 import type { AgentEvent, EventKind, Session } from "../../src/schema/index.ts";
 
 const T0 = Date.UTC(2026, 10, 8, 9);
@@ -189,6 +189,76 @@ describe("a fan-out of separate processes groups by run id", () => {
     assert.equal(wb.children[0]!.session.id, "worker-b:sub:z1");
 
     assert.equal(await buildRunTree(index, "no-such-run"), undefined);
+  });
+
+  // `tree fleet-1 --run` showed 1,000 of 4,000 members: roots were capped at 1,000, and a member the
+  // orchestrator started (spawnedBy, so it has a parent outside the run) was never a root.
+  it("every member is in the tree: no cap, and members linked to an orchestrator outside the run nest under it", async () => {
+    const index = new MemoryIndexStore();
+    const RUN = "fleet-1";
+    // The orchestrator set the run id for its fan-out but does not carry it; it has a subagent of its own.
+    await index.upsertSession(session({ id: "orch", dt: 0, dur: 5000 }));
+    await index.upsertSession(session({ id: "orch:sub:s1", dt: 1, dur: 5, startPayload: { source: "subagent", parentSessionId: "orch", subagentId: "s1", subagentType: "Explore" } }));
+    for (let i = 0; i < 1001; i++) await index.upsertSession(session({ id: `w${String(i).padStart(4, "0")}`, dt: 10 + i, dur: 30, runId: RUN, toolCalls: 1 }));
+    await index.upsertSession(session({ id: "linked", dt: 5, dur: 30, runId: RUN, toolCalls: 1, startPayload: { parentSessionId: "orch" } }));
+    await index.upsertSession(session({ id: "linked:sub:z1", dt: 6, dur: 10, runId: RUN, startPayload: { source: "subagent", parentSessionId: "linked", subagentId: "z1", subagentType: "tester" } }));
+
+    const tree = await buildRunTree(index, RUN);
+    assert.ok(tree);
+    assert.equal(tree.totals.sessions, 1003, "1,001 unlinked members, the linked one and its subagent; not the orchestrator");
+    assert.equal(tree.agents, 1002);
+    assert.equal(tree.totals.toolCalls, 1002);
+    const ids = new Set(tree.flat.map((n) => n.session.id));
+    for (let i = 0; i < 1001; i++) assert.ok(ids.has(`w${String(i).padStart(4, "0")}`));
+    const orch = tree.roots[0]!;
+    assert.equal(orch.session.id, "orch", "the orchestrator, oldest, is the first root");
+    assert.equal(orch.outside, true);
+    assert.deepEqual(orch.children.map((c) => c.session.id), ["linked"], "only the run's agents nest under it, not its own subagent");
+    assert.equal(orch.children[0]!.depth, 1);
+    assert.deepEqual(orch.children[0]!.children.map((c) => c.session.id), ["linked:sub:z1"]);
+    assert.equal(tree.roots.length, 1002, "the orchestrator and the 1,001 unlinked members");
+    assert.ok(Math.abs((tree.totals.usage.costUsd ?? 0) - 10.03) < 1e-6, "the orchestrator's cost is not the run's");
+    assert.equal(pageTree(tree.roots, 0, 2).roots[0]!.outside, true, "a page (tree --json, MCP session_tree) keeps the mark");
+    assert.ok(isTop(orch.children[0]!) && pageTree(tree.roots, 1, 1).roots[0]!.top, "the linked agent is a top-level agent of the run, on a page too");
+  });
+
+  it("reads the run's part of the tree from the run's sessions, not one query per node", async () => {
+    let calls = 0;
+    class Counting extends MemoryIndexStore {
+      override async listSessions(...a: Parameters<MemoryIndexStore["listSessions"]>) {
+        calls++;
+        return super.listSessions(...a);
+      }
+    }
+    const index = new Counting();
+    const RUN = "wide";
+    for (let i = 0; i < 200; i++) {
+      await index.upsertSession(session({ id: `a${i}`, dt: i, dur: 30, runId: RUN }));
+      await index.upsertSession(session({ id: `a${i}:sub:s`, dt: i + 1, dur: 5, runId: RUN, startPayload: { source: "subagent", parentSessionId: `a${i}`, subagentId: "s", subagentType: "tester" } }));
+    }
+    // One subagent without the run id: its parent's children and its own are read from the store.
+    await index.upsertSession(session({ id: "a7:sub:x", dt: 9, dur: 5, startPayload: { source: "subagent", parentSessionId: "a7", subagentId: "x", subagentType: "Explore" } }));
+    calls = 0;
+    const tree = await buildRunTree(index, RUN);
+    assert.equal(tree?.totals.sessions, 401);
+    assert.deepEqual(tree?.roots.find((r) => r.session.id === "a7")?.children.map((c) => c.session.id), ["a7:sub:s", "a7:sub:x"]);
+    assert.equal(calls, 3, "the run's sessions, a7's children and a7:sub:x's children");
+  });
+
+  it("a chain deeper than the walk and a parent cycle inside the run list each session once", async () => {
+    const index = new MemoryIndexStore();
+    await index.upsertSession(session({ id: "c0", dt: 0, dur: 100, runId: "deep" }));
+    for (let i = 1; i < 70; i++) await index.upsertSession(session({ id: `c${i}`, dt: i, dur: 100, runId: "deep", startPayload: { parentSessionId: `c${i - 1}` } }));
+    const deep = await buildRunTree(index, "deep");
+    assert.equal(deep?.flat.length, 70);
+    assert.equal(new Set(deep?.flat.map((n) => n.session.id)).size, 70);
+    assert.equal(deep?.totals.sessions, 70);
+
+    await index.upsertSession(session({ id: "cy-a", dt: 0, dur: 10, runId: "cycle", startPayload: { parentSessionId: "cy-b" } }));
+    await index.upsertSession(session({ id: "cy-b", dt: 1, dur: 10, runId: "cycle", startPayload: { parentSessionId: "cy-a" } }));
+    const cycle = await buildRunTree(index, "cycle");
+    assert.deepEqual(cycle?.flat.map((n) => n.session.id), ["cy-a", "cy-b"]);
+    assert.equal(cycle?.totals.sessions, 2);
   });
 });
 

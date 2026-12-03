@@ -10,7 +10,7 @@ import type { Session } from "../core/types.ts";
 import { failureFlags } from "../core/sessions.ts";
 import { createRedactor } from "../core/redact.ts";
 import { loadReplay, snapshotBaseline, type Replay } from "../core/replay.ts";
-import { buildRunTree, buildSessionTree, pageTree, TREE_PAGE_NODES, worstFirst, worstNode, type Tree, type TreeNode } from "../core/tree.ts";
+import { buildRunTree, buildSessionTree, isTop, pageTree, TREE_PAGE_NODES, worstFirst, worstNode, type Tree, type TreeNode } from "../core/tree.ts";
 import { parseSince } from "../cli/args.ts";
 import { version } from "../cli/meta.ts";
 import { noSessionsHint } from "../cli/first-session.ts";
@@ -114,7 +114,7 @@ const DIGEST_OUT = out(
 );
 const NODE_OUT: Obj = out({ type: S, sessionId: S, children: arr({ $ref: "#/$defs/node" }) });
 const TREE_NODE_OUT: Obj = out(
-  { sessionId: S, parentSessionId: S, role: S, agent: S, model: S, title: S, depth: I, costUsd: N, inputTokens: I, outputTokens: I, durationMs: N, toolCalls: I, toolErrors: I, flags: arr(S), children: arr({ $ref: "#/$defs/treeNode" }) },
+  { sessionId: S, parentSessionId: S, role: S, inRun: B, agent: S, model: S, title: S, depth: I, costUsd: N, inputTokens: I, outputTokens: I, durationMs: N, toolCalls: I, toolErrors: I, flags: arr(S), children: arr({ $ref: "#/$defs/treeNode" }) },
   ["sessionId", "depth", "children"],
 );
 
@@ -128,9 +128,10 @@ function treeNodeJson(n: TreeNode, short: (id: string) => string, top = false): 
   const u = s.stats.usage;
   const head: Obj = { sessionId: short(s.id) };
   if (top && n.depth > 0 && s.parent?.sessionId) head.parentSessionId = short(s.parent.sessionId);
+  if (n.outside) head.inRun = false; // the orchestrator above some of a run's agents, not in the run
   return {
     ...head,
-    role: n.depth === 0 ? "root" : (s.parent?.type ?? "subagent"),
+    role: isTop(n) ? "root" : (s.parent?.type ?? "subagent"),
     agent: s.agent,
     ...(s.model ? { model: s.model } : {}),
     ...(s.title ? { title: clip(s.title, 120) } : {}),
@@ -1083,7 +1084,7 @@ function toolDefs(): PagedTool[] {
       name: "session_tree",
       title: "Whole multi-agent run as a tree",
       description:
-        "A whole multi-agent run as one tree: from any session, its top-level agent and every subagent; or with run:true a fan-out sharing a run id. Each node has model, cost, tokens, duration and flags. Paged; totals, the worst flag and worst (the node to fix first) cover the whole tree.",
+        "Multi-agent run tree: from any session, its top agent and every subagent; or with run:true a fan-out sharing a run id. Nodes: model, cost, tokens, duration, flags. Paged; totals and worst (node to fix first) exclude a run's orchestrator (inRun false).",
       inputSchema: input({ sessionId: SESSION_ID, run: { type: "boolean", default: false, description: "Read sessionId as a run id (CODING_SH_RUN_ID)." }, limit: LIMIT(TREE_PAGE_NODES, 200), cursor: CURSOR }, ["sessionId"]),
       outputSchema: {
         ...out(
@@ -1131,7 +1132,7 @@ function toolDefs(): PagedTool[] {
             ...(t.wallMs !== undefined ? { durationMs: t.wallMs } : {}),
             flags: t.flags,
           },
-          ...(worst ? { worst: { sessionId: short(worst.session.id), role: worst.depth === 0 ? "root" : (worst.session.parent?.type ?? "subagent"), flags: worstFirst(worst.session.flags) } } : {}),
+          ...(worst ? { worst: { sessionId: short(worst.session.id), role: isTop(worst) ? "root" : (worst.session.parent?.type ?? "subagent"), flags: worstFirst(worst.session.flags) } } : {}),
           tree: page.roots.map((n) => treeNodeJson(n, short, true)),
         };
         if (page.next !== undefined) Object.assign(doc, { nextCursor: String(page.next), truncated: true });

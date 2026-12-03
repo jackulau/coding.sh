@@ -12,8 +12,6 @@ import { failureFlags } from "./sessions.ts";
 
 /** How deep the subagent walk goes (a guard against a cycle the parent links should never form). */
 const MAX_DEPTH = 64;
-/** Top-level sessions read per run id. */
-const MAX_ROOTS = 1000;
 
 export interface TreeNode {
   session: Session;
@@ -21,7 +19,18 @@ export interface TreeNode {
   children: TreeNode[];
   /** 0 for a root, 1 for its subagents, and so on. */
   depth: number;
+  /**
+   * Set on a run tree's root that is not in the run: the session that started some of the run's
+   * agents (an orchestrator that set CODING_SH_RUN_ID for its fan-out), shown so they nest under it.
+   * Only those agents are its children, and it is left out of the totals and the worst node.
+   */
+  outside?: true;
+  /** Set on a run's top-level agent that nests under an `outside` root: a root of the run, at depth 1. */
+  top?: true;
 }
+
+/** True for a top-level agent: a root, or a run's agent under the orchestrator outside the run. */
+export const isTop = (n: TreeNode): boolean => n.depth === 0 || n.top === true;
 
 /** Rolled-up totals over a whole tree (or subtree): every node counted once. */
 export interface TreeTotals {
@@ -45,6 +54,8 @@ export interface Tree {
   roots: TreeNode[];
   /** Set when the tree was gathered by run id rather than from one session. */
   runId?: string;
+  /** Set on a run tree: the run's top-level agents, its sessions whose parent is not in the run. */
+  agents?: number;
   /** Set on a tree built from a subagent (buildSubtree): the sessions above its root, the top-level agent first. */
   ancestors?: Session[];
   totals: TreeTotals;
@@ -149,7 +160,7 @@ const addToken = (into: Usage, u: Usage | undefined, k: keyof Usage): void => {
 
 /** Sum the stats of every node in the trees into one rollup. */
 export function treeTotals(roots: TreeNode[]): TreeTotals {
-  const nodes = flatten(roots);
+  const nodes = flatten(roots).filter((n) => !n.outside);
   const usage: Usage = {};
   let toolCalls = 0;
   let toolErrors = 0;
@@ -189,13 +200,14 @@ export function worstNode(roots: TreeNode[]): TreeNode | undefined {
   let best: TreeNode | undefined;
   let bestKey: [number, number, number, number] | undefined;
   for (const n of flatten(roots)) {
+    if (n.outside) continue;
     const flags = worstFirst(n.session.flags);
     if (!flags.length) continue;
     const key: [number, number, number, number] = [
       severity(flags[0]!),
       -(n.session.stats.usage?.costUsd ?? 0),
       -n.session.stats.toolErrors,
-      n.depth === 0 ? 1 : 0, // prefer a subagent over the root on a tie
+      isTop(n) ? 1 : 0, // prefer a subagent over the root on a tie
     ];
     if (!bestKey || lessKey(key, bestKey)) {
       best = n;
@@ -242,6 +254,8 @@ export function pageTree(roots: readonly TreeNode[], offset: number, limit: numb
       let kids = into;
       if (seen++ >= offset) {
         const copy: TreeNode = { session: n.session, children: [], depth: n.depth };
+        if (n.outside) copy.outside = true;
+        if (n.top) copy.top = true;
         into.push(copy);
         kids = copy.children;
       }
@@ -288,17 +302,74 @@ export async function subagentsOf(index: IndexStore, session: Session): Promise<
 }
 
 /**
- * The whole run grouped by run id: every top-level session stamped with
- * `runId` (a fan-out of separate agent processes whose orchestrator set
- * CODING_SH_RUN_ID) and the subagents under each. Undefined when no session
- * carries the run id.
+ * The whole run grouped by run id: every session stamped with `runId` (a fan-out of separate agent
+ * processes whose orchestrator set CODING_SH_RUN_ID) and the subagents under each. The run's
+ * top-level agents are its sessions whose parent is not in the run. One whose parent was captured
+ * (the orchestrator, linked by the hook's spawnedBy marker) nests under that parent, which is shown
+ * as an `outside` root holding only the run's agents. Every session of the run is read: no cap.
+ * Undefined when no session carries the run id.
  */
 export async function buildRunTree(index: IndexStore, runId: string, opts: { project?: string } = {}): Promise<Tree | undefined> {
-  const tops = await index.listSessions({ runId, parentSessionId: null, limit: MAX_ROOTS, ...(opts.project !== undefined ? { project: opts.project } : {}) });
-  if (!tops.length) return undefined;
-  tops.sort((a, b) => a.startedAt - b.startedAt);
-  const seen = new Set<string>(tops.map((s) => s.id));
+  const members = await index.listSessions({ runId, ...(opts.project !== undefined ? { project: opts.project } : {}) });
+  if (!members.length) return undefined;
+  const inRun = new Set(members.map((s) => s.id));
+  const byStart = (a: Session, b: Session): number => a.startedAt - b.startedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  // The run's part of the tree comes from the members already read. The store is asked for a
+  // member's children only when it holds more of them than the run does (a subagent without the
+  // run id), counted for every member in one query where the store can.
+  const kidsInRun = new Map<string, Session[]>();
+  for (const s of members) {
+    const pid = s.parent?.sessionId;
+    if (pid === undefined || !inRun.has(pid)) continue;
+    const kids = kidsInRun.get(pid);
+    if (kids) kids.push(s);
+    else kidsInRun.set(pid, [s]);
+  }
+  const counts = index.childCounts ? await index.childCounts([...inRun]) : undefined;
+  const seen = new Set<string>();
+  const walk = async (session: Session, depth: number): Promise<TreeNode> => {
+    if (depth >= MAX_DEPTH) return { session, children: [], depth };
+    let kids = kidsInRun.get(session.id) ?? [];
+    if (!counts || (counts[session.id] ?? 0) > kids.length) kids = await index.listSessions({ parentSessionId: session.id });
+    const children: TreeNode[] = [];
+    for (const k of [...kids].sort(byStart)) {
+      if (seen.has(k.id)) continue; // a link cycle, or a child reachable two ways
+      seen.add(k.id);
+      children.push(inRun.has(k.id) ? await walk(k, depth + 1) : await nodeOf(index, k, depth + 1, seen));
+    }
+    return { session, children, depth };
+  };
+
+  const tops = members.filter((s) => !s.parent?.sessionId || !inRun.has(s.parent.sessionId)).sort(byStart);
+  for (const s of tops) seen.add(s.id);
+  // Each top-level agent under the parent outside the run that started it, when that parent was
+  // captured (null: looked up and not found). A project-scoped read shows no parent from outside the run.
+  const outside = new Map<string, TreeNode | null>();
   const roots: TreeNode[] = [];
-  for (const s of tops) roots.push(await nodeOf(index, s, 0, seen));
-  return { roots, runId, totals: treeTotals(roots), flat: flatten(roots) };
+  for (const s of tops) {
+    const pid = s.parent?.sessionId;
+    if (pid !== undefined && opts.project === undefined && !outside.has(pid) && !seen.has(pid)) {
+      const parent = await index.getSession(pid);
+      const holder: TreeNode | null = parent ? { session: parent, children: [], depth: 0, outside: true } : null;
+      outside.set(pid, holder);
+      if (holder) {
+        seen.add(pid);
+        roots.push(holder);
+      }
+    }
+    const holder = pid !== undefined ? outside.get(pid) : undefined;
+    if (holder) holder.children.push({ ...(await walk(s, 1)), top: true });
+    else roots.push(await walk(s, 0));
+  }
+  // A member the walk did not reach (a parent link cycle inside the run, or deeper than MAX_DEPTH)
+  // is a root of its own; one reached from an earlier such root is not.
+  let agents = tops.length;
+  for (const s of members.sort(byStart)) {
+    if (seen.has(s.id)) continue;
+    seen.add(s.id);
+    roots.push(await walk(s, 0));
+    agents++;
+  }
+  roots.sort((a, b) => byStart(a.session, b.session));
+  return { roots, runId, agents, totals: treeTotals(roots), flat: flatten(roots) };
 }
