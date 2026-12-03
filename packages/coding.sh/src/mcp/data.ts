@@ -15,7 +15,8 @@ import { failureFlags, isBackfillEvent } from "../core/sessions.ts";
 import { weightsEventText } from "../core/weights.ts";
 import { waitKind } from "../core/wait-tools.ts";
 import { isAgentPromptMark } from "../core/waiting.ts";
-import { sessionMatcher } from "../query/run.ts";
+import { sortSessions } from "../query/match.ts";
+import { QUERY_SCAN_CAP, sessionMatcher } from "../query/run.ts";
 import { repoGroup, windowsSpelling, type Node, type Query } from "../query/where.ts";
 import { isBare, repoPath } from "../core/git.ts";
 
@@ -238,7 +239,7 @@ export interface ScanQuery {
   topLevel: boolean;
   /** Extra in-memory predicate. */
   where?: (s: Session) => boolean;
-  /** `where` query (src/query): the store's query path when it has one, else evaluated per session. Its sort is ignored. */
+  /** `where` query (src/query): the store's query path when it has one, else evaluated per session. Its sort orders pageSessions only (aggregates read newest first); its limit is the caller's. */
   query?: Query;
 }
 
@@ -268,33 +269,57 @@ export function placeNode(p: Place): Node | undefined {
   return undefined;
 }
 
-/** Sessions newest first matching q, scanning at most `cap` index rows. */
-export async function* scanSessions(index: IndexStore, q: ScanQuery, cap = SCAN_CAP): AsyncGenerator<Session, { truncated: boolean }> {
+/**
+ * Sessions matching q, newest first, scanning at most `cap` index rows. `sort` orders them
+ * instead, on a store with a query path (pageSessions sorts on the others itself); aggregates
+ * pass none, so a sort: in their where changes neither their speed nor which sessions they read.
+ */
+export async function* scanSessions(index: IndexStore, q: ScanQuery, cap = SCAN_CAP, sort?: Query["sort"]): AsyncGenerator<Session, { truncated: boolean }> {
   const base = scanFilter(q);
   // An exact repo root narrows in the store; anything looser filters here.
   const batch = 500;
   const root = q.query?.root;
-  const native = root && index.querySessions ? index.querySessions.bind(index) : undefined;
+  const native = (root || sort) && index.querySessions ? index.querySessions.bind(index) : undefined;
   const match = root && !native ? sessionMatcher(index, root) : undefined;
+  // The query without its limit (the caller's page size wins).
+  const asked: Query = {};
+  if (root) asked.root = root;
+  if (sort && native) asked.sort = sort;
+  let truncated = true;
   for (let offset = 0; offset < cap; offset += batch) {
     const page = { limit: Math.min(batch, cap - offset), offset };
-    const rows = native ? await native({ root }, { filter: base, ...page }) : await index.listSessions({ ...base, ...page });
+    const rows = native ? await native(asked, { filter: base, ...page }) : await index.listSessions({ ...base, ...page });
     for (const s of rows) {
       if (q.place && !matchesPlace(s, q.place)) continue;
       if (q.where && !q.where(s)) continue;
       if (match && !(await match(s))) continue;
       yield s;
     }
-    if (rows.length < Math.min(batch, cap - offset)) return { truncated: false };
+    if (rows.length < page.limit) {
+      truncated = false;
+      break;
+    }
   }
-  return { truncated: true };
+  return { truncated };
 }
 
-/** One page of sessions plus whether the scan cap cut the result short. */
-export async function pageSessions(index: IndexStore, q: ScanQuery, offset: number, limit: number): Promise<{ sessions: Session[]; hasMore: boolean; truncated: boolean }> {
+/**
+ * One page of sessions, in q.query's sort or newest first, plus whether the scan cap cut the
+ * result short. A store without a query path sorts the same newest `sortCap` sessions for
+ * every page, and gives `sortedNewest` (with `truncated`) when there were more.
+ */
+export async function pageSessions(index: IndexStore, q: ScanQuery, offset: number, limit: number, sortCap = QUERY_SCAN_CAP): Promise<{ sessions: Session[]; hasMore: boolean; truncated: boolean; sortedNewest?: number }> {
+  const sort = q.query?.sort;
+  if (sort && !index.querySessions) {
+    const { sessions, truncated } = await collectSessions(index, q, sortCap);
+    const sorted = sortSessions(sessions, { sort });
+    const page: { sessions: Session[]; hasMore: boolean; truncated: boolean; sortedNewest?: number } = { sessions: sorted.slice(offset, offset + limit), hasMore: sorted.length > offset + limit, truncated };
+    if (truncated) page.sortedNewest = sortCap;
+    return page;
+  }
   const out: Session[] = [];
   let seen = 0;
-  const it = scanSessions(index, q, Math.max(SCAN_CAP, offset + limit + 1));
+  const it = scanSessions(index, q, Math.max(SCAN_CAP, offset + limit + 1), sort);
   for (;;) {
     const n = await it.next();
     if (n.done) return { sessions: out, hasMore: false, truncated: n.value.truncated };
