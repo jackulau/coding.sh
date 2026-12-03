@@ -193,6 +193,12 @@ export const DOC_GROUPS: DocGroup[] = [
         summary: "Keep the runs that went wrong as eval cases or repo tasks, so every later change is tested against them.",
       },
       {
+        path: "/docs/how-to/verify-agent-work",
+        label: "Verify agent work",
+        title: "Check that your agent verified its work",
+        summary: "Find sessions that changed code without a check, ended on red tests or weakened them, then test your eval verifiers and spend less on runs.",
+      },
+      {
         path: "/docs/tool-evals",
         label: "Tool evals",
         title: "Tool evals",
