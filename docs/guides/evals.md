@@ -2923,8 +2923,15 @@ else for the file with its name, so `./drafts/AGENTS.md` replaces `AGENTS.md`. A
 a hash of its changed files. Its files are stored with the ledger, so `refine test r_…` and
 `refine apply r_…` work later.
 
-**Proposals.** `refine propose` asks a model for lines to add to one file: `--target`, else
-AGENTS.md, then Claude Code's instructions file, then GEMINI.md. The prompt lists your sessions' most severe flags (up to
+**Proposals.** `refine propose` asks a model for lines to add to one file: `--target`, else the
+file the agents of the sessions in scope load, picked by session count as `improve fix` picks it.
+Claude Code's instructions file when Claude Code has at least as many sessions as the `gemini-cli`
+agent and as all other agents together, so a tie goes to Claude Code. Else GEMINI.md when
+`gemini-cli` has the most sessions and the repo has a GEMINI.md. Else AGENTS.md. With no
+sessions, AGENTS.md when it is the repo's only instructions file, else Claude Code's file. When
+Claude Code's file, `CLAUDE.local.md` or the file in `.claude/` imports AGENTS.md (an
+`@AGENTS.md` line, or `@../AGENTS.md` from `.claude/`), the target is AGENTS.md.
+The prompt lists your sessions' most severe flags (up to
 five, since `--since`, in this repo), each with its diagnosis and severity score. It shows the
 target file and marks its protected lines READ-ONLY. It also lists edits tested before and not kept,
 with their reasons (the last 20). The prompt is redacted before it is sent. The reply must be JSON
@@ -3085,6 +3092,16 @@ a higher level. The protected-line check and the critics still run on the result
 that removes or weakens a safety line is rejected before any agent runs. `--proposer-command 'claude
 -p'` writes the edit with a command instead of the proposer model: it gets the prompt on stdin and
 prints the JSON reply (10 minute limit by default, or `--trial-timeout`).
+
+**The target file.** A climb edits the file the suite's agent loads, picked as for proposals above
+with the suite's agent as the only session. `--dry-run` names it, says whether the agent loads it
+directly or through an import, and says "(new file)" when the repo does not have it: the proposer
+then starts from an empty file. A climb whose primary objective is not `pass` cuts that file, so with no such file it stops
+before any run and says to add the file (or an `@AGENTS.md` import) or to climb with
+`--objective pass`. `refine run --target` refuses a file the suite's agent never loads (AGENTS.md
+for Claude Code with no `@AGENTS.md` import, Claude Code's file for Codex). `refine test` and `refine run --candidate`
+refuse a candidate that changes only such files. Either would compare two arms the agent sees as
+the same. The check knows what Claude Code and Codex load; for other agents it lets the file through.
 
 **Skills.** `--target .claude/skills/<name>` edits that skill's `SKILL.md`. When `evals/<name>`
 exists and `--suite` is not given, it is the suite.

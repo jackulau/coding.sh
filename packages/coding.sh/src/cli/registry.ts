@@ -162,7 +162,8 @@ const REFINE_TRIAL_FLAGS: FlagSpec[] = [
 
 const REFINE_MINED: FlagSpec = { name: "mined", type: "string", value: "<FILE>", desc: "Also show the proposer the patterns in this file (the output of refine mine --json)" };
 const PROPOSER_MODEL: FlagSpec = { name: "proposer-model", type: "string", value: "<MODEL>", desc: `Model that writes the edit (default: --judge-model, else --model, else ${DEFAULT_MODELS.anthropic} or ${DEFAULT_MODELS.openai})` };
-const REFINE_TARGET: FlagSpec = { name: "target", type: "string", value: "<PATH>", desc: "Harness file the proposal edits, or a skill directory for its SKILL.md (default: AGENTS.md, else the repo's Claude Code or Gemini instructions file)" };
+const REFINE_TARGET: FlagSpec = { name: "target", type: "string", value: "<PATH>", desc: "Harness file the proposal edits, or a skill directory for its SKILL.md (default: the file most of the sessions' agents load)" };
+const REFINE_RUN_TARGET: FlagSpec = { ...REFINE_TARGET, desc: "Harness file the proposals edit, or a skill directory for its SKILL.md (default: the file the agents load; with --suite, the suite's agent, and a file it never loads is refused)" };
 const PROPOSER_COMMAND: FlagSpec = { name: "proposer-command", type: "string", value: "<CMD>", desc: "Shell command that writes the edit instead of the proposer model: the prompt on stdin, the JSON reply on stdout (e.g. 'claude -p')" };
 
 /** Judge candidates on an eval suite of repo tasks (refine test, run). */
@@ -2455,7 +2456,7 @@ export const COMMANDS: CommandSpec[] = [
           PROPOSER_MODEL,
           REFINE_MINED,
           PROPOSER_COMMAND,
-          REFINE_TARGET,
+          REFINE_RUN_TARGET,
           ...REFINE_SOURCE_FLAGS,
           ...REFINE_TRIAL_FLAGS,
           ...REFINE_SUITE_FLAGS,

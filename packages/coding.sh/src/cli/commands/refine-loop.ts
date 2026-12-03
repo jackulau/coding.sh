@@ -15,7 +15,6 @@ import { FileEvalStore } from "../../datasets/store.ts";
 import type { Case, Dataset, ExperimentResult } from "../../datasets/types.ts";
 import type { Anchor } from "../../eval/decision.ts";
 import { insideDir } from "../../eval/decision.ts";
-import type { ContextFile } from "../../experiments/continuation.ts";
 import { plateau, plateauLine, type PlateauResult } from "../../experiments/plateau.ts";
 import { signedPct } from "../../experiments/text.ts";
 import { outcomesByCase } from "../../experiments/turnover.ts";
@@ -60,7 +59,7 @@ import { infraStopNote, trialTimeout } from "../jobs.ts";
 import { cliCommand, envLine } from "../next-steps.ts";
 import { protectOptions, protectOverrides } from "../protect.ts";
 import type { CommandContext } from "../types.ts";
-import { targetPath as targetPathOf } from "../../refine/target.ts";
+import { defaultTarget, targetPath as targetPathOf } from "../../refine/target.ts";
 import {
   abOptions,
   baseURLFor,
@@ -508,16 +507,12 @@ interface Proposed {
   findings: Finding[];
 }
 
-export function defaultTarget(base: readonly ContextFile[]): string {
-  for (const p of ["AGENTS.md", "CLAUDE.md", "GEMINI.md"]) if (base.some((f) => f.path === p)) return p;
-  return base[0]?.path ?? "AGENTS.md";
-}
-
-async function findingsFor(e: Env): Promise<Finding[]> {
+/** The diagnosed flags of the sessions in scope, and the agent of each session. */
+async function findingsFor(e: Env): Promise<{ findings: Finding[]; agents: string[] }> {
   const sessions = (await e.ctx.index.listSessions({ parentSessionId: null, runId: null, since: e.o.since, limit: 2000 })).filter(
     (s) => s.startedAt >= e.o.since && (!e.o.agents.length || e.o.agents.includes(s.agent)) && (!e.o.repo || insideDir(e.o.repo, s.cwd) || insideDir(e.o.repo, s.repo?.root)),
   );
-  return flagFindings(sessions, { limit: 5 });
+  return { findings: flagFindings(sessions, { limit: 5 }), agents: sessions.map((s) => s.agent) };
 }
 
 export function proposerModel(e: Env): string {
@@ -543,10 +538,13 @@ function minedFor(e: Env): MinedFinding[] | undefined {
   return list as MinedFinding[];
 }
 
-/** The prompt for the next proposal (no model call). */
-async function proposalInput(e: Env, base: Arm) {
-  const findings = await findingsFor(e);
-  const targetPath = targetPathOf(str(e.c.flags.target), e.root) ?? defaultTarget(base.files);
+/**
+ * The prompt for the next proposal (no model call). `path` is the file to edit (a suite climb
+ * passes the one its agent loads); else --target, else the file the sessions' agents load.
+ */
+async function proposalInput(e: Env, base: Arm, path?: string) {
+  const { findings, agents } = await findingsFor(e);
+  const targetPath = path ?? targetPathOf(str(e.c.flags.target), e.root) ?? defaultTarget(e.root, base.files, agents);
   const target = base.files.find((f) => f.path === targetPath) ?? { path: targetPath, text: "" };
   const rejected = rejectedEdits(readLedger(e.dir));
   const mined = minedFor(e);
@@ -597,8 +595,8 @@ export async function proposerReply(e: Env, spend: Spend, req: { system: string;
 /** Who writes the edits: the --proposer-command, else the proposer model. */
 export const proposerName = (e: Env): string => str(e.c.flags["proposer-command"]) ?? proposerModel(e);
 
-export async function propose(e: Env, base: Arm, spend: Spend): Promise<Proposed> {
-  const { findings, target, prompt } = await proposalInput(e, base);
+export async function propose(e: Env, base: Arm, spend: Spend, path?: string): Promise<Proposed> {
+  const { findings, target, prompt } = await proposalInput(e, base, path);
   const text = await proposerReply(e, spend, { system: prompt.system, user: prompt.user, schema: PROPOSAL_SCHEMA });
   let p;
   try {

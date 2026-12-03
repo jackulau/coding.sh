@@ -4176,7 +4176,7 @@ coding.sh refine propose [options]
 | `--base-url <URL>` |  | API base URL (default: ANTHROPIC_BASE_URL / OPENAI_BASE_URL, else the provider's) |
 | `--proposer-model <MODEL>` |  | Model that writes the edit (default: --judge-model, else --model, else claude-sonnet-5-5 or gpt-6-sol) |
 | `--proposer-command <CMD>` |  | Shell command that writes the edit instead of the proposer model: the prompt on stdin, the JSON reply on stdout (e.g. 'claude -p') |
-| `--target <PATH>` |  | Harness file the proposal edits, or a skill directory for its SKILL.md (default: AGENTS.md, else the repo's Claude Code or Gemini instructions file) |
+| `--target <PATH>` |  | Harness file the proposal edits, or a skill directory for its SKILL.md (default: the file most of the sessions' agents load) |
 | `--mined <FILE>` |  | Also show the proposer the patterns in this file (the output of refine mine --json) |
 | `--trial-timeout <SEC>` |  | Time limit for each agent call, task run or workflow run; each retry and repair round gets it again, and a run over it is not retried. |
 | `--dry-run` |  | Print the findings and the prompt; make no model call. |
@@ -4315,7 +4315,7 @@ coding.sh refine run [options]
 | `--proposer-model <MODEL>` |  | Model that writes the edit (default: --judge-model, else --model, else claude-sonnet-5-5 or gpt-6-sol) |
 | `--mined <FILE>` |  | Also show the proposer the patterns in this file (the output of refine mine --json) |
 | `--proposer-command <CMD>` |  | Shell command that writes the edit instead of the proposer model: the prompt on stdin, the JSON reply on stdout (e.g. 'claude -p') |
-| `--target <PATH>` |  | Harness file the proposal edits, or a skill directory for its SKILL.md (default: AGENTS.md, else the repo's Claude Code or Gemini instructions file) |
+| `--target <PATH>` |  | Harness file the proposals edit, or a skill directory for its SKILL.md (default: the file the agents load; with --suite, the suite's agent, and a file it never loads is refused) |
 | `--behavior <ID[,ID]>` |  | Decision points to test: unverified-claim, done-while-failing, unchanged-retry (default: all) Repeatable. Takes a comma list too (a,b). |
 | `--anchor <FILE>` |  | Module exporting your own anchor(s) (see the evals guide) Repeatable. |
 | `--since <DURATION|DATE>` | `14d` | Sessions started since. |
