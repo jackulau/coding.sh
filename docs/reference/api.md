@@ -1342,10 +1342,17 @@ following `parent` up) and every subagent under it.
 
 - Each node carries the session's own model, `usage`, tool calls, files changed and failure flags.
 - `totals` sums them over the whole tree, with the run's wall `durationMs` and every failure flag in it, worst first.
-- `worst` names the node to fix first (the worst-flagged, costliest session), or is null when nothing is flagged.
+- `worst` names the node to fix first (the worst-flagged, costliest session) with its title, or is null when nothing is flagged.
+- `tree` holds at most 500 nodes, counted in tree order (depth-first, oldest subagent first). `limit` sets another count, from 1 to 5000.
+- When nodes are left, the reply has `truncated: true` and `nextCursor`. Pass that value as `cursor` to get the next page.
+- A node whose parent was on an earlier page is at the top of its page. Its `depth` says where it hangs.
+- `totals` and `worst` cover the whole tree on every page.
+- When the session `{id}` comes after the first page, that page has `pinned`: the session's node and those of its ancestors after the page, root first, with no `children`. They come again on their own page.
+- The cursor counts nodes. A subagent that joins a running run before the cursor moves later nodes down, so the next page repeats one and leaves the new one out. A request from the start has it.
 
 ```sh
 curl -sS "$CSH/api/sessions/9f1c2e…/tree" -H "Authorization: Bearer $READ_KEY"
+curl -sS "$CSH/api/sessions/9f1c2e…/tree?cursor=500" -H "Authorization: Bearer $READ_KEY"
 ```
 
 ```json
@@ -1356,7 +1363,7 @@ curl -sS "$CSH/api/sessions/9f1c2e…/tree" -H "Authorization: Bearer $READ_KEY"
     "toolCalls": 612, "toolErrors": 40, "filesChanged": 17, "durationMs": 1800000,
     "flags": ["premature-completion"]
   },
-  "worst": {"sessionId": "9f1c2e…:sub:a2", "role": "fixer", "flags": ["premature-completion"]},
+  "worst": {"sessionId": "9f1c2e…:sub:a2", "role": "fixer", "title": "Fix the parser", "flags": ["premature-completion"]},
   "tree": [
     {"id": "9f1c2e…", "agent": "claude-code", "role": "root", "model": "claude-sonnet-5",
      "depth": 0, "durationMs": 1800000, "usage": {"costUsd": 1.1}, "toolCalls": 300, "toolErrors": 2,
