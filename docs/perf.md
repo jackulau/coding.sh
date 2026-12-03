@@ -549,7 +549,7 @@ says done after a failing test, and a broken prompt cache. It then drives the MC
 and the CLI, and prints:
 
 - the size of `initialize`, `tools/list` (with its `outputSchema` share and each tool) and the
-  resource and prompt lists;
+  resource and prompt lists, and of `initialize` and `tools/list` under `mcp --tools triage`;
 - for 10 questions, each candidate path's calls and the bytes the model reads (MCP `content[].text`,
   CLI stdout), and the cheapest path that names what was planted;
 - the median over the 10 questions for each surface.
@@ -567,16 +567,27 @@ node scripts/dogfood/headless.mjs --n 1000 --json     # the big store
 node scripts/dogfood/headless.mjs --cli packages/coding.sh/dist/cli.mjs
 ```
 
-Desk, Windows 11, Node 24.20, Dec 3, 2026, from source, N=50:
+Desk, Windows 11, Node 24.20, Dec 3, 2026, from source. Before is `main` before the fleet changes
+(#348). After is `main` once they had landed: `session_tree`'s `costliest` (#349), `session_get`'s
+steer view (#352) and the triage profile (#355).
 
-| | MCP | CLI |
+| | Before | After |
 | --- | --- | --- |
-| `tools/list`, 27 tools | 45,090 B (~11.3k tokens) | |
-| of which `outputSchema` | 17,574 B | |
-| `initialize` instructions | 1,899 B | |
-| Median answer, cheapest path | 1,983 B (~496 tokens) | 1,367 B (~342 tokens) |
-| Whole run (`session_tree` every page; `tree` text), N=50 | 17,815 B, 2 calls | 7,009 B, 1 call |
-| Same, N=1,000 | 373,605 B (~93.4k tokens), 21 calls | 130,618 B, 1 call |
+| `tools/list`, 27 tools | 45,090 B (~11.3k tokens) | 45,072 B (~11.3k tokens) |
+| of which `outputSchema` | 17,574 B | 17,654 B |
+| `initialize` instructions | 1,899 B | 1,899 B |
+| `mcp --tools triage`: `tools/list`, 9 tools | | 16,927 B (~4.2k tokens) |
+| `mcp --tools triage`: `initialize` instructions | | 1,059 B |
+| Median MCP answer, cheapest path, N=50 | 1,983 B (~496 tokens) | 1,563.5 B (~391 tokens) |
+| Median CLI answer, cheapest path, N=50 | 1,367 B (~342 tokens) | 1,367 B (~342 tokens) |
+| Which subagent looped, and why (MCP, 2 calls), N=50 | 3,265 B | 1,787 B |
+| Stop or steer this subagent (MCP, 1 call), N=50 | 2,315 B | 837 B |
+| Whole run, MCP (`session_tree` every page), N=50 | 17,815 B, 2 calls | 17,973 B, 2 calls |
+| Same, N=1,000 | 373,605 B (~93.4k tokens), 21 calls | 375,306 B (~93.8k tokens), 21 calls |
+| Whole run, CLI (`tree` text), N=1,000 | 130,618 B, 1 call | 130,618 B, 1 call |
+
+The steer view makes the two loop answers 45% and 64% smaller. A summary of the whole run
+still pages the tree 50 sessions at a time, and grew slightly between #348 and #351.
 
 [scripts/e2e/claude-mcp-cost.mjs](https://github.com/jackulau/coding.sh/blob/main/scripts/e2e/claude-mcp-cost.mjs)
 checks what one client sends. It installs the pinned Claude Code under a throwaway home and plays

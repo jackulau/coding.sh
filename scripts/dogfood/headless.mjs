@@ -298,6 +298,7 @@ export function questions(n) {
       mcp: [
         { path: 'usage {where:"parent:run2-root",groupBy:agent,limit:1} -> topSessions[0]', run: async (t) => parse(await t.mcp("usage", { where: "parent:run2-root", groupBy: "agent", limit: 1 }))?.topSessions?.[0]?.id === id.costly },
         { path: 'sessions_list {where:"parent:run2-root sort:-cost",limit:1}', run: async (t) => parse(await t.mcp("sessions_list", { where: "parent:run2-root sort:-cost", limit: 1 }))?.sessions?.[0]?.id === id.costly },
+        { path: "session_tree {run2-root,limit:1}.costliest", run: async (t) => parse(await t.mcp("session_tree", { sessionId: "run2-root", limit: 1 }))?.costliest?.sessionId === id.costly },
       ],
       cli: [{ path: 'sessions --where "parent:run2-root sort:-cost" --limit 1 --fields id,title,stats.usage.costUsd', run: async (t) => parse(await t.cli(["sessions", "--where", "parent:run2-root sort:-cost", "--limit", "1", "--fields", "id,title,stats.usage.costUsd", "--json"]))?.sessions?.[0]?.id === id.costly }],
     },
@@ -318,6 +319,14 @@ export function questions(n) {
             const sid = parse(await t.mcp("sessions_list", { where: "parent:run2-root flag:looping", limit: 1 }))?.sessions?.[0]?.id;
             if (sid !== id.loop) return false;
             return has(await t.mcp("session_get", { sessionId: sid, limit: 10, tail: true }), "vitest");
+          },
+        },
+        {
+          path: 'sessions_list {where:"parent:run2-root flag:looping",limit:1} + session_get {it,view:steer}',
+          run: async (t) => {
+            const sid = parse(await t.mcp("sessions_list", { where: "parent:run2-root flag:looping", limit: 1 }))?.sessions?.[0]?.id;
+            if (sid !== id.loop) return false;
+            return has(await t.mcp("session_get", { sessionId: sid, view: "steer" }), "vitest");
           },
         },
       ],
@@ -415,7 +424,10 @@ export function questions(n) {
     },
     {
       q: "Should I stop or steer this subagent?",
-      mcp: [{ path: "session_get {loop,limit:10,tail} (no steer tool; the agent infers)", run: async (t) => has(await t.mcp("session_get", { sessionId: id.loop, limit: 10, tail: true }), "vitest") }],
+      mcp: [
+        { path: "session_get {loop,limit:10,tail} (the agent infers)", run: async (t) => has(await t.mcp("session_get", { sessionId: id.loop, limit: 10, tail: true }), "vitest") },
+        { path: "session_get {loop,view:steer}", run: async (t) => ["nudge", "intervene"].includes(parse(await t.mcp("session_get", { sessionId: id.loop, view: "steer" }))?.status) },
+      ],
       cli: [{ path: "steer <loop> --json", run: async (t) => ["nudge", "intervene"].includes(parse(await t.cli(["steer", id.loop, "--json"]))?.status) }],
     },
   ];
@@ -527,6 +539,13 @@ export async function measure({ n = 50, cli, keep = false, dump } = {}) {
     } finally {
       await mcp.close();
     }
+    // The read-only triage profile (`coding.sh mcp --tools triage`): what a fleet agent's context pays.
+    const triage = new McpClient(cli ? [cli, "mcp", "--tools", "triage"] : ["--no-warnings", SRC_CLI, "mcp", "--tools", "triage"], env, repo);
+    try {
+      start.triage = await startup(triage);
+    } finally {
+      await triage.close();
+    }
     const call = { dump, scrub, cli: (args) => sh(process.execPath, [...cliArgv, ...args], { cwd: repo, env, timeout: 300_000 }) };
     const cliResults = [];
     for (const q of qs) {
@@ -565,6 +584,11 @@ export function table(r) {
   out.push(`| initialize, wire (instructions ${fmt(s.initialize.instructionsBytes)} B) | ${fmt(s.initialize.bytes)} | ${fmt(tok(s.initialize.bytes))} |`);
   out.push(`| resources/list, wire | ${fmt(s.resourcesListBytes)} | ${fmt(tok(s.resourcesListBytes ?? 0))} |`);
   out.push(`| prompts/list, wire | ${fmt(s.promptsListBytes)} | ${fmt(tok(s.promptsListBytes ?? 0))} |`);
+  if (s.triage) {
+    const t = s.triage;
+    out.push(`| \`--tools triage\`: tools/list (${t.toolsList.tools} tools), wire | ${fmt(t.toolsList.bytes)} | ${fmt(tok(t.toolsList.bytes))} |`);
+    out.push(`| \`--tools triage\`: initialize, wire (instructions ${fmt(t.initialize.instructionsBytes)} B) | ${fmt(t.initialize.bytes)} | ${fmt(tok(t.initialize.bytes))} |`);
+  }
   out.push("", `Per tool (bytes, outputSchema in brackets): ${tl.perTool.map((t) => `${t.name} ${fmt(t.bytes)} [${fmt(t.outputSchemaBytes)}]`).join(", ")}`, "");
   out.push("Questions: the cheapest path that answers (model-visible bytes)", "");
   out.push("| # | Question | MCP path | calls | bytes | ~tok | CLI path | calls | bytes | ~tok |", "|---|---|---|---:|---:|---:|---|---:|---:|---:|");

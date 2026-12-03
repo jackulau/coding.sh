@@ -55,6 +55,15 @@ test("measures every question on both surfaces at N=5, the same bytes wherever t
     assert.equal(out.medians[side].questions, 10);
     assert.ok(out.medians[side].bytes > 0);
   }
+  // The read-only profile (`mcp --tools triage`) is measured, and serves less than the default.
+  const tri = out.startup.triage;
+  assert.ok(tri.toolsList.tools > 0 && tri.toolsList.tools < tl.tools && tri.toolsList.bytes < tl.bytes);
+  assert.ok(tri.initialize.instructionsBytes > 0 && tri.initialize.instructionsBytes < out.startup.initialize.instructionsBytes);
+  // The fleet paths answer: session_tree names the costliest subagent, and session_get has a steer view.
+  const answered = (id) => out.questions[id - 1].mcp.candidates.filter((c) => c.status === "ok").map((c) => c.path);
+  assert.ok(answered(2).some((p) => p.includes(".costliest")), answered(2).join("; "));
+  assert.ok(answered(3).some((p) => p.includes("view:steer")), answered(3).join("; "));
+  assert.ok(answered(10).some((p) => p.includes("view:steer")), answered(10).join("; "));
   // Answers name the seeded repo and the store; a temp folder 40 characters deeper changes no size.
   const deeper = run(join(root, "b".repeat(40)));
   assert.deepEqual(sizes(deeper), sizes(out));
