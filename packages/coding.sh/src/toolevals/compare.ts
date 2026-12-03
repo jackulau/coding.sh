@@ -81,13 +81,19 @@ export function summarizeArm(trials: readonly TrialResult[], arm: string): ToolA
     if (ts.some((t) => t.pass)) passAnyK++;
   }
   const sources = new Set(mine.map((t) => t.metrics?.latencySource ?? "none"));
-  const extra: Pick<ToolArmSummary, "cost" | "cuts" | "kinds" | "silentFailures" | "targetCallsPerSuccess"> = {};
+  const extra: Pick<ToolArmSummary, "cost" | "cuts" | "kinds" | "silentFailures" | "targetCallsPerSuccess" | "targetResponseBytes"> = {};
   if (mine.some((t) => t.metrics)) {
     // A wrong answer with no rejected call, no failed call and no retry: nothing in the trace flags it.
     const silent = mine.filter((t) => !t.pass && !t.error && t.metrics && !t.metrics.invalidCalls && !t.metrics.failedCalls && !t.metrics.retries).length;
     if (silent) extra.silentFailures = silent;
     const targetCalls = mine.reduce((n, t) => n + (t.metrics?.targetCalls ?? 0), 0);
     extra.targetCallsPerSuccess = passes ? targetCalls / passes : null;
+  }
+  // Trials recorded before the field existed have no response bytes: they are left out, not counted as 0.
+  const sized = mine.filter((t) => typeof t.metrics?.targetResponseBytes === "number");
+  if (sized.length) {
+    const bytes = (ts: readonly TrialResult[]) => mean(ts.map((t) => t.metrics.targetResponseBytes));
+    extra.targetResponseBytes = { mean: bytes(sized), tasks: Object.fromEntries([...groupByTask(sized)].map(([id, ts]) => [id, bytes(ts)])) };
   }
   if (mine.some(hasCacheTokens)) {
     const avg = (xs: (number | null | undefined)[]) => {

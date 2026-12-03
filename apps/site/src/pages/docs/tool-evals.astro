@@ -52,7 +52,7 @@ const INIT = [
 const VALIDATE = [
   `${m("$")} ${t("coding.sh toolevals validate git")}`,
   `  Validating git/count-commits…`,
-  `${ok("✓")} git/count-commits (marked validated)`,
+  `${ok("✓")} git/count-commits (marked validated) · reference 1 call, 2 B returned`,
   `1/1 task(s) valid`,
 ].join("\n");
 
@@ -71,7 +71,7 @@ const SHOW = [
   `  ${ok("✓")} output`,
   `  ${ok("✓")} calls`,
   "",
-  `turns 3 (llm.call) · tool calls 2 · target calls 2 · invalid 0 (0.0%) · failed 0`,
+  `turns 3 (llm.call) · tool calls 2 · target calls 2 (4 B returned) · invalid 0 (0.0%) · failed 0`,
   `help lookups 0 · retries 0 · self-corrections 0 · recovery —`,
   `tokens 450 · cost — (none) · wall 5.7s`,
   "",
@@ -117,7 +117,8 @@ const next = [
     </Terminal>
     <p>
       A task is valid when its checks fail on the sandbox after setup alone, the <code>reference</code> commands pass them, and the
-      instruction does not give the answer away.
+      instruction does not give the answer away. Each line names the calls the reference made and the bytes the tool sent back. Set
+      <code>maxResponseBytes</code> under <code>[expect]</code> and a reference that gets more back fails.
     </p>
 
     <h3 id="run">Run it</h3>
@@ -166,6 +167,7 @@ const next = [
       <tbody>
         <tr><td>Success</td><td>Trials that passed every check within budget, with a 95% Wilson interval, plus pass@k and pass^k per task.</td></tr>
         <tr><td>Target calls</td><td>Calls to the tool the tap recorded, and the share that were invalid (unknown flag, unknown command, missing argument, schema error) or failed.</td></tr>
+        <tr><td>Response bytes</td><td>Bytes the tool sent back over those calls: stdout for a CLI, the response for MCP and HTTP. <code>run</code> averages them per arm and per task.</td></tr>
         <tr><td>First call correct</td><td>Whether the agent's first real call to the tool succeeded.</td></tr>
         <tr><td>Retries, self-corrections</td><td>Calls repeated after an invalid or failed one, and the repeats that then worked.</td></tr>
         <tr><td>Help lookups</td><td><code>--help</code> calls, man pages and doc files read, and the bytes of help read.</td></tr>

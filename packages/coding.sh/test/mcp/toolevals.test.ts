@@ -1,6 +1,7 @@
 // coding.sh's own tool evals pointed at its MCP server: the surface stays
 // small, and every task in test/mcp/toolevals validates (the no-op fails,
-// the reference passes through the MCP tap, nothing leaks).
+// the reference passes through the MCP tap, nothing leaks), and each
+// reference answer stays within its task's expect.maxResponseBytes.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -107,6 +108,8 @@ describe("tool evals against the coding.sh MCP server", () => {
       assert.deepEqual(v.problems, [], JSON.stringify(v, null, 2));
       assert.equal(v.ok, true);
       assert.ok((v.reference?.targetCalls ?? 0) >= (task.expect?.minTargetCalls ?? 1), "the reference went through the MCP tap");
+      // validate fails a reference over the budget; every task here sets one.
+      assert.equal(typeof task.expect?.maxResponseBytes, "number", "the task caps its answer size");
     });
   }
 });

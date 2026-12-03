@@ -9,6 +9,7 @@ import { ngramOverlap } from "../eval/leakage.ts";
 import { commandEnv, sh } from "../runner/exec.ts";
 import { resolveText, runChecks } from "./checks.ts";
 import { readTap } from "./experiment.ts";
+import { targetResponseBytes } from "./metrics.ts";
 import { openapiPaths, startHttpTap } from "./tap/http-proxy.ts";
 import { startMcpProxy } from "./tap/mcp-proxy.ts";
 import { prepareSandbox, suiteDirOf, type Sandbox } from "./sandbox.ts";
@@ -20,8 +21,11 @@ export interface TaskValidation {
   taskId: string;
   ok: boolean;
   noop: { pass: boolean; checks: CheckResult[]; error?: string };
-  /** `errorAt`: "setup" when the sandbox or tap could not start, "reference" when a reference command failed. */
-  reference?: { pass: boolean; checks: CheckResult[]; targetCalls: number; error?: string; errorAt?: "setup" | "reference" };
+  /**
+   * `targetResponseBytes`: what the target sent back over the reference's calls (stdout for a CLI, the response for MCP and HTTP).
+   * `errorAt`: "setup" when the sandbox or tap could not start, "reference" when a reference command failed.
+   */
+  reference?: { pass: boolean; checks: CheckResult[]; targetCalls: number; targetResponseBytes: number; error?: string; errorAt?: "setup" | "reference" };
   leakage: { leaked: boolean; detail?: string };
   problems: string[];
 }
@@ -92,6 +96,8 @@ export async function validateToolTask(task: ToolTask, target: Target, o: { root
     v.reference = ref;
     if (ref.error !== undefined) problems.push(`reference trial: ${ref.error}`);
     else if (!ref.pass) problems.push(`the reference trial fails: ${ref.checks.filter((c) => !c.pass).map((c) => `${c.kind}${c.detail ? ` (${c.detail})` : ""}`).join("; ")}`);
+    const max = task.expect?.maxResponseBytes;
+    if (ref.error === undefined && max !== undefined && ref.targetResponseBytes > max) problems.push(`the reference's target responses are ${ref.targetResponseBytes} bytes, over expect.maxResponseBytes ${max}`);
   } else {
     problems.push("no reference commands: add `reference = [...]` so the task can be shown solvable");
   }
@@ -101,7 +107,7 @@ export async function validateToolTask(task: ToolTask, target: Target, o: { root
 
 /** Run a task's `reference` commands through the tap on one variant and grade the result. */
 export async function runReference(task: ToolTask, target: Target, o: { root: string; variant: Variant; keep?: boolean; env?: NodeJS.ProcessEnv }): Promise<NonNullable<TaskValidation["reference"]>> {
-  const ref: NonNullable<TaskValidation["reference"]> = { pass: false, checks: [], targetCalls: 0 };
+  const ref: NonNullable<TaskValidation["reference"]> = { pass: false, checks: [], targetCalls: 0, targetResponseBytes: 0 };
   if (!task.reference?.length) {
     ref.error = "no reference commands";
     return ref;
@@ -135,6 +141,7 @@ export async function runReference(task: ToolTask, target: Target, o: { root: st
     for (const c of closers.splice(0)) await c().catch(() => {});
     const tap = await readTap(sb.tapLog);
     ref.targetCalls = tap.filter((t) => t.class !== "meta").length;
+    ref.targetResponseBytes = targetResponseBytes(tap);
     ref.checks = await runChecks(task, sb, last, undefined, tap);
     ref.pass = ref.checks.length > 0 && ref.checks.every((c) => c.pass);
   } catch (e) {

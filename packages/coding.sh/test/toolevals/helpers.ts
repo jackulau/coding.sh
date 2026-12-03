@@ -53,6 +53,7 @@ export function metrics(over: Partial<ToolMetrics> = {}): ToolMetrics {
     failedCalls: 0,
     helpLookups: 0,
     helpBytesRead: 0,
+    targetResponseBytes: 0,
     retries: 0,
     selfCorrections: 0,
     recoveryRate: null,

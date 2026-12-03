@@ -83,11 +83,11 @@ export function formatArms(arms: readonly ToolArmSummary[], o: FormatOpts = {}):
   for (const a of arms) {
     rows.push([a.arm, `${a.passes}/${a.trials}`, `${pct(a.passRate.p)} [${pct(a.passRate.lo)}, ${pct(a.passRate.hi)}]`, pct(a.passAllK), pct(a.passAnyK), errorsCell(a, p)]);
   }
-  return `${table(rows).join("\n")}\n${infraLine(arms, p)}${outcomeLine(runOutcome(arms), p)}${armExtras(arms, p)}`;
+  return `${table(rows).join("\n")}\n${infraLine(arms, p)}${outcomeLine(runOutcome(arms), p)}${armExtras(arms, p, o.maxRows)}`;
 }
 
-/** Cost under both pricing models (when an arm had cache tokens) and output cuts (when an arm had any). */
-function armExtras(arms: readonly ToolArmSummary[], p: ReturnType<typeof painter>): string {
+/** Cost under both pricing models (when an arm had cache tokens), output cuts (when an arm had any) and response bytes. */
+function armExtras(arms: readonly ToolArmSummary[], p: ReturnType<typeof painter>, maxTasks = 5): string {
   const out: string[] = [];
   const usd = (v: number | null) => (v === null ? "—" : fmt(v, "usd"));
   if (arms.some((a) => a.cost)) {
@@ -113,6 +113,20 @@ function armExtras(arms: readonly ToolArmSummary[], p: ReturnType<typeof painter
     for (const a of arms) {
       const per = a.targetCallsPerSuccess;
       out.push(p.dim(`${a.arm}: `) + `silent failures ${a.silentFailures ?? 0} · target calls per success ${typeof per === "number" ? fmt(per, "count") : "—"}`);
+    }
+  }
+  if (arms.some((a) => a.targetResponseBytes)) {
+    for (const a of arms) {
+      const b = a.targetResponseBytes;
+      if (!b) {
+        out.push(p.dim(`${a.arm}: `) + "no response bytes");
+        continue;
+      }
+      // The largest tasks first; --json has every task.
+      const tasks = Object.entries(b.tasks).sort(([x, m], [y, n]) => n - m || x.localeCompare(y));
+      const shown = tasks.slice(0, maxTasks).map(([id, n]) => `${id} ${kb(Math.round(n))}`);
+      const more = tasks.length > maxTasks ? ` +${tasks.length - maxTasks} more` : "";
+      out.push(p.dim(`${a.arm}: `) + `target response bytes per trial ${kb(Math.round(b.mean))} · by task: ${shown.join(", ")}${more}`);
     }
   }
   if (arms.some((a) => a.kinds)) {
@@ -215,7 +229,7 @@ export function formatTrial(t: TrialResult, extra: { tap?: TapRecord[]; sessions
   for (const c of t.checks) out.push(`  ${c.pass ? p.good("✓") : p.bad("✗")} ${c.kind}${c.detail ? p.dim(`  ${c.detail}`) : ""}`);
   if (m) {
     out.push("");
-    out.push(`turns ${m.turns} (${m.turnsSource}) · tool calls ${m.toolCalls} · target calls ${m.targetCalls} · invalid ${m.invalidCalls} (${pct(m.invalidRate)}) · failed ${m.failedCalls}`);
+    out.push(`turns ${m.turns} (${m.turnsSource}) · tool calls ${m.toolCalls} · target calls ${m.targetCalls}${typeof m.targetResponseBytes === "number" ? ` (${kb(m.targetResponseBytes)} returned)` : ""} · invalid ${m.invalidCalls} (${pct(m.invalidRate)}) · failed ${m.failedCalls}`);
     out.push(`help lookups ${m.helpLookups} · retries ${m.retries} · self-corrections ${m.selfCorrections} · recovery ${m.recoveryRate === null ? "—" : pct(m.recoveryRate)}`);
     const tok = (m.usage.inputTokens ?? 0) + (m.usage.outputTokens ?? 0);
     out.push(`tokens ${tok} · cost ${m.costUsd === null ? "—" : fmt(m.costUsd, "usd")} (${m.costSource}) · wall ${formatDuration(m.wallMs)}${m.budgetExceeded ? p.bad(` · budget exceeded: ${m.budgetExceeded}`) : ""}`);

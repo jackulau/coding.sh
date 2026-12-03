@@ -16,6 +16,7 @@ grouped by area, with links to the docs for the details.
 - **Scores.** Scorer identity (`by` on scores, labels, comments and review completions) can be configured via `CODING_SH_USER` or `[user] name` (`coding.sh config set user.name <name>`) before falling back to the OS username. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#user))
 - **Scores.** Review queues now support multiple score configs per queue (`coding.sh review create --config a,b`, `<config>=<value>` in `review done`, `{scores}` in `POST /api/review/{queue}/{item}`, and multi-rubric controls in `#/review`). ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 - **Work.** Added `coding.sh work --mode hitl|autonomous` filtering, `--by repo|branch|stage` grouping across CLI and `/api/work`, and MCP `work` filter parity (`agent`, `repo`, `stage`, `mode`, `by`). ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#surfaces))
+- **Tool evals.** Each trial records `targetResponseBytes`, the bytes the tool sent back, and `run` averages them per arm and per task. `validate` prints the reference path's calls and bytes, and fails a task whose reference gets more back than its `expect.maxResponseBytes`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/TOOL-EVALS.md#6-metrics))
 
 ### Fixed
 
