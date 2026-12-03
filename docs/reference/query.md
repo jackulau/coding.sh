@@ -22,7 +22,7 @@ coding.sh export events --where 'agent:codex tool.errors>0' > events.jsonl
 
 | Form | Means | Example |
 |---|---|---|
-| `key:value` | The key has this value. Text matches ignore ASCII case. | `agent:codex` |
+| `key:value` | The key has this value. Exact text matches are case-sensitive; `*` wildcards, `title` and `error` ignore ASCII case. | `agent:codex` |
 | a space | Both terms match. | `agent:codex tool:Bash` |
 | `OR` | Either side matches. Upper case only. | `agent:codex OR agent:gemini` |
 | `( )` | Groups terms. | `(model:claude-* OR provider:openai) has:tests` |

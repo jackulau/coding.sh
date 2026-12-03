@@ -71,7 +71,10 @@ class Compiler {
     const def = KEYS.get(c.key)!;
     const guards = def.present;
     if (!Array.isArray(guards)) return undefined;
-    return def.sql.map((expr, i) => `(${guards[i]} AND ${or(c.values.map((v) => this.valueSql(def, c, v, expr)))})`);
+    return def.sql.map((expr, i) => {
+      const cond = or(c.values.map((v) => this.valueSql(def, c, v, expr)));
+      return guards[i] ? `(${guards[i]} AND ${cond})` : cond;
+    });
   }
 
   text(words: string[], level: "session" | "event", at: number): string {

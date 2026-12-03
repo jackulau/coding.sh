@@ -33,13 +33,19 @@ describe("postgres --where compiler", () => {
     const c = compile("agent:codex -title:Fix cost>0.5 tool:Bash ok:false");
     const cost = "(CASE WHEN json_typeof(s.stats::json #> '{usage,costUsd}') = 'number' THEN (s.stats::json #>> '{usage,costUsd}')::float8 END)";
     // agent: matches the agent that ran or the host app that drove it (stats.host).
-    const host = "coalesce((CASE WHEN json_typeof(s.stats::json #> '{host}') = 'string' THEN s.stats::json #>> '{host}' END), '')";
+    const host = "(CASE WHEN json_typeof(s.stats::json #> '{host}') = 'string' THEN s.stats::json #>> '{host}' END)";
     assert.equal(
       c.sql,
       `(EXISTS (SELECT 1 FROM "t".events e WHERE e.session_id = s.id AND (e.tool = $1 AND e.ok = $2)) AND (s.agent = $3 OR ${host} = $4)` +
         ` AND NOT (coalesce(translate(s.title, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz') LIKE $5, false)) AND ${cost} > $6)`,
     );
     assert.deepEqual(c.params, ["Bash", false, "codex", "codex", "%fix%", 0.5]);
+    assert.equal(compile("-agent:codex").sql, `NOT (coalesce((s.agent = $1 OR ${host} = $2), false))`);
+    assert.equal(compile("-(-tool:Bash)").sql, `NOT (NOT EXISTS (SELECT 1 FROM "t".events e WHERE e.session_id = s.id AND e.tool = $1))`);
+    assert.equal(
+      compile("-(tool:Bash -ok:true)").sql,
+      `NOT ((EXISTS (SELECT 1 FROM "t".events e WHERE e.session_id = s.id AND e.tool = $1) AND NOT EXISTS (SELECT 1 FROM "t".events e WHERE e.session_id = s.id AND e.ok = $2)))`,
+    );
     assert.equal(orderBy(p("sort:-cost").sort), `(${cost}) IS NULL, (${cost}) DESC, s.started_at DESC, s.id`);
     assert.equal(orderBy(undefined), "s.started_at DESC, s.id");
   });
@@ -64,7 +70,8 @@ describe("postgres --where compiler", () => {
     const node = (n: unknown) => n as Node;
     assert.throws(() => compileWhere(node({ t: "cmp", key: "nope", op: ":", values: [{ raw: "x", quoted: false, kind: "eq" }], at: 0 }), bind, "e"), QueryUnsupported);
     assert.throws(() => compileWhere(node({ t: "not", item: { t: "is", name: "nope", at: 0 } }), bind, "e"), /can't filter on is:nope/);
-    assert.throws(() => compileWhere(p('"#!"').root!, bind, "e"), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
+    assert.throws(() => compileWhere(node({ t: "text", words: ["#!"], quoted: [true], at: 0 }), bind, "e"), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
+    assert.throws(() => p('"#!"'), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
   });
 
   it("errors from a bundled copy of coding.sh still read as QueryUnsupported and QueryError", () => {
@@ -77,6 +84,7 @@ describe("postgres --where compiler", () => {
     const params: unknown[] = [];
     const src = facetSource("skill", (v) => (params.push(v), `$${params.length}`), "s_", "e_");
     assert.equal(src.value, "substr(ff.v, 7)");
+    assert.equal(src.where, "ff.v LIKE $1");
     assert.deepEqual(params, ["skill:%"]);
     assert.match(facetSource("tool", () => "$1", "S", "E").from, /^E e JOIN S s ON s\.id = e\.session_id$/);
   });

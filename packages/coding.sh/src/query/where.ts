@@ -296,7 +296,7 @@ function startKey(name: string, fields: readonly string[], doc: string, example:
 const KEY_LIST: KeyDef[] = [
   // ---- session keys
   // A host app's id (t3code) matches the sessions it drove too; facets count the agent that ran.
-  { name: "agent", level: "session", type: "text", doc: "Agent id: the agent that ran, or the host app that drove it (agent:t3code)", example: "agent:codex", sql: ["s.agent", `coalesce(${stat("host")}, '')`], notNull: true, get: (s) => [s.agent, s.host], facet: { sql: "s.agent", get: (s) => [s.agent] } },
+  { name: "agent", level: "session", type: "text", doc: "Agent id: the agent that ran, or the host app that drove it (agent:t3code)", example: "agent:codex", sql: ["s.agent", stat("host")], present: ["", `${stat("host")} IS NOT NULL`], get: (s) => [s.agent, s.host], facet: { sql: "s.agent", get: (s) => [s.agent] } },
   { name: "model", level: "session", type: "text", doc: "Main model", example: "model:claude-sonnet-*", sql: ["s.model"], get: (s) => [s.model], facet: {} },
   { name: "provider", level: "session", type: "text", doc: "Model provider", example: "provider:anthropic", sql: [stat("provider")], get: (s) => [s.provider], facet: {} },
   {
@@ -833,7 +833,18 @@ export function parseWhere(q: string, opts: ParseOptions = {}): Query {
       const near = closestKey(name);
       throw new QueryError(`unknown key ${JSON.stringify(name)}`, t.at, { reason: "unknown_key", next: near ? [`did you mean ${near}:?`] : ["quote it to search the text: \"" + t.text.replace(/"/g, '\\"') + "\"", `keys: ${ALL_KEYS.join(" ")}`] });
     }
-    const parts = op === ":" ? splitValues(rawValue, valueAt) : [{ text: rawValue.startsWith('"') ? readQuoted(rawValue, 0).text : rawValue, quoted: rawValue.startsWith('"'), at: valueAt }];
+    let parts: Part[];
+    if (op === ":") {
+      parts = splitValues(rawValue, valueAt);
+    } else if (rawValue.startsWith('"')) {
+      const r = readQuoted(rawValue, 0);
+      if (r.end < rawValue.length) {
+        throw new QueryError(`${def.name}: unexpected characters after closing quote: ${JSON.stringify(rawValue.slice(r.end))}`, valueAt + r.end, { reason: "bad_value", next: [`e.g. ${def.example}`] });
+      }
+      parts = [{ text: r.text, quoted: true, at: valueAt }];
+    } else {
+      parts = [{ text: rawValue, quoted: false, at: valueAt }];
+    }
     return { t: "cmp", key: def.name, op, values: parts.map((p) => resolveValue(def, op, p, now, opts.tzOffsetMin)), at: t.at };
   };
 
@@ -890,8 +901,24 @@ export function parseWhere(q: string, opts: ParseOptions = {}): Query {
     const t = toks[i]!;
     throw new QueryError(t.k === ")" ? "unexpected ')'" : "unexpected input", t.at, { reason: t.k === ")" ? "unbalanced_parens" : "bad_query" });
   }
-  if (root) out.root = root;
+  if (root) {
+    assertTextHasTerms(root);
+    out.root = root;
+  }
   return out;
+}
+
+/** Rejects any bare-text clause that holds no letters or digits (the full-text index has no term for it). */
+export function assertTextHasTerms(n: Node): void {
+  if (n.t === "text") {
+    const has = (n.words.join(" ").match(/[\p{L}\p{M}\p{N}]+/gu) ?? []).some((w) => /[\p{L}\p{N}]/u.test(w.normalize("NFKD").replace(/\p{M}/gu, "")));
+    if (!has) {
+      throw new QueryError("search text has no letters or digits", n.at, { reason: "bad_value", next: ['quote it as a key value instead, e.g. title:"#42"'] });
+    }
+    return;
+  }
+  if (n.t === "not") return assertTextHasTerms(n.item);
+  if (n.t === "and" || n.t === "or") for (const x of n.items) assertTextHasTerms(x);
 }
 
 /** Adjacent bare words in one AND group become one text clause: every word must appear in one event. */
@@ -933,11 +960,11 @@ function printNode(n: Node, parent?: Node["t"]): string {
       return `-${n.item.t === "and" || n.item.t === "or" || (n.item.t === "text" && n.item.words.length > 1) ? `(${printNode(n.item)})` : printNode(n.item, "not")}`;
     case "and": {
       const s = n.items.map((x) => printNode(x, "and")).join(" ");
-      return parent === "not" ? `(${s})` : s;
+      return parent === "not" || parent === "and" ? `(${s})` : s;
     }
     case "or": {
       const s = n.items.map((x) => printNode(x, "or")).join(" OR ");
-      return parent === "and" || parent === "not" ? `(${s})` : s;
+      return parent === "and" || parent === "not" || parent === "or" ? `(${s})` : s;
     }
   }
 }
@@ -953,7 +980,12 @@ export function printWhere(q: Query): string {
 
 // ------------------------------------------------------------ shape
 
-/** Which level a node needs: session columns, events (EXISTS at session level), or the full-text index. */
+/**
+ * Which level a node needs: session columns, positive event clauses (combinable into one EXISTS
+ * over a single event at session level), the full-text index, or a mix. A negated event node is
+ * "mixed" so negation at session level always negates the session-level predicate rather than
+ * pushing NOT inside an event EXISTS.
+ */
 export function levelOf(n: Node): "session" | "event" | "text" | "mixed" {
   switch (n.t) {
     case "cmp": {
@@ -965,8 +997,10 @@ export function levelOf(n: Node): "session" | "event" | "text" | "mixed" {
       return "session";
     case "text":
       return "text";
-    case "not":
-      return levelOf(n.item);
+    case "not": {
+      const inner = levelOf(n.item);
+      return inner === "event" ? "mixed" : inner;
+    }
     case "and":
     case "or": {
       const levels = new Set(n.items.map(levelOf));

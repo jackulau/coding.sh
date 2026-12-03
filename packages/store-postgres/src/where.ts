@@ -61,7 +61,7 @@ const tokens = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTok
 /** SQL over `s` (sessions) or `e` (events) per key; a clause matches when any expression does. List-valued keys (flags, weights.checkpoint) use `f.v`, an item of MULTI_FROM. */
 export const KEY_SQL: Record<string, string[]> = {
   // An agent, or the host app that drove the session (Session.host), as in the SQLite store.
-  agent: ["s.agent", `coalesce(${jstr("s.stats", "host")}, '')`],
+  agent: ["s.agent", jstr("s.stats", "host")],
   model: ["s.model"],
   provider: [jstr("s.stats", "provider")],
   launch: [jstr("s.stats", "launch")],
@@ -140,6 +140,9 @@ export const IS_SQL: Record<string, string> = {
   ended: "(s.ended_at IS NOT NULL)",
 };
 
+/** Keys whose SQL expression in KEY_SQL is guaranteed non-NULL (derived locally so plugin SQL cannot drift from coding.sh/store). */
+const NOT_NULL = new Set(["id", "since", "until", "kind"]);
+
 const OPS: Record<string, string> = { ">": ">", ">=": ">=", "<": "<", "<=": "<=", ":": "=" };
 
 const unknown = (what: string) =>
@@ -201,7 +204,7 @@ class Compiler {
     }
     const parts = KEY_SQL[c.key]!.flatMap((expr) => c.values.map((v) => this.valueSql(def, c, v, expr)));
     const sql = parts.length === 1 ? parts[0]! : `(${parts.join(" OR ")})`;
-    return negated && !def.notNull ? `coalesce(${sql}, false)` : sql;
+    return negated && !NOT_NULL.has(c.key) ? `coalesce(${sql}, false)` : sql;
   }
 
   text(words: string[], at: number): string {
@@ -286,7 +289,7 @@ export function facetSource(key: string, bind: Bind, sessions: string, events: s
     const from = `${sessions} s CROSS JOIN LATERAL json_array_elements_text(${multiFrom(key)}) AS ff(v)`;
     const p = def.multi.prefix;
     if (!p) return { value: "ff.v", from };
-    return { value: `substr(ff.v, ${p.length + 1})`, from, where: `${lowerSql("ff.v")} LIKE ${bind(`${esc(asciiLower(p))}%`)}` };
+    return { value: `substr(ff.v, ${p.length + 1})`, from, where: `ff.v LIKE ${bind(`${esc(p)}%`)}` };
   }
   const value = FACET_SQL[key] ?? KEY_SQL[key]![0]!;
   return def.level === "event" ? { value, from: `${events} e JOIN ${sessions} s ON s.id = e.session_id` } : { value, from: `${sessions} s` };

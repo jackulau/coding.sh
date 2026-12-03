@@ -7,8 +7,10 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import type { IndexStore } from "../../src/core/types.ts";
 import { compileWhere } from "../../src/query/compile.ts";
+import { leafMatches, matchesEvent, matchesSession } from "../../src/query/match.ts";
 import { facetCounts, findEvents, findSessions, searchWhere, sessionMatcher } from "../../src/query/run.ts";
-import { FACET_KEYS, keyDocs, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, withoutKey } from "../../src/query/where.ts";
+import { FACET_KEYS, keyDocs, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, withoutKey, type Node } from "../../src/query/where.ts";
+import { searchTerms } from "../../src/store/common.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { loadSqlite, SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { event, session, T0 } from "./_seed.ts";
@@ -456,6 +458,147 @@ describe("event results and indexed keys (V-2, V-6)", () => {
     assert.deepEqual(await ids("error:enoent,denied"), ["s1", "s4"]);
     assert.deepEqual(await ids("-error:enoent"), ["s2", "s3", "s4", "s5"]);
     assert.deepEqual(await ids("error:*timeout*"), []);
+  });
+});
+
+describe("query compiler and matcher regressions", () => {
+  let sqlite: SqliteIndexStore;
+  let memory: MemoryIndexStore;
+
+  before(async () => {
+    sqlite = await SqliteIndexStore.open(":memory:");
+    memory = new MemoryIndexStore();
+    const sessions = [
+      // Multi-event session: Bash succeeds, Edit fails (no host).
+      session("r1", { agent: "codex", model: "gpt-5", startedAt: T0, flags: ["skill:pdf", "SKILL:UPPER", "skill:", "hook:plugin:terse", "HOOK:settings"] }),
+      // Hosted session (host set): Bash fails.
+      session("r2", { agent: "claude-code", host: "t3code", model: "claude-sonnet", startedAt: T0 + 60_000, flags: ["skill:docx", "Skill:Mixed", "hook:settings"] }),
+      // 0-event session with NULL host.
+      session("r3", { agent: "gemini", startedAt: T0 + 120_000, flags: [] }),
+    ];
+    const events = [
+      event("r1", 1, { agent: "codex", kind: "tool.end", payload: { tool: "Bash", ok: true }, ts: T0 + 1000 }),
+      event("r1", 2, { agent: "codex", kind: "tool.end", payload: { tool: "Edit", ok: false }, ts: T0 + 2000 }),
+      event("r2", 1, { agent: "claude-code", kind: "tool.end", payload: { tool: "Bash", ok: false }, ts: T0 + 61_000 }),
+    ];
+    for (const st of [sqlite, memory] as IndexStore[]) {
+      await st.putEvents(events);
+      for (const s of sessions) await st.upsertSession(s);
+    }
+  });
+
+  after(async () => {
+    await sqlite?.close();
+  });
+
+  const ids = async (st: IndexStore, q: string) => (await findSessions(st, p(q), {})).sessions.map((s) => s.id);
+
+  test("negation laws hold for event clauses on SQLite and Memory", async () => {
+    const cases: [string, string[]][] = [
+      ["tool:Bash", ["r2", "r1"]],
+      ["-tool:Bash", ["r3"]],
+      ["-(-tool:Bash)", ["r2", "r1"]],
+      ["tool:Bash -ok:true", ["r2"]],
+      ["-(tool:Bash -ok:true)", ["r3", "r1"]],
+      ["(-tool:Bash OR -ok:true)", ["r3", "r2"]],
+      ["-(tool:Bash OR tool:Edit)", ["r3"]],
+      ["-tool:Bash -tool:Edit", ["r3"]],
+      ["-(tool:Bash ok:false)", ["r3", "r1"]],
+      ["(tool:Bash -tool:Grep) tool:Edit", ["r1"]],
+      ["tool:Bash -tool:Grep tool:Edit", []],
+    ];
+    for (const [q, want] of cases) {
+      assert.deepEqual(await ids(sqlite, q), want, `sqlite ${q}`);
+      assert.deepEqual(await ids(memory, q), want, `memory ${q}`);
+    }
+  });
+
+  test("symbol-only and combining-mark text is rejected consistently across parser, SQLite and Memory", async () => {
+    for (const raw of ['"#!"', "---", "🚀", "\u0301", '"\u0301"', "\uFF9E", "\uFF9F", "\u037A", "\uFE70"]) {
+      assert.throws(() => p(raw), (e: unknown) => e instanceof QueryError && e.reason === "bad_value", raw);
+    }
+    assert.deepEqual(searchTerms("\u0301"), []);
+    assert.deepEqual(searchTerms("\uFF9E\uFF9F"), []);
+    assert.deepEqual(searchTerms("\u037A \uFE70"), []);
+    const badText: Node = { t: "text", words: ["#!"], quoted: [true], at: 0 };
+    const isBad = (e: unknown) => e instanceof QueryError && e.reason === "bad_value";
+    assert.throws(() => compileWhere(badText, "session"), isBad);
+    assert.throws(() => compileWhere(badText, "event"), isBad);
+    assert.throws(() => leafMatches(badText, event("r1", 1)), isBad);
+    assert.throws(() => matchesEvent(badText, event("r1", 1), undefined), isBad);
+    assert.throws(() => matchesSession(badText, session("r1"), () => []), isBad);
+    await assert.rejects(() => findSessions(sqlite, { root: badText }), isBad);
+    await assert.rejects(() => findSessions(memory, { root: badText }), isBad);
+    await assert.rejects(() => findEvents(sqlite, { root: badText }), isBad);
+    await assert.rejects(() => findEvents(memory, { root: badText }), isBad);
+    await assert.rejects(() => searchWhere(memory, "migration", { root: badText }), isBad);
+  });
+
+  test("agent: with NULL host does not match empty string and negates cleanly", async () => {
+    const emptyAgent: Node = { t: "cmp", key: "agent", op: ":", values: [{ raw: "", quoted: true, kind: "eq" }], at: 0 };
+    assert.deepEqual((await findSessions(sqlite, { root: emptyAgent })).sessions, []);
+    assert.deepEqual((await findSessions(memory, { root: emptyAgent })).sessions, []);
+    for (const [q, want] of [
+      ["agent:t3code", ["r2"]],
+      ["-agent:t3code", ["r3", "r1"]],
+      ["-agent:codex", ["r3", "r2"]],
+    ] as [string, string[]][]) {
+      assert.deepEqual(await ids(sqlite, q), want, `sqlite ${q}`);
+      assert.deepEqual(await ids(memory, q), want, `memory ${q}`);
+    }
+  });
+
+  test("rejects trailing characters after closing quote on comparison operators", () => {
+    for (const [q, offset] of [
+      ['cost>"0.5"junk', 10],
+      ['turns>="1"extra', 10],
+      ['turns>=1"extra"', 7],
+      ['duration<"5m"abc', 13],
+      ['cost>="1""2"', 9],
+    ] as [string, number][]) {
+      assert.throws(() => p(q), (e: unknown) => e instanceof QueryError && e.reason === "bad_value" && e.offset === offset, q);
+    }
+  });
+
+  test("prefixed flag facets match exact prefix case identically on SQLite and Memory", async () => {
+    for (const key of ["skill", "hook"] as const) {
+      const a = await facetCounts(sqlite, p(""), [key]);
+      const b = await facetCounts(memory, p(""), [key]);
+      assert.deepEqual(a, b, key);
+    }
+    assert.deepEqual((await facetCounts(sqlite, p(""), ["skill"])).skill, [
+      { value: "docx", count: 1 },
+      { value: "pdf", count: 1 },
+    ]);
+    assert.deepEqual((await facetCounts(sqlite, p(""), ["hook"])).hook, [
+      { value: "plugin:terse", count: 1 },
+      { value: "settings", count: 1 },
+    ]);
+  });
+
+  test("wildcard matcher handles overlapping ends and avoids ReDoS in linear time", () => {
+    const short = session("w0", { model: "aba", title: "aba" });
+    assert.equal(matchesSession(p("model:ab*ba").root, short, () => []), false);
+    assert.equal(matchesSession(p("title:ab*ba").root, short, () => []), false);
+
+    const long = session("w1", { model: "a".repeat(50_000), title: "a".repeat(50_000) });
+    const anchoredMiss = p(`model:${"*a".repeat(40)}*b`).root;
+    const anchoredHit = p(`model:${"*a".repeat(40)}*`).root;
+    const containsMiss = p(`title:${"*a".repeat(40)}*b`).root;
+    const t0 = performance.now();
+    assert.equal(matchesSession(anchoredMiss, long, () => []), false);
+    assert.equal(matchesSession(anchoredHit, long, () => []), true);
+    assert.equal(matchesSession(containsMiss, long, () => []), false);
+    assert.ok(performance.now() - t0 < 1500, "wildcard matching exceeded 1500 ms budget");
+  });
+
+  test("printWhere preserves parentheses on nested AND/OR groups", () => {
+    for (const q of ["(tool:Bash -ok:false) tool:Edit", "(agent:codex migration) flaky", "(agent:codex OR agent:gemini) OR agent:cursor"]) {
+      const ast = p(q);
+      const printed = printWhere(ast);
+      assert.equal(printed, q);
+      assert.deepEqual(stripAt(p(printed)), stripAt(ast));
+    }
   });
 });
 
