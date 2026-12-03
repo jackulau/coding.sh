@@ -144,6 +144,48 @@ describe("sinks over HTTP", () => {
     assert.ok(!JSON.stringify(requests[1]!.body).toLowerCase().includes("secret"));
   });
 
+  it("full mode sends home paths with ~ in place of the home folder, so no user name", async () => {
+    requests.length = 0;
+    respond = () => ({ status: 200 });
+    // Placeholder people: a Mac, a Linux box, and a Windows machine whose user name has a space.
+    const mac = "/Users/alice/src/app";
+    const linux = "/home/bob/work/app";
+    const win = "C:\\Users\\Ann Lee\\code\\app";
+    const output = [`ls ${linux}/src`, `open ${win}\\src\\auth.ts`, JSON.stringify({ path: "C:\\Users\\Ann Lee\\.npmrc" }), "via /c/Users/ann/x", "https://example.com/home/about", "/work/demo/x"].join("\n");
+    const homeBatch: AgentEvent[] = [
+      ev({ id: "hs", kind: "session.start", cwd: mac, repo: { root: mac, head: "a8c8488c" }, payload: { cwd: mac } }),
+      ev({ id: "ht", kind: "tool.start", cwd: mac, payload: { tool: "Edit", toolUseId: "h1", input: { file_path: `${mac}/src/auth.ts`, notes: [`${linux}/README.md`] } } }),
+      ev({ id: "he", kind: "tool.end", cwd: mac, payload: { tool: "Edit", toolUseId: "h1", ok: true, output } }),
+      ev({ id: "hm", kind: "user.message", cwd: mac, payload: { text: `fix ${mac}/src/auth.ts; HOME=/home/bob:/usr/bin` } }),
+      ev({ id: "hx", kind: "session.end", ts: 1_700_000_010_000, payload: {} }),
+    ];
+    const homeSession: Session = { ...session, cwd: mac, title: `fix ${mac}/src/auth.ts`, repo: { root: mac, head: "a8c8488c" } };
+    const http = new HttpSink({ kind: "http", endpoint: `${base}/ingest`, mode: "full" });
+    assert.deepEqual(await http.write(homeBatch, [homeSession], blobs), { ok: true });
+    const otlp = new OtlpSink({ kind: "otlp", endpoint: base, mode: "full" });
+    assert.deepEqual(await otlp.write(homeBatch, [homeSession], blobs), { ok: true });
+    assert.deepEqual(await otlp.writeOpenSessions([{ session: homeSession, lastEventAt: 1_700_000_005_000 }], blobs), { ok: true });
+    assert.equal(requests.length, 3);
+    for (const r of requests) {
+      const text = JSON.stringify(r.body);
+      for (const name of ["alice", "bob", "Ann", "Lee"]) assert.ok(!text.includes(name), `${r.url} sent ${name}`);
+      assert.ok(text.includes("~/src/app"), r.url);
+    }
+    // The rest of each path is kept; a URL and a path outside a home folder are left as they are.
+    const body = requests[0]!.body;
+    assert.equal(body.sessions[0].cwd, "~/src/app");
+    assert.equal(body.sessions[0].repo.root, "~/src/app");
+    assert.equal(body.sessions[0].title, "fix ~/src/app/src/auth.ts");
+    assert.equal(body.events[0].cwd, "~/src/app");
+    assert.equal(body.events[0].repo.root, "~/src/app");
+    assert.deepEqual(body.events[1].payload.input, { file_path: "~/src/app/src/auth.ts", notes: ["~/work/app/README.md"] });
+    assert.equal(body.events[2].payload.output, ["ls ~/work/app/src", "open ~\\code\\app\\src\\auth.ts", JSON.stringify({ path: "~\\.npmrc" }), "via ~/x", "https://example.com/home/about", "/work/demo/x"].join("\n"));
+    assert.equal(body.events[3].payload.text, "fix ~/src/app/src/auth.ts; HOME=~:/usr/bin");
+    // What the store holds is not changed.
+    assert.equal(homeSession.cwd, mac);
+    assert.equal(homeBatch[2]!.payload.output, output);
+  });
+
   it("returns retryAfterMs on 429/5xx, none on other 4xx, and handles timeouts and refused connections", async () => {
     const sink = (timeoutMs?: number, endpoint = base) => new HttpSink({ kind: "http", endpoint, mode: "full" }, { timeoutMs });
     respond = () => ({ status: 429, headers: { "retry-after": "7" } });

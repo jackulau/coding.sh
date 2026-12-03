@@ -4,6 +4,7 @@ import type { AgentEvent, Session } from "../schema/index.ts";
 import { SCHEMA_ID, SCHEMA_VERSION } from "../schema/index.ts";
 import type { BlobStore, Sink, SinkAck, SinkConfig } from "../core/types.ts";
 import { sessionToMetadata, toMetadata } from "../core/redact.ts";
+import { withoutHomePaths } from "./home-paths.ts";
 import { postJson } from "./post.ts";
 
 export interface HttpSinkOptions {
@@ -26,14 +27,15 @@ export class HttpSink implements Sink {
   }
 
   async write(batch: AgentEvent[], sessions: Session[], _blobs: BlobStore): Promise<SinkAck> {
-    // Defence in depth: ingest already strips metadata-mode batches.
+    // Defence in depth: ingest already strips metadata-mode batches. Full mode keeps the
+    // content but not the person's name in home paths.
     const meta = this.mode === "metadata";
     const body = {
       schema: SCHEMA_ID,
       v: SCHEMA_VERSION,
       mode: this.mode,
-      events: meta ? batch.map(toMetadata) : batch,
-      sessions: meta ? sessions.map(sessionToMetadata) : sessions,
+      events: meta ? batch.map(toMetadata) : batch.map(withoutHomePaths),
+      sessions: meta ? sessions.map(sessionToMetadata) : sessions.map(withoutHomePaths),
     };
     return postJson(this.config.endpoint, body, { headers: this.config.headers, timeoutMs: this.opts.timeoutMs, fetch: this.opts.fetch });
   }

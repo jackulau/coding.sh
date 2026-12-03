@@ -8,7 +8,7 @@
 //   converted with toOtlpRequest (invoke_agent / execute_tool / chat / weights.edit / weights.checkpoint spans).
 // - Every resource gets `coding_sh.project`.
 // - Metadata mode is an allowlist (see keepInMetadata); full mode keeps every
-//   attribute and runs serve's redactor over every string.
+//   attribute and runs serve's redactor over every string, then puts ~ in place of home folders.
 // - Never on the ingest path: a bounded in-memory buffer (oldest dropped) is
 //   flushed every second or at 1,000 spans, with backoff from 1 s to 60 s on
 //   network errors, 429 and 5xx (Retry-After wins). Other 4xx drop the batch.
@@ -17,6 +17,7 @@ import { isSecretAttrKey, marker, type Redactor } from "../core/redact.ts";
 import type { OtelValue, ResourceSpans } from "../otel/model.ts";
 import type { OpenSession } from "../core/types.ts";
 import { otlpTracesUrl, toOtlpOpenSessionRequest, toOtlpRequest } from "../sinks/otlp.ts";
+import { scrubbingHomePaths } from "../sinks/home-paths.ts";
 import { parseWeights, WEIGHTS_CHECKPOINT_ATTRS, WEIGHTS_CHECKPOINT_KIND, WEIGHTS_EDIT_CONTENT_ATTRS } from "../core/weights.ts";
 import { DEFAULT_TIMEOUT_MS, parseRetryAfter, redactUrl } from "../sinks/post.ts";
 import type { ForwardConfig } from "./config.ts";
@@ -257,6 +258,8 @@ export class OtlpForwarder {
   readonly url: string;
   private readonly o: ForwarderOptions;
   private readonly mode: "full" | "metadata";
+  /** Serve's redactor; in full mode it also puts `~` in place of home folders, as the sinks do. */
+  private readonly redactor: Redactor;
   private readonly items: Item[] = [];
   private readonly timer: NodeJS.Timeout;
   private running: Promise<void> | undefined;
@@ -272,6 +275,7 @@ export class OtlpForwarder {
   constructor(o: ForwarderOptions) {
     this.o = o;
     this.mode = o.config.mode;
+    this.redactor = this.mode === "full" ? scrubbingHomePaths(o.redactor) : o.redactor;
     this.url = otlpTracesUrl(o.config.endpoint);
     this.timer = setInterval(() => {
       this.queueOpen(false);
@@ -287,7 +291,7 @@ export class OtlpForwarder {
 
   /** Spans received over OTLP, as the receiver decoded them, after the tick that stored them committed. */
   enqueue(resourceSpans: ResourceSpans[], project: string): void {
-    const r = this.o.redactor;
+    const r = this.redactor;
     const items: Item[] = [];
     for (const rs of resourceSpans) {
       const resource: JsonResource = { attributes: withProject(scrubAttrs(toKvs(rs.resource.attributes), this.mode, r), project) };
@@ -319,7 +323,7 @@ export class OtlpForwarder {
   }
 
   private nativeItems(req: ReturnType<typeof toOtlpRequest>, project: string): Item[] {
-    const r = this.o.redactor;
+    const r = this.redactor;
     const items: Item[] = [];
     for (const rs of req.resourceSpans) {
       const resource: JsonResource = { attributes: withProject(scrubAttrs(rs.resource.attributes as KeyValue[], this.mode, r), project) };

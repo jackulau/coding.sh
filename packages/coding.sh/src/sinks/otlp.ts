@@ -23,6 +23,7 @@ import { hashParts } from "../core/ids.ts";
 import { redactShown, sessionToMetadata, toMetadata } from "../core/redact.ts";
 import { isWeightsCheckpoint, isWeightsEdit, WEIGHTS_CHECKPOINT_KIND, WEIGHTS_EDIT_KIND, weightsCheckpointAttrs, weightsEditAttrs } from "../core/weights.ts";
 import { version } from "../cli/meta.ts";
+import { withoutHomePaths } from "./home-paths.ts";
 import { postJson } from "./post.ts";
 
 // semantic-conventions-genai v0.1.0 builds on core semconv 1.45.0.
@@ -206,6 +207,11 @@ function rootIn(sessionsById: Map<string, Session>): (id: string) => string {
 /** Converts a batch to OTLP spans. Pure; exported for tests and custom exporters. */
 export function toOtlpSpans(batch: AgentEvent[], sessions: Session[], mode: "full" | "metadata"): OtlpSpan[] {
   const full = mode === "full";
+  // Full mode keeps the content but not the person's name in home paths (home-paths.ts).
+  if (full) {
+    batch = batch.map(withoutHomePaths);
+    sessions = sessions.map(withoutHomePaths);
+  }
   // An event once per batch: a helper's events come from its parent's Agent call and from its own stop, with the same ids.
   const seenIds = new Set<string>();
   const unique = batch.filter((e) => !seenIds.has(e.id) && seenIds.add(e.id));
@@ -383,7 +389,7 @@ function sessionSpan(s: Session, endMs: number, full: boolean, traceId: string):
  */
 export function toOtlpOpenSessionSpans(open: OpenSession[], mode: "full" | "metadata"): OtlpSpan[] {
   const full = mode === "full";
-  const rows = open.map((o) => ({ ...o, session: full ? o.session : sessionToMetadata(o.session) }));
+  const rows = open.map((o) => ({ ...o, session: full ? withoutHomePaths(o.session) : sessionToMetadata(o.session) }));
   const rootOf = rootIn(new Map(rows.map((o) => [o.session.id, o.session])));
   return rows.map((o) => sessionSpan(o.session, o.lastEventAt, full, traceIdFor(rootOf(o.session.id))));
 }
