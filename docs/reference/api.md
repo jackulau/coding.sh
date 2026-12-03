@@ -1591,15 +1591,23 @@ Both POSTs must come from the viewer's own origin and take bodies up to 8 MB.
 
 The raw content behind a ref in an event's `blobs` array (full tool output, diffs, the source span).
 Always `text/plain` with `X-Blob-Size` (full size) and `X-Truncated` (`1` when cut at 2 MiB). Add
-`?full=1` for the whole blob. Blobs are content-addressed and shared across projects: a scoped key
-that knows another project's hash can fetch it.
+`?full=1` for the whole blob.
+
+A read key scoped to one project must name a session with `?session={id}`:
+
+- The session must be in the key's project, and one of its events must list the blob in `blobs`.
+  Otherwise the answer is the same 404 as for a blob that is not stored.
+- Ingest fills `blobs` itself, so a sender cannot add another project's hash to it.
+- The check is one query on that session's events: by the session index on SQLite and Postgres, by
+  the primary key on ClickHouse.
+- A `*` key and the local `coding.sh ui` need no `session`.
 
 Here `$BLOB` is the source span of the OTLP example above:
 
 ```sh
 BLOB=$(curl -sS "$CSH/api/sessions/team%2Ftriage-12/events?limit=1" -H "Authorization: Bearer $READ_KEY" \
   | node -pe 'JSON.parse(require("fs").readFileSync(0)).items[0].blobs[0]')
-curl -sS -i "$CSH/api/blobs/$BLOB" -H "Authorization: Bearer $READ_KEY"
+curl -sS -i "$CSH/api/blobs/$BLOB?session=team%2Ftriage-12" -H "Authorization: Bearer $READ_KEY"
 ```
 
 ```text
@@ -1620,7 +1628,7 @@ as `application/octet-stream`, at most 4 MiB per read. A range that starts past 
 with `Content-Range: bytes */size`; a malformed one gets 400.
 
 ```sh
-curl -sS "$CSH/api/blobs/$BLOB?range=0-99" -H "Authorization: Bearer $READ_KEY"
+curl -sS "$CSH/api/blobs/$BLOB?session=team%2Ftriage-12&range=0-99" -H "Authorization: Bearer $READ_KEY"
 ```
 
 ### `GET /api/calls/{id}`
@@ -1649,11 +1657,20 @@ curl -sS "$CSH/api/calls/319a57022de6" -H "Authorization: Bearer $READ_KEY"
 
 An unknown or ambiguous id gets 404.
 
+A read key scoped to one project reads a call of its own project's sessions:
+
+- A stored request, response or nested `{"$blob": sha}` field is read only when the session's
+  events list that blob in `blobs`, as for [`/api/blobs`](#get-apiblobssha256).
+- Any other ref reads as not stored: `null`, or the `{"$blob": sha}` field left as it is.
+- The proxy does not list the message blocks of a paged request in `blobs`, so a scoped key gets
+  `null` for such a request.
+
 ### `GET /api/calls/{id}/diff`
 
 What changed between this call and the model call before it in its session, or `?with=<id>`:
 model, settings, tool definitions, the system prompt as a line diff, and the message history. The
-same object as `coding.sh diff-calls <a> <b> --json`.
+same object as `coding.sh diff-calls <a> <b> --json`. A scoped key reads the same blobs as for
+[`GET /api/calls/{id}`](#get-apicallsid).
 
 When this call read less of the prompt cache than the other one cached, `cache.cause` names the
 first change in the order the cache reads a request (tools, then system, then messages), or the

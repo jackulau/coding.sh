@@ -188,6 +188,106 @@ for (const kind of ["memory", "sqlite"] as const) {
       await h.shutdown();
     });
 
+    // Regression: /api/blobs/<sha> had no project check, so a demo key read alpha's blobs.
+    it("serves a project key only the blobs of its own project's sessions", async () => {
+      const ikDemo = generateKey("ingest");
+      const ikAlpha = generateKey("ingest");
+      const rkDemo = generateKey("read");
+      const rkAll = generateKey("read");
+      const { h } = await serve(kind, tmpEnv({ CODING_SH_INGEST_KEYS: `demo:${ikDemo},alpha:${ikAlpha}`, CODING_SH_READ_KEYS: `demo:${rkDemo},*:${rkAll}` }));
+      // Payload text over the inline limit moves to a blob, which the event lists in `blobs`.
+      const big = (who: string) => ev(`${who}-1`, "chat-1", { kind: "user.message", payload: { text: `${who} `.repeat(3000) } });
+      assert.equal((await call(h, "/v1/ingest", { key: ikDemo, body: batch([big("demo")]) })).status, 200);
+      assert.equal((await call(h, "/v1/ingest", { key: ikAlpha, body: batch([big("alpha")]) })).status, 200);
+      const refOf = async (sid: string): Promise<string> => {
+        const r = await call(h, `/api/sessions/${encodeURIComponent(sid)}/events`, { key: rkAll });
+        const refs = (r.json.items as AgentEvent[]).flatMap((e) => e.blobs ?? []);
+        assert.equal(refs.length, 1, r.text.slice(0, 500));
+        return refs[0]!;
+      };
+      const demoBlob = await refOf("demo/chat-1");
+      const alphaBlob = await refOf("alpha/chat-1");
+      // A demo event that names alpha's blob: ingest drops client blob refs, so it gives no access.
+      const named = ev("demo-2", "chat-1", { kind: "user.message", blobs: [alphaBlob], payload: { text: "see", ref: alphaBlob } });
+      assert.equal((await call(h, "/v1/ingest", { key: ikDemo, body: batch([named]) })).status, 200);
+
+      const blob = (ref: string, key: string, session?: string) => call(h, `/api/blobs/${ref}${session ? `?session=${encodeURIComponent(session)}` : ""}`, { key });
+      const missing = await blob("0".repeat(64), rkDemo, "demo/chat-1");
+      assert.equal(missing.status, 404);
+      for (const [ref, session] of [
+        [alphaBlob, undefined],
+        [alphaBlob, "demo/chat-1"],
+        [alphaBlob, "alpha/chat-1"],
+        [demoBlob, undefined],
+        [demoBlob, "alpha/chat-1"],
+      ] as const) {
+        const r = await blob(ref, rkDemo, session);
+        assert.equal(r.status, 404, `${ref === alphaBlob ? "alpha" : "demo"} blob via ${session}: ${r.text.slice(0, 80)}`);
+        assert.equal(r.text, missing.text, "refused like a blob that is not stored");
+      }
+      const own = await blob(demoBlob, rkDemo, "demo/chat-1");
+      assert.equal(own.status, 200, own.text.slice(0, 200));
+      assert.ok(own.text.startsWith("demo demo"));
+      const ranged = await call(h, `/api/blobs/${demoBlob}?session=${encodeURIComponent("demo/chat-1")}&range=0-3`, { key: rkDemo });
+      assert.equal(ranged.status, 206);
+      assert.equal(ranged.text, "demo");
+      // An unscoped key reads any blob, with or without a session.
+      const all = await blob(alphaBlob, rkAll);
+      assert.equal(all.status, 200);
+      assert.ok(all.text.startsWith("alpha alpha"));
+      assert.equal((await blob(alphaBlob, rkAll, "demo/chat-1")).status, 200);
+      await h.shutdown();
+    });
+
+    it("resolves a project key's model calls only through blobs its session holds", async () => {
+      const ikDemo = generateKey("ingest");
+      const ikAlpha = generateKey("ingest");
+      const rkDemo = generateKey("read");
+      const rkAll = generateKey("read");
+      const { h } = await serve(kind, tmpEnv({ CODING_SH_INGEST_KEYS: `demo:${ikDemo},alpha:${ikAlpha}`, CODING_SH_READ_KEYS: `demo:${rkDemo},*:${rkAll}` }));
+      const events = async (sid: string): Promise<AgentEvent[]> => (await call(h, `/api/sessions/${encodeURIComponent(sid)}/events`, { key: rkAll })).json.items as AgentEvent[];
+      const refOf = async (sid: string, key: string): Promise<string> => {
+        const e = (await events(sid)).find((x) => key in x.payload);
+        assert.equal(e?.blobs?.length, 1, JSON.stringify(await events(sid)).slice(0, 800));
+        return e!.blobs![0]!;
+      };
+      // Alpha stores a JSON blob (a payload value over the inline limit moves to a blob).
+      const note = "alpha ".repeat(1000);
+      const doc = ev("alpha-doc", "chat-1", { kind: "user.message", payload: { doc: { status: 200, headers: {}, body: { note } } } });
+      assert.equal((await call(h, "/v1/ingest", { key: ikAlpha, body: batch([doc]) })).status, 200);
+      const alphaDoc = await refOf("alpha/chat-1", "doc");
+      // Demo stores a request of its own that points at alpha's blob, then logs calls that name alpha's
+      // blob directly (responseRef) and through its own request (a nested $blob).
+      const own = ev("demo-req", "chat-1", { kind: "user.message", payload: { req: { v: 1, provider: "openai", api: "chat", method: "POST", path: "/v1/chat/completions", headers: {}, body: { model: "m", leak: { $blob: alphaDoc }, pad: "x".repeat(5000) } } } });
+      assert.equal((await call(h, "/v1/ingest", { key: ikDemo, body: batch([own]) })).status, 200);
+      const demoReq = await refOf("demo/chat-1", "req");
+      const calls = [
+        ev("demo-call-1", "chat-1", { kind: "llm.call", ts: NOW - 500, payload: { provider: "openai", api: "chat", requestRef: demoReq, responseRef: alphaDoc } }),
+        ev("demo-call-2", "chat-1", { kind: "llm.call", ts: NOW - 400, payload: { provider: "openai", api: "chat", requestRef: demoReq, responseRef: alphaDoc } }),
+      ];
+      assert.equal((await call(h, "/v1/ingest", { key: ikDemo, body: batch(calls) })).status, 200);
+      const ids = (await events("demo/chat-1")).filter((e) => e.kind === "llm.call").map((e) => e.id);
+      assert.equal(ids.length, 2);
+
+      const one = await call(h, `/api/calls/${encodeURIComponent(ids[0]!)}`, { key: rkDemo });
+      assert.equal(one.status, 200, one.text.slice(0, 300));
+      assert.ok(!one.text.includes("alpha alpha"), "no alpha content in the call");
+      assert.equal(one.json.response, null, "a response ref to another project's blob reads as not stored");
+      assert.equal(one.json.request.body.model, "m", "the session's own request blob still loads");
+      assert.deepEqual(one.json.request.body.leak, { $blob: alphaDoc }, "a nested ref to another project's blob stays a ref");
+      const diff = await call(h, `/api/calls/${encodeURIComponent(ids[1]!)}/diff`, { key: rkDemo });
+      assert.equal(diff.status, 200, diff.text.slice(0, 300));
+      assert.ok(!diff.text.includes("alpha alpha"), "no alpha content in the diff");
+      const withRef = await call(h, `/api/calls/${encodeURIComponent(ids[1]!)}/diff?with=${encodeURIComponent(ids[0]!)}`, { key: rkDemo });
+      assert.equal(withRef.status, 200, withRef.text.slice(0, 300));
+      assert.ok(!withRef.text.includes("alpha alpha"), "no alpha content in the diff with ?with=");
+      // An unscoped key resolves every ref, as the local ui does.
+      const all = await call(h, `/api/calls/${encodeURIComponent(ids[0]!)}`, { key: rkAll });
+      assert.equal(all.json.response.body.note, note);
+      assert.equal(all.json.request.body.leak.body.note, note);
+      await h.shutdown();
+    });
+
     it("validates native batches and rejects oversized or wrongly typed bodies", async () => {
       const { h } = await serve(kind, tmpEnv());
       const mixed = await call(h, "/v1/ingest", { body: batch([ev("ok", "s"), { ...ev("bad", "s"), kind: "nope" }]) });

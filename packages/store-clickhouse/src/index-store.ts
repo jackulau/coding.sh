@@ -796,6 +796,13 @@ export class ChIndexStore implements IndexStore {
     return `SELECT arrayJoin(arrayMap(kv -> kv.2, JSONExtractKeysAndValues(doc, ${path}, 'Nullable(String)'))) AS ref FROM ${from}`;
   }
 
+  /** See IndexStore.sessionHasBlob: the session's rows by the (session_id, id) primary key, then has(blobs). */
+  async sessionHasBlob(sessionId: string, ref: BlobRef): Promise<boolean> {
+    const p = new Params();
+    const rows = await this.q(`SELECT 1 FROM ${this.t("events")} FINAL WHERE session_id = ${p.bind("String", sessionId)} AND has(blobs, ${p.bind("String", ref)}) LIMIT 1`, p);
+    return rows.length > 0;
+  }
+
   /** Every referenced blob, de-duplicated by ClickHouse and streamed, so a large events table never lands in memory. */
   async *referencedBlobs(): AsyncIterable<BlobRef> {
     const parts = [

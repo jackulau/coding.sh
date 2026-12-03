@@ -649,6 +649,66 @@ function visibleUnlessMissing(ctx: ApiCtx, id: string, q: URLSearchParams): Prom
   return visibleSession(ctx, id).catch((e) => (e instanceof HttpError && e.status === 404 ? null : Promise.reject(e)));
 }
 
+/**
+ * A caller scoped to one project reads a blob only through `?session=<id>`: a session it can see
+ * with an event whose `blobs` lists the blob. Ingest fills `blobs` itself, so a sender cannot point
+ * an event at another project's blob. Anything else is a 404, as for a blob that is not stored.
+ * Unscoped callers (the local ui, a `*` key) read any blob.
+ */
+async function visibleBlob(ctx: ApiCtx, ref: string, q: URLSearchParams): Promise<void> {
+  if (ctx.project === undefined) return;
+  const missing = new HttpError(404, "blob not found");
+  const sid = q.get("session");
+  if (!sid) throw missing;
+  const s = await visibleSession(ctx, checkId(sid, "session id")).catch((e) => Promise.reject(e instanceof HttpError && e.status === 404 ? missing : e));
+  if (!(await heldBy(ctx, s.id)(ref))) throw missing;
+}
+
+/**
+ * Whether an event of the session lists a blob in its `blobs`: one indexed query per blob where the
+ * store has sessionHasBlob, else one read of the session's events for all the blobs asked about.
+ */
+function heldBy(ctx: ApiCtx, sessionId: string): (ref: string) => Promise<boolean> {
+  const has = ctx.index.sessionHasBlob?.bind(ctx.index);
+  if (has) return (ref) => has(sessionId, ref);
+  let held: Promise<Set<string>> | undefined;
+  return async (ref) => {
+    held ??= ctx.index.listEvents(sessionId).then((events) => new Set(events.flatMap((e) => e.blobs ?? [])));
+    return (await held).has(ref);
+  };
+}
+
+/**
+ * The blobs a route may read for one session. Unscoped callers get the store. A caller scoped to one
+ * project gets a read-only view in which a blob the session's events do not list in `blobs` is
+ * missing, so a ref an ingest sender wrote into a payload, or into a blob of its own, cannot reach
+ * another project's blob.
+ */
+function sessionBlobs(ctx: ApiCtx, sessionId: string): BlobStore {
+  if (ctx.project === undefined) return ctx.blobs;
+  const store = ctx.blobs;
+  const check = heldBy(ctx, sessionId);
+  const seen = new Map<string, Promise<boolean>>();
+  const held = (ref: string): Promise<boolean> => {
+    let p = seen.get(ref);
+    if (!p) seen.set(ref, (p = check(ref)));
+    return p;
+  };
+  const readOnly = () => Promise.reject(new Error("read-only blob view"));
+  return {
+    kind: store.kind,
+    put: readOnly,
+    delete: readOnly,
+    get: async (ref) => ((await held(ref)) ? store.get(ref) : undefined),
+    getText: async (ref) => ((await held(ref)) ? store.getText(ref) : undefined),
+    has: async (refs) => {
+      const stored = await store.has(refs);
+      return Promise.all(refs.map(async (ref, i) => stored[i] === true && (await held(ref))));
+    },
+    list: async function* () {},
+  };
+}
+
 /** Project filter for lists: a scoped caller's project, else `?project=`. */
 function projectParam(ctx: ApiCtx, q: URLSearchParams): string | undefined {
   if (ctx.project !== undefined) return ctx.project;
@@ -950,7 +1010,7 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       };
       const b = await call(id);
       if (!diff) {
-        const l = await loadCall(ctx.blobs, b);
+        const l = await loadCall(sessionBlobs(ctx, b.sessionId), b);
         return sendJsonCompressed(req, res, { call: b, request: l.request ?? null, response: l.response ?? null });
       }
       const withRef = q.get("with");
@@ -959,13 +1019,14 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
         a = await previousCall(ctx.index, b);
         if (!a) throw new HttpError(404, "no earlier model call in this session; pass ?with=<call id>");
       }
-      return sendJsonCompressed(req, res, diffCalls(await loadCall(ctx.blobs, a), await loadCall(ctx.blobs, b)));
+      return sendJsonCompressed(req, res, diffCalls(await loadCall(sessionBlobs(ctx, a.sessionId), a), await loadCall(sessionBlobs(ctx, b.sessionId), b)));
     }
 
     case "blobs": {
       get();
       if (id === undefined || sub !== undefined) throw new HttpError(404, "not found");
       if (!SHA_RE.test(id)) throw new HttpError(400, "blob ref must be 64 lowercase hex chars");
+      await visibleBlob(ctx, id, q);
       const data = await ctx.blobs.get(id);
       if (!data) throw new HttpError(404, "blob not found");
       const range = blobRange(q.get("range") ?? (req.headers.range?.startsWith("bytes=") ? req.headers.range.slice(6) : null), data.byteLength);

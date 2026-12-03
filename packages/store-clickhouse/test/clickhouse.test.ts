@@ -67,6 +67,25 @@ describe("clickhouse URL and parameters", () => {
   });
 });
 
+describe("clickhouse sessionHasBlob", () => {
+  // The query without a server: the viewer's blob route depends on its session filter.
+  it("asks for one session's rows and binds the session and the blob", async () => {
+    const calls: { sql: string; params: Record<string, string> }[] = [];
+    const s = Object.create(ChIndexStore.prototype) as Pick<ChIndexStore, "sessionHasBlob"> & { d: string; q: (sql: string, p: { values: Record<string, string> }) => Promise<unknown[]> };
+    s.d = "coding_sh";
+    let rows: unknown[] = [{ "1": 1 }];
+    s.q = async (sql, p) => {
+      calls.push({ sql, params: p.values });
+      return rows;
+    };
+    assert.equal(await s.sessionHasBlob("demo/s1", "a".repeat(64)), true);
+    rows = [];
+    assert.equal(await s.sessionHasBlob("demo/s1", "b".repeat(64)), false);
+    assert.equal(calls[0]!.sql, "SELECT 1 FROM coding_sh.events FINAL WHERE session_id = {p0:String} AND has(blobs, {p1:String}) LIMIT 1");
+    assert.deepEqual(calls.map((c) => c.params), [{ p0: "demo/s1", p1: "a".repeat(64) }, { p0: "demo/s1", p1: "b".repeat(64) }]);
+  });
+});
+
 describe("clickhouse store", { skip: SKIP }, () => {
   const open = (url = dbUrl()) => ChIndexStore.open(url, { dropDatabaseOnClose: true });
 

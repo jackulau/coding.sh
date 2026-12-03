@@ -2089,6 +2089,11 @@ export class SqliteIndexStore implements IndexStore {
     }
   }
 
+  /** See IndexStore.sessionHasBlob: the session's rows by events_session_ts, reading only the blobs column. */
+  async sessionHasBlob(sessionId: string, ref: BlobRef): Promise<boolean> {
+    return this.stmt("SELECT 1 FROM events, json_each(events.blobs) AS j WHERE events.session_id = ? AND events.blobs IS NOT NULL AND j.value = ? LIMIT 1").get(sessionId, ref) !== undefined;
+  }
+
   /** See IndexStore.gcEventBlobs: the scan core/gc.ts does with listEvents, in SQL (no event is parsed in JS). */
   async gcEventBlobs(cutoff: number | undefined): Promise<{ expired: BlobRef[]; pagedRequests: BlobRef[] }> {
     const stored = "e.session_id IN (SELECT id FROM sessions)";

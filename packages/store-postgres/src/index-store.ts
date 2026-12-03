@@ -768,6 +768,16 @@ export class PgIndexStore implements IndexStore {
       WHERE json_typeof(j.value) = 'string'`;
   }
 
+  /** See IndexStore.sessionHasBlob: the session's rows by events_session_ts, each `blobs` read as json. */
+  async sessionHasBlob(sessionId: string, ref: BlobRef): Promise<boolean> {
+    const rows = await this.q(
+      `SELECT 1 FROM ${this.t("events")} e WHERE e.session_id = $1 AND e.blobs IS NOT NULL
+       AND EXISTS (SELECT 1 FROM json_array_elements_text(e.blobs::json) AS j(v) WHERE j.v = $2) LIMIT 1`,
+      [sessionId, ref],
+    );
+    return rows.length > 0;
+  }
+
   /**
    * Every referenced blob, de-duplicated by Postgres and streamed through a
    * cursor so a large events table never lands in memory at once. `json` (not
