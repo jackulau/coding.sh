@@ -250,7 +250,9 @@ describe("alert on a score (--measure score:<name> --under)", () => {
     assert.ok(Math.abs(body.value - 0.2) < 1e-9, String(body.value));
     assert.equal(body.threshold, 0.5);
     assert.equal(body.direction, "under");
-    assert.deepEqual(Object.keys(body), ["alert", "state", "previous", "value", "threshold", "direction", "window", "at"]);
+    assert.deepEqual(Object.keys(body), ["alert", "state", "previous", "value", "threshold", "direction", "window", "at", "sessions", "newSessions"]);
+    assert.deepEqual(body.sessions, ["h-3", "h-1", "h-2"]);
+    assert.equal(body.newSessions, 3);
     const human = await runCmd(alertCmd, sb, { action: "list" });
     assert.match(human.stdout, /< 0\.5/);
   });
