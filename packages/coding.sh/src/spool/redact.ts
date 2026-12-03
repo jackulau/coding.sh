@@ -16,7 +16,7 @@
 // core/toml.ts.
 import type { AgentEvent } from "../schema/index.ts";
 import type { SpoolLine } from "../core/types.ts";
-import { createRedactor, redactForBlob, redactionCounts, redactionTally, type BlobMemo, type RedactionTally, type Redactor } from "../core/redact.ts";
+import { createRedactor, redactForBlob, redactionCounts, redactionTally, sideFileText, type BlobMemo, type RedactionTally, type Redactor } from "../core/redact.ts";
 import { paths } from "../core/paths.ts";
 import { parseToml } from "../core/toml.ts";
 import type { RedactLine } from "./write.ts";
@@ -230,7 +230,8 @@ export function redactLine(line: SpoolLine, rawText: string | undefined, r: Reda
     out.raw = clean;
     return { line: out, rawText: undefined };
   }
-  return { line: out, rawText: json ? JSON.stringify(clean) : String(clean) };
+  // A payload that came as text stays text, also when the rules leave text that would parse as JSON.
+  return { line: out, rawText: json ? JSON.stringify(clean) : sideFileText(String(clean)) };
 }
 
 /** appendSpool's `redact` with the rules of the user's config (spoolRedactor). */

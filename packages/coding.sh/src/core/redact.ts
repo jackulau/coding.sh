@@ -1585,6 +1585,20 @@ function jsonDocument(s: string): object | undefined {
   }
 }
 
+/**
+ * The text a spool side file holds for a payload that is a string. A reader parses a side file as
+ * JSON and falls back to the text, so a string that would parse is written as a JSON string. The
+ * rules can make one: they rewrite a document behind a BOM or other Unicode space as plain JSON.
+ */
+export function sideFileText(s: string): string {
+  try {
+    JSON.parse(s);
+  } catch {
+    return s;
+  }
+  return JSON.stringify(s);
+}
+
 /** JSON documents inside strings are followed this deep (a tool result inside a messages attribute). */
 const JSON_STRING_DEPTH = 3;
 
