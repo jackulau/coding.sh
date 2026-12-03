@@ -537,6 +537,57 @@ of the same build.
 In Chrome, with all 30,155 steps loaded, the timeline scrolls with a p95 of 11 ms per jump and
 9 ms per wheel step. No task during the background load ran longer than 0.1 s.
 
+## Headless answer cost
+
+An agent that asks coding.sh about a fleet pays for each answer in context. Two scripts measure it
+in bytes, with bytes/4 as a token estimate. Neither measures time.
+
+[scripts/dogfood/headless.mjs](https://github.com/jackulau/coding.sh/blob/main/scripts/dogfood/headless.mjs)
+seeds two runs in a temp home, each one orchestrator with N subagents (`--n`, 50 by default). The
+second run has planted cases: a looping subagent, a costly one, one that never checks, one that
+says done after a failing test, and a broken prompt cache. It then drives the MCP server over stdio
+and the CLI, and prints:
+
+- the size of `initialize`, `tools/list` (with its `outputSchema` share and each tool) and the
+  resource and prompt lists;
+- for 10 questions, each candidate path's calls and the bytes the model reads (MCP `content[].text`,
+  CLI stdout), and the cheapest path that names what was planted;
+- the median over the 10 questions for each surface.
+
+Answers name the seeded repo and the store, so the script counts them with the temp folder's paths
+replaced by fixed ones (`/work/demo`, `/home/user`, `/tmp/headless`, with forward slashes). The bytes
+are then the same in any temp folder and on any platform.
+
+A path whose call fails is listed as broken, and one that answers with the wrong session as wrong.
+The script exits 1 when a question has no path that answers. Run it from the repo root:
+
+```sh
+node scripts/dogfood/headless.mjs                     # N=50, from source
+node scripts/dogfood/headless.mjs --n 1000 --json     # the big store
+node scripts/dogfood/headless.mjs --cli packages/coding.sh/dist/cli.mjs
+```
+
+Desk, Windows 11, Node 24.20, Dec 3, 2026, from source, N=50:
+
+| | MCP | CLI |
+| --- | --- | --- |
+| `tools/list`, 27 tools | 45,090 B (~11.3k tokens) | |
+| of which `outputSchema` | 17,574 B | |
+| `initialize` instructions | 1,899 B | |
+| Median answer, cheapest path | 1,983 B (~496 tokens) | 1,367 B (~342 tokens) |
+| Whole run (`session_tree` every page; `tree` text), N=50 | 17,815 B, 2 calls | 7,009 B, 1 call |
+| Same, N=1,000 | 373,605 B (~93.4k tokens), 21 calls | 130,618 B, 1 call |
+
+[scripts/e2e/claude-mcp-cost.mjs](https://github.com/jackulau/coding.sh/blob/main/scripts/e2e/claude-mcp-cost.mjs)
+checks what one client sends. It installs the pinned Claude Code under a throwaway home and plays
+one `claude -p` turn against `scripts/e2e/stub-model.mjs`, with and without the coding.sh server.
+It needs npm and network. On Windows, pass `--tmp` with a folder outside your home.
+
+With Claude Code 2.1.319 the first request carries none of the 27 coding.sh schemas, with or
+without `ENABLE_TOOL_SEARCH=true`. Its tool list stays at 14 tools and 50,416 B. The request grows by
+2,974 B (~744 tokens) in both cases: the server's `initialize` instructions and the 27 tool names,
+listed as deferred tools. A schema reaches the model only when tool search loads it.
+
 ## Session links
 
 A link straight to a session (`#/s/<id>`) opened it once the whole page script had run: the page
