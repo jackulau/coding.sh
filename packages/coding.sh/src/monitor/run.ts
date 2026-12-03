@@ -43,8 +43,8 @@ export interface MonitorDeps {
   index: IndexStore;
   env: NodeJS.ProcessEnv;
   config: Config;
-  /** paths(env).monitors and paths(env).judgeCache. */
-  paths: { monitors: string; judgeCache: string };
+  /** paths(env).monitors, paths(env).judgeCache, and optional paths(env).invariants. */
+  paths: { monitors: string; judgeCache: string; invariants?: string };
 }
 
 export interface RunMonitorsOptions {

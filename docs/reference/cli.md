@@ -75,6 +75,7 @@ Every command accepts these.
 | [`score`](#codingsh-score) | Evaluate | Add and list typed scores on sessions, events, cases and runs |
 | [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
 | [`monitor`](#codingsh-monitor) | Evaluate | Score new sessions automatically with an LLM judge rubric, a command or an HTTP evaluator |
+| [`invariants`](#codingsh-invariants) | Evaluate | Check, test, list, validate and prune compiled runtime invariants from invariants.toml |
 | [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, or check an LLM judge or a test verifier against human labels |
 | [`toolevals`](#codingsh-toolevals) | Evaluate | Measure how well agents use a CLI, MCP server or API |
 | [`workflows`](#codingsh-workflows) | Evaluate | Capture, measure and A/B-test multi-agent workflow runs |
@@ -3080,6 +3081,120 @@ coding.sh monitor run [name] [options]
 coding.sh monitor run
 coding.sh monitor run helpful --since 7d
 coding.sh monitor run --watch
+```
+
+## `coding.sh invariants`
+
+Check, test, list, validate and prune compiled runtime invariants from invariants.toml.
+
+```text
+coding.sh invariants <action>
+```
+
+| Action | What it does |
+|---|---|
+| [`check`](#codingsh-invariants-check) | Evaluate invariants on matched sessions, write monitor scores and exit 1 on error violations |
+| [`list`](#codingsh-invariants-list) | List active invariants with their source, kind, severity and stored pass/fail counts |
+| [`test`](#codingsh-invariants-test) | Dry-run all active invariants on one session without writing any scores |
+| [`validate`](#codingsh-invariants-validate) | Parse and compile invariants.toml; exit 0 when valid or 2 with the exact error |
+| [`prune`](#codingsh-invariants-prune) | Delete stored invariant scores whose names are no longer in the active invariants.toml |
+
+- Reads user invariants from &lt;CODING_SH_HOME&gt;/invariants.toml and repo invariants from &lt;repo&gt;/.coding.sh/invariants.toml (repo entries override or disable user entries with enabled = false; symlinks escaping the repo root are refused).
+- Compiled once in-process and evaluated after ingest, in the viewer's background ingest worker and on serve's timer, independently of monitors.json.
+- Persists idempotent boolean monitor scores (source monitor, by invariant): session rules target the session, run rules target the run, and tree/workflow rules target the top-level root/host session; fixing or narrowing clears stale comments/scores.
+- check exits 0 when zero severity error violations exist (warnings still print), 1 when any error violation exists, and 2 on invalid invariants.toml or bad query syntax.
+
+### `coding.sh invariants check`
+
+Evaluate invariants on matched sessions, write monitor scores and exit 1 on error violations.
+
+```text
+coding.sh invariants check [options]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--run <ID>` |  | Only sessions with this run id (CODING_SH_RUN_ID) |
+| `--since <WHEN>` |  | Only sessions started at or after this time: 1d, 7d, 12h, today or a date. |
+| `-f, --file <PATH>` |  | Read invariants from this TOML file instead of user and repo invariants.toml. |
+
+```sh
+coding.sh invariants check
+coding.sh invariants check --where 'agent:codex' --since 1d
+coding.sh invariants check --run fanout-1 --json
+```
+
+### `coding.sh invariants list`
+
+List active invariants with their source, kind, severity and stored pass/fail counts.
+
+```text
+coding.sh invariants list [options]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-f, --file <PATH>` |  | Read invariants from this TOML file instead of user and repo invariants.toml. |
+
+```sh
+coding.sh invariants list
+coding.sh invariants list --json
+```
+
+### `coding.sh invariants test`
+
+Dry-run all active invariants on one session without writing any scores.
+
+```text
+coding.sh invariants test <SESSION> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `session` | yes | Session id, prefix, x_ alias or 'latest'. |
+
+| Option | Default | Description |
+|---|---|---|
+| `-f, --file <PATH>` |  | Read invariants from this TOML file instead of user and repo invariants.toml. |
+
+```sh
+coding.sh invariants test latest
+coding.sh invariants test latest --json
+```
+
+### `coding.sh invariants validate`
+
+Parse and compile invariants.toml; exit 0 when valid or 2 with the exact error.
+
+```text
+coding.sh invariants validate [options]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-f, --file <PATH>` |  | Validate this TOML file instead of user and repo invariants.toml. |
+
+```sh
+coding.sh invariants validate
+coding.sh invariants validate --file .coding.sh/invariants.toml
+```
+
+### `coding.sh invariants prune`
+
+Delete stored invariant scores whose names are no longer in the active invariants.toml.
+
+```text
+coding.sh invariants prune [options]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-f, --file <PATH>` |  | Compare stored scores against this TOML file instead of user and repo invariants.toml. |
+
+```sh
+coding.sh invariants prune
+coding.sh invariants prune --json
 ```
 
 ## `coding.sh judge`

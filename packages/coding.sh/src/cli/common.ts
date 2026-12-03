@@ -164,6 +164,8 @@ export interface IngestBacklog {
   indexing: boolean;
   /** A re-parse or a repricing holds reparse.lock: the read did not ingest; that run has the files ingested between its steps where it can, else the next ingest does. */
   reparsing?: true;
+  /** Events/sessions newly ingested in this pass (set when > 0). */
+  ingested?: number;
 }
 
 /**
@@ -228,6 +230,7 @@ export async function autoIngest(ctx: Context, o: AutoIngestOptions = {}): Promi
   if (o.budgetMs !== undefined && isLocked(ctx.paths.reparseLock)) return reparseBacklog(ctx, o);
   const deadline = o.budgetMs !== undefined ? Date.now() + o.budgetMs : undefined;
   let pending = 0;
+  let ingested = 0;
   let busy = false;
   let indexing = false;
   if (existsSync(ctx.paths.spool)) {
@@ -240,6 +243,7 @@ export async function autoIngest(ctx: Context, o: AutoIngestOptions = {}): Promi
         ...(o.onProgress ? { onProgress: o.onProgress } : {}),
       });
       pending += r.pendingFiles;
+      ingested += r.events + r.sessions;
       if (r.errors.length) o.onErrors?.(r.errors);
     } catch (e) {
       if (!lockContention(e)) throw e;
@@ -261,6 +265,7 @@ export async function autoIngest(ctx: Context, o: AutoIngestOptions = {}): Promi
   // A caller with a stop signal (the viewer's worker) comes back in a few seconds: it does not wait on another tail import.
   if (!o.signal?.aborted) tail = await (deadline !== undefined ? tailIngestWithin(ctx, deadline) : tailIngest(ctx, o.signal ? { signal: o.signal, waitMs: 0 } : {}));
   pending += tail.pending;
+  ingested += tail.ingested ?? 0;
   if (o.budgetMs !== undefined) {
     const env = o.env ?? process.env;
     // Git work the ingest left (end snapshots, repo states) is done by a background ingest, with no note: the answer is whole.
@@ -276,7 +281,9 @@ export async function autoIngest(ctx: Context, o: AutoIngestOptions = {}): Promi
     if (started) reparseKicked = true; // that ingest re-parses too when due
   }
   await kickReparse(ctx, o.env ?? process.env);
-  return { pendingFiles: pending, indexing };
+  const out: IngestBacklog = { pendingFiles: pending, indexing };
+  if (ingested > 0) out.ingested = ingested;
+  return out;
 }
 
 /** The backlog while a re-parse or a repricing runs: the spool files still waiting, and a wake marker so that run has them ingested. */
@@ -376,6 +383,8 @@ export interface TailIngestResult {
   pending: number;
   /** Another process held paths.tailLock past `waitMs`: this one read nothing, that one reads them. */
   busy: boolean;
+  /** Events/sessions newly imported by tail backfill (set when > 0). */
+  ingested?: number;
 }
 
 /**
@@ -386,6 +395,7 @@ export interface TailIngestResult {
  */
 export async function tailIngest(ctx: Context, o: { deadline?: number; signal?: AbortSignal; waitMs?: number } = {}): Promise<TailIngestResult> {
   let pending = 0;
+  let ingested = 0;
   const d: { deadline?: number; signal?: AbortSignal } = {};
   if (o.deadline !== undefined) d.deadline = o.deadline;
   if (o.signal) d.signal = o.signal;
@@ -410,10 +420,16 @@ export async function tailIngest(ctx: Context, o: { deadline?: number; signal?: 
       throw e;
     }
     try {
-      if (agents.length) pending += (await ctx.backfill({ agents, ...d })).pendingFiles;
+      if (agents.length) {
+        const bf = await ctx.backfill({ agents, ...d });
+        pending += bf.pendingFiles;
+        ingested += bf.events + bf.sessions;
+      }
       for (const t of unhooked) {
         if (o.signal?.aborted) break;
-        pending += (await ctx.backfill({ agents: [t.id], ...(t.since !== undefined ? { since: t.since } : {}), ...d })).pendingFiles;
+        const bf = await ctx.backfill({ agents: [t.id], ...(t.since !== undefined ? { since: t.since } : {}), ...d });
+        pending += bf.pendingFiles;
+        ingested += bf.events + bf.sessions;
       }
     } finally {
       lock.release();
@@ -421,7 +437,9 @@ export async function tailIngest(ctx: Context, o: { deadline?: number; signal?: 
   } catch {
     // a broken third-party store must not break `coding.sh sessions`
   }
-  return { pending, busy: false };
+  const out: TailIngestResult = { pending, busy: false };
+  if (ingested > 0) out.ingested = ingested;
+  return out;
 }
 
 /**

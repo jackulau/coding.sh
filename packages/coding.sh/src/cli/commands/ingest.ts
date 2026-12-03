@@ -24,6 +24,7 @@ import type { CommandContext } from "../types.ts";
 import type { Context } from "../../core/context.ts";
 import type { IngestResult } from "../../core/ingest.ts";
 import type { ReparseResult } from "../../core/reparse.ts";
+import type { RunInvariantsResult } from "../../invariants/eval.ts";
 import type { RunMonitorsResult } from "../../monitor/run.ts";
 import { markIngestStopped, type IngestStopped } from "../../core/ingest-health.ts";
 import { paths } from "../../core/paths.ts";
@@ -102,10 +103,11 @@ async function ingest(c: CommandContext, o: { agents: string[]; since: number | 
         if (out.json) out.data({ outcome: "busy" });
         return 0;
       }
-      // Monitors score what this pass stored, at most once a minute each; a monitor's failure is never the ingest's.
+      // Monitors and compiled runtime invariants score what this pass stored; neither's failure is the ingest's.
       const mon = c.signal.aborted ? undefined : await monitorsAfter(ctx, c, false, true);
+      const inv = c.signal.aborted ? undefined : await invariantsAfter(ctx, c, true);
       const blobStopped = markBlobStop(ctx, [r]);
-      if (out.json) out.data(withMonitors({ outcome: blobStopped ? "stopped" : "ingested", spool: r ?? null, backfill: bf, reparse: rp }, mon));
+      if (out.json) out.data(withExtras({ outcome: blobStopped ? "stopped" : "ingested", spool: r ?? null, backfill: bf, reparse: rp }, mon, inv));
       return (r?.errors.length ?? 0) + (bf?.errors.length ?? 0) ? 1 : 0;
     }
     const spin = out.spin("Ingesting spool…");
@@ -137,10 +139,11 @@ async function ingest(c: CommandContext, o: { agents: string[]; since: number | 
     }
     const rp = rebuild ? await reparseWithProgress(ctx, out, { all: true, agents }) : (await ctx.reparseDue()) ? await reparseWithProgress(ctx, out, {}).catch(skipBusy) : undefined;
     const mon = c.signal.aborted ? undefined : await monitorsAfter(ctx, c, true);
+    const inv = c.signal.aborted ? undefined : await invariantsAfter(ctx, c, false);
     const errors = r.errors.length + (bf?.errors.length ?? 0) + (rp?.errors.length ?? 0);
     const blobStopped = markBlobStop(ctx, [r]);
     if (out.json) {
-      out.data(withMonitors({ outcome: blobStopped ? "stopped" : rebuild ? "rebuilt" : "ingested", spool: r, backfill: bf ?? null, reparse: rp ?? null }, mon));
+      out.data(withExtras({ outcome: blobStopped ? "stopped" : rebuild ? "rebuilt" : "ingested", spool: r, backfill: bf ?? null, reparse: rp ?? null }, mon, inv));
       return errors ? 1 : 0;
     }
     out.row("Spool", `${plural(r.events, "event")}, ${plural(r.sessions, "session")}${r.errors.length ? `, ${plural(r.errors.length, "error")}` : ""}`, r.errors.length ? "warn" : "ok");
@@ -154,6 +157,7 @@ async function ingest(c: CommandContext, o: { agents: string[]; since: number | 
       for (const [reason, n] of keptReasons(rp).slice(0, 3)) out.note(`${n} kept: ${reason}`);
     }
     if (mon) monitorRows(out, mon);
+    if (inv) invariantRows(out, inv);
     for (const e of [...r.errors, ...(bf?.errors ?? []), ...(rp?.errors ?? [])].slice(0, 5)) out.note(typeof e === "string" ? e : JSON.stringify(e));
     return errors ? 1 : 0;
   });
@@ -204,9 +208,51 @@ function keptReasons(rp: ReparseResult): [string, number][] {
   return [...n].sort((a, b) => b[1] - a[1]);
 }
 
-/** The ingest's JSON, with the monitors' results when monitors ran. */
-function withMonitors(data: Record<string, unknown>, mon: { monitors: unknown } | undefined): Record<string, unknown> {
+/** Runs compiled runtime invariants after an ingest pass; undefined when no invariants.toml exists. Never throws. */
+async function invariantsAfter(ctx: Context, c: CommandContext, background: boolean): Promise<(RunInvariantsResult & { logs: string[] }) | undefined> {
+  const { invariantsAfterIngest } = await import("../../invariants/eval.ts");
+  const lines: string[] = [];
+  const r = await invariantsAfterIngest(ctx, { signal: c.signal, log: (m) => lines.push(m) });
+  if (!r) return undefined;
+  if (c.out.json || background) {
+    for (const l of lines) process.stderr.write(`${l}\n`);
+  }
+  return { ...r, logs: lines };
+}
+
+function invariantRows(out: Output, inv: RunInvariantsResult & { logs: string[] }): void {
+  const firstErr = !inv.ran ? inv.configErrors?.[0] : undefined;
+  for (const l of inv.logs) {
+    if (firstErr && (l === firstErr || l === `invariants: ${firstErr}`)) continue;
+    out.note(l);
+  }
+  if (firstErr) {
+    out.row("Invariants", firstErr, "warn");
+    return;
+  }
+  if (!inv.ran) return;
+  const parts = [`${plural(inv.checked, "check")}`, `${plural(inv.violations, "violation")}`];
+  out.row("Invariants", parts.join(", "), inv.violations ? "warn" : "ok");
+}
+
+/** The ingest's JSON, with monitor and invariant results when either ran. */
+function withExtras(
+  data: Record<string, unknown>,
+  mon: { monitors: unknown } | undefined,
+  inv: RunInvariantsResult | undefined,
+): Record<string, unknown> {
   if (mon) data.monitors = mon.monitors;
+  if (inv) {
+    data.invariants = {
+      checked: inv.checked,
+      passed: inv.passed,
+      violations: inv.violations,
+      errors: inv.errors,
+      warnings: inv.warnings,
+      written: inv.written,
+      skipped: inv.skipped,
+    };
+  }
   return data;
 }
 

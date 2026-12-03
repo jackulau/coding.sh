@@ -1917,6 +1917,68 @@ export const COMMANDS: CommandSpec[] = [
     load: () => import("./commands/monitor.ts"),
   },
   {
+    name: "invariants",
+    group: "Evaluate",
+    summary: "Check, test, list, validate and prune compiled runtime invariants from invariants.toml",
+    actions: [
+      {
+        name: "check",
+        summary: "Evaluate invariants on matched sessions, write monitor scores and exit 1 on error violations",
+        flags: [
+          WHERE("sessions"),
+          { name: "run", type: "string", value: "<ID>", desc: "Only sessions with this run id (CODING_SH_RUN_ID)" },
+          { ...SINCE, desc: "Only sessions started at or after this time: 1d, 7d, 12h, today or a date" },
+          { name: "file", short: "f", type: "string", value: "<PATH>", desc: "Read invariants from this TOML file instead of user and repo invariants.toml" },
+        ],
+        examples: [
+          "coding.sh invariants check",
+          "coding.sh invariants check --where 'agent:codex' --since 1d",
+          "coding.sh invariants check --run fanout-1 --json",
+        ],
+      },
+      {
+        name: "list",
+        summary: "List active invariants with their source, kind, severity and stored pass/fail counts",
+        flags: [
+          { name: "file", short: "f", type: "string", value: "<PATH>", desc: "Read invariants from this TOML file instead of user and repo invariants.toml" },
+        ],
+        examples: ["coding.sh invariants list", "coding.sh invariants list --json"],
+      },
+      {
+        name: "test",
+        summary: "Dry-run all active invariants on one session without writing any scores",
+        args: [{ name: "session", desc: "Session id, prefix, x_ alias or 'latest'", required: true }],
+        flags: [
+          { name: "file", short: "f", type: "string", value: "<PATH>", desc: "Read invariants from this TOML file instead of user and repo invariants.toml" },
+        ],
+        examples: ["coding.sh invariants test latest", "coding.sh invariants test latest --json"],
+      },
+      {
+        name: "validate",
+        summary: "Parse and compile invariants.toml; exit 0 when valid or 2 with the exact error",
+        flags: [
+          { name: "file", short: "f", type: "string", value: "<PATH>", desc: "Validate this TOML file instead of user and repo invariants.toml" },
+        ],
+        examples: ["coding.sh invariants validate", "coding.sh invariants validate --file .coding.sh/invariants.toml"],
+      },
+      {
+        name: "prune",
+        summary: "Delete stored invariant scores whose names are no longer in the active invariants.toml",
+        flags: [
+          { name: "file", short: "f", type: "string", value: "<PATH>", desc: "Compare stored scores against this TOML file instead of user and repo invariants.toml" },
+        ],
+        examples: ["coding.sh invariants prune", "coding.sh invariants prune --json"],
+      },
+    ],
+    notes: [
+      "Reads user invariants from <CODING_SH_HOME>/invariants.toml and repo invariants from <repo>/.coding.sh/invariants.toml (repo entries override or disable user entries with enabled = false; symlinks escaping the repo root are refused).",
+      "Compiled once in-process and evaluated after ingest, in the viewer's background ingest worker and on serve's timer, independently of monitors.json.",
+      "Persists idempotent boolean monitor scores (source monitor, by invariant): session rules target the session, run rules target the run, and tree/workflow rules target the top-level root/host session; fixing or narrowing clears stale comments/scores.",
+      "check exits 0 when zero severity error violations exist (warnings still print), 1 when any error violation exists, and 2 on invalid invariants.toml or bad query syntax.",
+    ],
+    load: () => import("./commands/invariants.ts"),
+  },
+  {
     name: "judge",
     group: "Evaluate",
     summary: "Grade one output or the slop in captured diffs, or check an LLM judge or a test verifier against human labels",

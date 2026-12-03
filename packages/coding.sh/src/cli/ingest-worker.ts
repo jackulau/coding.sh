@@ -201,9 +201,15 @@ async function runWorker(d: Data): Promise<void> {
   });
   // ingestCli (mcp/launch.ts) names the CLI a background ingest runs from argv[1]: the main thread's, not this file.
   if (d.argv1) process.argv[1] = d.argv1;
-  const [{ openContext }, { autoIngest, refolding }] = await Promise.all([import("../core/context.ts"), import("./common.ts")]);
+  const [{ openContext }, { autoIngest, refolding }, { MONITOR_INTERVAL_MS }] = await Promise.all([
+    import("../core/context.ts"),
+    import("./common.ts"),
+    import("../monitor/run.ts"),
+  ]);
   const ctx = await openContext({ env: process.env, cwd: d.cwd });
   let status: IngestStatus = { ingesting: false, filesPending: 0, lastIngestAt: null };
+  let lastInvariantsAt = 0;
+  let lastInvariantError = "";
   const set = (s: Partial<IngestStatus>) => {
     const next = { ...status, ...s };
     if (!next.refolding) delete next.refolding;
@@ -213,11 +219,13 @@ async function runWorker(d: Data): Promise<void> {
   };
   try {
     while (!stop.signal.aborted) {
+      let ingested = 0;
       try {
-        await autoIngest(ctx, {
+        const backlog = await autoIngest(ctx, {
           signal: stop.signal,
           onProgress: ({ filesPending }) => set({ ingesting: filesPending > 0, filesPending }),
         });
+        ingested = backlog.ingested ?? 0;
       } catch (e) {
         post({ type: "error", message: e instanceof Error ? e.message : String(e) });
       }
@@ -228,6 +236,25 @@ async function runWorker(d: Data): Promise<void> {
       if (!stop.signal.aborted && existsSync(ctx.paths.monitors)) {
         const { monitorsAfterIngest } = await import("../monitor/run.ts");
         await monitorsAfterIngest(ctx, { signal: stop.signal });
+      }
+      // Compiled runtime invariants run independently of monitors.json, throttled to MONITOR_INTERVAL_MS
+      // unless new data was ingested, and deduplicating repeated config errors.
+      const nowMs = Date.now();
+      if (!stop.signal.aborted && (ingested > 0 || nowMs - lastInvariantsAt >= MONITOR_INTERVAL_MS)) {
+        lastInvariantsAt = nowMs;
+        const { invariantsAfterIngest } = await import("../invariants/eval.ts");
+        const errors: string[] = [];
+        await invariantsAfterIngest(ctx, {
+          signal: stop.signal,
+          log: (message) => errors.push(message),
+        });
+        const joined = errors.join("\n");
+        if (joined && joined !== lastInvariantError) {
+          lastInvariantError = joined;
+          for (const message of errors) post({ type: "error", message });
+        } else if (!joined) {
+          lastInvariantError = "";
+        }
       }
       if (stop.signal.aborted) break;
       await new Promise<void>((resolve) => {
