@@ -253,6 +253,15 @@ export function costliestNode(roots: TreeNode[]): TreeNode | undefined {
   return top && (top.session.stats.usage?.costUsd ?? 0) > 0 ? top : undefined;
 }
 
+/** The sessions with a failure flag, worst first as worstNode ranks them: worst flag, then cost, then tool errors. */
+export function worstSessions(sessions: Session[]): Session[] {
+  const ranked = sessions.flatMap((s) => {
+    const flags = worstFirst(s.flags);
+    return flags.length ? [{ s, key: [severity(flags[0]!), -(s.stats.usage?.costUsd ?? 0), -s.stats.toolErrors, 0] as [number, number, number, number] }] : [];
+  });
+  return ranked.sort((a, b) => (lessKey(a.key, b.key) ? -1 : lessKey(b.key, a.key) ? 1 : 0)).map((r) => r.s);
+}
+
 const lessKey = (a: [number, number, number, number], b: [number, number, number, number]): boolean => {
   for (let i = 0; i < a.length; i++) {
     if (a[i]! < b[i]!) return true;

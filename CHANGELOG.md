@@ -19,6 +19,10 @@ grouped by area, with links to the docs for the details.
 - **Tool evals.** Each trial records `targetResponseBytes`, the bytes the tool sent back, and `run` averages them per arm and per task. `validate` prints the reference path's calls and bytes, and fails a task whose reference gets more back than its `expect.maxResponseBytes`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/TOOL-EVALS.md#6-metrics))
 - **Sessions.** MCP `session_tree` returns `costliest`, the node that cost the most even without a flag, beside `worst`. Its new `sort` argument, and `tree --sort`, list every node flat by cost, duration, tokens or tool errors, highest first, paged. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/explore.md#subagents-and-the-run-tree))
 
+### Changed
+
+- **MCP.** `session_get` names a session's flagged subagents, worst first, with the costliest child and their tool errors, and folds repeated timeline rows into one row with a `repeat` count. Paging still counts every entry. ([docs](https://coding.sh/docs/mcp#tools))
+
 ### Fixed
 
 - **Work.** `coding.sh work --agent <name>` now matches sessions hosted by that agent (`Session.host`), so `--agent t3code` includes T3 Code hosted threads. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#surfaces))

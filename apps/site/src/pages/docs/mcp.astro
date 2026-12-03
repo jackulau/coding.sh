@@ -10,7 +10,7 @@ const TOOLS: [string, string][] = [
   ["harness_audit", "Each memory file, AGENTS.md, rule and skill with its load tokens and the sessions that used it, unused first. With check: true, whether uncommitted edits deleted, reworded or relaxed a protected line."],
   ["session_current", "The session of the agent calling the tool: its summary and latest timeline. Without a session id it picks one in this directory or repo, subagents and worktree delegates included: one running first, then the newest."],
   ["sessions_list", "Captured sessions, newest first, with turns, tool errors, tokens, cost and flags. Filter with flag or where. hiddenChildren counts the subagent sessions it leaves out; includeSubagents: true lists them."],
-  ["session_get", "One session as a digest: per-turn index and a timeline of prompts, replies, tool calls and model calls. With tail it starts at the end, and nextCursor pages back toward the start."],
+  ["session_get", "One session as a digest: per-turn index, up to 5 flagged subagents worst first, and a timeline of prompts, replies, tool calls and model calls, repeats folded."],
   ["session_replay", "A session as numbered steps, with the files as of any step, and a step's or a range's diff. With fork, a step's model call sent again with changed files."],
   ["search", "Full-text search over prompts, replies and tool input/output across all sessions. Takes where too."],
   ["failures", "The raw data behind improve: flagged sessions, frequent tool errors, prompts where the user pushed back."],
@@ -131,13 +131,17 @@ const gemini = `// ~/.gemini/settings.json
     <code>nextCursor</code> gives the entries before the page, back to the first.
   </p>
   <p>
+    A <code>session_get</code> timeline folds a run of alike rows into one row with <code>repeat</code>, and two
+    alternating rows into one with <code>repeat</code> and <code>then</code>. Durations and tokens are ignored. A failure
+    matches only the same failure. Cursors count entries.
+  </p>
+  <p>
     A session longer than 20,000 events is read
     from its last 20,000, and the cursor holds where that window starts, so the next page continues it while the session
     grows. Paging stops at the window's start, and the answer says <code>eventsTruncated</code>.
   </p>
   <p>
-    A tool error is a result with <code>isError: true</code> and the message as its text, such as a <code>since</code> later
-    than its <code>until</code>, which names both times. An error has no <code>structuredContent</code>, because that must match
+    A tool error is a result with <code>isError: true</code> and the message as its text. An error has no <code>structuredContent</code>, because that must match
     the tool's <code>outputSchema</code>, which describes an answer. A reason and next step for a program, where the tool has
     them, are in <code>_meta["sh.coding/error"]</code>.
   </p>
@@ -146,8 +150,7 @@ const gemini = `// ~/.gemini/settings.json
     <code>cursor</code>. A diff or file over 16 KB is cut when the replay is built, and flagged <code>diffTruncated</code> or <code>contentTruncated</code>.
   </p>
   <p>
-    A page takes whole rows while they fit, so a short page has <code>limitUsed</code> and a <code>nextCursor</code>. It cuts only
-    when one row, or the rest of the answer, is still too long. Then the room is shared out: short text stays whole, the longest is
+    An answer is cut only when one row, or the rest of the answer, is still too long. Then the room is shared out: short text stays whole, the longest is
     cut, and a long list keeps its first items. Ids and paths are never cut.
   </p>
   <p>
@@ -221,8 +224,7 @@ const gemini = `// ~/.gemini/settings.json
     </table>
   </div>
   <p>
-    The skills are built into the CLI, so they name the tools of the version you run. Nothing is written to your skills folders.
-    A host shows them only when it supports the extension. In any host with MCP prompts, the prompts above run the improve and
+    The skills are built into the CLI, so they name the tools of the version you run. Nothing is written to your skills folders. In any host with MCP prompts, the prompts above run the improve and
     trim loops.
   </p>
   <p>

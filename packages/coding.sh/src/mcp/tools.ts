@@ -22,6 +22,7 @@ import {
   countNodes,
   currentByCwd,
   failures,
+  foldRepeats,
   iso,
   latency,
   pageSessions,
@@ -34,6 +35,7 @@ import {
   SESSION_ENV_VARS,
   subagentTree,
   type SubagentNode,
+  type TimelineEntry,
   usage,
   type ScanQuery,
   type UsageGroup,
@@ -395,12 +397,6 @@ async function resolveSession(ctx: Context, id: string): Promise<Session> {
 }
 
 /**
- * A tail page of a digest: the `limit` entries before entry `before` (default: the end), oldest
- * first, and a nextCursor naming the first of them while older ones are left. The cursor is an index
- * from the start, so the entries a running session appends after the first page never shift it, and
- * a page cut short to fit (limitUsed) still hands on the first entry it left out.
- */
-/**
  * A session_get tail cursor: the first entry of the last page, and for a session past
  * DIGEST_EVENT_CAP the window of events that page read ("<entry>@<first event>:<turns before it>").
  * The window stays put while the session grows, so the next page neither repeats nor skips entries.
@@ -420,12 +416,41 @@ function tailCursorArg(a: Obj): TailCursor | undefined {
   return cursor;
 }
 
-function tailPage(d: Obj & { timeline: unknown[] }, before: number | undefined, limit: number, window?: { start: number; turnShift: number }): void {
-  const end = Math.min(before ?? d.timeline.length, d.timeline.length);
-  const start = Math.max(0, end - limit);
-  d.timeline = d.timeline.slice(start, end);
-  if (start > 0) d.nextCursor = window && window.start > 0 ? `${start}@${window.start}:${window.turnShift}` : String(start);
-  else delete d.nextCursor;
+/**
+ * The last `limit` rows of a timeline once repeats are folded (data.ts foldRepeats), oldest first, and
+ * `start`: the unfolded entry the first of them starts at.
+ */
+function foldTail(f: { rows: TimelineEntry[]; spans: number[] }, end: number, limit: number): { rows: TimelineEntry[]; start: number } {
+  const k = Math.min(limit, f.rows.length);
+  let start = end;
+  for (let i = f.rows.length - k; i < f.rows.length; i++) start -= f.spans[i]!;
+  return { rows: f.rows.slice(f.rows.length - k), start };
+}
+
+/**
+ * A tail page of a digest: the `limit` rows before entry `before` (default: the end), oldest first,
+ * and a nextCursor naming the first entry they hold while older ones are left. Cursors count entries
+ * before repeats are folded and from the start, so the entries a running session appends after the
+ * first page never shift them, and a page cut short to fit (limitUsed) still hands on the first entry
+ * it left out. Repeats are folded within the entries before `before`, so a run is never split by a
+ * cursor that one page set and the next read.
+ */
+function tailPager(rows: TimelineEntry[], before: number | undefined, window?: { start: number; turnShift: number }): (d: Obj, limit: number) => void {
+  const end = Math.min(before ?? rows.length, rows.length);
+  const folded = foldRepeats(rows.slice(0, end));
+  return (d, limit) => {
+    const { rows: page, start } = foldTail(folded, end, limit);
+    d.timeline = page;
+    if (start > 0) d.nextCursor = window && window.start > 0 ? `${start}@${window.start}:${window.turnShift}` : String(start);
+    else delete d.nextCursor;
+  };
+}
+
+/** session_current's digest: the session's last `limit` timeline rows, repeats folded. */
+async function currentDigest(index: Context["index"], s: Session, limit: number, now: number): Promise<Obj> {
+  const d = await sessionDigest(index, s, { limit: Number.MAX_SAFE_INTEGER, offset: 0, from: "tail", now });
+  d.timeline = foldTail(foldRepeats(d.timeline), d.timeline.length, limit).rows;
+  return d;
 }
 
 /** session_get: the session is read and its timeline built once; each page is a slice of it. */
@@ -453,14 +478,18 @@ async function sessionGetPages(a: Obj, c: ToolCtx): Promise<(limit: number) => O
     }
     const rows = digest.timeline;
     const total = typeof digest.timelineTotal === "number" ? digest.timelineTotal : rows.length;
+    // Folded once; each page takes whole folded rows, and its cursor counts the entries they hold.
+    const tailOf = tail ? tailPager(rows, cursor?.before, turn === undefined ? window : undefined) : undefined;
+    const head = tail ? undefined : foldRepeats(rows);
     return (limit: number): Obj => {
-      const page: Obj & { timeline: unknown[] } = { ...digest, timeline: rows };
+      const page: Obj = { ...digest };
       // With tail, from the end toward the start; otherwise from the cursor on.
-      if (tail) tailPage(page, cursor?.before, limit, turn === undefined ? window : undefined);
+      if (tailOf) tailOf(page, limit);
       else {
-        page.timeline = rows.slice(0, limit);
+        page.timeline = head!.rows.slice(0, limit);
+        const used = head!.spans.slice(0, limit).reduce((n, k) => n + k, 0);
         delete page.nextCursor;
-        if (offset + limit < total) page.nextCursor = String(offset + limit);
+        if (offset + used < total) page.nextCursor = String(offset + used);
       }
       return page;
     };
@@ -793,7 +822,7 @@ function toolDefs(): PagedTool[] {
             const id = c.env[k];
             if (!id) continue;
             const s = await ctx.index.getSession(id);
-            if (s) return { matchedBy: "env", ...(await sessionDigest(ctx.index, s, { limit, offset: 0, from: "tail", now: c.now() })) };
+            if (s) return { matchedBy: "env", ...(await currentDigest(ctx.index, s, limit, c.now())) };
           }
         }
         const cwd = cwdArg ?? c.cwd;
@@ -803,7 +832,7 @@ function toolDefs(): PagedTool[] {
           if (!(await ctx.index.listSessions({ limit: 1 })).length) throw new ToolError(noSessionsHint(ctx.env));
           throw new ToolError(`No captured session ran in ${cwd}. Check capture with the status tool, or find the session with sessions_list.`);
         }
-        return { matchedBy: hit.matchedBy, cwd, ...(await sessionDigest(ctx.index, hit.session, { limit, offset: 0, from: "tail", now: c.now() })) };
+        return { matchedBy: hit.matchedBy, cwd, ...(await currentDigest(ctx.index, hit.session, limit, c.now())) };
       },
     },
     {
