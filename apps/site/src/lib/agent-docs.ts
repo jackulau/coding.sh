@@ -106,6 +106,8 @@ Until then the error's \`next\` says what to do: \`coding.sh init\` before setup
 \`sessions_list\`, \`session_get\`, \`search\`, \`failures\`, \`latency\`, \`usage\`, \`status\`, \`improve\` and
 \`eval_from_session\`, among others (\`tools/list\` has them all). \`init\` registers it
 automatically with Claude Code, Codex, Cursor, OpenCode, Devin CLI and older Gemini CLI installs. Manual: run \`coding.sh mcp\` over stdio.
+For an agent that only triages, such as one in a fleet, \`coding.sh mcp --tools triage\` serves nine read-only tools and no prompts or skills;
+\`coding.sh mcp config --tools triage\` prints the command to register it as coding-sh-triage.
 
 ## 4. Where sessions land
 

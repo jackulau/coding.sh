@@ -48,6 +48,9 @@ coding.sh mcp config    # print the server command for manual setup`;
 
 const claude = `claude mcp add -s user coding-sh -- coding.sh mcp`;
 
+const triage = `coding.sh mcp config --tools triage   # prints the coding-sh-triage server
+claude mcp add -s user coding-sh-triage -- coding.sh mcp --tools triage`;
+
 const claudeJson = `// ~/.claude.json
 {
   "mcpServers": {
@@ -125,8 +128,7 @@ const gemini = `// ~/.gemini/settings.json
     <code>session_replay</code> is not marked read-only, since its <code>fork</code> calls a model.
   </p>
   <p>
-    A tool answer stays under 25,000 characters. When the rows asked for would be longer, the answer has fewer rows and a
-    <code>limitUsed</code> field. A tool with a <code>cursor</code> argument also returns <code>nextCursor</code>, which starts at the
+    A tool answer stays under 25,000 characters: it has fewer rows and a <code>limitUsed</code> field. A tool with a <code>cursor</code> argument also returns <code>nextCursor</code>, which starts at the
     first row left out. Rows are dropped, not cut. With <code>tail</code>, <code>session_get</code> pages the other way: its
     <code>nextCursor</code> gives the entries before the page, back to the first.
   </p>
@@ -170,10 +172,9 @@ const gemini = `// ~/.gemini/settings.json
     tool results with the answer as JSON text and no <code>structuredContent</code>. A 2024-11-05 session also gets no tool annotations.
   </p>
   <p>
-    In 2026-07-28, list and read results carry <code>ttlMs</code> and <code>cacheScope</code>: the tool, prompt and template lists
+    In 2026-07-28, list and read results carry <code>ttlMs</code> and <code>cacheScope</code>: the tool, prompt, template and skill lists
     are <code>public</code> for an hour, <code>server/discover</code> for 5 minutes (<code>ttlMs</code> 300000, because its
-    instructions carry an update notice), and session resources are <code>private</code> and stale at once. The skill
-    list is <code>public</code> for an hour. A skill's entry, files and folder listings are <code>public</code> and stale at once.
+    instructions carry an update notice), and session resources are <code>private</code> and stale at once. A skill's entry, files and folder listings are <code>public</code> and stale at once.
   </p>
   <p>
     A request cancelled with <code>notifications/cancelled</code> gets no reply, except <code>initialize</code>, which can't be
@@ -202,9 +203,8 @@ const gemini = `// ~/.gemini/settings.json
 
   <h2 id="skills">Skills</h2>
   <p>
-    The server also serves four <a href="https://agentskills.io">Agent Skills</a>. Each one tells the agent which of the tools above
-    to call, and in what order, for one job. A host that supports MCP skills lists them next to its own skills and loads one when
-    your request matches.
+    The server also serves four <a href="https://agentskills.io">Agent Skills</a>. Each tells the agent which tools to call, in what
+    order, for one job. A host with MCP skills lists them beside its own and loads one when your request matches.
   </p>
   <div class="doc-table">
     <table>
@@ -251,6 +251,9 @@ const gemini = `// ~/.gemini/settings.json
   <Code title="json" code={opencode} />
   <h3 id="gemini">Gemini CLI (older installs)</h3>
   <Code title="json" code={gemini} />
+  <h3 id="fleets">Fleets</h3>
+  <p>An agent that only triages can serve nine read-only tools, and no prompts or skills:</p>
+  <Code code={triage} />
 
   <h2 id="next">Next steps</h2>
   <ul>

@@ -152,6 +152,8 @@ export interface ServerOptions<C> {
   /** Called per handshake/discover so it can carry fresh hints (e.g. an available update). */
   instructions(): Promise<string> | string;
   tools: ToolDef<C>[];
+  /** Why a tool not in `tools` is left out (a tool profile), for the tools/call error; undefined: no such tool. */
+  unserved?(name: string): string | undefined;
   resources?: ResourceProvider;
   /** Needs `resources`: skill files are read through resources/read. */
   skills?: SkillProvider;
@@ -460,7 +462,7 @@ export class McpServer<C> {
     const name = params.name;
     if (typeof name !== "string") throw new RpcFailure(RPC.INVALID_PARAMS, "tools/call needs a tool name");
     const tool = this.byName.get(name);
-    if (!tool) throw new RpcFailure(RPC.INVALID_PARAMS, `Unknown tool: ${name}. Call tools/list for the available tools`);
+    if (!tool) throw new RpcFailure(RPC.INVALID_PARAMS, this.o.unserved?.(name) ?? `Unknown tool: ${name}. Call tools/list for the available tools`);
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!isObj(args)) return errorResult("Invalid arguments: arguments must be an object");
     const problems = this.o.validate?.(args, tool.inputSchema) ?? [];

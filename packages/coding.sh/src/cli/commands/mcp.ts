@@ -2,6 +2,7 @@
 //   serve (default)  JSON-RPC on stdio until stdin closes. Agents launch this;
 //                    stdout carries protocol frames only, notes go to stderr.
 //   config           prints how to register the server with agents.
+// --tools triage serves only the read-only triage tools (mcp/server.ts TOOL_PROFILES).
 import { shellQuote, UsageError } from "../args.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -24,7 +25,10 @@ export async function run(c: CommandContext): Promise<number> {
   const { paths } = await import("../../core/paths.ts");
   const cli = runningCli();
   // The stable launcher once init has written it; before that, this exact node + cli.mjs.
-  const spec = cli && !existsSync(paths(c.env).mcpLauncher) ? pinnedLaunchSpec(cli) : mcpLaunchSpec(cli, c.env);
+  const launch = cli && !existsSync(paths(c.env).mcpLauncher) ? pinnedLaunchSpec(cli) : mcpLaunchSpec(cli, c.env);
+  const tools = c.flags.tools === "triage" ? "triage" : "all";
+  // Its own name, so it registers beside the full server init added, not as a duplicate.
+  const spec = tools === "all" ? launch : { ...launch, name: `${launch.name}-${tools}`, args: [...launch.args, "--tools", tools] };
   if (action === "config") {
     const doc = { mcpServers: { [spec.name]: { command: spec.command, args: spec.args } } };
     const cmd = [spec.command, ...spec.args].map(commandArg).join(" ");
@@ -33,7 +37,7 @@ export async function run(c: CommandContext): Promise<number> {
       return 0;
     }
     c.out.print(JSON.stringify(doc, null, 2));
-    c.out.note("coding.sh init registers this with every detected agent; to do it by hand:");
+    c.out.note(tools === "all" ? "coding.sh init registers this with every detected agent; to do it by hand:" : `coding.sh init registers ${launch.name} with every tool; to register ${spec.name} beside it, by hand:`);
     c.out.next("Register with Claude Code", `claude mcp add -s user ${spec.name} -- ${cmd}`);
     c.out.next("Register with Codex", `codex mcp add ${spec.name} -- ${cmd}`);
     return 0;
@@ -45,6 +49,6 @@ export async function run(c: CommandContext): Promise<number> {
   }
   const { runStdioServer } = await import("../../mcp/server.ts");
   // main.ts turns the first Ctrl-C into c.signal; stop serving on it (exit 130).
-  await runStdioServer({ env: c.env, cwd: c.cwd, signal: c.signal });
+  await runStdioServer({ env: c.env, cwd: c.cwd, signal: c.signal, tools });
   return 0;
 }

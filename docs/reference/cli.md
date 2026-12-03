@@ -1456,19 +1456,26 @@ coding.sh ui --no-open --port 0
 Serve captured sessions to agents over MCP (stdio).
 
 ```text
-coding.sh mcp [action]
+coding.sh mcp [action] [options]
 ```
 
 | Argument | Required | Description |
 |---|---|---|
 | `action` | no | serve (default): run the server; config: print how to register it. |
 
+| Option | Default | Description |
+|---|---|---|
+| `--tools <SET>` | `all` | Tools to serve: all, or triage (9 read-only tools for fleet agents) One of: `all`, `triage`. |
+
 ```sh
 coding.sh mcp config
 coding.sh mcp
+coding.sh mcp config --tools triage
 ```
 
 - Agents start this themselves once coding.sh init has registered it.
+- --tools triage serves work, status, sessions_list, session_get, session_tree, search, failures, usage and improve, and no prompts or skills (each names a tool it leaves out). A call to another tool names the set.
+- mcp config --tools triage prints a server named coding-sh-triage, so it registers beside the coding-sh server init added.
 - stdout carries MCP frames only.
 - Tool calls ingest pending captures for up to 1.5 s (CODING_SH_READ_BUDGET_MS), then answer from what is indexed with a pending: {files, indexing} field.
 

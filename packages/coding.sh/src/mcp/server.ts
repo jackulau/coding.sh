@@ -37,6 +37,8 @@ export interface CodingShMcpOptions {
   progressIntervalMs?: number;
   now?: () => number;
   log?: (msg: string) => void;
+  /** The tools served (`coding.sh mcp --tools`): every tool (default), or the triage profile. */
+  tools?: ToolProfile;
 }
 
 export interface CodingShMcp {
@@ -44,8 +46,32 @@ export interface CodingShMcp {
   close(): Promise<void>;
 }
 
+/**
+ * Tool profiles for `coding.sh mcp --tools`. triage: the read-only tools a fleet agent triages with.
+ * status is in it so an agent can tell "nothing failed" from "nothing was captured".
+ */
+export const TOOL_PROFILES = {
+  triage: ["work", "status", "sessions_list", "session_get", "session_tree", "search", "failures", "usage", "improve"],
+} as const;
+export type ToolProfile = "all" | keyof typeof TOOL_PROFILES;
+
+const ABOUT = "coding.sh records every coding-agent session on this machine (prompts, tool calls, model calls, tokens, latency, subagents) in a local store.";
+
+const TRIAGE_GUIDE = [
+  "This server serves the read-only triage tools only.",
+  "work: what needs attention now. sessions_list or search find sessions; session_get gives a digest; session_tree, a run's subagent tree.",
+  "failures: tool errors and flags. usage: tokens and cost. improve: what goes wrong most and the AGENTS.md or CLAUDE.md line that fixes it.",
+  "status: whether capture works, when data looks missing or stale.",
+].join(" ");
+
+const ANSWERS = [
+  'A result with pending: {files, indexing} was answered before every capture was indexed: it covers what is indexed so far; call again shortly for the rest.',
+  "A result with index.refolding: true was answered while coding.sh rebuilds its index after an upgrade: sessions it has not reached yet show the stats of the older version; call again in a minute for the rest.",
+  "Answers stay under 25,000 characters. A page that would be longer has fewer rows and limitUsed; a tool with a cursor argument also returns nextCursor for the rest.",
+].join(" ");
+
 const BASE_INSTRUCTIONS = [
-  "coding.sh records every coding-agent session on this machine (prompts, tool calls, model calls, tokens, latency, subagents) in a local store.",
+  ABOUT,
   "Start with session_current for the session you are in, sessions_list or search to find others, then session_get for a digest.",
   "To improve the user's setup, start with improve: what goes wrong most in this repo's sessions and the AGENTS.md or CLAUDE.md line that fixes it. For \"did my AGENTS.md change help?\" call harness_changes, not git.",
   "To audit the setup and trim what goes unused (memory files, skills, AGENTS.md, CLAUDE.md, rules), call harness_audit; ask the user before deleting anything, then call it with check: true. Its next is the refine run command: give it to the user, it runs for minutes.",
@@ -53,12 +79,9 @@ const BASE_INSTRUCTIONS = [
   "In an experiment session, call exp_session_note with the hypothesis before each run and the reading after it; exp_session_summary returns the timeline.",
   "To build evals for the user, call eval_init (a suite in evals/<name>/ from failed sessions, a skill's trigger prompts, or cases you write), then tell them its run command.",
   "eval_from_session, eval_init, score_add and exp_session_note write; ask the user before calling eval_from_session or eval_init with confirm: true.",
-  'A result with pending: {files, indexing} was answered before every capture was indexed: it covers what is indexed so far; call again shortly for the rest.',
-  "A result with index.refolding: true was answered while coding.sh rebuilds its index after an upgrade: sessions it has not reached yet show the stats of the older version; call again in a minute for the rest.",
-  "Answers stay under 25,000 characters. A page that would be longer has fewer rows and limitUsed; a tool with a cursor argument also returns nextCursor for the rest.",
+  ANSWERS,
 ].join(" ");
 
-/** Server instructions, with a one-line notice when the update checker found a newer release. */
 /**
  * An answer with `refolding: true` merged into its `index` object; unchanged when `index` is not an
  * object. 27 characters at most, within what a page leaves of CHARACTER_LIMIT (mcp/tools.ts PAGE_LIMIT)
@@ -70,7 +93,8 @@ export function withRefolding(r: Record<string, unknown>): Record<string, unknow
   return { ...r, index: { ...(idx as Record<string, unknown> | undefined), refolding: true } };
 }
 
-export function instructions(env: NodeJS.ProcessEnv = process.env): string {
+/** Server instructions for the profile, with a one-line notice when the update checker found a newer release. */
+export function instructions(env: NodeJS.ProcessEnv = process.env, profile: ToolProfile = "all"): string {
   let note = "";
   try {
     const u = updateInfo(paths(env).root);
@@ -78,7 +102,7 @@ export function instructions(env: NodeJS.ProcessEnv = process.env): string {
   } catch {
     // no cache yet
   }
-  return BASE_INSTRUCTIONS + note;
+  return (profile === "all" ? BASE_INSTRUCTIONS : [ABOUT, TRIAGE_GUIDE, ANSWERS].join(" ")) + note;
 }
 
 export function createCodingShMcp(o: CodingShMcpOptions = {}): CodingShMcp {
@@ -145,8 +169,12 @@ export function createCodingShMcp(o: CodingShMcpOptions = {}): CodingShMcp {
   };
 
   const ctx: ToolCtx = { env, cwd, now, store };
+  const profile = o.tools ?? "all";
+  if (profile !== "all" && !Object.hasOwn(TOOL_PROFILES, profile)) throw new Error(`Unknown tool profile: ${String(profile)} (all, ${Object.keys(TOOL_PROFILES).join(", ")})`);
+  const served: readonly string[] | undefined = profile === "all" ? undefined : TOOL_PROFILES[profile];
+  const all = buildTools();
   // Not in each outputSchema (every tool definition costs context on every turn): the instructions say it once.
-  const tools = buildTools().map((t) => ({
+  const tools = all.filter((t) => !served || served.includes(t.name)).map((t) => ({
     ...t,
     run: async (args: Record<string, unknown>, c: ToolCtx) => {
       const r = { ...(await t.run(args, c)), ...pendingField(backlog) };
@@ -155,11 +183,16 @@ export function createCodingShMcp(o: CodingShMcpOptions = {}): CodingShMcp {
   }));
   const server = new McpServer<ToolCtx>({
     serverInfo: { name: SERVER_NAME, title: "coding.sh", version: version() },
-    instructions: () => instructions(env),
+    instructions: () => instructions(env, profile),
     tools,
+    unserved: (name) =>
+      served && all.some((t) => t.name === name)
+        ? `${name} is not served: this server runs coding.sh mcp --tools ${profile}, which serves ${served.join(", ")}. Without --tools it serves every tool.`
+        : undefined,
     resources: buildResources(store),
-    skills: buildSkillProvider(log),
-    prompts: buildPrompts(),
+    // Every built-in prompt and skill names a tool a profile leaves out: a profile serves none.
+    skills: served ? undefined : buildSkillProvider(log),
+    prompts: served ? undefined : buildPrompts(),
     context: () => ctx,
     progressIntervalMs: o.progressIntervalMs, // undefined: the protocol's default
     validate: (args, schema) => schemaViolations(args, schema, 10),
