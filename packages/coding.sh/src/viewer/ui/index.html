@@ -6659,7 +6659,8 @@ function runTreePanel(s, kidCount) {
     const walk = (n) => {
       // A row already shown is a repeat from a page the offsets shifted under: its children may be new.
       if (!shown.has(n.id)) {
-        nodes.append(pinned.get(n.id) || rowOf(n));
+        const row = pinned.get(n.id) || rowOf(n);
+        nodes.append(row);
         shown.add(n.id);
         if (pinned.delete(n.id) && !pinned.size) pinBox.remove();
       }
