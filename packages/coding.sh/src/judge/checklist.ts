@@ -23,7 +23,15 @@ import type { CachedVerdict, JudgeCache } from "./cache.ts";
 import { extractJson } from "./extract.ts";
 import { JudgeParseError } from "./judge.ts";
 import { createLimiter } from "./limit.ts";
-import { BUILTIN_PREDICATES, normalizePredicateResult, predicateContext, type TracePredicate } from "./predicates.ts";
+import {
+  BUILTIN_PREDICATES,
+  compilePredicate,
+  normalizePredicateResult,
+  predicateContext,
+  type PredicateContext,
+  type PredicateResult,
+  type TracePredicate,
+} from "./predicates.ts";
 import { eventText, renderPrompt, verifyCitations, type RenderLimits, type RenderedPrompt } from "./prompt.ts";
 import type { ChatProvider } from "./providers.ts";
 
@@ -539,6 +547,12 @@ function toEntry(a: ParsedItemAnswer, citations: Citation[], model: string, raw:
 export function createChecklistJudge(opts: ChecklistJudgeOptions): ChecklistJudge {
   const version = checklistVersionFor(opts);
   const predicates = { ...BUILTIN_PREDICATES, ...(opts.predicates ?? {}) };
+  const compiledChecks = new Map<string, (ctx: PredicateContext) => PredicateResult>();
+  for (const it of version.items) {
+    if (!it.check) continue;
+    const p = predicates[it.check.name] as TracePredicate;
+    compiledChecks.set(it.id, compilePredicate(p, it.check.args ?? {}));
+  }
   const limit = createLimiter(opts.concurrency ?? 4);
   const parseRetries = opts.parseRetries ?? 1;
   const provider = opts.provider;
@@ -581,8 +595,8 @@ export function createChecklistJudge(opts: ChecklistJudgeOptions): ChecklistJudg
       const byId = new Map((ctx.trace ?? []).map((e) => [e.id, e]));
       for (const it of items) {
         if (!it.check) continue;
-        const p = predicates[it.check.name] as TracePredicate;
-        const r = normalizePredicateResult(p.test(pctx, it.check.args ?? {}));
+        const runCheck = compiledChecks.get(it.id) as (ctx: PredicateContext) => PredicateResult;
+        const r = normalizePredicateResult(runCheck(pctx));
         const answer = r.answer === null ? null : it.check.negate ? !r.answer : r.answer;
         const a: ChecklistItemAnswer = { id: it.id, answer, source: "predicate", critical: it.critical, weight: it.weight };
         if (it.dimension) a.dimension = it.dimension;
