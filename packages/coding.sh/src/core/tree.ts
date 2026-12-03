@@ -217,6 +217,42 @@ export function worstNode(roots: TreeNode[]): TreeNode | undefined {
   return best;
 }
 
+/** What session_tree's sort and tree --sort rank nodes by. */
+export const TREE_SORTS = ["cost", "duration", "tokens", "toolErrors"] as const;
+export type TreeSort = (typeof TREE_SORTS)[number];
+
+/** A session's own number for `by`: undefined when it has none (no cost or tokens reported, or still running). */
+export function nodeMetric(s: Session, by: TreeSort): number | undefined {
+  const u = s.stats.usage;
+  if (by === "cost") return u?.costUsd;
+  if (by === "duration") return s.endedAt !== undefined ? s.endedAt - s.startedAt : undefined;
+  if (by === "tokens") return u?.inputTokens === undefined && u?.outputTokens === undefined ? undefined : (u.inputTokens ?? 0) + (u.outputTokens ?? 0);
+  return s.stats.toolErrors;
+}
+
+/**
+ * Every node of the tree, highest `by` first, ties in tree order and nodes without the number last.
+ * A run's orchestrator (outside) is left out, as it is from the totals and the worst node.
+ */
+export function rankNodes(roots: TreeNode[], by: TreeSort): TreeNode[] {
+  const value = (n: TreeNode): number => nodeMetric(n.session, by) ?? -Infinity;
+  return flatten(roots)
+    .filter((n) => !n.outside)
+    .sort((a, b) => value(b) - value(a) || 0);
+}
+
+/** One page of ranked nodes (`limit` from `offset`), each without its children. */
+export function pageRanked(ranked: readonly TreeNode[], offset: number, limit: number): TreePage {
+  const end = offset + limit;
+  const roots = ranked.slice(offset, end).map((n): TreeNode => ({ ...n, children: [] }));
+  return ranked.length > end ? { roots, next: end } : { roots };
+}
+/** The node that cost the most, a run's orchestrator left out. Undefined when no node cost anything. */
+export function costliestNode(roots: TreeNode[]): TreeNode | undefined {
+  const top = rankNodes(roots, "cost")[0];
+  return top && (top.session.stats.usage?.costUsd ?? 0) > 0 ? top : undefined;
+}
+
 const lessKey = (a: [number, number, number, number], b: [number, number, number, number]): boolean => {
   for (let i = 0; i < a.length; i++) {
     if (a[i]! < b[i]!) return true;

@@ -95,6 +95,8 @@ describe("tool evals against the coding.sh MCP server", () => {
     // harness_changes' headless argument (as improve's: a change only headless runs used says so,
     // and the argument counts them) adds about 80 bytes, less the default its description repeated from since.
     // session_tree's inRun (false on a run's orchestrator, shown but not counted) fits in a shorter session_tree description.
+    // session_tree's sort and costliest (about 0.2 KB) fit in its shorter description and title, no default on run, and
+    // descriptions that repeated a since default, a verdict enum or session_get tail's default, and latency's example tool names.
     assert.ok(s.surfaceBytes < 45_050, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);
