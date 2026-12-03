@@ -1204,11 +1204,17 @@ export const codex: Adapter = {
 
   normalize: normalizeCodexLine,
   backfill: backfillCodex,
-  // Until the user approves our hooks in /hooks (or while [features] hooks =
-  // false), Codex skips them; the rollouts are then the only capture path.
+  // The rollouts are the capture path while our hooks can't fire:
+  // - no hooks in $CODEX_HOME/hooks.json (never inited, or project hooks
+  //   only): import every rollout, as Claude Code does before `init`. Imports
+  //   key on the session id, so a session a project hook also captured is not
+  //   doubled. No sessions folder: nothing to read.
+  // - our hooks there but not approved in /hooks, or [features] hooks = false:
+  //   Codex skips them; import from the install time.
   tailWhenUnhooked: () => {
-    const file = join(codexHome(), "hooks.json");
-    if (!hasOurHooks(CODEX_AGENT, file)) return false;
+    const home = codexHome();
+    const file = join(home, "hooks.json");
+    if (!hasOurHooks(CODEX_AGENT, file)) return existsSync(join(home, "sessions")) || existsSync(join(home, "archived_sessions")) ? {} : false;
     if (!featureDisabled() && untrustedHooks(file).length === 0) return false;
     const since = installRecord(file)?.ts;
     return since !== undefined ? { since } : {};

@@ -86,7 +86,7 @@ import { hash } from "node:crypto";
 import { paths } from "./paths.ts";
 import { createRedactor, noteBlobHits, redactBlobValue, redactEventCounted, redactionTally, sessionToMetadata, toMetadata, type RedactionTally, type Redactor } from "./redact.ts";
 import { buildSession, byTime, FLAGS, foldSession, foldStamp, isBackfillEvent, isFoldState, isRealPrompt, isVerifyToolStart, sessionOf, sessionState, type SessionState } from "./sessions.ts";
-import { copyFilter } from "./message-copies.ts";
+import { carryLiveMarks, copyFilter, hasLiveMarks } from "./message-copies.ts";
 import { priceEvent, pricesFor } from "./pricing.ts";
 import { listSpoolFiles, readSpoolFile, resolveRawFile, spoolFileDay, type SpoolFile } from "./spool-read.ts";
 import { scrubRawFile, scrubSpoolFile } from "./spool-scrub.ts";
@@ -623,6 +623,8 @@ async function ingestLocked(opts: IngestOptions, env: NodeJS.ProcessEnv, spoolDi
   }
   let open: FileRun[] = [];
   let pending: AgentEvent[] = [];
+  /** Live events with marks an import's copy may lack, left out as copies since the last checkpoint (carryLiveMarks). */
+  let lateMarks: AgentEvent[] = [];
   const copies = copyFilter(index);
   let windowEvents = 0;
   /** Lines counted in `result.lines` since the last checkpoint: uncounted again when it fails. */
@@ -644,6 +646,7 @@ async function ingestLocked(opts: IngestOptions, env: NodeJS.ProcessEnv, spoolDi
       result.lines -= windowLines;
       windowLines = 0;
       pending = [];
+      lateMarks = [];
       touched.clear();
       open = [];
       windowEvents = 0;
@@ -666,15 +669,22 @@ async function ingestLocked(opts: IngestOptions, env: NodeJS.ProcessEnv, spoolDi
       }
       let n = 0;
       const fresh = new Set<string>();
+      const late = lateMarks;
       for (let i = 0; i < pending.length; i += PUT_BATCH) {
         const batch = pending.slice(i, i + PUT_BATCH);
-        if (!sinkStates.size) n += (await index.putEvents(batch)).inserted;
-        else {
+        if (!sinkStates.size) {
+          const { inserted } = await index.putEvents(batch);
+          n += inserted;
+          // Some ids were stored already: an import's copies may lack the marks of the live ones.
+          if (inserted < new Set(batch.map((e) => e.id)).size) late.push(...batch.filter(hasLiveMarks));
+        } else {
           const r = await insertedIds.put(index, batch);
           n += r.inserted;
           for (const id of r.ids) fresh.add(id);
+          late.push(...batch.filter((e) => !r.ids.has(e.id) && hasLiveMarks(e)));
         }
       }
+      await carryLiveMarks(index, late);
       if (sinkStates.size) repeats = new Set(pending.flatMap((e) => (fresh.has(e.id) ? [] : [e.id])));
       // Hook events in an agent's OTel trace (a traceparent): that trace's spans join their session.
       await rememberTraceSessions(index, pending, traceKvKey);
@@ -699,6 +709,7 @@ async function ingestLocked(opts: IngestOptions, env: NodeJS.ProcessEnv, spoolDi
     });
     result.events += inserted;
     pending = [];
+    lateMarks = [];
     touched.clear();
     for (const f of open) f.local = Math.max(f.local, f.readPos);
     // The lines are committed: their side files keep the payload for a re-parse, with secrets redacted.
@@ -838,7 +849,10 @@ async function ingestLocked(opts: IngestOptions, env: NodeJS.ProcessEnv, spoolDi
         result.lines++;
         windowLines++;
         kept = [];
-        for (const e of events) if (!(await copies.isCopy(e))) kept.push(e);
+        for (const e of events) {
+          if (!(await copies.isCopy(e))) kept.push(e);
+          else if (hasLiveMarks(e)) lateMarks.push(e);
+        }
         pending.push(...kept);
         for (const e of events) {
           touched.add(e.sessionId);
