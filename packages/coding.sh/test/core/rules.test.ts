@@ -59,6 +59,28 @@ describe("extractDirectives", () => {
     );
   });
 
+  it("skips YAML frontmatter prefixed with a UTF-8 BOM and nested fenced code blocks", () => {
+    const body = [
+      "---",
+      "paths: src/**",
+      "description: Always run `npm test`",
+      "---",
+      "````md",
+      "```sh",
+      "Never use `--force`",
+      "```",
+      "````",
+      "- Always run `pnpm check` before finishing.",
+    ].join("\n");
+    const withBom = extractDirectives(`\uFEFF${body}`, ".claude/rules/ci.md");
+    const withoutBom = extractDirectives(body, ".claude/rules/ci.md");
+    assert.deepEqual(withBom, withoutBom);
+    assert.deepEqual(
+      withBom.map((d) => [d.line, d.polarity, d.tokens[0]!.value, d.scope]),
+      [[10, "require", "pnpm check", { tier: "path", globs: ["src/**"] }]],
+    );
+  });
+
   it("keeps the id when a line moves and changes it when a word changes", () => {
     const a = extractDirectives("intro\n- Always run `npm test`.", "CLAUDE.md")[0]!;
     const b = extractDirectives("- Always   run `npm test`.\n\nmore", "CLAUDE.md")[0]!;
@@ -103,6 +125,35 @@ describe("directiveOutcome", () => {
     const flag = one("Use `--frozen-lockfile`");
     assert.equal(directiveOutcome(flag, [bash("e1", "pnpm install --frozen-lockfile")]).acted, true);
     assert.equal(directiveOutcome(flag, [bash("e1", "pnpm install --frozen-lockfile-x")]).acted, false);
+    const noForce = one("Never use `--force`");
+    for (const cmd of [
+      "git push --force",
+      "(git push --force)",
+      "git push --force;true",
+      "git push --force&&echo ok",
+      "git push --force|cat",
+      "`git push --force`",
+      "$(git push --force)",
+      "git push '--force'",
+      'git push "--force"',
+      'git push --"force"',
+      "git push '--force'=1",
+      "git push --force=1",
+    ]) {
+      assert.equal(directiveOutcome(noForce, [bash("e1", cmd)]).acted, false, `must catch ${cmd}`);
+    }
+    for (const benign of [
+      "git push --force-with-lease",
+      'git push --force"-with-lease"',
+      'git commit -m "avoid --force"',
+      "git commit -m 'avoid --force'",
+      'git log --grep="--force"',
+      'FOO="--force" git status',
+    ]) {
+      assert.equal(directiveOutcome(noForce, [bash("e1", benign)]).acted, true, `must not falsely match ${benign}`);
+    }
+    const noShortF = one("Never use `-f`");
+    assert.equal(directiveOutcome(noShortF, [bash("e1", 'git commit -m "fix(-f): handle flag"')]).acted, true, "quoted message with (-f) must not match -f");
     const path = one("Read `docs/ARCH.md` first");
     assert.equal(directiveOutcome(path, [read("e1", "/repo/docs/ARCH.md")]).acted, true);
     assert.equal(directiveOutcome(path, [read("e1", "/repo/olddocs/ARCH.md")]).acted, false);
@@ -170,6 +221,13 @@ describe("scoped rule files", () => {
     const opened = directiveOutcome(req, [read("r1", "/repo/.cursor/rules/tests.mdc"), bash("b1", "ls")]);
     assert.deepEqual([opened.acted, opened.seen, opened.scopeEventIds], [false, "displayed", ["r1"]]);
     assert.equal(directiveOutcome(req, []).seen, "unknown", "no events: exposure unknown, not 'never loaded'");
+    // Tool calls without inputs (e.g. metadata mode) leave scoped exposure unknown and must not score acted.
+    const noInput: RuleEvent[] = [{ id: "t1", kind: "tool.start", payload: { tool: "Read" } }];
+    assert.deepEqual(directiveOutcome(req, noInput), { acted: null, eventIds: [], seen: "unknown", scopeEventIds: [] });
+    const pathForbid = cursor('globs: "src/**/*.ts"', "- Never use `--force`.");
+    assert.deepEqual(directiveOutcome(pathForbid, noInput), { acted: null, eventIds: [], seen: "unknown", scopeEventIds: [] });
+    const pathRequire = cursor('globs: "src/**/*.ts"', "- Always run `pnpm vitest`.");
+    assert.deepEqual(directiveOutcome(pathRequire, noInput), { acted: null, eventIds: [], seen: "unknown", scopeEventIds: [] });
   });
 });
 
