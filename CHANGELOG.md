@@ -31,6 +31,7 @@ grouped by area, with links to the docs for the details.
 - **Sessions.** Routine automatic compaction in a long session no longer sets supervision risk. `compaction-churn` now needs compactions back to back (under 3 minutes apart, or fewer than 15 tool calls and under 15 minutes apart) or 3 or more re-reads per compaction. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/api.md#get-apisessionsid))
 - **Viewer.** An `Agent` or `Task` step now links to the subagent session it started, including when the call failed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/viewer.md#10-status-against-the-code))
 - **Cost.** Claude Code advisor calls now count in cost, tokens and calls by model. Each one is a model call of its own, priced at the advisor model's rates. Before, its spend was missing. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/how-to/track-cost.md#where-cost-comes-from))
+- **Sessions.** The `no-verification` flag no longer fires on a session whose only edits are prose docs, files in `.claude-workspace`, or files directly in a temp folder such as `/tmp` or a Claude Code scratchpad there. Code, MDX, agent instruction files, files deeper in a temp folder, and a temp file a later shell command names still need a check. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#flags-and-derails))
 
 ## [0.1.8] - 2026-11-28
 

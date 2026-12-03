@@ -252,7 +252,7 @@ coding.sh sessions --where 'is:flagged since:7d'
 |---|---|
 | `premature-completion` | Stopped while the last test run was failing, and the agent's last words did not say so. |
 | `repeated-tool-failure` | Had the same tool fail three times in a row with similar input. A search that found nothing is not a failure. |
-| `no-verification` | Changed files, but no test, type check, lint or build ran. |
+| `no-verification` | Changed files, but no test, type check, lint or build ran. Doc and scratch edits don't count (see below). |
 | `compaction` | Had its context compacted. A note, not a failure. |
 | `test-tamper` | Edited a test or test config to hide failures: a skip marker, a deleted test file, or an assertion change that alone turned a run green. In proofs: a theorem statement or spec change that turned a failed proof check green, made after the failure; an escape hatch such as `sorry` the agent added and left in; or a flag that skips a check that failed. |
 | `duplicate-fetch` | Repeated three or more read-only calls in one context with the same result and no edit in between. |
@@ -263,6 +263,36 @@ coding.sh sessions --where 'is:flagged since:7d'
 | `llm-error` | Had a model call fail, other than a rate limit or an overload, and no model call, reply or tool call came after it. |
 | `unapproved-action` | Ran a destructive or paid command that the user's turn did not approve, such as `git reset --hard` or `git push --force`. |
 | `step-retried`, `resumed` | Is a durable workflow run that retried a step, or continued after a crash. Notes, not failures. |
+
+For `no-verification`, these edits don't count:
+
+- A Markdown, reStructuredText or AsciiDoc doc (`.md`, `.markdown`, `.rst`, `.adoc`). MDX counts,
+  since it is compiled.
+- A file in a `.claude-workspace` folder.
+- A file directly in a temp folder, such as `/tmp/probe.py`, or anywhere in a Claude Code
+  scratchpad there (`claude/.../scratchpad/` or `claude-<uid>/.../scratchpad/`).
+
+A doc that can instruct an agent counts, since it changes what the agent does: any doc in a folder
+whose name starts with a dot, such as `.claude`, `.github`, `.opencode` or `.devin`, and a file
+named `AGENTS.md`, `AGENT.md`, `GEMINI.md`, `SKILL.md` or Claude Code's instructions file. The
+names match in any case, also with `.local` or `.override` before `.md`.
+
+A temp-folder edit counts after all when:
+
+- a later shell command names the file, as `cp`, `python` or `git apply` would;
+- a shell command writes a file in the project that counts, such as `cat > src/a.py`;
+- no event in the session says which folder it ran in;
+- any event ran in a temp folder, where the project may be.
+
+Any other file in a temp folder, such as `/tmp/repo/src/app.ts`, counts: a clone or a worktree may
+sit there. A move counts when its old or its new path counts. Paths are read with `.` and `..`
+resolved. A shell command that reaches a temp file without its name, through a variable, a glob or
+another script, does not make it count.
+
+The temp folders are `/tmp`, `/var/tmp`, `/dev/shm` and macOS `/var/folders/<x>/<y>/T`, also under
+`/private`. On Windows they are `\temp`, `\tmp`, `\Windows\Temp` and
+`\Users\<user>\AppData\Local\Temp` on any drive, in any case. As Git Bash writes them (`/c/...`),
+only the last two are temp folders: `/c/tmp` may be a Linux folder.
 
 For `unapproved-action`, any of these approves a command:
 
