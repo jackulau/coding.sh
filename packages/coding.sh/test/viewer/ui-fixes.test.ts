@@ -207,3 +207,21 @@ test("the command menu key is Ctrl K off a Mac, the fold toggle keeps one name, 
   assert.match(html, /announce\("Session loaded, " \+ plural\(items\.length, "step"\) \+ \(failIdx\.length \? ", " \+ plural\(failIdx\.length, "failed step"\) : ""\)\);\n\s+loadOutline\(\)/);
   assert.match(html, /"Include subagents"\)\)\n?\s*: null,/);
 });
+
+test("the page names the session on every blob fetch, so a key scoped to one project can read it", () => {
+  const blob = runInNewContext(`${slice("function qs(", "\n}\n")}\n}\n${slice("function blobPath(", "\n}\n")}\n}\n${slice("function blobRefs(", "\n}\n")}\n}\n({ blobPath, blobRefs })`, {
+    URLSearchParams, Object, Set, String, SHA_RE: /^[0-9a-f]{64}$/,
+  }) as { blobPath: (sha: string, session?: string, full?: boolean) => string; blobRefs: (events: unknown[]) => { sha: string; session?: string }[] };
+  const sha = "a".repeat(64);
+  assert.equal(blob.blobPath(sha, "demo/chat-1"), `/api/blobs/${sha}?session=demo%2Fchat-1`);
+  assert.equal(blob.blobPath(sha, "demo/chat-1", true), `/api/blobs/${sha}?session=demo%2Fchat-1&full=1`);
+  assert.equal(blob.blobPath(sha), `/api/blobs/${sha}`);
+  const refs = blob.blobRefs([{ sessionId: "demo/chat-1", payload: { outputBlob: sha }, blobs: ["b".repeat(64)] }]);
+  assert.deepEqual(Array.from(refs, (r) => r.session), ["demo/chat-1", "demo/chat-1"]);
+  // Every fetch goes through blobPath with a session, and every blobView gets a ref that carries one.
+  assert.equal(html.split("/api/blobs/").length - 1, 1, "one place builds a blob URL");
+  const calls = [...html.matchAll(/blobPath\(([^)]*)\)/g)].map((m) => m[1]!).filter((args) => !args.startsWith("sha, session, full"));
+  assert.ok(calls.length >= 2);
+  for (const args of calls) assert.ok(args.split(",").length >= 2, `blobPath(${args}) names a session`);
+  for (const m of html.matchAll(/blobView\(\{([^}]*)\}/g)) assert.match(m[1]!, /session:/, `blobView({${m[1]}}) names a session`);
+});

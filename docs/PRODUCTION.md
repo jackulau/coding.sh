@@ -106,8 +106,9 @@ pushed into the production DB. An explicit `coding.sh ingest --store …` still 
   - Labels record who set them as `by`: the basic-auth user, the read key's configured `name`, or
     `reader:<first 12 hex of the key's sha256>`. Never the key itself.
   - Ingest keys cannot read, and read keys cannot ingest.
-  - Blobs are shared and content-addressed, so a scoped key that already knows another project's
-    blob sha256 can fetch that blob. This is documented, not fixed.
+  - A scoped key reads a blob only through a session of its project whose events hold it
+    (`/api/blobs/{sha256}?session={id}`). Any other blob answers 404, as if it were not stored.
+    `/api/calls/{id}` reads a call's stored request and response by the same rule.
 - **First-start keys:** if the bind address is not loopback and no ingest key, read key or basic
   auth is configured (and no `--insecure`), serve makes one ingest key (project `default`) and one
   read key (every project). It keeps them in `<CODING_SH_HOME>/serve-keys.json` (mode 600) and uses

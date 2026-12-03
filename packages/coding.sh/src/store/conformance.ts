@@ -990,6 +990,21 @@ export function runIndexStoreConformance(name: string, make: () => Promise<Index
       for await (const r of s.referencedBlobs()) refs.push(r);
       assert.deepEqual(refs.sort(), [shared, REF("e1"), REF("patch"), REF("nm1"), REF("hidden"), REF("variant-hidden"), REF("claude.md"), REF("diff"), REF("tap")].sort());
     }));
+
+    it("sessionHasBlob finds a blob only in a session whose events list it", withStore(async (s) => {
+      if (!s.sessionHasBlob) return;
+      await s.putEvents([
+        fixtureEvent({ sessionId: "held-a", blobs: [REF("a1"), REF("both")] }),
+        fixtureEvent({ sessionId: "held-a", payload: { ref: REF("named") } }),
+        fixtureEvent({ sessionId: "held-b", blobs: [REF("both")] }),
+      ]);
+      assert.equal(await s.sessionHasBlob("held-a", REF("a1")), true);
+      assert.equal(await s.sessionHasBlob("held-a", REF("both")), true);
+      assert.equal(await s.sessionHasBlob("held-b", REF("both")), true);
+      assert.equal(await s.sessionHasBlob("held-b", REF("a1")), false, "another session's blob");
+      assert.equal(await s.sessionHasBlob("held-a", REF("named")), false, "a ref in the payload is not in blobs");
+      assert.equal(await s.sessionHasBlob("held-none", REF("a1")), false, "a session with no events");
+    }));
   });
 }
 

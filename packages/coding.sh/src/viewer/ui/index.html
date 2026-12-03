@@ -5998,7 +5998,7 @@ async function showSession(seq, id, eventId, where = "", linkStep = 0, linkView 
       const facts = [sh.exitCode !== undefined ? "exit " + sh.exitCode : sh.ok === false ? "failed" : sh.ok === true ? "ok" : "no result recorded", sh.durationMs !== undefined ? fmtDuration(sh.durationMs) : ""].filter(Boolean).join(" · ");
       nodes.push(section("command", h("div", null, codeBlock("$ " + sh.command), h("p", { class: "meta" + (sh.ok === false ? " tone-fail" : "") }, facts))));
       if (sh.output) nodes.push(section("output at this step", clipped(stripAnsi(sh.output), (x) => codeBlock(x), { lines: 200 })));
-      if (sh.outputBlob) nodes.push(blobView({ name: "full output", sha: sh.outputBlob }));
+      if (sh.outputBlob) nodes.push(blobView({ name: "full output", sha: sh.outputBlob, session: v.sessionId }));
     } else if (d.text !== undefined) {
       nodes.push(section(st.kind === "prompt" ? "prompt" : st.kind === "reply" ? "reply" : "detail", clipped(d.text, (x) => mdView(x), { lines: 80 })));
     } else {
@@ -7274,7 +7274,7 @@ function changeDiff(ev) {
     try {
       // The adapter keeps the whole diff in one of the event's blobs (the last, as it adds it last); the right one starts with the cut.
       for (const sha of shas) {
-        const res = await request("/api/blobs/" + sha);
+        const res = await request(blobPath(sha, ev.sessionId));
         if (!res.ok) continue;
         const text = await res.text();
         if (!text.startsWith(p.diff)) continue;
@@ -7472,6 +7472,11 @@ function toolSections(tool, input, e, failed, item, ctx) {
 
 // ---- blobs
 
+/** A blob's URL. The session that holds it lets a key scoped to one project read it (serve). */
+function blobPath(sha, session, full) {
+  return "/api/blobs/" + sha + qs({ session: session || undefined, full: full ? 1 : undefined });
+}
+
 /** Blob refs from ev.blobs plus payload fields that hold a sha (named by their key). */
 function blobRefs(events) {
   const out = [];
@@ -7480,10 +7485,10 @@ function blobRefs(events) {
     if (!ev) continue;
     const p = ev.payload || {};
     for (const [k, v] of Object.entries(p)) {
-      if (typeof v === "string" && SHA_RE.test(v) && !seen.has(v)) { seen.add(v); out.push({ sha: v, name: k }); }
+      if (typeof v === "string" && SHA_RE.test(v) && !seen.has(v)) { seen.add(v); out.push({ sha: v, name: k, session: ev.sessionId }); }
     }
     for (const [i, sha] of (ev.blobs || []).entries()) {
-      if (typeof sha === "string" && SHA_RE.test(sha) && !seen.has(sha)) { seen.add(sha); out.push({ sha, name: "blob " + (i + 1) }); }
+      if (typeof sha === "string" && SHA_RE.test(sha) && !seen.has(sha)) { seen.add(sha); out.push({ sha, name: "blob " + (i + 1), session: ev.sessionId }); }
     }
   }
   return out;
@@ -7497,7 +7502,7 @@ function blobView(ref, auto) {
     loadBtn.disabled = true;
     loadBtn.textContent = "Loading…";
     try {
-      const res = await request("/api/blobs/" + ref.sha + (full ? "?full=1" : ""));
+      const res = await request(blobPath(ref.sha, ref.session, full));
       if (!res.ok) {
         let msg = res.statusText;
         try { msg = (await res.json()).error || msg; } catch { /* plain */ }

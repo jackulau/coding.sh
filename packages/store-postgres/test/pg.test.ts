@@ -52,6 +52,26 @@ describe("postgres URL handling", () => {
   });
 });
 
+describe("postgres sessionHasBlob", () => {
+  // The query without a database: the viewer's blob route depends on its session filter.
+  it("asks for one session's rows and binds the session and the blob", async () => {
+    const calls: { sql: string; params: unknown[] }[] = [];
+    const s = Object.create(PgIndexStore.prototype) as Pick<PgIndexStore, "sessionHasBlob"> & { t: (x: string) => string; q: (sql: string, params: unknown[]) => Promise<unknown[]> };
+    s.t = (x) => `coding_sh.${x}`;
+    let rows: unknown[] = [{ "?column?": 1 }];
+    s.q = async (sql, params) => {
+      calls.push({ sql, params });
+      return rows;
+    };
+    assert.equal(await s.sessionHasBlob("demo/s1", "a".repeat(64)), true);
+    rows = [];
+    assert.equal(await s.sessionHasBlob("demo/s1", "b".repeat(64)), false);
+    assert.match(calls[0]!.sql, /FROM coding_sh\.events e WHERE e\.session_id = \$1 AND/);
+    assert.match(calls[0]!.sql, /json_array_elements_text\(e\.blobs::json\) AS j\(v\) WHERE j\.v = \$2/);
+    assert.deepEqual(calls.map((c) => c.params), [["demo/s1", "a".repeat(64)], ["demo/s1", "b".repeat(64)]]);
+  });
+});
+
 describe("postgres store", { skip: SKIP }, () => {
   const open = (schema?: string) => PgIndexStore.open(schemaUrl(schema), { dropSchemaOnClose: true });
 

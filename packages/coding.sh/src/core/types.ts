@@ -393,6 +393,11 @@ export interface IndexStore {
    * the request documents of events with payload.requestPaged (only llm.call events without a cutoff).
    */
   gcEventBlobs?(cutoff: number | undefined): Promise<{ expired: BlobRef[]; pagedRequests: BlobRef[] }>;
+  /**
+   * Whether an event of the session lists `ref` in its `blobs`. The viewer's blob route asks it for a
+   * caller scoped to one project. Without it, the route reads the session's events.
+   */
+  sessionHasBlob?(sessionId: string, ref: BlobRef): Promise<boolean>;
 
   /** Cheap round trip that throws when the store is unreachable (serve's /readyz). */
   ping?(): Promise<void>;
