@@ -37,6 +37,7 @@ import {
   type SubagentNode,
   type TimelineEntry,
   usage,
+  violationsBySession,
   type ScanQuery,
   type UsageGroup,
   USAGE_GROUPS,
@@ -82,7 +83,7 @@ const EXP_SESSION = { type: "string", description: "Default: the project's sessi
 const WHERE = {
   type: "string",
   description:
-    "Query: key:value (AND; OR, (), - negates, a,b either, * wildcard, > >= < <= a..b on numbers; bare words search text). Keys: agent model repo branch title flag skill risk proof.lang cost tokens duration turns tools tool.errors since until has:tests|cost|error is:root|child|flagged; event: tool kind ok mcp error.",
+    "Query: key:value (AND; OR, (), - negates, a,b either, * wildcard, > >= < <= a..b on numbers; bare words search text). Keys: agent model repo branch title flag skill risk proof.lang invariant cost tokens duration turns tools tool.errors since until has:tests|cost|error is:root|child|flagged|violating; event: tool kind ok mcp error.",
 };
 const WHERE_SAME = (what: string) => ({ type: "string", description: `Filter query, same language as sessions_list where${what}.` });
 const SESSION_ID = { type: "string", minLength: 1, description: 'Id, prefix or "latest".' };
@@ -774,11 +775,22 @@ function toolDefs(): PagedTool[] {
         const keys = Array.isArray(a.facets) ? a.facets.filter((k): k is string => typeof k === "string") : [];
         try {
           const p = await pageSessions(ctx.index, q, offset, limit);
-          const facets = keys.length ? await facetCounts(ctx.index, andQuery(andQuery(where ?? {}, q.place ? placeNode(q.place) : undefined), a.flagged === true ? { t: "is", name: "flagged", at: 0 } : undefined), keys, { filter: scanFilter(q), limit: 10 }) : undefined;
-          const hidden = q.topLevel ? await hiddenChildren(ctx.index, q, where, a.flagged === true) : 0;
+          const [facets, hidden, viols] = await Promise.all([
+            keys.length ? facetCounts(ctx.index, andQuery(andQuery(where ?? {}, q.place ? placeNode(q.place) : undefined), a.flagged === true ? { t: "is", name: "flagged", at: 0 } : undefined), keys, { filter: scanFilter(q), limit: 10 }) : Promise.resolve(undefined),
+            q.topLevel ? hiddenChildren(ctx.index, q, where, a.flagged === true) : Promise.resolve(0),
+            violationsBySession(ctx.index, p.sessions, { commentMax: 160 }),
+          ]);
           const now = c.now();
           const page: Obj = {
-            sessions: p.sessions.map((s) => sessionSummary(s, now)),
+            sessions: p.sessions.map((s) => {
+              const row = sessionSummary(s, now);
+              const v = viols.get(s.id);
+              if (v) {
+                row.violations = v.violations;
+                if (v.more) row.violationsMore = v.more;
+              }
+              return row;
+            }),
             ...(facets ? { facets } : {}),
             ...(p.hasMore ? { nextCursor: String(offset + limit) } : {}),
             ...(p.truncated ? { truncated: true } : {}),
@@ -1081,7 +1093,7 @@ function toolDefs(): PagedTool[] {
         agent: AGENT,
         repo: REPO,
         groupBy: { type: "string", enum: [...USAGE_GROUPS], default: "day", description: "Group rows by this; agent-model compares harnesses at a fixed model." },
-        baseline: { type: "boolean", default: false, description: "With groupBy agent or agent-model: rows of an agent a published dataset lists carry cacheBaseline {rate, source, period, delta} (delta = cacheReadShare - rate), plus a note on source and denominator." },
+        baseline: { type: "boolean", default: false, description: "With groupBy agent or agent-model: adds cacheBaseline (delta = cacheReadShare - rate) for published agents, plus a note." },
         where: WHERE_SAME(""),
         limit: LIMIT(31, 100),
       }),
@@ -1220,7 +1232,7 @@ function toolDefs(): PagedTool[] {
         {
           sessionId: SESSION_ID,
           confirm: { type: "boolean", description: "Must be true: the user agreed to create the task." },
-          verifier: { type: "string", description: "Command that exits 0 when the task is solved, e.g. npm test. Default: guessed from the session or repo." },
+          verifier: { type: "string", description: "Exits 0 when solved, e.g. npm test. Default: from session or repo." },
           name: { type: "string", description: "Task name. Default: from the prompt." },
           instruction: { type: "string", description: "The task for the agent. Default: the session's first prompt; required when it has none." },
           setup: { type: "array", items: { type: "string" }, maxItems: 20, description: "Setup commands run before the agent, e.g. npm ci. Default: guessed from lockfiles." },
@@ -1662,8 +1674,8 @@ function toolDefs(): PagedTool[] {
       inputSchema: input({
         name: { type: "string", minLength: 1, description: "Benchmark name. Omit to list benchmarks." },
         run: { type: "string", description: "Run id or YYYY-MM-DD. Default latest counted run." },
-        metric: { type: "string", enum: ["pass", "score", "latency", "p95", "cost", "tokens", "tokens-in", "tokens-out", "errors"], description: "History of this metric, not one run: pass rate, mean score, p50/p95 latency ms, USD per run, tokens (total, in, out) or errors." },
-        anchor: { type: "boolean", description: "With metric: numbers from the fixed anchor set instead of the fresh cases." },
+        metric: { type: "string", enum: ["pass", "score", "latency", "p95", "cost", "tokens", "tokens-in", "tokens-out", "errors"], description: "History of this metric across runs instead of one run (ms for latency/p95)." },
+        anchor: { type: "boolean", description: "With metric: use the fixed anchor set, not fresh cases." },
         limit: { type: "integer", minimum: 1, maximum: 365, description: "Max failures per contender (default 5), or runs of history (default 30)." },
       }),
       outputSchema: out({

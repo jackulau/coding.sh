@@ -5,7 +5,7 @@ import { SKILL_EVENT_KINDS, SKILL_TAG_PREFIX, skillUse } from "../core/skills-us
 import { worstFirst, worstSessions } from "../core/tree.ts";
 import type { IndexStore, Session } from "../core/types.ts";
 import { weightsSummaryText } from "../core/weights.ts";
-import { clip, countNodes, fmtMs, isRunning, iso, lastActivity, lastTurnOpen, sessionSummary, splitTurns, subagentTree, timeline, turnIndex, type SubagentNode, type TimelineEntry, type TurnInfo } from "./data.ts";
+import { clip, countNodes, fmtMs, isRunning, iso, lastActivity, lastTurnOpen, sessionSummary, sessionViolations, splitTurns, subagentTree, timeline, turnIndex, type SubagentNode, type TimelineEntry, type TurnInfo, type ViolationSummary } from "./data.ts";
 
 type Obj = Record<string, unknown>;
 
@@ -102,14 +102,22 @@ export async function sessionDigest(index: IndexStore, s: Session, o: DigestOpts
   const start = o.from === "tail" ? Math.max(0, all.length - o.limit) : o.offset;
   const page = all.slice(start, start + o.limit);
   // Every child is read, so the rollup's worst and costliest hold for a fan-out of any size.
-  const kids = await index.listSessions({ parentSessionId: s.id });
+  const [kids, { violations, more: violationsMore }] = await Promise.all([
+    index.listSessions({ parentSessionId: s.id }),
+    sessionViolations(index, s, { commentMax: 200 }),
+  ]);
   const subagentEvents = events.filter((e) => e.kind === "subagent.start").length;
   // Only the skill: tags are stored; the rollup is recomputed from the events that feed it.
   const skills = s.flags.some((f) => f.startsWith(SKILL_TAG_PREFIX)) ? skillUse(await index.listEvents(s.id, { kinds: SKILL_EVENT_KINDS }), { cwd: s.cwd }).used : [];
   // The turn index is capped so a 300-turn session still fits in a reply.
   const TURN_CAP = 40;
-  return {
+  const head: { session: Obj; violations?: ViolationSummary[]; violationsMore?: number } = {
     session: sessionSummary(s, o.now ?? Date.now()),
+  };
+  if (violations.length) head.violations = violations;
+  if (violationsMore) head.violationsMore = violationsMore;
+  return {
+    ...head,
     // Before the timeline, so an orchestrator's answer leads with its children.
     subagents: subagentRollup(kids, subagentEvents),
     ...(turnNo !== undefined ? { turn: turnNo + shift } : {}),
@@ -145,7 +153,10 @@ const plural = (n: number, one: string): string => `${n} ${one}${n === 1 ? "" : 
 
 /** Markdown digest of a session: header, turns, the first `maxEntries` timeline lines, subagents. */
 export async function sessionMarkdown(index: IndexStore, s: Session, maxEntries = 120, now = Date.now()): Promise<string> {
-  const events = await index.listEvents(s.id, { limit: DIGEST_EVENT_CAP });
+  const [events, { violations, more: violationsMore }] = await Promise.all([
+    index.listEvents(s.id, { limit: DIGEST_EVENT_CAP }),
+    sessionViolations(index, s, { commentMax: 200 }),
+  ]);
   const split = splitTurns(events);
   const turns = turnIndex(split, s.startedAt);
   if (lastTurnOpen(split)) turns[turns.length - 1]!.open = true;
@@ -170,6 +181,11 @@ export async function sessionMarkdown(index: IndexStore, s: Session, maxEntries 
   if (le?.count) row("Model errors", `${le.count} failed model ${le.count === 1 ? "call" : "calls"}${le.statusCode !== undefined ? `, first HTTP ${le.statusCode}` : ""}${le.error ? `: "${esc(clip(le.error, 200)!)}"` : ""}`);
   if (lat?.llmCalls) row("Latency", `${lat.llmCalls} model calls, p50 ${fmtMs(lat.llmP50Ms)}, p95 ${fmtMs(lat.llmP95Ms)}${lat.ttftP50Ms !== undefined ? `, TTFT p50 ${fmtMs(lat.ttftP50Ms)}` : ""}`);
   if (s.flags.length) row("Flags", s.flags.join(", "));
+  if (violations.length) {
+    const items = violations.map((v) => `${esc(clip(v.name, 100) ?? v.name)} (${v.scope})${v.comment ? `: ${esc(v.comment)}` : ""}`);
+    if (violationsMore) items.push(`+${violationsMore} more`);
+    row("Violations", items.join("; "));
+  }
   const sw = s.stats.modelSwitch;
   const why = sw && [sw.trigger, sw.reason].filter(Boolean).join(": ");
   row("Models", [s.stats.models && Object.entries(s.stats.models).map(([k, n]) => `${k} ${n}`).join(", "), sw && `switched from ${sw.from} to ${sw.to}${sw.subagent ? " in a subagent" : ""} at +${fmtMs(sw.at - s.startedAt)}${why ? ` (${why})` : ""}${sw.count ? `, ${sw.count} switches` : ""}`, sw?.switchedCalls && `${sw.switchedCalls} calls on the other model${sw.extraUsd !== undefined ? `, $${sw.extraUsd.toFixed(4)} over ${sw.from}'s prices` : ""}`].filter(Boolean).join("; "));
