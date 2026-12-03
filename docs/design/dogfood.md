@@ -529,7 +529,7 @@ history has started, so step 0 is done.
 |---|---|
 | 0 | Done. |
 | 1 | Partly built. The build and the hook are in `packages/coding.sh`; `coding.sh init --scope project` writes project-scope hooks. Open: `scripts/dogfood/hooks.mjs`, `npm run dogfood:install-hook` and a committed `.claude/settings.json` (§1.1). |
-| 2 | Built: `scripts/dogfood/score.mjs`, `bench.mjs` and `bench-{hook,ingest,store,help,viewer,where,proxy,collector}.mjs`; `npm run dogfood`. |
+| 2 | Built: `scripts/dogfood/score.mjs`, `bench.mjs`, `bench-{hook,ingest,store,help,viewer,where,proxy,collector}.mjs` and `headless.mjs`; `npm run dogfood`. |
 | 3 | Built: `src/adapters/claude-code.ts`, fixtures in `packages/coding.sh/test/fixtures/adapters/claude-code`, checked by `scripts/dogfood/conformance.mjs`. |
 | 4 | Built: the OTLP receiver (`src/otel`) and `scripts/dogfood/claude-otel.json`. Open: `mise.toml`. |
 | 5 | Built: the CLI (`src/cli`) and `scripts/dogfood/cli-guidelines.mjs` for `cli.guidelines`. |
