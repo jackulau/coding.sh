@@ -5,11 +5,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { IndexStore } from "../../src/core/types.ts";
+import type { IndexStore, Score } from "../../src/core/types.ts";
 import { compileWhere } from "../../src/query/compile.ts";
 import { leafMatches, matchesEvent, matchesSession } from "../../src/query/match.ts";
 import { facetCounts, findEvents, findSessions, searchWhere, sessionMatcher } from "../../src/query/run.ts";
-import { FACET_KEYS, keyDocs, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, withoutKey, type Node } from "../../src/query/where.ts";
+import { FACET_KEYS, keyDocs, needsScores, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, withoutKey, type Node } from "../../src/query/where.ts";
 import { searchTerms } from "../../src/store/common.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { loadSqlite, SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -598,6 +598,208 @@ describe("query compiler and matcher regressions", () => {
       const printed = printWhere(ast);
       assert.equal(printed, q);
       assert.deepEqual(stripAt(p(printed)), stripAt(ast));
+    }
+  });
+});
+
+describe("invariant:<name> and is:violating", () => {
+  let dir = "";
+  let sqlite: SqliteIndexStore;
+  let memory: MemoryIndexStore;
+
+  const sc = (id: string, over: Partial<Score> & Pick<Score, "target" | "targetId" | "name">): Score => ({
+    id,
+    dataType: "boolean",
+    value: false,
+    source: "monitor",
+    by: "invariant",
+    ts: T0 + 1000,
+    ...over,
+  });
+
+  before(async () => {
+    dir = mkdtempSync(join(tmpdir(), "csh-where-inv-"));
+    sqlite = await SqliteIndexStore.open(join(dir, "index.db"));
+    memory = new MemoryIndexStore();
+    const sessions = [
+      session("i1", { agent: "codex", startedAt: T0 }),
+      session("i2", { agent: "claude-code", runId: "fanout-1", startedAt: T0 + 60_000 }),
+      session("i3", { agent: "codex", runId: "fanout-1", startedAt: T0 + 120_000 }),
+      session("i4", { agent: "gemini", startedAt: T0 + 180_000 }),
+      session("i5", { agent: "opencode", startedAt: T0 + 240_000 }),
+      session("i6", { agent: "claude-code", startedAt: T0 + 300_000 }),
+    ];
+    const events = [
+      event("i1", 1, { agent: "codex", kind: "user.message", ts: T0 + 1000, payload: { text: "invariant migration check" } }),
+      event("i1", 2, { agent: "codex", kind: "tool.end", ts: T0 + 2000, payload: { tool: "Bash", ok: false } }),
+      event("i2", 1, { agent: "claude-code", kind: "user.message", ts: T0 + 61_000, payload: { text: "invariant migration fanout" } }),
+      event("i3", 1, { agent: "codex", kind: "tool.end", ts: T0 + 121_000, payload: { tool: "Bash", ok: true } }),
+      event("i4", 1, { agent: "gemini", kind: "tool.end", ts: T0 + 181_000, payload: { tool: "Bash", ok: false } }),
+      event("i5", 1, { agent: "opencode", kind: "user.message", ts: T0 + 241_000, payload: { text: "invariant migration clean" } }),
+    ];
+    const scores: Score[] = [
+      // Direct session violations on i1 plus a passing invariant score.
+      sc("v1", { target: "session", targetId: "i1", sessionId: "i1", name: "tests-before-done" }),
+      sc("v2", { target: "session", targetId: "i1", sessionId: "i1", name: "proof-no-sorry" }),
+      sc("v3", { target: "session", targetId: "i1", sessionId: "i1", name: "no-secrets", value: true }),
+      // Run-targeted violation + passing invariant on fanout-1 (covers i2 and i3).
+      sc("v4", { target: "run", targetId: "fanout-1", name: "run-budget" }),
+      sc("v5", { target: "run", targetId: "fanout-1", name: "run-clean", value: true }),
+      // Direct session violation on i3 in addition to its run violation.
+      sc("v6", { target: "session", targetId: "i3", sessionId: "i3", name: "proof-escape" }),
+      // Non-matching noise scores on i4: passing, wrong by, wrong source, wrong dataType, wrong target.
+      sc("n1", { target: "session", targetId: "i4", sessionId: "i4", name: "noise-pass", value: true }),
+      sc("n2", { target: "session", targetId: "i4", sessionId: "i4", name: "noise-monitor-by", by: "monitor" }),
+      sc("n3", { target: "session", targetId: "i4", sessionId: "i4", name: "noise-human", source: "human" }),
+      sc("n4", { target: "session", targetId: "i4", sessionId: "i4", name: "noise-code", source: "code" }),
+      sc("n5", { target: "session", targetId: "i4", sessionId: "i4", name: "noise-numeric", dataType: "numeric", value: 0 }),
+      sc("n6", { target: "session", targetId: "i4", sessionId: "i4", name: "noise-cat", dataType: "categorical", value: "false" }),
+      sc("n7", { target: "session", targetId: "i4", sessionId: "i4", name: "noise-text", dataType: "text", value: "0" }),
+      sc("n8", { target: "event", targetId: "i4-e1", sessionId: "i4", name: "noise-event" }),
+      sc("n9", { target: "case", targetId: "c1", sessionId: "i4", name: "noise-case" }),
+      // Special characters (LIKE metacharacters, literal star, non-ASCII) on i6.
+      sc("v7", { target: "session", targetId: "i6", sessionId: "i6", name: "50%_check" }),
+      sc("v8", { target: "session", targetId: "i6", sessionId: "i6", name: "star*name" }),
+      sc("v9", { target: "session", targetId: "i6", sessionId: "i6", name: "Café-rule" }),
+    ];
+    for (const st of [sqlite, memory] as IndexStore[]) {
+      await st.putEvents(events);
+      for (const s of sessions) await st.upsertSession(s);
+      for (const row of scores) await st.putScore!(row);
+    }
+  });
+
+  after(async () => {
+    await sqlite?.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("needsScores detects invariant: and is:violating anywhere in the AST", () => {
+    assert.equal(needsScores(undefined), false);
+    for (const q of ["agent:codex", "tool:Bash ok:false", "is:flagged", "is:root", "has:tests", "migration", "-agent:codex"]) {
+      assert.equal(needsScores(p(q).root), false, q);
+    }
+    for (const q of [
+      "invariant:tests-before-done",
+      "-invariant:proof-*",
+      "is:violating",
+      "-is:violating",
+      "agent:codex invariant:a,b",
+      "(agent:codex OR is:violating) tool:Bash",
+      "-(agent:codex OR invariant:foo)",
+    ]) {
+      assert.equal(needsScores(p(q).root), true, q);
+    }
+  });
+
+  test("parses, round-trips and validates invariant: and is:violating", () => {
+    for (const q of ["invariant:tests-before-done", "invariant:a,b", "invariant:proof-*", "-invariant:tests-before-done", "is:violating", "-is:violating"]) {
+      const ast = p(q);
+      assert.equal(printWhere(ast), q);
+      assert.deepEqual(stripAt(p(printWhere(ast))), stripAt(ast));
+    }
+    assert.throws(() => p("invariant:"), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
+    assert.throws(() => p("invariant>a"), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
+    assert.ok(!FACET_KEYS.includes("invariant"), "invariant is not a facet key");
+  });
+
+  test("SQLite and Memory agree on session, run, wildcard, negation and compound invariant queries", async () => {
+    const ids = async (st: IndexStore, q: string) => (await findSessions(st, p(q), {})).sessions.map((s) => s.id);
+    const cases: [string, string[]][] = [
+      ["invariant:tests-before-done", ["i1"]],
+      ["invariant:TESTS-BEFORE-DONE", []],
+      ["invariant:TESTS-*", ["i1"]],
+      ["invariant:proof-*", ["i3", "i1"]],
+      ["invariant:PROOF-*", ["i3", "i1"]],
+      ["invariant:tests-before-done,run-budget", ["i3", "i2", "i1"]],
+      ["invariant:run-budget", ["i3", "i2"]],
+      ["invariant:run-clean", []],
+      ["invariant:no-secrets", []],
+      ["invariant:noise-*", []],
+      ["invariant:noise-pass,noise-monitor-by,noise-human,noise-code,noise-numeric,noise-cat,noise-text,noise-event,noise-case", []],
+      ["invariant:50%_check", ["i6"]],
+      ["invariant:50%*", ["i6"]],
+      ["invariant:50X_check", []],
+      ['invariant:"star\\*name"', ["i6"]],
+      ['invariant:"star*name"', ["i6"]],
+      ['invariant:"star\\*other"', []],
+      ["invariant:Café-rule", ["i6"]],
+      ["invariant:CAFé-*", ["i6"]],
+      ["invariant:cafÉ-*", []],
+      ["-invariant:tests-before-done", ["i6", "i5", "i4", "i3", "i2"]],
+      ["-(-invariant:tests-before-done)", ["i1"]],
+      ["-invariant:run-budget", ["i6", "i5", "i4", "i1"]],
+      ["is:violating", ["i6", "i3", "i2", "i1"]],
+      ["-is:violating", ["i5", "i4"]],
+      ["-(-is:violating)", ["i6", "i3", "i2", "i1"]],
+      ["is:violating tool:Bash ok:false", ["i1"]],
+      ["-is:violating tool:Bash ok:false", ["i4"]],
+      ["(invariant:run-budget OR tool:Bash) -invariant:proof-escape", ["i4", "i2", "i1"]],
+      ["-(is:violating OR agent:gemini)", ["i5"]],
+      ["-is:violating -agent:gemini", ["i5"]],
+    ];
+    for (const [q, want] of cases) {
+      assert.deepEqual(await ids(sqlite, q), want, `sqlite ${q}`);
+      assert.deepEqual(await ids(memory, q), want, `memory ${q}`);
+    }
+  });
+
+  test("event results, search --where and facets agree on SQLite and Memory with invariant filters", async () => {
+    for (const q of ["is:violating", "-is:violating", "invariant:tests-before-done", "invariant:run-budget", "is:violating tool:Bash"]) {
+      const sqlEvs = (await findEvents(sqlite, p(q), { limit: 50 })).items.map((e) => e.id);
+      const memEvs = (await findEvents(memory, p(q), { limit: 50 })).items.map((e) => e.id);
+      assert.deepEqual(sqlEvs, memEvs, `events ${q}`);
+      const sqlSearch = (await searchWhere(sqlite, "migration", p(q))).map((h) => h.event.id).sort();
+      const memSearch = (await searchWhere(memory, "migration", p(q))).map((h) => h.event.id).sort();
+      assert.deepEqual(sqlSearch, memSearch, `search ${q}`);
+      const sqlFacets = await facetCounts(sqlite, p(q), ["agent"]);
+      const memFacets = await facetCounts(memory, p(q), ["agent"]);
+      assert.deepEqual(sqlFacets, memFacets, `facets ${q}`);
+    }
+  });
+
+  test("scan fallback loads scores only when needed and refuses stores without listScores", async () => {
+    let calls = 0;
+    const orig = memory.listScores.bind(memory);
+    const spy: IndexStore = Object.assign(Object.create(memory) as IndexStore, {
+      listScores: async (f?: Parameters<typeof orig>[0]) => {
+        calls++;
+        return orig(f);
+      },
+    });
+    await findSessions(spy, p("agent:codex"), {});
+    assert.equal(calls, 0, "non-invariant query never calls listScores");
+    const violating = await findSessions(spy, p("is:violating"), {});
+    assert.equal(calls, 1, "invariant query calls listScores once for the whole scan");
+    assert.deepEqual(violating.sessions.map((s) => s.id), ["i6", "i3", "i2", "i1"]);
+
+    const noScores: IndexStore = Object.assign(Object.create(memory) as IndexStore, { listScores: undefined });
+    assert.throws(() => sessionMatcher(noScores, p("invariant:foo").root), QueryUnsupported);
+    assert.throws(() => sessionMatcher(noScores, p("is:violating").root), QueryUnsupported);
+    await assert.rejects(() => findEvents(noScores, p("is:violating")), QueryUnsupported);
+    await assert.rejects(() => searchWhere(noScores, "migration", p("invariant:foo")), QueryUnsupported);
+    assert.deepEqual((await findSessions(noScores, p("agent:codex"))).sessions.map((s) => s.id), ["i3", "i1"]);
+  });
+
+  test("SQLite creates and uses partial index scores_invariant_viol", async () => {
+    const { DatabaseSync } = await loadSqlite();
+    const db = new DatabaseSync(join(dir, "index.db"), { readOnly: true });
+    try {
+      const idx = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'scores_invariant_viol'").get() as { sql?: string } | undefined;
+      assert.ok(idx?.sql, "scores_invariant_viol index exists");
+      for (const q of ["invariant:tests-before-done", "invariant:proof-*", "is:violating", "-invariant:tests-before-done", "-is:violating"]) {
+        const c = compileWhere(p(q).root!, "session");
+        const detail = (
+          db
+            .prepare(`EXPLAIN QUERY PLAN SELECT s.* FROM sessions s WHERE ${c.sql} ORDER BY s.started_at DESC, s.id LIMIT 50 OFFSET 0`)
+            .all(...c.params) as { detail: string }[]
+        ).map((r) => r.detail);
+        assert.ok(!detail.some((d) => /^SCAN sc\b/.test(d)), `${q} scans scores: ${detail.join(" | ")}`);
+        const hits = detail.filter((d) => /SEARCH sc USING (?:COVERING )?INDEX scores_invariant_viol\b/.test(d));
+        assert.equal(hits.length, 2, `${q} should use index scores_invariant_viol for both session and run subqueries: ${detail.join(" | ")}`);
+      }
+    } finally {
+      db.close();
     }
   });
 });

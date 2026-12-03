@@ -20,9 +20,9 @@
 // CODING_SH_PROP_SEED=s replays a specific seed.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import type { IndexStore, QueryOpts, SessionFilter } from "../../src/core/types.ts";
+import type { IndexStore, QueryOpts, Score, SessionFilter } from "../../src/core/types.ts";
 import { compileWhere } from "../../src/query/compile.ts";
-import { matchesEvent, matchesSession } from "../../src/query/match.ts";
+import { matchesEvent, matchesSession, type ScoresOf } from "../../src/query/match.ts";
 import { facetCounts, findEvents, findSessions } from "../../src/query/run.ts";
 import {
   ALL_KEYS,
@@ -86,7 +86,7 @@ function countPlaceholders(sql: string): number {
  * prefixed flags, special LIKE characters (% _ \ *), non-ASCII (É/é, café), worktrees, subagents,
  * multi-event co-location, start-event attributes, and searchable text.
  */
-function buildCorpus(): { sessions: Session[]; events: AgentEvent[] } {
+function buildCorpus(): { sessions: Session[]; events: AgentEvent[]; scores: Score[] } {
   const repo = (root: string, branch?: string, main?: string) => {
     const r: NonNullable<Session["repo"]> = { root, head: "abc123" };
     if (branch) r.branch = branch;
@@ -272,7 +272,30 @@ function buildCorpus(): { sessions: Session[]; events: AgentEvent[] } {
     ev("p08", { kind: "user.message", payload: { text: "Investigate flaky timeout" } }),
   ];
 
-  return { sessions, events };
+  const sc = (id: string, over: Partial<Score> & Pick<Score, "target" | "targetId" | "name">): Score => ({
+    id,
+    dataType: "boolean",
+    value: false,
+    source: "monitor",
+    by: "invariant",
+    ts: T0 + 5000,
+    ...over,
+  });
+  const scores: Score[] = [
+    sc("ps1", { target: "session", targetId: "p01", sessionId: "p01", name: "tests-before-done" }),
+    sc("ps2", { target: "session", targetId: "p02", sessionId: "p02", name: "proof-no-sorry" }),
+    sc("ps3", { target: "session", targetId: "p02", sessionId: "p02", name: "50%_inv" }),
+    // Passing invariant score and non-invariant noise scores on p03 (must NOT trigger is:violating or invariant:).
+    sc("ps4", { target: "session", targetId: "p03", sessionId: "p03", name: "tests-before-done", value: true }),
+    sc("ps5", { target: "session", targetId: "p03", sessionId: "p03", name: "other-monitor", by: "monitor" }),
+    sc("ps6", { target: "session", targetId: "p03", sessionId: "p03", name: "human-fail", source: "human" }),
+    sc("ps7", { target: "session", targetId: "p03", sessionId: "p03", name: "num-zero", dataType: "numeric", value: 0 }),
+    // Run-targeted violation on p05 (runId: "run_99").
+    sc("ps8", { target: "run", targetId: "run_99", name: "run-budget" }),
+    sc("ps9", { target: "run", targetId: "run_99", name: "run-ok", value: true }),
+  ];
+
+  return { sessions, events, scores };
 }
 
 // ---------------------------------------------------------------- generators
@@ -291,6 +314,7 @@ const TEXT_VALUES = [
   "Bash", "bash", "Edit", "Grep", "mcp__*", "tool.end", "tool.*", "error", "llm.call", "session.start",
   "github", "linear", "enoent", "ENOENT", "50%_missing", "typeerror", "*null*", "quota", "timeout", "denied",
   "alice", "bob", "carol", "dave", "production", "prod*", "staging", "v1.4.*", "v2.0.0",
+  "tests-before-done", "proof-no-sorry", "proof-*", "run-budget", "50%_inv",
 ];
 
 const SPECIAL_TEXT_VALUES = [
@@ -309,7 +333,7 @@ const NUM_OPS = [":", ">", ">=", "<", "<="] as const;
 const SESSION_TEXT_KEYS = [
   "agent", "model", "provider", "repo", "launch", "prompt", "prompt.version",
   "branch", "dir", "title", "id", "run", "parent", "flag", "skill", "hook",
-  "weights.checkpoint", "risk.reason",
+  "weights.checkpoint", "risk.reason", "invariant",
 ] as const;
 
 const SESSION_COUNT_KEYS = [
@@ -499,21 +523,26 @@ describe("query-prop", () => {
   let memory: MemoryIndexStore;
   let corpusSessions: Session[];
   let corpusEvents: AgentEvent[];
+  let corpusScores: Score[];
   let eventsBySession: Map<string, AgentEvent[]>;
+  let scoresOf: ScoresOf;
 
   before(async () => {
     const c = buildCorpus();
     corpusSessions = c.sessions;
     corpusEvents = c.events;
+    corpusScores = c.scores;
     eventsBySession = new Map();
     for (const s of corpusSessions) eventsBySession.set(s.id, []);
     for (const e of corpusEvents) eventsBySession.get(e.sessionId)?.push(e);
+    scoresOf = (s) => corpusScores.filter((sc) => (sc.target === "session" && sc.targetId === s.id) || (s.runId !== undefined && sc.target === "run" && sc.targetId === s.runId));
 
     sqlite = await SqliteIndexStore.open(":memory:");
     memory = new MemoryIndexStore();
     for (const st of [sqlite, memory] as IndexStore[]) {
       await st.putEvents(corpusEvents);
       for (const s of corpusSessions) await st.upsertSession(s);
+      for (const sc of corpusScores) await st.putScore!(sc);
     }
   });
 
@@ -567,7 +596,7 @@ describe("query-prop", () => {
       maxLength: 32,
       alphabet: "abcXYZ019 '\"`;--/*%\\_?()[]\t\n\u0000",
     });
-    const keys = ["agent", "title", "repo", "tool", "skill", "error", "user"] as const;
+    const keys = ["agent", "title", "repo", "tool", "skill", "error", "user", "invariant"] as const;
     await forAll(
       gen.tuple(gen.pick(keys), hostileGen, hostileGen),
       async ([key, a, b]) => {
@@ -716,19 +745,19 @@ describe("query-prop", () => {
         // Session-level laws in match.ts.
         for (const s of corpusSessions) {
           const evs = () => eventsBySession.get(s.id) ?? [];
-          const mp = matchesSession(pNode, s, evs);
-          assert.equal(matchesSession(notP, s, evs), !mp, `complement law failed on ${s.id} for ${printWhere({ root: pNode })}`);
-          assert.equal(matchesSession(notNotP, s, evs), mp, `double negation failed on ${s.id} for ${printWhere({ root: pNode })}`);
+          const mp = matchesSession(pNode, s, evs, scoresOf);
+          assert.equal(matchesSession(notP, s, evs, scoresOf), !mp, `complement law failed on ${s.id} for ${printWhere({ root: pNode })}`);
+          assert.equal(matchesSession(notNotP, s, evs, scoresOf), mp, `double negation failed on ${s.id} for ${printWhere({ root: pNode })}`);
           assert.equal(
-            matchesSession(notOr, s, evs),
-            matchesSession(andNots, s, evs),
+            matchesSession(notOr, s, evs, scoresOf),
+            matchesSession(andNots, s, evs, scoresOf),
             `De Morgan (Or) failed on ${s.id} for ${printWhere({ root: pNode })} / ${printWhere({ root: qNode })}`,
           );
           // Positive event clauses ANDed together require co-location on one event; otherwise De Morgan (And) holds too.
           if (!(levelOf(pNode) === "event" && levelOf(qNode) === "event")) {
             assert.equal(
-              matchesSession(notAnd, s, evs),
-              matchesSession(orNots, s, evs),
+              matchesSession(notAnd, s, evs, scoresOf),
+              matchesSession(orNots, s, evs, scoresOf),
               `De Morgan (And) failed on ${s.id} for ${printWhere({ root: pNode })} / ${printWhere({ root: qNode })}`,
             );
           }
@@ -738,11 +767,11 @@ describe("query-prop", () => {
         const byId = new Map(corpusSessions.map((s) => [s.id, s]));
         for (const e of corpusEvents) {
           const s = byId.get(e.sessionId);
-          const mp = matchesEvent(pNode, e, s);
-          assert.equal(matchesEvent(notP, e, s), !mp, `event complement failed on ${e.id}`);
-          assert.equal(matchesEvent(notNotP, e, s), mp, `event double negation failed on ${e.id}`);
-          assert.equal(matchesEvent(notOr, e, s), matchesEvent(andNots, e, s), `event De Morgan (Or) failed on ${e.id}`);
-          assert.equal(matchesEvent(notAnd, e, s), matchesEvent(orNots, e, s), `event De Morgan (And) failed on ${e.id}`);
+          const mp = matchesEvent(pNode, e, s, scoresOf);
+          assert.equal(matchesEvent(notP, e, s, scoresOf), !mp, `event complement failed on ${e.id}`);
+          assert.equal(matchesEvent(notNotP, e, s, scoresOf), mp, `event double negation failed on ${e.id}`);
+          assert.equal(matchesEvent(notOr, e, s, scoresOf), matchesEvent(andNots, e, s, scoresOf), `event De Morgan (Or) failed on ${e.id}`);
+          assert.equal(matchesEvent(notAnd, e, s, scoresOf), matchesEvent(orNots, e, s, scoresOf), `event De Morgan (And) failed on ${e.id}`);
         }
 
         // Compiled SQLite obeys the same laws and agrees with match.ts.

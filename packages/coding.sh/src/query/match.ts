@@ -5,14 +5,30 @@
 // Session level: an event clause means "the session has an event that matches";
 // positive event clauses ANDed together must hold for the same event, and a
 // negated one means "no such event". Text means one event holds every word.
+import type { Score } from "../core/types.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { isTrialSession, type TrialSets } from "../core/trials.ts";
 import { searchableText, searchTerms, termMatches } from "../store/common.ts";
 import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
 
-/** Extra store context needed for clauses that cross-check other tables (`is:trial`). */
+/** Scores applicable to a session, read only when a query names `invariant:` or `is:violating`. */
+export type ScoresOf = (s: Session) => readonly Score[];
+
+/** Extra store context needed for clauses that cross-check other tables (`is:trial`, `invariant:`, `is:violating`). */
 export interface MatchContext {
   trial?: TrialSets;
+  scoresOf?: ScoresOf;
+}
+
+function resolveCtx(ctx?: MatchContext | ScoresOf): MatchContext | undefined {
+  return typeof ctx === "function" ? { scoresOf: ctx } : ctx;
+}
+
+/** Whether `sc` is an invariant violation score for session `s` (directly or via `s.runId`). */
+export function isInvariantViolationFor(sc: Score, s: Session): boolean {
+  if (sc.source !== "monitor" || sc.by !== "invariant" || sc.dataType !== "boolean" || sc.value !== false) return false;
+  if (sc.target === "session" && sc.targetId === s.id) return true;
+  return s.runId !== undefined && sc.target === "run" && sc.targetId === s.runId;
 }
 
 /** ASCII-only lower case, as SQLite's LIKE folds case. */
@@ -97,14 +113,29 @@ function numberMatches(c: Cmp, v: Value, x: unknown): boolean {
 }
 
 /** One clause on one row (a session for session keys, an event for event keys). */
-export function leafMatches(n: Leaf, row: Session | AgentEvent, ctx?: MatchContext): boolean {
-  if (n.t === "is" && n.name === "trial") return isTrialSession(row as Session, ctx?.trial);
+export function leafMatches(n: Leaf, row: Session | AgentEvent, ctx?: MatchContext | ScoresOf): boolean {
+  const resolved = resolveCtx(ctx);
+  if (n.t === "is" && n.name === "trial") return isTrialSession(row as Session, resolved?.trial);
+  if (n.t === "is" && n.name === "violating") {
+    const scoresOf = resolved?.scoresOf;
+    if (!scoresOf) return false;
+    const s = row as Session;
+    return scoresOf(s).some((sc) => isInvariantViolationFor(sc, s));
+  }
   if (n.t === "has" || n.t === "is") return (n.t === "has" ? HAS : IS)[n.name]!.get(row as Session);
   if (n.t === "text") {
     assertTextHasTerms(n);
     return textMatches(n.words, row as AgentEvent);
   }
   const def = KEYS.get(n.key)!;
+  if (n.key === "invariant") {
+    const scoresOf = resolved?.scoresOf;
+    if (!scoresOf) return false;
+    const s = row as Session;
+    const names = scoresOf(s).filter((sc) => isInvariantViolationFor(sc, s)).map((sc) => sc.name);
+    if (!names.length) return false;
+    return n.values.some((v) => names.some((name) => textValueMatches(def, v, name)));
+  }
   const xs = def.get(row as Session & AgentEvent);
   return n.values.some((v) => {
     if (def.type === "text") return xs.some((x) => textValueMatches(def, v, x));
@@ -125,7 +156,7 @@ export function textMatches(words: string[], e: AgentEvent): boolean {
 }
 
 /** The query on one event and its session (event level: `search --where`). */
-export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | undefined, ctx?: MatchContext): boolean {
+export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | undefined, ctx?: MatchContext | ScoresOf): boolean {
   if (!n) return true;
   switch (n.t) {
     case "and":
@@ -147,9 +178,10 @@ export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | un
 
 /**
  * The query on one session. `events` is called only when a clause needs them
- * (and at most once per session by the caller's cache).
+ * (and at most once per session by the caller's cache); `scoresOf` is called
+ * only when a clause names `invariant:` or `is:violating`.
  */
-export function matchesSession(n: Node | undefined, s: Session, events: () => AgentEvent[], ctx?: MatchContext): boolean {
+export function matchesSession(n: Node | undefined, s: Session, events: () => AgentEvent[], ctx?: MatchContext | ScoresOf): boolean {
   if (!n) return true;
   const anyEvent = (node: Node) => events().some((e) => matchesEvent(node, e, undefined, ctx));
   switch (n.t) {

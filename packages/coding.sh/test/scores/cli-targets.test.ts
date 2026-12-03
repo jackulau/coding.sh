@@ -14,7 +14,7 @@ const RUN: RunResult = { id: "run_01abc", taskId: "t1", bundleId: "b1", attempt:
 
 before(async () => {
   env = tmpEnv();
-  await seed(env.dataHome, { sessions: [session("sess-aaaa1111")] });
+  await seed(env.dataHome, { sessions: [session("sess-aaaa1111"), session("sess-fanout1", { runId: "fanout_01xyz" })] });
   const store = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
   try {
     await store.putRun(RUN);
@@ -39,13 +39,17 @@ describe("score targets and messages", () => {
     assert.equal(s?.comment, "x");
   });
 
-  test("run:<id> must name a stored run; a known one is scored", () => {
+  test("run:<id> accepts stored eval runs and fan-out session runIds, and rejects unknown ids", () => {
     const missing = cli(["score", "add", "run:does-not-exist", "human_preferred", "true"]);
     assert.equal(missing.status, 1, missing.stderr);
     assert.match(missing.stderr, /run not found: does-not-exist/);
     assert.equal(json(["score", "list", "--target", "run:does-not-exist"]).items.length, 0, "nothing stored");
     const known = json(["score", "add", `run:${RUN.id}`, "human_preferred", "true"]);
     assert.equal(known.score.targetId, RUN.id);
+    const fanout = json(["score", "add", "run:fanout_01xyz", "run-budget", "false", "--source", "monitor"]);
+    assert.equal(fanout.score.target, "run");
+    assert.equal(fanout.score.targetId, "fanout_01xyz");
+    assert.equal(fanout.score.value, false);
   });
 
   test("case:<id> must name a case in a dataset, as run:<id> must name a run", () => {

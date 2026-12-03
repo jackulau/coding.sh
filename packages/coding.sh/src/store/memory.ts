@@ -18,6 +18,7 @@ import type {
   SavedView,
   Score,
   ScoreConfig,
+  ScoreDeleteFilter,
   ScoreFilter,
   SearchHit,
   SearchOpts,
@@ -408,11 +409,40 @@ export class MemoryIndexStore implements IndexStore {
           (f.sessionId === undefined || s.sessionId === f.sessionId) &&
           (f.name === undefined || s.name === f.name) &&
           (f.source === undefined || s.source === f.source) &&
+          (f.by === undefined || s.by === f.by) &&
           (f.since === undefined || s.ts >= f.since) &&
           (f.until === undefined || s.ts < f.until),
       )
       .sort((a, b) => b.ts - a.ts || cmp(b.id, a.id));
     return (f.limit === undefined ? rows : rows.slice(0, Math.max(0, Math.floor(f.limit)))).map(clone);
+  }
+
+  async deleteScores(f: ScoreDeleteFilter): Promise<number> {
+    if (
+      f.id === undefined &&
+      f.target === undefined &&
+      f.targetId === undefined &&
+      f.name === undefined &&
+      f.source === undefined &&
+      f.by === undefined
+    ) {
+      throw new Error("deleteScores requires at least one filter field");
+    }
+    let deleted = 0;
+    for (const [id, s] of this.scores) {
+      if (
+        (f.id === undefined || s.id === f.id) &&
+        (f.target === undefined || s.target === f.target) &&
+        (f.targetId === undefined || s.targetId === f.targetId) &&
+        (f.name === undefined || s.name === f.name) &&
+        (f.source === undefined || s.source === f.source) &&
+        (f.by === undefined || s.by === f.by)
+      ) {
+        this.scores.delete(id);
+        deleted++;
+      }
+    }
+    return deleted;
   }
 
   async putScoreConfig(c: ScoreConfig): Promise<void> {

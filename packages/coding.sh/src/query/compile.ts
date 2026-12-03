@@ -10,7 +10,7 @@
 // `sessions s`): every clause applies to the event or its session. Semantics
 // match src/query/match.ts, the scan fallback.
 import { ftsQuery } from "../store/common.ts";
-import { globParts, HAS, IS, KEYS, levelOf, QueryError, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
+import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, QueryError, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
 
 export type Param = string | number;
 export interface Sql {
@@ -19,6 +19,8 @@ export interface Sql {
 }
 
 const esc = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
+/** ASCII-only lower case, matching SQLite's lower() / LIKE case folding and src/query/match.ts. */
+const asciiLower = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 /** LIKE pattern from a value: its wildcards → %, and %, _ and \ escaped (ESCAPE '\'). */
 function likePattern(v: Value): string {
   return v.kind === "glob" ? globParts(v).map(esc).join("%") : esc(v.raw);
@@ -50,8 +52,24 @@ class Compiler {
     return `${expr} ${OPS[c.op]} ${this.bind(v.n!)}`;
   }
 
+  /** `invariant:<name>`: violated invariant score on the session or its run (two EXISTS for `scores_invariant_viol`). */
+  private invariantCmp(c: Cmp): string {
+    const matchNames = () =>
+      or(
+        c.values.map((v) =>
+          v.kind === "glob"
+            ? `lower(sc.name) LIKE ${this.bind(asciiLower(likePattern(v)))} ESCAPE '\\'`
+            : `sc.name = ${this.bind(v.raw)}`,
+        ),
+      );
+    const sessionHit = `EXISTS (SELECT 1 FROM scores sc WHERE sc.target = 'session' AND sc.target_id = s.id AND ${INVARIANT_SCORE_PRED} AND ${matchNames()})`;
+    const runHit = `(s.run_id IS NOT NULL AND EXISTS (SELECT 1 FROM scores sc WHERE sc.target = 'run' AND sc.target_id = s.run_id AND ${INVARIANT_SCORE_PRED} AND ${matchNames()}))`;
+    return `(${sessionHit} OR ${runHit})`;
+  }
+
   /** A key clause; `negated` wraps nullable columns so NOT(NULL) reads as true, as in the scan. */
   cmp(c: Cmp, negated: boolean): string {
+    if (c.key === "invariant") return this.invariantCmp(c);
     const def = KEYS.get(c.key)!;
     if (def.multi) {
       const any = c.values.map((v) => this.valueSql(def, c, v, "j.value")).join(" OR ");

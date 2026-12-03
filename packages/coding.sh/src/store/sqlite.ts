@@ -21,6 +21,7 @@ import type {
   Score,
   SavedView,
   ScoreConfig,
+  ScoreDeleteFilter,
   ScoreFilter,
   SearchHit,
   SearchOpts,
@@ -597,6 +598,15 @@ CREATE INDEX review_items_session ON review_items(session_id);
     sql: `
 ALTER TABLE review_queues ADD COLUMN configs_json TEXT;
 ALTER TABLE review_items ADD COLUMN score_ids_json TEXT;
+`,
+  },
+  {
+    // Partial index for invariant violation queries (`--where invariant:<name>` and `is:violating`).
+    version: 17,
+    sql: `
+CREATE INDEX IF NOT EXISTS scores_invariant_viol
+  ON scores(target, target_id, name)
+  WHERE source = 'monitor' AND by = 'invariant' AND data_type = 'boolean' AND value = 0;
 `,
   },
 ];
@@ -1820,11 +1830,28 @@ export class SqliteIndexStore implements IndexStore {
     eq("session_id", f.sessionId);
     eq("name", f.name);
     eq("source", f.source);
+    eq("by", f.by);
     if (f.since !== undefined) where.push("ts >= ?"), params.push(f.since);
     if (f.until !== undefined) where.push("ts < ?"), params.push(f.until);
     let sql = `SELECT * FROM scores ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ts DESC, id DESC`;
     if (f.limit !== undefined) sql += " LIMIT ?", params.push(Math.max(0, Math.floor(f.limit)));
     return (this.db.prepare(sql).all(...params) as Row[]).map(rowToScore);
+  }
+
+  async deleteScores(f: ScoreDeleteFilter): Promise<number> {
+    const where: string[] = [];
+    const params: string[] = [];
+    const eq = (col: string, v: string | undefined) => {
+      if (v !== undefined) where.push(`${col} = ?`), params.push(v);
+    };
+    eq("id", f.id);
+    eq("target", f.target);
+    eq("target_id", f.targetId);
+    eq("name", f.name);
+    eq("source", f.source);
+    eq("by", f.by);
+    if (!where.length) throw new Error("deleteScores requires at least one filter field");
+    return Number(this.db.prepare(`DELETE FROM scores WHERE ${where.join(" AND ")}`).run(...params).changes);
   }
 
   async putScoreConfig(c: ScoreConfig): Promise<void> {

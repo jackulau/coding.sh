@@ -24,9 +24,14 @@ function compile(q: string): { sql: string; params: unknown[] } {
 
 describe("postgres --where compiler", () => {
   it("has SQL for every key, has: and is: value in coding.sh", () => {
-    for (const k of KEYS.keys()) assert.ok(KEY_SQL[k], `no SQL for ${k}`);
+    // Score-backed filters need the scores table, which this plugin does not store yet.
+    const scoreKeys = new Set(["invariant"]);
+    const scoreIs = new Set(["violating"]);
+    for (const k of KEYS.keys()) if (!scoreKeys.has(k)) assert.ok(KEY_SQL[k], `no SQL for ${k}`);
     for (const k of Object.keys(HAS)) assert.ok(HAS_SQL[k], `no SQL for has:${k}`);
-    for (const k of Object.keys(IS)) assert.ok(IS_SQL[k], `no SQL for is:${k}`);
+    for (const k of Object.keys(IS)) if (!scoreIs.has(k)) assert.ok(IS_SQL[k], `no SQL for is:${k}`);
+    assert.throws(() => compile("invariant:foo"), QueryUnsupported);
+    assert.throws(() => compile("is:violating"), QueryUnsupported);
   });
 
   it("compiles to one condition with numbered placeholders", () => {

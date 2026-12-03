@@ -423,6 +423,16 @@ const KEY_LIST: KeyDef[] = [
     get: (s) => [num(s.stats?.verification?.maxUnverifiedEdits)],
   },
   {
+    name: "invariant",
+    level: "session",
+    type: "text",
+    doc: "Violated invariant name (on the session or its run)",
+    example: "invariant:tests-before-done",
+    sql: [],
+    notNull: true,
+    get: () => [],
+  },
+  {
     name: "tokens",
     level: "session",
     type: "number",
@@ -492,6 +502,9 @@ export const HAS: Record<string, HasDef> = {
   title: { doc: "a title", sql: "(s.title IS NOT NULL AND s.title <> '')", get: (s) => !!s.title },
 };
 
+/** SQL predicate matching violated invariant rows in `scores` (uses partial index `scores_invariant_viol`). */
+export const INVARIANT_SCORE_PRED = "sc.source = 'monitor' AND sc.by = 'invariant' AND sc.data_type = 'boolean' AND sc.value = 0";
+
 export const IS: Record<string, HasDef> = {
   root: { doc: "a top-level session", sql: "(s.parent_session_id IS NULL)", get: (s) => s.parent?.sessionId === undefined },
   child: { doc: "a subagent session", sql: "(s.parent_session_id IS NOT NULL)", get: (s) => s.parent?.sessionId !== undefined },
@@ -499,6 +512,11 @@ export const IS: Record<string, HasDef> = {
   run: { doc: "has a run id (CODING_SH_RUN_ID: fan-out or trial)", sql: "(s.run_id IS NOT NULL)", get: (s) => s.runId !== undefined },
   trial: { doc: "from an eval, compare, exp, or bench trial", sql: sqliteTrialSql("s."), get: (s) => isTrialSession(s) },
   ended: { doc: "has an end", sql: "(s.ended_at IS NOT NULL)", get: (s) => s.endedAt !== undefined },
+  violating: {
+    doc: "has a violated invariant",
+    sql: `(EXISTS (SELECT 1 FROM scores sc WHERE sc.target = 'session' AND sc.target_id = s.id AND ${INVARIANT_SCORE_PRED}) OR (s.run_id IS NOT NULL AND EXISTS (SELECT 1 FROM scores sc WHERE sc.target = 'run' AND sc.target_id = s.run_id AND ${INVARIANT_SCORE_PRED})))`,
+    get: () => false,
+  },
 };
 
 /** Sort keys: started, or any number session key. */
@@ -1025,6 +1043,14 @@ export function usesTrial(n: Node | undefined): boolean {
   if (n.t === "and" || n.t === "or") return n.items.some(usesTrial);
   if (n.t === "not") return usesTrial(n.item);
   return n.t === "is" && n.name === "trial";
+}
+
+/** True when any clause reads invariant violation scores (`invariant:` or `is:violating`). */
+export function needsScores(n: Node | undefined): boolean {
+  if (!n) return false;
+  if (n.t === "and" || n.t === "or") return n.items.some(needsScores);
+  if (n.t === "not") return needsScores(n.item);
+  return (n.t === "cmp" && n.key === "invariant") || (n.t === "is" && n.name === "violating");
 }
 
 /**
