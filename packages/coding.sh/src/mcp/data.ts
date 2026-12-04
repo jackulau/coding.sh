@@ -3,7 +3,7 @@
 // test against the memory store.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import type { AgentEvent, IndexStore, Session, SessionFilter } from "../core/types.ts";
+import type { AgentEvent, IndexStore, Score, Session, SessionFilter } from "../core/types.ts";
 import type { CacheBreakCause, CostByTokenType } from "../schema/index.ts";
 import { CACHE_BREAK_FIX, CACHE_IDLE_FIX } from "../core/cache-breaks.ts";
 import { cacheBaseline, CACHE_BASELINE_NOTE } from "../core/cache-baselines.ts";
@@ -15,7 +15,7 @@ import { failureFlags, isBackfillEvent } from "../core/sessions.ts";
 import { weightsEventText } from "../core/weights.ts";
 import { waitKind } from "../core/wait-tools.ts";
 import { isAgentPromptMark } from "../core/waiting.ts";
-import { sortSessions } from "../query/match.ts";
+import { isInvariantViolationFor, sortSessions } from "../query/match.ts";
 import { QUERY_SCAN_CAP, sessionMatcher } from "../query/run.ts";
 import { repoGroup, windowsSpelling, type Node, type Query } from "../query/where.ts";
 import { isBare, repoPath } from "../core/git.ts";
@@ -134,6 +134,84 @@ export function sessionSummary(s: Session, now: number = Date.now()): SessionSum
     parentSessionId: s.parent?.sessionId,
     subagentType: s.parent?.type,
   };
+}
+
+// ------------------------------------------------------------ invariant violations
+
+export interface ViolationSummary extends Obj {
+  name: string;
+  scope: "session" | "run";
+  comment?: string;
+}
+
+export interface ViolationList {
+  violations: ViolationSummary[];
+  more: number;
+}
+
+/** Max violated invariants listed on one session summary or digest; `violationsMore` counts the rest. */
+export const VIOLATION_CAP = 20;
+
+const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+function formatViolations(scores: readonly Score[], s: Session, commentMax: number, cap = VIOLATION_CAP): ViolationList {
+  const matched = scores.filter((sc) => isInvariantViolationFor(sc, s));
+  if (!matched.length) return { violations: [], more: 0 };
+  matched.sort(
+    (a, b) =>
+      b.ts - a.ts ||
+      cmpStr(a.name, b.name) ||
+      (a.target === "session" ? 0 : 1) - (b.target === "session" ? 0 : 1) ||
+      cmpStr(a.id, b.id),
+  );
+  const violations = matched.slice(0, cap).map((sc): ViolationSummary => {
+    const comment = clip(sc.comment, commentMax);
+    const scope: "session" | "run" = sc.target === "run" ? "run" : "session";
+    return comment ? { name: sc.name, scope, comment } : { name: sc.name, scope };
+  });
+  return { violations, more: Math.max(0, matched.length - cap) };
+}
+
+/**
+ * Violated invariant monitor scores on `s` (direct session scores and, when `s.runId` is set,
+ * run-level scores), newest first then by name. Empty when the store does not keep scores.
+ */
+export async function sessionViolations(index: IndexStore, s: Session, opts: { commentMax?: number; cap?: number } = {}): Promise<ViolationList> {
+  if (!index.listScores) return { violations: [], more: 0 };
+  const [direct, fromRun] = await Promise.all([
+    index.listScores({ source: "monitor", by: "invariant", target: "session", targetId: s.id }),
+    s.runId !== undefined ? index.listScores({ source: "monitor", by: "invariant", target: "run", targetId: s.runId }) : Promise.resolve<Score[]>([]),
+  ]);
+  const all = fromRun.length ? [...direct, ...fromRun] : direct;
+  return formatViolations(all, s, opts.commentMax ?? 200, opts.cap ?? VIOLATION_CAP);
+}
+
+/**
+ * Violated invariant monitor scores for a page of sessions, fetched with targeted `(target, targetId)`
+ * lookups per session and unique `runId`. Returns an empty map when the store does not keep scores.
+ */
+export async function violationsBySession(index: IndexStore, sessions: readonly Session[], opts: { commentMax?: number; cap?: number } = {}): Promise<Map<string, ViolationList>> {
+  const out = new Map<string, ViolationList>();
+  if (!index.listScores || !sessions.length) return out;
+  const listScores = index.listScores.bind(index);
+  const runIds = [...new Set(sessions.map((s) => s.runId).filter((id): id is string => id !== undefined))];
+  const [perSession, perRun] = await Promise.all([
+    Promise.all(sessions.map((s) => listScores({ source: "monitor", by: "invariant", target: "session", targetId: s.id }))),
+    Promise.all(runIds.map((runId) => listScores({ source: "monitor", by: "invariant", target: "run", targetId: runId }))),
+  ]);
+  const byRun = new Map<string, Score[]>();
+  for (let i = 0; i < runIds.length; i++) byRun.set(runIds[i]!, perRun[i]!);
+  const commentMax = opts.commentMax ?? 160;
+  const cap = opts.cap ?? VIOLATION_CAP;
+  for (let i = 0; i < sessions.length; i++) {
+    const s = sessions[i]!;
+    const direct = perSession[i]!;
+    const fromRun = s.runId !== undefined ? (byRun.get(s.runId) ?? []) : [];
+    const all = fromRun.length ? [...direct, ...fromRun] : direct;
+    const list = formatViolations(all, s, commentMax, cap);
+    if (list.violations.length) out.set(s.id, list);
+  }
+  return out;
 }
 
 // ------------------------------------------------------------ filters

@@ -93,6 +93,7 @@ export function scoreTools(): ToolDef<ToolCtx>[] {
           sessionId: { type: "string", description: 'Session (and its events), or "latest".' },
           name: { type: "string", description: "Score name." },
           source: SOURCE,
+          by: { type: "string", description: "Scorer (e.g. invariant)." },
           since: { type: "string", description: "30m, 12h, 7d or a date." },
           limit: { type: "integer", minimum: 1, maximum: 200, default: 50, description: "Max rows." },
         },
@@ -109,6 +110,8 @@ export function scoreTools(): ToolDef<ToolCtx>[] {
         if (sid) f.sessionId = sid;
         if (typeof a.name === "string" && a.name) f.name = a.name;
         if (typeof a.source === "string") f.source = a.source as ScoreFilter["source"];
+        const by = typeof a.by === "string" ? a.by.trim() : "";
+        if (by) f.by = by;
         if (typeof a.since === "string" && a.since) {
           try {
             f.since = parseSince(a.since, c.now());
