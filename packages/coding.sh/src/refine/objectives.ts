@@ -65,6 +65,74 @@ export const DEFAULT_MAX_COST_RISE = 0.5;
 /** The smallest one-sided permutation p over n tasks is 2^−n: below 5 tasks no test reaches α = 0.05. */
 export const MIN_TASKS = 5;
 
+/**
+ * The fewest tasks that must improve for a one-sided sign-flip p below α. With
+ * u tasks improving, every sign assignment that keeps them positive sums at
+ * least as high as the observed one, so p ≥ 2^−u whatever the others did. The
+ * acceptance gate needs as many clean wins (its break-even share is ≥ 1/2).
+ */
+export function tasksToImprove(alpha: number): number {
+  let u = 0;
+  while (2 ** -u >= alpha && u < 1100) u++;
+  return u;
+}
+
+/** What a suite of `tasks` tasks can show before any round runs. */
+export interface SuiteFloor {
+  tasks: number;
+  alpha: number;
+  /**
+   * The smallest one-sided sign-flip p over the tasks: 2^−tasks. Above 20 tasks
+   * that holds only when every changed task moved by the same amount; otherwise
+   * `pairedPermutation` samples sign flips and its floor is `MC_MIN_P`.
+   */
+  minP: number;
+  /** Tasks that must improve for a keep (`tasksToImprove`). */
+  improve: number;
+  /** A cut climb (primary not `pass`): tasks with no change that `nonInferiority` needs to hold within the margin. */
+  hold?: number;
+  /** False when no round on this suite can keep anything. */
+  canKeep: boolean;
+}
+
+export function suiteFloor(tasks: number, o: { objectives: readonly Objective[]; margin: number; alpha?: number }): SuiteFloor {
+  const alpha = o.alpha ?? 0.05;
+  const minP = 2 ** -tasks;
+  // Size needs no test, so a smaller file keeps when quality holds: possible on
+  // fewer tasks than a test needs only if every task improving could hold.
+  const sizeHolds = tasks > 0 && alpha < 0.5 && o.objectives.includes("size") && nonInferiority(new Array<number>(tasks).fill(1), o.margin, { alpha }).nonInferior;
+  const primary = o.objectives[0] ?? "pass";
+  const floor: SuiteFloor = { tasks, alpha, minP, improve: tasksToImprove(alpha), canKeep: minP < alpha || sizeHolds };
+  if (primary !== "pass") floor.hold = nonInferiorityTasksNeeded(o.margin, alpha);
+  return floor;
+}
+
+const pText = (p: number) => (p >= 0.001 ? p.toFixed(3) : p.toExponential(1));
+/** `pairedPermutation` enumerates every sign flip up to this many tasks (its default `exactMaxN`). */
+const EXACT_MAX_TASKS = 20;
+/** Above that it samples 20,000 sign flips, so p is at least 1/20,001 unless every changed task moved by the same amount. */
+const MC_MIN_P = 1 / 20_001;
+/** The smallest one-sided p a suite of n tasks can reach, in words. */
+const minPText = (n: number) =>
+  n <= EXACT_MAX_TASKS
+    ? `2^-${n} = ${pText(2 ** -n)}`
+    : `2^-${n} = ${pText(2 ** -n)} when every changed task moved by the same amount, else ${pText(MC_MIN_P)} (above ${EXACT_MAX_TASKS} tasks the test samples 20,000 sign flips)`;
+/** How many tasks with no change a hold within the margin takes, in words; `need` is `nonInferiorityTasksNeeded`. */
+const holdTasksText = (margin: number, need: number) =>
+  Number.isFinite(need) ? `with no change on any task that takes ${need} tasks` : margin > 0 ? "with no change on any task that takes over a million tasks" : "with a margin of 0 no number of tasks can show it";
+
+/** The dry run's line: the smallest p the suite can reach, the tasks a keep needs, and for a cut the hold's cost. */
+export function suiteFloorLine(f: SuiteFloor, margin: number): string {
+  const head = `Floor: ${f.tasks} task${f.tasks === 1 ? "" : "s"}, so the smallest one-sided p is ${minPText(f.tasks)}`;
+  const need = `a significant gain needs at least ${f.improve} tasks to improve`;
+  if (!f.canKeep) return `${head}, not below α ${f.alpha}: no round can keep anything (${need})`;
+  const hold =
+    f.hold === undefined
+      ? ""
+      : `. A cut is kept on efficiency only when the pass rate also holds within ${(margin * 100).toFixed(1)} pts: ${holdTasksText(margin, f.hold)}${Number.isFinite(f.hold) && f.tasks < f.hold ? `, and this suite has ${f.tasks}` : ""}`;
+  return `${head} (α ${f.alpha}); ${need}${hold}`;
+}
+
 /** One run of the agent on one task. A measure is absent when the run did not report it. */
 export interface RunPoint {
   pass: boolean;
@@ -312,13 +380,27 @@ export function judgeObjectives(pairs: readonly TaskPair[], o: ObjectiveOpts): O
   if (o.size === undefined && objectives.includes("size")) warnings.push("harness size: unknown for these arms");
 
   const reasons: string[] = [];
-  const qText = `pass rate ${(q.base * 100).toFixed(0)}% → ${(q.cand * 100).toFixed(0)}% (${pts(q.mean)} per task [${pts(q.lo)}, ${pts(q.hi)}], one-sided lower bound ${pts(q.lower)} vs margin −${(o.margin * 100).toFixed(1)} pts, hold p ${q.pHold.toFixed(3)})`;
+  const qText = `pass rate ${(q.base * 100).toFixed(0)}% → ${(q.cand * 100).toFixed(0)}% (${pts(q.mean)} per task, bootstrap 95% [${pts(q.lo)}, ${pts(q.hi)}], one-sided lower bound ${pts(q.lower)} vs margin −${(o.margin * 100).toFixed(1)} pts, hold p ${q.pHold.toFixed(3)})`;
   const better = metrics.filter((m) => m.better);
   const worse = metrics.filter((m) => m.worse);
   const mText = (m: MetricResult) => `${OBJECTIVE_LABEL[m.objective]} ${pct(m.relative)}${m.objective === "size" ? "" : ` [${pct(m.lo)}, ${pct(m.hi)}], p ${m.p === undefined ? "—" : m.p.toFixed(3)}`}${m.better && m.pHolm !== undefined ? ` (${holmText}: p ${m.pHolm.toFixed(3)})` : ""}`;
   const lostText = lost.length ? `${lost.map(mText).join("; ")}: significant alone, not after ${holmText} (p ${lost.map((m) => m.pHolm!.toFixed(3)).join(", ")})` : "";
   const gains = taskGains(pairs, primary, o.size);
-  const out = (verdict: ObjectiveVerdict, branch?: "quality" | "efficiency", trade?: ObjectiveDecision["trade"]): ObjectiveDecision => ({ verdict, ...(branch ? { branch } : {}), reasons, quality: q, metrics, warnings, gains, ...(trade ? { trade } : {}) });
+  // The pass rate rose when the change prints as at least +0.1 pts, not float noise.
+  const rose = q.mean * 100 >= 0.05;
+  // A round whose pass rate did not rise significantly: say whether it rose, how
+  // many tasks moved, the sign-flip p that decides, and what this suite can reach.
+  const passText = (): string => {
+    const passGains = primary === "pass" ? gains : taskGains(pairs, "pass");
+    const up = passGains.filter((g) => g > 0).length;
+    const down = passGains.filter((g) => g < 0).length;
+    const need = tasksToImprove(alpha);
+    const head = `pass rate ${rose ? `rose ${pts(q.mean)} per task but not significantly` : `did not rise (${pts(q.mean)} per task)`}: ${up} of ${q.n} task${q.n === 1 ? "" : "s"} improved, ${down} got worse, sign-flip p ${q.p.toFixed(3)}, not below α ${alpha} (this test decides, not the bootstrap interval)`;
+    const floor = `The smallest p ${q.n} task${q.n === 1 ? "" : "s"} can reach is ${minPText(q.n)}`;
+    if (q.n < need) return `${head}. ${floor}: a significant gain needs at least ${need} tasks to improve, so add tasks`;
+    return `${head}. ${floor}${up < need ? `, and a significant gain needs at least ${need} of ${q.n} to improve${rose ? ": add tasks or trials" : ""}` : ""}`;
+  };
+  const out =(verdict: ObjectiveVerdict, branch?: "quality" | "efficiency", trade?: ObjectiveDecision["trade"]): ObjectiveDecision => ({ verdict, ...(branch ? { branch } : {}), reasons, quality: q, metrics, warnings, gains, ...(trade ? { trade } : {}) });
 
   if (!q.n) {
     reasons.push("no task ran in both arms");
@@ -339,7 +421,7 @@ export function judgeObjectives(pairs: readonly TaskPair[], o: ObjectiveOpts): O
     const limit = o.maxCostRise ?? DEFAULT_MAX_COST_RISE;
     const over = worse.filter((m) => m.relative > limit);
     const limitText = Number.isFinite(limit) ? `(limit ${pct(limit)})` : "(no limit)";
-    const gain = `${pts(q.mean)} per task [${pts(q.lo)}, ${pts(q.hi)}], ${q.better ? `p ${q.p.toFixed(3)}` : "the acceptance gate says ship"}`;
+    const gain = `${pts(q.mean)} per task, bootstrap 95% [${pts(q.lo)}, ${pts(q.hi)}], ${q.better ? `p ${q.p.toFixed(3)}` : "the acceptance gate says ship"}`;
     const trade = { limit, rose: worse.map((m) => m.objective as Exclude<Objective, "pass">), within: !over.length };
     if (over.length) {
       reasons.push(`cost rose past the limit: ${over.map(mText).join("; ")} ${limitText} for ${gain}`, qText);
@@ -367,11 +449,17 @@ export function judgeObjectives(pairs: readonly TaskPair[], o: ObjectiveOpts): O
     // quality loss. Say so, and when something is cheaper or faster, that the
     // win is real but unprovable here — the common outcome on a small suite.
     reasons.push(
-      `quality not shown to hold: ${qText}`,
+      // A pass-rate rise reads as one in a cut climb too; with none, the hold is what failed.
+      ...(primary === "pass" || rose ? [passText(), qText] : [`quality not shown to hold: ${qText}`]),
       ...better.map((m) => `${mText(m)}, but the quality interval is too wide to adopt it within the margin at ${q.n} task${q.n === 1 ? "" : "s"}: add tasks or trials`),
     );
     const need = nonInferiorityTasksNeeded(o.margin, alpha);
-    const floor = q.n < need ? ` (with no change on any task, a hold within ${(o.margin * 100).toFixed(1)} pts needs ${Number.isFinite(need) ? need : "over a million"} tasks)` : "";
+    const floor =
+      q.n >= need
+        ? ""
+        : o.margin > 0
+          ? ` (with no change on any task, a hold within ${(o.margin * 100).toFixed(1)} pts needs ${Number.isFinite(need) ? need : "over a million"} tasks)`
+          : " (with a margin of 0 no number of tasks can show a hold)";
     const why = `the quality lower bound ${pts(q.lower)} is below the −${(o.margin * 100).toFixed(1)} pt margin${floor}`;
     if (better.length) warnings.push(`${why}, so this cheaper or faster candidate can't be adopted yet: add tasks or trials to narrow the interval, or raise --margin if the drop is acceptable`);
     return out("inconclusive");
@@ -385,7 +473,13 @@ export function judgeObjectives(pairs: readonly TaskPair[], o: ObjectiveOpts): O
     return out("keep", "efficiency");
   }
   const tried = metrics.length ? metrics.map(mText).join("; ") : "no efficiency objective listed";
-  reasons.push(`quality held but nothing listed got significantly better by ${(o.minGain * 100).toFixed(0)}%${tested.length > 1 ? ` after ${holmText}` : ""}: ${tried}`, qText);
+  const nothing = `nothing listed got significantly better by ${(o.minGain * 100).toFixed(0)}%${tested.length > 1 ? ` after ${holmText}` : ""}: ${tried}`;
+  if (primary === "pass") {
+    reasons.push(passText());
+    if (metrics.length) reasons.push(`quality held, but ${nothing}`);
+    reasons.push(qText);
+  }
+  else reasons.push(`quality held but ${nothing}`, qText);
   if (lostText) reasons.push(lostText);
   return out("inconclusive");
 }

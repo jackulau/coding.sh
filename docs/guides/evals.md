@@ -3057,7 +3057,7 @@ agent loads). The pass rate is always judged. A candidate is:
   test over tasks), or the gate says "Ship it", and no listed objective rose past
   `--max-cost-rise` (default 50%, or `refine.maxCostRise` in config). A gain beyond noise outranks
   a cost, token, time, turn or size rise up to that limit, and the verdict prints the trade:
-  `quality improved: +33.3 pts per task [+33.3 pts, +33.3 pts], p 0.016, for cost / run +20% [+20%, +20%], p 0.016 (limit +50%)`.
+  `quality improved: +33.3 pts per task, bootstrap 95% [+33.3 pts, +33.3 pts], p 0.016, for cost / run +20% [+20%, +20%], p 0.016 (limit +50%)`.
   A rise past the limit rejects the candidate (`cost rose past the limit: …`), and
   `--max-cost-rise none` removes the limit. Only a rise that is itself significant counts, and it
   is compared with the limit by its point estimate;
@@ -3080,6 +3080,22 @@ A measure decides only when at least 80% of each arm's runs reported it: cost an
 captured sessions, so run `coding.sh init` for the agent first. With fewer than 5 tasks no
 one-sided test can reach significance, so nothing is kept on quality or on efficiency (a smaller
 file with the same passes too), and the round says so.
+
+The sign-flip test decides; the 95% interval next to a pass-rate change is a bootstrap interval, so
+on a few tasks it can exclude zero while p is not below 0.05. When the pass rate rose but not
+significantly, the reason gives the change, how many tasks improved and got worse, p, and the
+smallest p the suite can reach, in a cut climb as well: `pass rate rose +50.0 pts per task but not significantly: 4 of 6
+tasks improved, 0 got worse, sign-flip p 0.063, not below α 0.05 (this test decides, not the
+bootstrap interval). The smallest p 6 tasks can reach is 2^-6 = 0.016, and a significant gain needs
+at least 5 of 6 to improve: add tasks or trials`. Up to 20 tasks the test is exact and that
+smallest p is 2^-n. Above 20 it samples 20,000 sign flips, so it is about 5.0e-5 unless every task
+that changed moved by the same amount.
+
+A dry run prints this floor before anything is spent: `Floor: 8 tasks, so the smallest one-sided p
+is 2^-8 = 0.004 (α 0.05); a significant gain needs at least 5 tasks to improve`. When the primary is
+not `pass`, it adds how many tasks a hold within `--margin` takes, since a cut is kept on
+efficiency only when the pass rate holds. With `--margin 0` no number of tasks can show a hold. On a suite where no round can keep
+anything (fewer than 5 tasks at α 0.05), `--until-plateau` is refused before any run.
 
 The Holm correction multiplies the smallest p, 2^-n over n tasks, by the number of sampled measures
 listed. At 6 tasks, 3 measures can still reach 0.05 (3/64) and 4 cannot; the round warns when no
@@ -3152,10 +3168,14 @@ Pareto front (pass rate vs cost / run): r_5f83c31fad (round 1, not kept): 0% pas
 climb: still gaining after 3 rounds (log wealth -0.17 of 3.00; a flat plateau needs at least 21 rounds to show at this suite size)
 ```
 
-This log was recorded before the hold test changed and before the Holm correction. It held
-quality on 6 tied tasks (`hold p 0.016`), which says nothing about a task that lost by chance in a
-tie, and kept round 2 on cost / run alone at p 0.031. On 6 tasks the climb now reports rounds 2 and
-3 as `inconclusive`, with a warning that a hold within 2 pts needs 411 tasks.
+This log was recorded before the hold test changed, before the Holm correction and before the
+interval was labeled bootstrap, and its reasons are in that older format. It held quality on 6 tied
+tasks (`hold p 0.016`), which says nothing about a task that lost by chance in a tie, and kept
+round 2 on cost / run alone at p 0.031. On the same 6 tied tasks the climb now reports rounds 2 and
+3 as `inconclusive`, with a warning that a hold within 2 pts needs 411 tasks. The quality part of
+each reason now reads `quality not shown to hold: pass rate 100% → 100% (+0.0 pts per task,
+bootstrap 95% [+0.0 pts, +0.0 pts], one-sided lower bound -100.0 pts vs margin −2.0 pts, hold p
+1.000)`.
 
 ### Canary re-test
 

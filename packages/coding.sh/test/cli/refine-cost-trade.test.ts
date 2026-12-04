@@ -157,7 +157,7 @@ describe("refine test --suite: a pass-rate gain against a cost rise", () => {
     assert.ok(a.objectives.quality.better);
     assert.ok(Math.abs(a.objectives.quality.mean - 1 / 3) < 1e-9);
     assert.ok(cost(a).worse && Math.abs(cost(a).relative - 0.2) < 1e-9, "the cost rise is beyond noise too");
-    assert.match(a.reasons[0]!, /^quality improved: \+33\.3 pts per task \[\+33\.3 pts, \+33\.3 pts\], p 0\.016, for cost \/ run \+20% \[\+20%, \+20%\], p 0\.016 \(limit \+50%\)$/);
+    assert.match(a.reasons[0]!, /^quality improved: \+33\.3 pts per task, bootstrap 95% \[\+33\.3 pts, \+33\.3 pts\], p 0\.016, for cost \/ run \+20% \[\+20%, \+20%\], p 0\.016 \(limit \+50%\)$/);
     assert.deepEqual(a.objectives.trade, { limit: 0.5, rose: ["cost"], within: true });
     assert.equal(a.objectives.maxCostRise, 0.5);
 
@@ -176,7 +176,7 @@ describe("refine test --suite: a pass-rate gain against a cost rise", () => {
     // The same candidate with a wider limit is kept, and the text verdict prints the trade.
     const wide = cli(["refine", "test", gain80, "--suite", "chores", "--objective", "pass,cost", "--max-cost-rise", "100%", "--yes"]);
     assert.equal(wide.status, 0, wide.stdout + wide.stderr);
-    assert.match(wide.stdout, /verdict {4}keep \(quality\): quality improved: \+33\.3 pts per task \[\+33\.3 pts, \+33\.3 pts\], p 0\.016, for cost \/ run \+80% \[\+80%, \+80%\], p 0\.016 \(limit \+100%\)/);
+    assert.match(wide.stdout, /verdict {4}keep \(quality\): quality improved: \+33\.3 pts per task, bootstrap 95% \[\+33\.3 pts, \+33\.3 pts\], p 0\.016, for cost \/ run \+80% \[\+80%, \+80%\], p 0\.016 \(limit \+100%\)/);
   });
 
   it("reads the limit from refine.maxCostRise, and a repo config may only lower it", (t) => {

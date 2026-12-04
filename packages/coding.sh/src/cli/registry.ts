@@ -2514,7 +2514,7 @@ export const COMMANDS: CommandSpec[] = [
         flags: [
           { name: "rounds", type: "number", value: "<N>", desc: "Most rounds (default: 3, none with --until-plateau)" },
           { name: "candidate", type: "list", value: "<FILE|r_…>", desc: "Test these in order instead of asking the proposer (repeatable)" },
-          { name: "until-plateau", type: "boolean", desc: "With --suite: keep climbing until the e-detector says the climb stopped gaining; --resume continues an interrupted round" },
+          { name: "until-plateau", type: "boolean", desc: "With --suite: keep climbing until the e-detector says the climb stopped gaining; --resume continues an interrupted round. Refused on a suite too small for any round to keep an edit" },
           PROPOSER_MODEL,
           REFINE_MINED,
           PROPOSER_COMMAND,
