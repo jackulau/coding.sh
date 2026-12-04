@@ -70,6 +70,8 @@ export function paths(env: NodeJS.ProcessEnv = process.env) {
     installs: r + "installs.json",
     /** Monitors and their cursors, spend and last errors (src/monitor, `coding.sh monitor`). */
     monitors: r + "monitors.json",
+    /** User-level runtime invariants (`coding.sh invariants`, src/invariants). */
+    invariants: r + "invariants.toml",
     /** Alert definitions, their states and their signing secrets (src/alerts, `coding.sh alert`); mode 600. */
     alerts: r + "alerts.json",
     /** The running `coding.sh proxy` (pid, url); see proxy/state.ts. */

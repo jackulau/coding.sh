@@ -102,6 +102,7 @@ export const NIGHTLY: Readonly<Record<string, Knobs>> = {
   "ingest-torn-3": { bound: 1 },
   // As ingest-torn-1, over its own fixtures: 3,592 fresh fragments and 72 cases.
   "ingest-torn-4": { bound: 1 },
+  "invariants-prop": { runs: 1000 },
   "lock-code": {},
   // About 1 minute and 3 GB of heap.
   "lock-model": { bound: 2 },

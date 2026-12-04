@@ -20,8 +20,7 @@ One run of your agent, from the first prompt to the end: a Claude Code conversat
 thread, one trace from your own agent, or one `coding.sh run -- <command>`.
 
 - In the viewer: a row in the session list, a link to its timeline.
-- A session opens on its first failing step, or on its first prompt when nothing failed. First
-  failure in the header, or `F`, goes back to it. A link to a step opens on that step.
+- A session opens on its first failing step (else its first prompt); `F` or First failure jumps back, and a step link opens that step.
 - In the CLI: `coding.sh sessions` lists sessions, and `coding.sh show <id>` prints one.
 - [`stats`](reference/api.md#get-apisessionsid) adds `stats.prs`, `stats.retrieval`, `stats.waits`,
   `stats.turnsByModel`, `stats.edits`, `stats.shells` and `stats.failedSubagents`.
@@ -38,13 +37,10 @@ One prompt and everything the agent does until it hands control back to you.
   first line and its time into the session.
 - In the viewer: `}` and `{` move to the next and previous turn. The strip beside the step list marks
   where each turn starts.
-- In the viewer, a session of more than three turns starts with each finished turn folded to one
-  row: its prompt, what it did ("read 6 files, 2 edits +40 −12"), tool calls, errors and length.
-- A turn with a failure and the last turn stay open. Enter or a click unfolds a turn; Enter or `←`
-  on an open turn's row folds it.
+- Sessions over three turns start with finished turns folded to one summary row (prompt, edits, tool calls, errors, length).
+- Failed turns and the last turn stay open; Enter or click unfolds, Enter or `←` folds.
 - `z` shows every step; the viewer remembers it.
-- In the viewer: Chat, beside Steps (or `v`), shows only the prompts and replies, in full.
-  It is remembered and kept in the link (`?view=chat`).
+- Chat (`v`, `?view=chat`) shows only prompts and replies in full.
 - In Chat, `}` and `{` move between prompts, and `j` and `k` between messages.
 - In Chat, one line per turn counts its other steps ("4 steps · read 2 files, 1 command") and
   opens Steps at that turn.
@@ -195,6 +191,13 @@ A grader that asks a model. Trust it only after you check it against your own pa
 
 A judge rubric or a command that scores each new session once, after it ends. See the
 [CLI reference](https://coding.sh/docs/cli/monitor).
+
+### Invariant
+
+A compiled rule in `.coding.sh/invariants.toml` or `~/.coding.sh/invariants.toml` checking sessions
+(predicates, `--where`, scoped `paths`) or groups (`run`, `tree`, `workflow`) on ingest and serve,
+stored as boolean monitor scores (`by: "invariant"`). See
+[`coding.sh invariants`](reference/cli.md#codingsh-invariants).
 
 ## Which one to use
 
