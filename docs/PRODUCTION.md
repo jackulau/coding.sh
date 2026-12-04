@@ -163,7 +163,9 @@ pushed into the production DB. An explicit `coding.sh ingest --store …` still 
   Helpers: `scopeEvents(events, project)` and `scopeSessionId` in `src/server/project.ts`.
 - Native-ingest event ids are stored as `hashParts("sdk", project, clientId)`, and `parentId` gets the
   same transform. Projects cannot collide, and a retry still maps to the same id. OTLP ids already
-  derive from traceId+spanId.
+  derive from traceId+spanId. Two senders in one project that pick the same client id map to the same
+  stored id: the second event is reported in `rejected` and counted as `result="conflict"`, not
+  dropped as a duplicate, when its session or kind differs from the stored event.
 - `buildSession` copies `project` from the events. `SessionFilter.project` and `search(…, {project})`
   are added. `coding.sh sessions|search --project` and the MCP tools take an optional `project` argument.
 - Projects partition data, keys and retention. They are **not** a hard boundary between mutually
@@ -244,7 +246,7 @@ In serve, an `llm.call` that has tokens but no `costUsd` gets
 **Prometheus metrics.** Label values are bounded by the configured projects.
 
 - `coding_sh_http_requests_total{route,status}`
-- `coding_sh_ingest_events_total{project,result="inserted|duplicate|rejected"}`
+- `coding_sh_ingest_events_total{project,result="inserted|duplicate|conflict|rejected"}`
 - `coding_sh_ingest_throttled_total{project}`
 - `coding_sh_ingest_auth_failures_total{route}`
 - `coding_sh_queue_events`, `coding_sh_queue_bytes`

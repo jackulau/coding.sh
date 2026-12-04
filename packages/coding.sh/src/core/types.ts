@@ -412,6 +412,12 @@ export interface IndexStore {
   /** Up to `limit` events whose id starts with `prefix`, sorted by id (`coding.sh diff-calls`, `exp replay`). */
   eventsByIdPrefix?(prefix: string, limit: number): Promise<AgentEvent[]>;
   /**
+   * The session and kind of each stored event among `ids`, in one read; ids not stored
+   * are left out, in any order. Serve's ingest uses it to tell a resent event from another
+   * event with the same id; without it, it reads the events of each session involved.
+   */
+  eventKeys?(ids: string[]): Promise<{ id: string; sessionId: string; kind: string }[]>;
+  /**
    * How many sessions name each of `parentIds` as their parent (only in one
    * project when given), in one query. Ids with no children may be left out.
    * The viewer's session list uses it; without it, one listSessions per row.

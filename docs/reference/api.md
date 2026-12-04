@@ -181,7 +181,7 @@ Each event needs these fields:
 | Field | Rule |
 |---|---|
 | `v` | `0` |
-| `id` | 1-128 printable ASCII characters, unique per project. A resend with the same id inserts nothing |
+| `id` | 1-128 printable ASCII characters, unique per project. A resend with the same id inserts nothing. An id already stored for another event is rejected (see below) |
 | `sessionId` | 1-200 characters, no control characters |
 | `kind` | One of the kinds below |
 | `ts` | Epoch milliseconds, no later than now plus one day |
@@ -236,6 +236,11 @@ EOF
 
 A 200 means the events are committed. `accepted` counts valid events, `inserted` the ones that were
 new (sending the same batch again gives `"inserted":0`), and `rejected` lists invalid events by index.
+
+An event whose id is already stored for another event (one in another session, or of another
+`kind`) is not stored. It is listed in `rejected`, and `accepted` leaves it out. An event with the
+same id, session and `kind` counts as a resend, even when its `ts` or other fields differ: it is not
+stored and not listed in `rejected`.
 
 Browsers: a request with an `Origin` header is refused (403) unless that origin is listed in
 `serve.cors_origins`. An allowed origin gets `Access-Control-Allow-Origin` on every answer, errors
@@ -464,6 +469,7 @@ coding_sh_http_requests_total{route="/v1/traces",status="200"} 2
 # TYPE coding_sh_ingest_events_total counter
 coding_sh_ingest_events_total{project="team",result="inserted"} 26
 coding_sh_ingest_events_total{project="team",result="duplicate"} 17
+coding_sh_ingest_events_total{project="team",result="conflict"} 1
 coding_sh_ingest_events_total{project="team",result="rejected"} 2
 coding_sh_queue_events 0
 coding_sh_writer_lock_held 1

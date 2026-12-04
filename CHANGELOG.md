@@ -61,6 +61,7 @@ grouped by area, with links to the docs for the details.
 - **Proofs.** Fixed adjacent character literal scanning in scanProof, whitespace-stripped hatch cancellation and zero deltas in readProofDiff, and self-move state erasure in moveFile (uncovered by the new proof property verification suite). ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#reviewing-formal-proofs))
 - **Serve.** A read key scoped to one project no longer reads another project's blobs from `/api/blobs/<sha256>` or through the refs of a model call in `/api/calls/<id>`. It names a session of its project whose events hold the blob (`?session=`); any other blob answers 404, as if not stored. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/api.md#get-apiblobssha256))
 - **Privacy.** A full-mode sink and serve's full-mode forward now send home paths with `~` in place of the home folder, so `/Users/<name>`, `/home/<name>`, `C:\Users\<name>` and this machine's home no longer carry your user name. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#home-paths-and-blobs))
+- **Serve.** Two senders that share an ingest key and pick the same event id no longer lose an event silently when the events differ in session or kind: serve lists the second event in `rejected` and counts it as `result="conflict"` on `/metrics`. Same id, session and kind is still a resend, even with a new ts. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/api.md#post-v1ingest))
 
 ## [0.1.8] - 2026-11-28
 

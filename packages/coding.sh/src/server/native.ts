@@ -10,6 +10,8 @@ import { sdkEventId } from "./project.ts";
 export interface NativeBatch {
   /** Valid events, ids already mapped to `hashParts("sdk", project, clientId)`; project set by the queue. */
   events: AgentEvent[];
+  /** Per valid event: its index in the body's events and the id the client sent. */
+  sources: { index: number; clientId: string }[];
   rejected: { index: number; error: string }[];
 }
 
@@ -67,6 +69,7 @@ export function parseNativeBatch(body: unknown, project: string, now = Date.now(
   const service = typeof body.service === "string" ? kebab(body.service).slice(0, 100) : "";
   const agent = service || "sdk";
   const events: AgentEvent[] = [];
+  const sources: NativeBatch["sources"] = [];
   const rejected: NativeBatch["rejected"] = [];
   body.events.forEach((raw, index) => {
     const why = invalid(raw, now);
@@ -95,6 +98,7 @@ export function parseNativeBatch(body: unknown, project: string, now = Date.now(
     }
     if (isObj(e.repo) && typeof e.repo.root === "string") out.repo = e.repo as unknown as AgentEvent["repo"];
     events.push(out);
+    sources.push({ index, clientId: e.id as string });
   });
-  return { events, rejected };
+  return { events, sources, rejected };
 }

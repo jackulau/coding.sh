@@ -36,6 +36,19 @@ export interface EntryResult {
   /** OTLP spans/log records the mapper rejected. */
   rejected: number;
   message: string;
+  /**
+   * Native events (indexes into the entry's events) whose id was already stored for
+   * another event (see idConflicts): they were not stored. Empty for OTLP.
+   */
+  conflicts: number[];
+}
+
+/** See IngestQueue.idConflicts. */
+interface IdConflicts {
+  at: number[][];
+  owned: number[];
+  events: Set<AgentEvent>;
+  older: Set<string>;
 }
 
 /** One request's share of a committed tick (see IngestQueueOptions.onCommit). */
@@ -346,6 +359,66 @@ export class IngestQueue {
     return { events, rejected, message };
   }
 
+  /**
+   * The native events the store did not take because their id was already
+   * stored for another event: one in another session, or of another kind. Two
+   * senders that share a key and set their own ids map to the same stored id
+   * (sdkEventId), and the second one's event would otherwise be dropped as a
+   * duplicate. A resend of the same event matches what is stored and stays a
+   * plain duplicate, also when it stamps a new ts (a client's retry may).
+   * Payloads are not compared: pricing can change them after the write.
+   *
+   * Runs only for a tick whose put skipped some event. It checks every native
+   * event of the tick except those `inserted` (putEventsReturningIds) names,
+   * with one eventKeys read, or without it one listEvents per session of a
+   * checked event. `at[i]` holds request i's conflicts (indexes into its events),
+   * `events` the conflicting events, `owned[i]` how many of request i's were the
+   * tick's first copy of their id, and `older` those ids: their stored event is
+   * older than the tick. A failed read reports no conflict.
+   */
+  private async idConflicts(batch: Pending[], prepared: { events: AgentEvent[] }[], inserted: Set<string> | undefined): Promise<IdConflicts | undefined> {
+    const { store, log } = this.o;
+    const check: { i: number; j: number; e: AgentEvent; first: boolean }[] = [];
+    const claimed = new Set<string>();
+    prepared.forEach((r, i) => {
+      const native = batch[i]!.entry.kind === "native";
+      r.events.forEach((e, j) => {
+        // Claimed in the order the put's batch was formed: the first copy of an id is the one written.
+        const first = !claimed.has(e.id);
+        claimed.add(e.id);
+        if (native && !(first && inserted?.has(e.id))) check.push({ i, j, e, first });
+      });
+    });
+    if (!check.length) return undefined;
+    const out: IdConflicts = { at: batch.map(() => []), owned: batch.map(() => 0), events: new Set(), older: new Set() };
+    try {
+      let stored: (e: AgentEvent) => { sessionId: string; kind: string } | undefined;
+      if (store.eventKeys) {
+        const keys = new Map((await store.eventKeys([...new Set(check.map((c) => c.e.id))])).map((k) => [k.id, k]));
+        // Not stored at all (removed since the put): nothing to tell apart.
+        stored = (e) => keys.get(e.id) ?? e;
+      } else {
+        const bySession = new Map<string, Map<string, AgentEvent>>();
+        for (const sid of new Set(check.map((c) => c.e.sessionId))) bySession.set(sid, new Map((await store.listEvents(sid)).map((x) => [x.id, x])));
+        // Not in its own session: the stored event with that id is in another one.
+        stored = (e) => bySession.get(e.sessionId)!.get(e.id);
+      }
+      for (const { i, j, e, first } of check) {
+        const s = stored(e);
+        if (s && s.sessionId === e.sessionId && s.kind === e.kind) continue;
+        out.at[i]!.push(j);
+        out.events.add(e);
+        if (!first) continue;
+        out.owned[i]!++;
+        out.older.add(e.id);
+      }
+    } catch (err) {
+      log?.error("event id conflict check failed", { error: (err as Error).message });
+      return undefined;
+    }
+    return out.events.size ? out : undefined;
+  }
+
   private async tick(batch: Pending[]): Promise<void> {
     const started = performance.now();
     const { store, metrics, log } = this.o;
@@ -357,8 +430,10 @@ export class IngestQueue {
       // Ids repeated inside one tick are written once; the first request owns them.
       const seen = new Set<string>();
       const unique: AgentEvent[] = [];
+      let total = 0;
       const owned = prepared.map((r) => {
         let n = 0;
+        total += r.events.length;
         for (const e of r.events) {
           if (seen.has(e.id)) continue;
           seen.add(e.id);
@@ -388,30 +463,41 @@ export class IngestQueue {
       const rebuilt = await rebuildSessions(store, this.dirty);
       this.dirty.clear();
       if (dirtyKv) await store.kvSet!(DIRTY_KEY, undefined);
+      // Only a tick whose put skipped some event can hold a conflict. Only putEventsReturningIds
+      // names what was inserted exactly: InsertedEvents' read covers the batch's own sessions only.
+      const conflicts = inserted === total ? undefined : await this.idConflicts(batch, prepared, store.putEventsReturningIds ? newIds : undefined);
+      // Each request's events as stored: without its conflicts.
+      const kept = prepared.map((r) => (conflicts ? r.events.filter((e) => !conflicts.events.has(e)) : r.events));
 
       // One putEvents per tick reports one total. It is credited to requests in
       // arrival order, which is exact whenever a tick holds a single request.
       let left = inserted;
       batch.forEach((p, i) => {
         const r = prepared[i]!;
-        const ins = Math.min(left, owned[i]!);
+        // A conflict the request owned was not inserted.
+        const ins = Math.min(left, owned[i]! - (conflicts?.owned[i] ?? 0));
         left -= ins;
         const project = p.entry.project;
+        const conflict = conflicts?.at[i] ?? [];
         if (metrics) {
           if (ins) metrics.ingestEvents.inc({ project, result: "inserted" }, ins);
-          if (r.events.length - ins > 0) metrics.ingestEvents.inc({ project, result: "duplicate" }, r.events.length - ins);
+          const dup = r.events.length - ins - conflict.length;
+          if (dup > 0) metrics.ingestEvents.inc({ project, result: "duplicate" }, dup);
+          if (conflict.length) metrics.ingestEvents.inc({ project, result: "conflict" }, conflict.length);
           if (r.rejected) metrics.ingestEvents.inc({ project, result: "rejected" }, r.rejected);
         }
-        p.resolve({ inserted: ins, stored: r.events.length, rejected: r.rejected, message: r.message });
+        p.resolve({ inserted: ins, stored: r.events.length - conflict.length, rejected: r.rejected, message: r.message, conflicts: conflict });
       });
       // Sessions whose session.end this tick stored feed the session counters on /metrics.
-      metrics?.observeCommit(unique, rebuilt);
+      metrics?.observeCommit(conflicts ? unique.filter((e) => !conflicts.events.has(e)) : unique, rebuilt);
       if (this.o.onCommit) {
         const byId = new Map(rebuilt.map((s) => [s.id, s]));
         const fresh = newIds ?? new Set<string>();
         newIds = undefined;
+        // InsertedEvents' read may name such an id as new; this tick did not insert it.
+        for (const id of conflicts?.older ?? []) fresh.delete(id);
         const committed = batch.map((p, i): CommittedEntry => {
-          const events = prepared[i]!.events;
+          const events = kept[i]!;
           const ids = new Set(events.map((e) => e.sessionId));
           return { entry: p.entry, events, insertedEvents: this.insertedEvents.take(events, fresh), sessions: [...ids].flatMap((id) => (byId.has(id) ? [byId.get(id)!] : [])) };
         });

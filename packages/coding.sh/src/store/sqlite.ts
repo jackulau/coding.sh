@@ -1563,6 +1563,12 @@ export class SqliteIndexStore implements IndexStore {
     return rows.map(rowToEvent).filter((e) => e.id.startsWith(prefix));
   }
 
+  async eventKeys(ids: string[]): Promise<{ id: string; sessionId: string; kind: string }[]> {
+    if (!ids.length) return [];
+    const rows = this.stmt("SELECT id, session_id, kind FROM events WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify(ids)) as Row[];
+    return rows.map((r) => ({ id: r.id as string, sessionId: r.session_id as string, kind: r.kind as string }));
+  }
+
   async childCounts(parentIds: string[], opts: { project?: string } = {}): Promise<Record<string, number>> {
     if (!parentIds.length) return {};
     const params: string[] = [JSON.stringify(parentIds)];

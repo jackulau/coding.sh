@@ -292,6 +292,13 @@ export class MemoryIndexStore implements IndexStore {
     return [...out].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([sessionId, agent]) => ({ sessionId, agent }));
   }
 
+  async eventKeys(ids: string[]): Promise<{ id: string; sessionId: string; kind: string }[]> {
+    return [...new Set(ids)].flatMap((id) => {
+      const e = this.events.get(id)?.event;
+      return e ? [{ id, sessionId: e.sessionId, kind: e.kind }] : [];
+    });
+  }
+
   async eventsByIdPrefix(prefix: string, limit: number): Promise<AgentEvent[]> {
     return [...this.events.values()]
       .map((r) => r.event)
