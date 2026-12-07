@@ -24,6 +24,8 @@ export interface CachedVerdict {
   abstained?: true;
   /** With abstained: what the model said was missing. */
   missing?: string;
+  /** judge label: the category stored, or "abstained". */
+  label?: string;
 }
 
 export interface JudgeCache {
