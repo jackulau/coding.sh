@@ -10,7 +10,7 @@
 // `sessions s`): every clause applies to the event or its session. Semantics
 // match src/query/match.ts, the scan fallback.
 import { ftsQuery } from "../store/common.ts";
-import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, QueryError, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
+import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, pathPattern, QueryError, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
 
 export type Param = string | number;
 export interface Sql {
@@ -41,6 +41,7 @@ class Compiler {
   /** One value against one SQL expression. */
   private valueSql(def: KeyDef, c: Cmp, v: Value, expr: string): string {
     if (def.type === "text") {
+      if (def.path) return this.pathSql(v, expr);
       const p = def.multi?.prefix ?? "";
       if (def.match === "contains") return `${expr} LIKE ${this.bind(`%${likePattern(v)}%`)} ESCAPE '\\'`;
       if (v.kind === "glob") return `${expr} LIKE ${this.bind(esc(p) + likePattern(v))} ESCAPE '\\'`;
@@ -50,6 +51,21 @@ class Compiler {
     if (def.type === "time") return `${expr} ${def.bound === "since" ? ">=" : "<"} ${this.bind(v.n!)}`;
     if (v.kind === "range") return `${expr} BETWEEN ${this.bind(v.lo!)} AND ${this.bind(v.hi!)}`;
     return `${expr} ${OPS[c.op]} ${this.bind(v.n!)}`;
+  }
+
+  /**
+   * A path value (pathPattern) against a full path: an absolute value against the whole path, a
+   * relative one against its end after a /. Exact text is case-sensitive; `*` ignores ASCII case.
+   */
+  private pathSql(v: Value, expr: string): string {
+    const { absolute, parts } = pathPattern(v);
+    if (v.kind === "glob") {
+      const pattern = parts.map(esc).join("%");
+      return absolute ? `${expr} LIKE ${this.bind(pattern)} ESCAPE '\\'` : `('/' || ${expr}) LIKE ${this.bind(`%/${pattern}`)} ESCAPE '\\'`;
+    }
+    if (absolute) return `${expr} = ${this.bind(parts[0]!)}`;
+    const tail = `/${parts[0]!}`;
+    return `substr('/' || ${expr}, -length(${this.bind(tail)})) = ${this.bind(tail)}`;
   }
 
   /** `invariant:<name>`: violated invariant score on the session or its run (two EXISTS for `scores_invariant_viol`). */

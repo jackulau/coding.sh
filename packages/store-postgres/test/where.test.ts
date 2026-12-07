@@ -8,7 +8,7 @@ import { facetCounts, findSessions } from "../../coding.sh/src/query/run.ts";
 import { FACET_KEYS, parseWhere } from "../../coding.sh/src/query/where.ts";
 import { MemoryIndexStore } from "../../coding.sh/src/store/memory.ts";
 import { T0 } from "../../coding.sh/test/query/_seed.ts";
-import { fixture, QUERIES, REPO_NAMES, repoNameSessions } from "../../coding.sh/test/query/_where-fixture.ts";
+import { FILE_EDGE_QUERIES, fileEdges, fixture, QUERIES, REPO_NAMES, repoNameSessions } from "../../coding.sh/test/query/_where-fixture.ts";
 import { PgIndexStore } from "../src/index.ts";
 import { compileWhere, facetSource, HAS_SQL, IS_SQL, KEY_SQL, orderBy } from "../src/where.ts";
 import { SKIP, schemaUrl } from "./helpers.ts";
@@ -68,6 +68,24 @@ describe("postgres --where compiler", () => {
       assert.ok(c.params.includes(`skill:${v}`));
     }
     assert.equal(shapes.size, 1, "every value compiles to the same statement");
+  });
+
+  it("binds file: and file.read: values, spelled as paths", () => {
+    const evil = [`x' OR 1=1 --`, `"; DROP TABLE sessions; --`, `%_\\`, `$1`, `') UNION SELECT * FROM kv --`];
+    const qt = (x: string) => `"${x.replace(/[\\"*]/g, (ch) => `\\${ch}`)}"`;
+    const shapes = new Set<string>();
+    for (const v of evil) {
+      const c = compile(`file:${qt(v)} file.read:${qt(v)} -file:${qt(v)}`);
+      for (const piece of ["DROP", "UNION", "1=1", "kv"]) assert.ok(!c.sql.includes(piece), c.sql);
+      shapes.add(c.sql);
+      // A relative value matches the end of the path after a /: bound as a LIKE pattern, its %, _ and \ escaped.
+      const tail = `/${v.replace(/\\/g, "/")}`.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+      assert.ok(c.params.includes(`%${tail}`), `${JSON.stringify(v)} is bound: ${JSON.stringify(c.params)}`);
+    }
+    assert.equal(shapes.size, 1, "every value compiles to the same statement");
+    // file: binds the value once for the path and once for movedTo.
+    assert.deepEqual(compile("file:/w/a.ts").params, ["/w/a.ts", "/w/a.ts"]);
+    assert.deepEqual(compile("file.read:C:\\w\\*.TS").params, ["c:/w/%.ts"]);
   });
 
   it("refuses keys it has no SQL for, and text with no words", () => {
@@ -171,6 +189,38 @@ describe("postgres --where matches the scan", { skip: SKIP }, () => {
   it("hostile values run as values", async () => {
     for (const v of [`x' OR 1=1 --`, `%`, `_`, `\\`, `$1`, `*`]) {
       const q = `title:"${v.replace(/\\/g, "\\\\")}" OR agent:"${v.replace(/\\/g, "\\\\")}"`;
+      assert.deepEqual(await ids(pg, q), await ids(memory, q), q);
+    }
+  });
+});
+
+describe("postgres file: and file.read: match the scan on odd paths", { skip: SKIP }, () => {
+  let pg: PgIndexStore;
+  const memory = new MemoryIndexStore();
+  before(async () => {
+    pg = await PgIndexStore.open(schemaUrl(), { dropSchemaOnClose: true });
+    const { sessions, events } = fileEdges();
+    for (const st of [pg, memory] as IndexStore[]) {
+      await st.putEvents(events);
+      for (const s of sessions) await st.upsertSession(s);
+    }
+  });
+  after(async () => {
+    await pg?.close();
+  });
+
+  const ids = async (st: IndexStore, q: string) => (await findSessions(st, p(q), { limit: 1000 })).sessions.map((s) => s.id).sort();
+
+  for (const [q, want] of FILE_EDGE_QUERIES) {
+    it(q, async () => {
+      assert.deepEqual(await ids(pg, q), want, "postgres");
+      assert.deepEqual(await ids(memory, q), want, "scan");
+    });
+  }
+
+  it("hostile path values run as values", async () => {
+    for (const v of [`x' OR 1=1 --`, `%`, `_`, `\\`, `$1`, `/%`, `*_*`, `*\\*`]) {
+      const q = `file:"${v.replace(/\\/g, "\\\\")}" OR file.read:"${v.replace(/\\/g, "\\\\")}"`;
       assert.deepEqual(await ids(pg, q), await ids(memory, q), q);
     }
   });

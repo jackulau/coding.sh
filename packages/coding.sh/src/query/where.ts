@@ -121,6 +121,11 @@ export interface KeyDef {
   choices?: readonly string[];
   /** Text keys: the one spelling stored values have, applied to each typed value (repo: windowsSpelling). */
   spell?: (raw: string) => string;
+  /**
+   * Text keys over full file paths (file:, file.read:): an absolute value matches the whole path, a
+   * relative one its end at a folder boundary. `sql` and `get` give the full path (fullFilePath).
+   */
+  path?: true;
   /** Time keys: since = at or after, until = before. */
   bound?: "since" | "until";
   doc: string;
@@ -223,6 +228,77 @@ export function windowsSpelling(p: string): string {
   if (!/^[a-zA-Z]:(?:[\\/]|$)/.test(p)) return p;
   return p[0]!.toUpperCase() + p.slice(1).replace(/\//g, "\\");
 }
+
+/**
+ * A path in the one spelling file: and file.read: compare: / separators, and an upper-case drive
+ * letter (c:\w\a.ts is C:/w/a.ts). Same length, so a typed value's wildcard offsets still hold.
+ */
+export function pathSpelling(p: string): string {
+  const n = p.replace(/\\/g, "/");
+  return /^[a-z]:(?:\/|$)/.test(n) ? n[0]!.toUpperCase() + n.slice(1) : n;
+}
+
+/** A path in pathSpelling that names its folder in full: /a, //server/share or C:/a. */
+export const isAbsolutePath = (p: string): boolean => p.startsWith("/") || /^[A-Za-z]:(?:\/|$)/.test(p);
+
+/**
+ * The full path of a file an event names, in pathSpelling: an absolute path as it is; a relative
+ * one, less a leading ./, after the event's working directory when it has one. Undefined for no
+ * path or an empty one. file: and file.read: compare it; SQLite runs this same function
+ * (coding_sh_file_path, store/sqlite.ts), and the Postgres and ClickHouse plugins spell it in SQL.
+ */
+export function fullFilePath(path: unknown, cwd: unknown): string | undefined {
+  if (typeof path !== "string" || path === "") return undefined;
+  const p = pathSpelling(path);
+  if (isAbsolutePath(p)) return p;
+  const rel = p.startsWith("./") ? p.slice(2) : p;
+  if (typeof cwd !== "string" || cwd === "") return rel;
+  return `${pathSpelling(cwd).replace(/\/+$/, "")}/${rel}`;
+}
+
+/**
+ * A file: or file.read: value as the literal pieces between its wildcards (one piece without a
+ * wildcard), less a leading ./ when relative. An absolute value matches the whole full path; a
+ * relative one matches its end after a /, so src/a.ts matches /w/demo/src/a.ts but not
+ * /w/demo/xsrc/a.ts. The compilers and the scan read it alike.
+ */
+export function pathPattern(v: Value): { absolute: boolean; parts: string[] } {
+  const parts = v.kind === "glob" ? [...globParts(v)] : [v.raw];
+  const absolute = isAbsolutePath(parts[0]!);
+  if (!absolute && parts[0]!.startsWith("./")) parts[0] = parts[0]!.slice(2);
+  return { absolute, parts };
+}
+
+/** Tools that read the one file their input names (adapters/_shared/tools.ts isFileReadTool, less read_many_files). */
+export const FILE_READ_TOOLS: readonly string[] = ["read", "view", "read_file", "readfile", "view_file", "notebookread"];
+/** The input fields that name the file a read tool reads; the first that is text counts. */
+export const FILE_READ_FIELDS: readonly string[] = ["file_path", "filePath", "path", "absolute_path", "absolutePath", "AbsolutePath", "target_file", "targetFile", "notebook_path"];
+
+const lowerAscii = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+/** The path a file read names: the first text field of FILE_READ_FIELDS in a read tool's input. */
+function readPathOf(e: AgentEvent): unknown {
+  if (e.kind !== "tool.start" || typeof e.payload?.tool !== "string" || !FILE_READ_TOOLS.includes(lowerAscii(e.payload.tool))) return undefined;
+  const input = e.payload.input;
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
+  for (const f of FILE_READ_FIELDS) {
+    const v = (input as Record<string, unknown>)[f];
+    if (typeof v === "string") return v;
+  }
+  return undefined;
+}
+
+// The same in SQL: the event's cwd (legacy rows hold it inline, newer ones in cwds), and a payload text field.
+const SQL_EVENT_CWD = "coalesce(e.cwd, (SELECT path FROM cwds WHERE cwds.id = e.cwd_id))";
+const sqlText = (path: string) => `(CASE WHEN json_type(e.payload, '${path}') = 'text' THEN json_extract(e.payload, '${path}') END)`;
+const sqlFilePath = (raw: string) => `coding_sh_file_path(${raw}, ${SQL_EVENT_CWD})`;
+/** A file change's path field as a full path; a field that is not text costs no function call. */
+const sqlChangePath = (field: string) => `(CASE WHEN json_type(e.payload, '${field}') = 'text' THEN ${sqlFilePath(`json_extract(e.payload, '${field}')`)} END)`;
+const SQL_READ_TOOLS = `(${FILE_READ_TOOLS.map((t) => `'${t}'`).join(", ")})`;
+const SQL_READ_TOOL = `e.kind = 'tool.start' AND lower(e.tool) IN ${SQL_READ_TOOLS}`;
+// file.read's guard: the tool.start rows of events_kind_ts whose rowid events_tool_ok gives for a
+// read tool, so only read calls are fetched. Testing e.tool fetched every tool.start row first:
+// on a 100k-event store the guard took 5x as long, the whole query 1.7x.
+const SQL_READ_GUARD = `e.kind = 'tool.start' AND e.rowid IN (SELECT rowid FROM events WHERE tool IS NOT NULL AND lower(tool) IN ${SQL_READ_TOOLS})`;
 
 /** What repoGroup reads: a session's repo state and cwd. */
 type RepoPlace = { repo?: { root: string; main?: string } | undefined; cwd?: string | undefined };
@@ -479,6 +555,23 @@ const KEY_LIST: KeyDef[] = [
   startKey("user", ["user", "userId"], "User the app named (the SDKs' trace() user id, langfuse.user.id, user.id or enduser.id)", "user:alice"),
   startKey("env", ["environment"], "Deployment environment (langfuse.environment or deployment.environment.name)", "env:production"),
   startKey("release", ["release"], "Release or app version (langfuse.release or service.version)", "release:v1.4.*"),
+  // Full paths (fullFilePath; coding_sh_file_path in SQL). The guard reads events_kind_ts.
+  {
+    name: "file", level: "event", type: "text", path: true, spell: pathSpelling,
+    doc: "File the agent changed: a file change's path, or where it moved the file. A relative path matches the end of the full path",
+    example: "file:src/*.ts",
+    sql: ["$.path", "$.movedTo"].map((f) => `(CASE WHEN e.kind = 'file.change' THEN ${sqlChangePath(f)} END)`),
+    present: "e.kind = 'file.change'",
+    get: (e) => (e.kind === "file.change" ? [fullFilePath(e.payload?.path, e.cwd), fullFilePath(e.payload?.movedTo, e.cwd)] : []),
+  },
+  {
+    name: "file.read", level: "event", type: "text", path: true, spell: pathSpelling,
+    doc: "File a read tool read (Read, read_file, view; not a shell command such as cat). A relative path matches the end of the full path",
+    example: "file.read:package.json",
+    sql: [`(CASE WHEN ${SQL_READ_TOOL} THEN ${sqlFilePath(`coalesce(${FILE_READ_FIELDS.map((f) => sqlText(`$.input.${f}`)).join(", ")})`)} END)`],
+    present: SQL_READ_GUARD,
+    get: (e) => [fullFilePath(readPathOf(e), e.cwd)],
+  },
 ];
 
 export const KEYS: ReadonlyMap<string, KeyDef> = new Map(KEY_LIST.map((k) => [k.name, k]));

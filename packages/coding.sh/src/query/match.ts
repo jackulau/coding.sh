@@ -9,7 +9,7 @@ import type { Score } from "../core/types.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { isTrialSession, type TrialSets } from "../core/trials.ts";
 import { searchableText, searchTerms, termMatches } from "../store/common.ts";
-import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
+import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, pathPattern, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
 
 /** Scores applicable to a session, read only when a query names `invariant:` or `is:violating`. */
 export type ScoresOf = (s: Session) => readonly Score[];
@@ -83,8 +83,16 @@ function matchWildcard(text: string, parts: readonly string[], contains: boolean
   return true;
 }
 
+/** A path value (pathPattern) against a full path, as compile.ts pathSql. */
+function pathValueMatches(v: Value, x: string): boolean {
+  const { absolute, parts } = pathPattern(v);
+  if (v.kind === "glob") return absolute ? matchWildcard(x, parts, false) : matchWildcard(`/${x}`, ["", `/${parts[0]!}`, ...parts.slice(1)], false);
+  return absolute ? x === parts[0] : `/${x}`.endsWith(`/${parts[0]!}`);
+}
+
 function textValueMatches(def: KeyDef, v: Value, x: unknown): boolean {
   if (typeof x !== "string") return false;
+  if (def.path) return pathValueMatches(v, x);
   const p = def.multi?.prefix ?? "";
   if (def.match === "contains") return matchWildcard(x, v.kind === "glob" ? globParts(v) : [v.raw], true);
   if (v.kind === "glob") {

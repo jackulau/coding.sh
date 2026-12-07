@@ -8,7 +8,7 @@ import { facetCounts, findSessions } from "../../coding.sh/src/query/run.ts";
 import { FACET_KEYS, parseWhere } from "../../coding.sh/src/query/where.ts";
 import { MemoryIndexStore } from "../../coding.sh/src/store/memory.ts";
 import { T0 } from "../../coding.sh/test/query/_seed.ts";
-import { fixture, QUERIES, REPO_NAMES, repoNameSessions } from "../../coding.sh/test/query/_where-fixture.ts";
+import { FILE_EDGE_QUERIES, fileEdges, fixture, QUERIES, REPO_NAMES, repoNameSessions } from "../../coding.sh/test/query/_where-fixture.ts";
 import { Params } from "../src/client.ts";
 import { ChIndexStore } from "../src/index.ts";
 import { compileWhere, facetRows, HAS_SQL, IS_SQL, KEY_SQL, orderBy } from "../src/where.ts";
@@ -82,6 +82,23 @@ describe("clickhouse --where compiler", () => {
       assert.equal(t.sql, `id IN (SELECT session_id FROM \`t\`.events FINAL WHERE ${[...Array.from({ length: (words.length - 1) / 2 }, (_, k) => whole(2 * k)), `search_text LIKE {p${words.length - 1}:String}`].join(" AND ")})`);
     }
     assert.equal(shapes.size, 1, "every value compiles to the same statement");
+  });
+
+  it("binds file: and file.read: values, spelled as paths", () => {
+    const evil = [`x' OR 1=1 --`, `"; DROP TABLE sessions; --`, `%_\\`, `{p0:String}`, `') UNION SELECT * FROM kv --`];
+    const qt = (x: string) => `"${x.replace(/[\\"*]/g, (ch) => `\\${ch}`)}"`;
+    const shapes = new Set<string>();
+    for (const v of evil) {
+      const c = compile(`file:${qt(v)} file.read:${qt(v)} -file:${qt(v)}`);
+      for (const piece of ["DROP", "UNION", "1=1", "kv"]) assert.ok(!c.sql.includes(piece), c.sql);
+      shapes.add(c.sql);
+      // A relative value matches the end of the path after a /: endsWith, no pattern to escape.
+      assert.ok(Object.values(c.params).includes(`/${v.replace(/\\/g, "/")}`), `${JSON.stringify(v)} is bound: ${JSON.stringify(c.params)}`);
+    }
+    assert.equal(shapes.size, 1, "every value compiles to the same statement");
+    // file: binds the value once for the path and once for movedTo.
+    assert.deepEqual(Object.values(compile("file:/w/a.ts").params), ["/w/a.ts", "/w/a.ts"]);
+    assert.deepEqual(Object.values(compile("file.read:C:\\w\\*.TS").params), ["c:/w/%.ts"]);
   });
 
   it("refuses keys it has no SQL for, and text with no words", () => {
@@ -184,6 +201,38 @@ describe("clickhouse --where matches the scan", { skip: SKIP }, () => {
   it("hostile values run as values", async () => {
     for (const v of [`x' OR 1=1 --`, `%`, `_`, `\\`, `{p0:String}`, `*`]) {
       const q = `title:"${v.replace(/\\/g, "\\\\")}" OR agent:"${v.replace(/\\/g, "\\\\")}"`;
+      assert.deepEqual(await ids(ch, q), await ids(memory, q), q);
+    }
+  });
+});
+
+describe("clickhouse file: and file.read: match the scan on odd paths", { skip: SKIP }, () => {
+  let ch: ChIndexStore;
+  const memory = new MemoryIndexStore();
+  before(async () => {
+    ch = await ChIndexStore.open(dbUrl(), { dropDatabaseOnClose: true });
+    const { sessions, events } = fileEdges();
+    for (const st of [ch, memory] as IndexStore[]) {
+      await st.putEvents(events);
+      for (const s of sessions) await st.upsertSession(s);
+    }
+  });
+  after(async () => {
+    await ch?.close();
+  });
+
+  const ids = async (st: IndexStore, q: string) => (await findSessions(st, p(q), { limit: 1000 })).sessions.map((s) => s.id).sort();
+
+  for (const [q, want] of FILE_EDGE_QUERIES) {
+    it(q, async () => {
+      assert.deepEqual(await ids(ch, q), want, "clickhouse");
+      assert.deepEqual(await ids(memory, q), want, "scan");
+    });
+  }
+
+  it("hostile path values run as values", async () => {
+    for (const v of [`x' OR 1=1 --`, `%`, `_`, `\\`, `{p0:String}`, `/%`, `*_*`, `*\\*`]) {
+      const q = `file:"${v.replace(/\\/g, "\\\\")}" OR file.read:"${v.replace(/\\/g, "\\\\")}"`;
       assert.deepEqual(await ids(ch, q), await ids(memory, q), q);
     }
   });

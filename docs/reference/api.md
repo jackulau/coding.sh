@@ -1841,7 +1841,7 @@ Events that match `where` across sessions, newest first.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `where` | | Event keys (`kind`, `tool`, `ok`, `mcp`, `error`, `event.duration`, `user`, `env`, `release`, text) test each event; session keys (`agent`, `repo`, `flag`, …) test its session |
+| `where` | | Event keys (`kind`, `tool`, `ok`, `mcp`, `error`, `event.duration`, `file`, `file.read`, `user`, `env`, `release`, text) test each event; session keys (`agent`, `repo`, `flag`, …) test its session |
 | `limit` | 50 | 1 to 200 |
 | `cursor` | | `next` from the previous page |
 | `since`, `until` | | On the session's start, as on the list |
