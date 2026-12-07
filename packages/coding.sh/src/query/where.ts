@@ -9,6 +9,7 @@
 // key docs for help without one.
 import { CONTEXT_FLAGS, isFailureFlag } from "../core/failure-flags.ts";
 import { isTrialSession, sqliteTrialSql } from "../core/trials.ts";
+import type { ScoreSource } from "../core/types.ts";
 import type { AgentEvent, ProofLang, Session, SupervisionRisk } from "../schema/index.ts";
 import { parseWhen } from "./time.ts";
 
@@ -36,9 +37,17 @@ export interface Cmp {
   t: "cmp";
   key: string;
   op: Op;
-  /** More than one (`agent:codex,claude-code`) means any of them. */
+  /** More than one (`agent:codex,claude-code`) means any of them. None: has:score.<name> (any value). */
   values: Value[];
   at: number;
+  /** key "score": the score the clause reads. */
+  score?: ScoreRef;
+}
+
+/** The score a `score.<name>` clause reads: its name, and the one source it counts when `@source` names one. */
+export interface ScoreRef {
+  name: string;
+  source?: ScoreSource;
 }
 /** `has:tests`, `is:root`. */
 export type Has = { t: "has"; name: string; at: number } | { t: "is"; name: string; at: number };
@@ -159,6 +168,11 @@ export interface KeyDef {
    * in a group with other event keys it matches its own event, not the same one (levelOf: "mixed").
    */
   alone?: true;
+  /**
+   * A key typed with more than its name (score.<name>): the name docs and help show, and what the
+   * viewer's query bar puts in when the key is picked.
+   */
+  typed?: { name: string; insert: string };
 }
 
 /**
@@ -508,6 +522,18 @@ const KEY_LIST: KeyDef[] = [
     notNull: true,
     get: () => [],
   },
+  // compile.ts scoreCmp and match.ts scoreMatches read the scores table; parseWhere reads the name and source (scoreClause).
+  {
+    name: "score",
+    typed: { name: "score.<name>", insert: "score." },
+    level: "session",
+    type: "text",
+    doc: "A score or label on the session or one of its events: a category, true or false, or a number (>, >=, <, <=, a..b). score.<name>@<source> counts one source; has:score.<name> any value",
+    example: "score.helpful:true",
+    sql: [],
+    notNull: true,
+    get: () => [],
+  },
   {
     name: "tokens",
     level: "session",
@@ -612,6 +638,12 @@ export const IS: Record<string, HasDef> = {
   },
 };
 
+const HAS_SCORE_DOC = "any score with that name, on the session or one of its events";
+/** Score names: scores/scores.ts NAME_RE, copied because this file loads no store code (test/query/where-score.test.ts keeps them equal). */
+export const SCORE_NAME_RE = /^[\w.:/-]{1,100}$/;
+/** Who gives scores: scores/scores.ts SCORE_SOURCES, copied for the same reason. */
+export const SCORE_SOURCE_LIST: readonly ScoreSource[] = ["human", "judge", "code", "api", "monitor"];
+
 /** Sort keys: started, or any number session key. */
 export const SORT_KEYS: readonly string[] = ["started", ...KEY_LIST.filter((k) => k.level === "session" && k.type === "number").map((k) => k.name)];
 /** Keys facets can count. */
@@ -621,8 +653,8 @@ export const ALL_KEYS: readonly string[] = [...KEYS.keys(), "has", "is", "sort",
 /** One-line key docs for help text, MCP descriptions and the docs. */
 export function keyDocs(): { name: string; level: string; doc: string; example: string }[] {
   return [
-    ...KEY_LIST.map((k) => ({ name: k.name, level: k.level, doc: k.doc, example: k.example })),
-    { name: "has", level: "session", doc: `Has ${Object.entries(HAS).map(([k, v]) => `${k} (${v.doc})`).join(", ")}`, example: "has:tests" },
+    ...KEY_LIST.map((k) => ({ name: k.typed?.name ?? k.name, level: k.level, doc: k.doc, example: k.example })),
+    { name: "has", level: "session", doc: `Has ${Object.entries(HAS).map(([k, v]) => `${k} (${v.doc})`).join(", ")}, score.<name> (${HAS_SCORE_DOC})`, example: "has:tests" },
     { name: "is", level: "session", doc: `Is ${Object.entries(IS).map(([k, v]) => `${k} (${v.doc})`).join(", ")}`, example: "is:root" },
     { name: "sort", level: "query", doc: `Order by ${SORT_KEYS.join(", ")}; - for descending`, example: "sort:-cost" },
     { name: "limit", level: "query", doc: "Maximum rows", example: "limit:50" },
@@ -640,6 +672,8 @@ export interface KeyGuide {
   facet?: true;
   /** Values the key takes, when there are few. */
   values?: { value: string; doc?: string }[];
+  /** What picking the key puts in, when that is not the name and its operator (score.). */
+  insert?: string;
 }
 
 export function keyGuide(): KeyGuide[] {
@@ -647,16 +681,17 @@ export function keyGuide(): KeyGuide[] {
   return [
     ...KEY_LIST.map((k): KeyGuide => {
       const g: KeyGuide = {
-        name: k.name, level: k.level, type: k.type, doc: k.doc, example: k.example,
+        name: k.typed?.name ?? k.name, level: k.level, type: k.type, doc: k.doc, example: k.example,
         ...(k.facet ? { facet: true as const } : {}),
         ...(k.type === "bool" ? { values: [{ value: "true" }, { value: "false" }] } : {}),
         ...(k.type === "time" ? { values: ["1h", "24h", "7d", "30d"].map((value) => ({ value })) } : {}),
       };
+      if (k.typed) g.insert = k.typed.insert;
       if (k.choices) g.values = k.choices.map((value) => ({ value }));
       return g;
     }),
     { name: "is", level: "session", type: "enum", doc: "Is a kind of session", example: "is:root", values: enumOf(IS) },
-    { name: "has", level: "session", type: "enum", doc: "Has a field", example: "has:tests", values: enumOf(HAS) },
+    { name: "has", level: "session", type: "enum", doc: "Has a field", example: "has:tests", values: [...enumOf(HAS), { value: "score.", doc: HAS_SCORE_DOC }] },
     { name: "sort", level: "query", type: "enum", doc: "Order by; - for descending", example: "sort:-cost", values: SORT_KEYS.flatMap((k) => [{ value: `-${k}` }, { value: k }]) },
   ];
 }
@@ -904,6 +939,174 @@ function resolveValue(def: KeyDef, op: Op, part: Part, now: number, tzOffsetMin?
   return v;
 }
 
+// ------------------------------------------------------------ score.<name>
+
+/** A plain decimal number, with no unit or suffix: what a score.<name> number takes. */
+const PLAIN_NUMBER = /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
+/** The characters a bare score name runs over: a name's characters (SCORE_NAME_RE) less ':'. */
+const BARE_SCORE_NAME = /^[\w./-]*/;
+
+/** The true or false a score.<name> value reads as, for boolean scores: unquoted true or false, in any case. */
+export function scoreBool(v: Value): boolean | undefined {
+  if (v.quoted || v.kind !== "eq") return undefined;
+  const lower = v.raw.toLowerCase();
+  return lower === "true" ? true : lower === "false" ? false : undefined;
+}
+
+/** score.<name>, with the name quoted when it holds ':', then @<source> when the clause names one. */
+function printScoreRef(ref: ScoreRef): string {
+  return `score.${/^[\w./-]+$/.test(ref.name) ? ref.name : quote(ref.name)}${ref.source ? `@${ref.source}` : ""}`;
+}
+
+/**
+ * The clause for sessions with a score of this name and text value: `score.task-type@judge:bug`.
+ * Quoted where it must be, and where unquoted it would also match a number or true or false.
+ */
+export function scoreClauseText(name: string, value: string, source?: ScoreSource): string {
+  const quoted = !/^[\w-]+(?:\.[\w-]+)*$/.test(value) || PLAIN_NUMBER.test(value) || /^(?:true|false)$/i.test(value);
+  return printNode({ t: "cmp", key: "score", op: ":", values: [{ raw: value, quoted, kind: "eq" }], at: 0, score: source ? { name, source } : { name } });
+}
+
+/** Where a value holds a ':', '<' or '>' outside quotes, or -1. */
+function bareOperatorAt(raw: string): number {
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === '"') i = readQuoted(raw, i).end - 1;
+    else if (raw[i] === ":" || raw[i] === "<" || raw[i] === ">") return i;
+  }
+  return -1;
+}
+
+/**
+ * The start of a score clause, `score.<name>[@<source>]`, and what follows it. A bare name runs
+ * over letters, digits and _ . / -, so a ':' ends it; a name that holds ':' is quoted
+ * (score."judge:x"). An @ after the name starts the source.
+ */
+function readScoreHead(text: string, at: number): { ref: ScoreRef; quotedName: boolean; source?: string; rest: string; restAt: number } {
+  let i = "score.".length;
+  let name: string;
+  const quotedName = text[i] === '"';
+  if (quotedName) {
+    const r = readQuoted(text, i);
+    name = r.text;
+    i = r.end;
+  } else {
+    name = BARE_SCORE_NAME.exec(text.slice(i))![0];
+    i += name.length;
+  }
+  let source: string | undefined;
+  if (text[i] === "@") {
+    source = /^[A-Za-z]*/.exec(text.slice(i + 1))![0];
+    i += 1 + source.length;
+  }
+  const head: { ref: ScoreRef; quotedName: boolean; source?: string; rest: string; restAt: number } = { ref: { name }, quotedName, rest: text.slice(i), restAt: at + i };
+  if (source !== undefined) head.source = source;
+  return head;
+}
+
+/** The name and source checked: a name scores can have, a source they come from. */
+function checkScoreHead(head: ReturnType<typeof readScoreHead>, at: number): ScoreRef {
+  const { name } = head.ref;
+  const nameAt = at + "score.".length;
+  if (name === "") throw new QueryError("score.: needs the score's name", nameAt, { reason: "bad_value", next: ["e.g. score.helpful:true"] });
+  if (!SCORE_NAME_RE.test(name)) throw new QueryError(`score.${JSON.stringify(name)}: a score name is 1 to 100 letters, digits and _ . : / -`, nameAt, { reason: "bad_value" });
+  if (head.source === undefined) return head.ref;
+  const source = SCORE_SOURCE_LIST.find((s) => s === head.source!.toLowerCase());
+  if (!source) {
+    throw new QueryError(`${printScoreRef(head.ref)}@${head.source}: the source must be one of ${SCORE_SOURCE_LIST.join(", ")}`, head.restAt - head.source.length, { reason: "bad_value" });
+  }
+  return { name, source };
+}
+
+/** One value of a score clause. ':' reads text, a number, true or false, a..b or a wildcard; the other operators a number. */
+function resolveScoreValue(clause: string, op: Op, part: Part): Value {
+  const { text, quoted, at } = part;
+  const v: Value = { raw: text, quoted, kind: "eq" };
+  const bad = (why: string, next: string[]) => new QueryError(`${clause}: ${why}`, at, { reason: "bad_value", next });
+  if (text === "") throw bad("needs a value", [`e.g. ${clause}:true`, `has:${clause} matches any value`]);
+  if (op !== ":") {
+    if (!PLAIN_NUMBER.test(text)) throw bad(`'${op}' compares numbers, got ${JSON.stringify(text)}`, [`e.g. ${clause}${op}0.5`]);
+    v.n = Number(text);
+    return v;
+  }
+  const range = quoted ? null : /^(.*?)\.\.(.*)$/.exec(text);
+  if (range) {
+    if (!PLAIN_NUMBER.test(range[1]!) || !PLAIN_NUMBER.test(range[2]!)) throw bad(`range ${JSON.stringify(text)}: each end must be a number`, [`e.g. ${clause}:0.5..1`, `quote it to match the text: ${clause}:${quote(text)}`]);
+    const lo = Number(range[1]);
+    const hi = Number(range[2]);
+    if (lo > hi) throw bad(`range ${JSON.stringify(text)} runs backwards`, [`e.g. ${clause}:${range[2]}..${range[1]}`]);
+    return { ...v, kind: "range", lo, hi };
+  }
+  // `*` is a wildcard, quoted or not; `\*` inside quotes is a literal star (as for text keys).
+  const wild = part.wild ?? starsIn(text);
+  if (wild.length) {
+    v.kind = "glob";
+    if (wild.length < text.split("*").length - 1) {
+      let from = 0;
+      v.parts = [];
+      for (const w of wild) v.parts.push(text.slice(from, w)), (from = w + 1);
+      v.parts.push(text.slice(from));
+    }
+    return v;
+  }
+  if (!quoted && PLAIN_NUMBER.test(text)) v.n = Number(text);
+  return v;
+}
+
+/**
+ * `score.<name>[@<source>]<op><value>`, or undefined for a word that is not one (score.ts with
+ * nothing after the name is text to search). A value that holds ':', '<' or '>' is quoted: in
+ * score.judge:x:true the first ':' could end the name or belong to it, so the error gives both.
+ */
+function scoreClause(text: string, at: number): Cmp | undefined {
+  const head = readScoreHead(text, at);
+  const opMatch = /^(>=|<=|!=|==|>|<|:|=)/.exec(head.rest);
+  if (!opMatch && !head.quotedName && head.source === undefined) return undefined;
+  const ref = checkScoreHead(head, at);
+  const clause = printScoreRef(ref);
+  if (!opMatch) {
+    throw new QueryError(`${text}: needs an operator and a value`, head.restAt, { reason: "bad_value", next: [`e.g. ${clause}:true or ${clause}>0.5`, `has:${clause} matches any value`] });
+  }
+  const sign = opMatch[1]!;
+  const value = head.rest.slice(sign.length);
+  const valueAt = head.restAt + sign.length;
+  if (sign === "=" || sign === "==" || sign === "!=") {
+    const fix = `${sign === "!=" ? "-" : ""}${clause}:${value}`;
+    throw new QueryError(`${text}: a key takes ':' to match a value, not '${sign}'`, head.restAt, { reason: "bad_operator", next: [`write ${fix}`, `to search for the text itself, quote it: "${text.replace(/"/g, '\\"')}"`] });
+  }
+  const op = sign as Op;
+  if (op === ":") {
+    const k = bareOperatorAt(value);
+    if (k >= 0) {
+      const quoted = splitValues(value, valueAt).map((p) => (p.quoted || /[:<>]/.test(p.text) ? quote(p.text) : p.text)).join(",");
+      const asValue = `write ${clause}:${quoted} for the value ${JSON.stringify(splitValues(value, valueAt).map((p) => p.text).join(","))}`;
+      const longer = `${ref.name}:${value.slice(0, k)}`;
+      // The longer name is a reading only when what follows it is a clause's operator and value: `:v`, or `>0.5`.
+      const tail = value.slice(k);
+      const cmp = /^(?:>=|<=|>|<)/.exec(tail);
+      const tailReads = cmp ? PLAIN_NUMBER.test(tail.slice(cmp[0].length)) : tail.length > 1;
+      if (!head.quotedName && !ref.source && tailReads && SCORE_NAME_RE.test(longer)) {
+        const asName = `write ${printScoreRef({ name: longer })}${tail} for the score named ${longer}`;
+        throw new QueryError(`${text}: a score name can hold ':', so this reads two ways`, valueAt + k, { reason: "bad_value", next: [asName, asValue] });
+      }
+      throw new QueryError(`${text}: quote a value that holds ':', '<' or '>'`, valueAt + k, { reason: "bad_value", next: [asValue] });
+    }
+  }
+  const parts: Part[] = op === ":" ? splitValues(value, valueAt) : [{ text: value, quoted: false, at: valueAt }];
+  return { t: "cmp", key: "score", op, values: parts.map((p) => resolveScoreValue(clause, op, p)), at, score: ref };
+}
+
+/** `has:score.<name>[@<source>]`: a score with that name, whatever its value. */
+function hasScoreClause(raw: string, rawAt: number, at: number): Cmp {
+  const head = readScoreHead(raw, rawAt);
+  const ref = checkScoreHead(head, rawAt);
+  if (head.rest !== "") {
+    const longer = `${ref.name}${head.rest}`;
+    const asName = !head.quotedName && !ref.source && SCORE_NAME_RE.test(longer) ? [`or has:${printScoreRef({ name: longer })} for the score named ${longer}`] : [];
+    throw new QueryError(`has:${raw}: takes a score's name, not a value`, head.restAt, { reason: "bad_value", next: [`write ${printScoreRef(ref)}${head.rest} to match a value`, `or has:${printScoreRef(ref)} for any value`, ...asName] });
+  }
+  return { t: "cmp", key: "score", op: ":", values: [], at, score: ref };
+}
+
 /** Parses a query string. Throws QueryError with the offset and a hint when it does not parse. */
 export function parseWhere(q: string, opts: ParseOptions = {}): Query {
   if (q.length > 2000) throw new QueryError("query is too long (2000 characters at most)", 2000, { reason: "too_long" });
@@ -915,13 +1118,19 @@ export function parseWhere(q: string, opts: ParseOptions = {}): Query {
   const end = q.length;
 
   const leaf = (t: Extract<Tok, { k: "word" }>, top: boolean): Node | undefined => {
+    // Before CLAUSE: a score name may hold '.' and ':', which CLAUSE would read as the key and its operator.
+    if (!t.quoted && t.text.startsWith("score.")) {
+      const sc = scoreClause(t.text, t.at);
+      if (sc) return sc;
+    }
     const m = t.quoted ? null : CLAUSE.exec(t.text);
     const eq = t.quoted || m ? null : EQUALS.exec(t.text);
     if (eq && (KEYS.has(eq[1]!) || ["sort", "limit", "has", "is"].includes(eq[1]!))) {
       // Searched as text, `tests.failed=0` would match nothing and say nothing.
       const [, key, sign] = eq;
       const value = t.text.slice(eq[0].length);
-      const fix = sign === "!=" ? `-${key}:${value}` : `${key}:${value}`;
+      const target = key === "score" ? "score.<name>" : key;
+      const fix = sign === "!=" ? `-${target}:${value}` : `${target}:${value}`;
       throw new QueryError(`${t.text}: a key takes ':' to match a value, not '${sign}'`, t.at + key!.length, { reason: "bad_operator", next: [`write ${fix}`, `to search for the text itself, quote it: "${t.text.replace(/"/g, '\\"')}"`] });
     }
     // `quoted` records how the word prints: a word that would not read back as text is quoted.
@@ -947,14 +1156,22 @@ export function parseWhere(q: string, opts: ParseOptions = {}): Query {
       return undefined;
     }
     if (name === "has" || name === "is") {
+      if (name === "has" && op === ":" && rawValue.startsWith("score.")) return hasScoreClause(rawValue, valueAt, t.at);
       const table = name === "has" ? HAS : IS;
-      if (op !== ":" || !table[rawValue]) throw new QueryError(`${name}: must be one of ${Object.keys(table).join(", ")}, got ${JSON.stringify(rawValue)}`, valueAt, { reason: "bad_value" });
+      const choices = name === "has" ? [...Object.keys(table), "score.<name>"] : Object.keys(table);
+      if (op !== ":" || !table[rawValue]) throw new QueryError(`${name}: must be one of ${choices.join(", ")}, got ${JSON.stringify(rawValue)}`, valueAt, { reason: "bad_value" });
       return { t: name, name: rawValue, at: t.at };
+    }
+    if (name === "score") {
+      // The key is score.<name>: a bare score: has no score to read.
+      throw new QueryError(`${name}${op}${rawValue}: name the score, as score.<name>${op}<value>`, t.at + name.length, { reason: "unknown_key", next: [`score.<name>:<value> matches a score's value, e.g. score.helpful:true`, "has:score.<name> matches any score with that name"] });
     }
     const def = KEYS.get(name);
     if (!def) {
       const near = closestKey(name);
-      throw new QueryError(`unknown key ${JSON.stringify(name)}`, t.at, { reason: "unknown_key", next: near ? [`did you mean ${near}:?`] : ["quote it to search the text: \"" + t.text.replace(/"/g, '\\"') + "\"", `keys: ${ALL_KEYS.join(" ")}`] });
+      const shown = near === "score" ? "score.<name>" : near;
+      const keys = ALL_KEYS.map((k) => (k === "score" ? "score.<name>" : k));
+      throw new QueryError(`unknown key ${JSON.stringify(name)}`, t.at, { reason: "unknown_key", next: near ? [`did you mean ${shown}:?`] : ["quote it to search the text: \"" + t.text.replace(/"/g, '\\"') + "\"", `keys: ${keys.join(" ")}`] });
     }
     let parts: Part[];
     if (op === ":") {
@@ -1073,7 +1290,8 @@ function printValue(v: Value): string {
 function printNode(n: Node, parent?: Node["t"]): string {
   switch (n.t) {
     case "cmp":
-      return `${n.key}${n.op}${n.values.map(printValue).join(",")}`;
+      if (n.score && !n.values.length) return `has:${printScoreRef(n.score)}`;
+      return `${n.score ? printScoreRef(n.score) : n.key}${n.op}${n.values.map(printValue).join(",")}`;
     case "has":
     case "is":
       return `${n.t}:${n.name}`;
@@ -1148,12 +1366,24 @@ export function usesTrial(n: Node | undefined): boolean {
   return n.t === "is" && n.name === "trial";
 }
 
-/** True when any clause reads invariant violation scores (`invariant:` or `is:violating`). */
+/** True when any clause reads stored scores (`score.<name>`, `invariant:` or `is:violating`). */
 export function needsScores(n: Node | undefined): boolean {
   if (!n) return false;
   if (n.t === "and" || n.t === "or") return n.items.some(needsScores);
   if (n.t === "not") return needsScores(n.item);
-  return (n.t === "cmp" && n.key === "invariant") || (n.t === "is" && n.name === "violating");
+  return (n.t === "cmp" && (n.key === "invariant" || n.key === "score")) || (n.t === "is" && n.name === "violating");
+}
+
+/** The score names the query's score.<name> clauses read, each once. */
+export function scoreNames(n: Node | undefined): string[] {
+  const out = new Set<string>();
+  const walk = (x: Node): void => {
+    if (x.t === "and" || x.t === "or") x.items.forEach(walk);
+    else if (x.t === "not") walk(x.item);
+    else if (x.t === "cmp" && x.score) out.add(x.score.name);
+  };
+  if (n) walk(n);
+  return [...out];
 }
 
 /**

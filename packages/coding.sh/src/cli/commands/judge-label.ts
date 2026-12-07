@@ -38,7 +38,7 @@ import { callCost, KEY_ENV, metered, providerKind, textTokens } from "../../judg
 import type { ChatProvider, ChatRequest } from "../../judge/providers.ts";
 import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
-import { parseWhere, scopesSubagents } from "../../query/where.ts";
+import { parseWhere, scopesSubagents, scoreClauseText } from "../../query/where.ts";
 import { addScore, hasScores, listScoreConfigs, NAME_RE } from "../../scores/scores.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { positiveInt, UsageError } from "../args.ts";
@@ -328,6 +328,9 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
 
     const abstained = counts.get(ABSTAINED) ?? 0;
     const next = [cliCommand(env, ["sql", byModelSql(plan.name, plan.grain)]), cliCommand(env, ["score", "list", "--name", plan.name, "--source", "judge"])];
+    // The most common category as a --where clause: the sessions with it, or with a turn that has it.
+    const top = [...counts].filter(([k, n]) => k !== ABSTAINED && n > 0).sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (top !== undefined) next.push(cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")]));
     if (out.json) {
       out.data({
         name: plan.name,
@@ -361,6 +364,10 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         out.print(`  ${next[0]}`);
         out.print("Check labels by hand:");
         out.print(`  ${next[1]}`);
+        if (next[2]) {
+          out.print(`List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`);
+          out.print(`  ${next[2]}`);
+        }
       }
     }
     return stopped ? 1 : 0;

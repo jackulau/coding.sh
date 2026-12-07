@@ -8,7 +8,10 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import { byModelSql, label } from "../../src/cli/commands/judge-label.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
+import { findSessions } from "../../src/query/run.ts";
 import { runSql } from "../../src/query/sql.ts";
+import { parseWhere } from "../../src/query/where.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
 
 const T0 = Date.parse("2026-11-01T10:00:00Z");
@@ -57,6 +60,16 @@ function dbPath(sb: Sandbox): string {
   return join(sb.env.CODING_SH_HOME!, "index.db");
 }
 
+/** The ids of the sessions a --where query finds in the sandbox's index. */
+async function matching(sb: Sandbox, where: string): Promise<string[]> {
+  const index = await SqliteIndexStore.open(dbPath(sb));
+  try {
+    return (await findSessions(index, parseWhere(where))).sessions.map((s) => s.id).sort();
+  } finally {
+    await index.close();
+  }
+}
+
 async function sql(sb: Sandbox, query: string): Promise<unknown[][]> {
   return (await runSql(dbPath(sb), query, { limit: 1000, timeoutMs: 30_000 })).rows;
 }
@@ -86,6 +99,10 @@ describe("judge label", () => {
     assert.equal(r.json.spentUsd, 0);
     assert.match(r.json.next[0], /JOIN sessions/);
     assert.match(r.json.next[1], /score list --name kind/);
+    // The third step slices by the most common label, and that query finds the labelled sessions.
+    assert.match(r.json.next[2], /sessions --where .?score\.kind@judge:bug.?$/);
+    assert.deepEqual(await matching(sb, "score.kind@judge:bug"), ["s1", "s2", "s3"]);
+    assert.deepEqual(await matching(sb, "score.kind:feature"), []);
 
     const rows = await sql(sb, "SELECT target, target_id, session_id, data_type, string_value, source, judge_version FROM scores WHERE name = 'kind' ORDER BY target_id");
     assert.deepEqual(
@@ -145,6 +162,17 @@ describe("judge label", () => {
       ["model-a", "feature", 1],
       ["model-b", "bug", 1],
     ]);
+
+    // A turn label is on an event, and a session matches through any of its turns.
+    assert.deepEqual(await matching(sb, "score.kind:feature"), ["s1"]);
+    assert.deepEqual(await matching(sb, "score.kind@judge:bug"), ["s1", "s2"]);
+    assert.deepEqual(await matching(sb, "-score.kind:feature"), ["s2"]);
+    assert.deepEqual(await matching(sb, "has:score.kind -score.kind@human:bug"), ["s1", "s2"]);
+
+    // The text output names the third step, which for turns lists the sessions with such a turn.
+    const text = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), grain: "turn", "max-usd": 1 } });
+    assert.equal(text.code, 0, text.stderr);
+    assert.match(text.stdout, /List the sessions with a turn labelled bug:\n {2}\S.* sessions --where .?score\.kind@judge:bug.?\n/);
   });
 
   test("an answer off the list, or no answer, is stored as abstained and counted", async () => {

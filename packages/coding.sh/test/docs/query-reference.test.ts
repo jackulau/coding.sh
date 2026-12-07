@@ -39,7 +39,7 @@ test("the CSV columns in query.md match the export", () => {
 test("the --where key table in query.md lists every key the parser knows", async () => {
   const { keyDocs } = await import("../../src/query/where.ts");
   const section = DOC.split("## Filter with `--where`")[1]?.split(/^## /m)[0] ?? "";
-  const listed = [...section.matchAll(/^\| `([a-z.]+)` \| (?:session|event|query) \|/gm)].map((m) => m[1]);
+  const listed = [...section.matchAll(/^\| `([a-z.<>]+)` \| (?:session|event|query) \|/gm)].map((m) => m[1]);
   assert.deepEqual(listed, keyDocs().map((k) => k.name));
 });
 

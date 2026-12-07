@@ -16,7 +16,7 @@ import { weightsEventText } from "../core/weights.ts";
 import { waitKind } from "../core/wait-tools.ts";
 import { isAgentPromptMark } from "../core/waiting.ts";
 import { isInvariantViolationFor, sortSessions } from "../query/match.ts";
-import { QUERY_SCAN_CAP, sessionMatcher } from "../query/run.ts";
+import { assertScoresKept, QUERY_SCAN_CAP, sessionMatcher } from "../query/run.ts";
 import { repoGroup, windowsSpelling, type Node, type Query } from "../query/where.ts";
 import { isBare, repoPath } from "../core/git.ts";
 
@@ -357,6 +357,7 @@ export async function* scanSessions(index: IndexStore, q: ScanQuery, cap = SCAN_
   // An exact repo root narrows in the store; anything looser filters here.
   const batch = 500;
   const root = q.query?.root;
+  assertScoresKept(index, root);
   const native = (root || sort) && index.querySessions ? index.querySessions.bind(index) : undefined;
   const match = root && !native ? sessionMatcher(index, root) : undefined;
   // The query without its limit (the caller's page size wins).

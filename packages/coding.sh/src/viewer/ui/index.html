@@ -3554,9 +3554,13 @@ function queryBar(view) {
       const prefix = (km[2] || "").toLowerCase();
       // A bare word could be free text: offer keys only once it is clearly the start of one.
       const rank = (k) => { const i = KEY_ORDER.indexOf(k.name); return i < 0 ? KEY_ORDER.length : i; };
-      const opts = keys.filter((k) => k.name.startsWith(prefix))
+      // A key typed with more than its name (score.<name>) inserts its start, and stops offering once that is typed.
+      const opts = keys.filter((k) => k.name.startsWith(prefix) && !(k.insert && prefix.startsWith(k.insert)))
         .sort((a, b) => rank(a) - rank(b))
-        .map((k) => ({ label: k.name + (k.type === "number" ? ">" : ":"), doc: k.doc, insert: km[1] + k.name + (k.type === "number" ? ">" : ":"), from: tok.start, to: tok.end, more: true }));
+        .map((k) => {
+          const text = k.insert || k.name + (k.type === "number" ? ">" : ":");
+          return { label: k.insert ? k.name : text, doc: k.doc, insert: km[1] + text, from: tok.start, to: tok.end, more: true };
+        });
       show(opts);
       return;
     }
@@ -3573,7 +3577,9 @@ function queryBar(view) {
     const mk = (value, doc, count) => ({ label: value, doc, count, insert: quoteValue(value), from, to: tok.end });
     if (def.values) {
       const p = partial.toLowerCase();
-      show(def.values.filter((v) => v.value.toLowerCase().startsWith(p) && !done.includes(v.value) && v.value !== partial).map((v) => mk(v.value, v.doc)));
+      // A value ending in a dot (has:score.) is a start: it waits for the name rather than ending the clause.
+      show(def.values.filter((v) => v.value.toLowerCase().startsWith(p) && !done.includes(v.value) && v.value !== partial)
+        .map((v) => ({ ...mk(v.value, v.doc), ...(v.value.endsWith(".") ? { more: true } : {}) })));
       return;
     }
     // Values from the store: counts under the rest of the query, as the sidebar counts them.

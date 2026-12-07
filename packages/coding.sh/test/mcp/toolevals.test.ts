@@ -101,7 +101,7 @@ describe("tool evals against the coding.sh MCP server", () => {
     // output schema's required list and shorter session_current, replay, failures, latency, subagents, eval and
     // experiment text paid for it.
     // sessions_list's where (`invariant`, `is:violating`) and score_list's `by` add 84 bytes; shorter usage baseline, benchmarks metric/anchor and eval_from_session verifier text paid for them.
-    // sessions_list's where event keys file and file.read add 14 bytes.
+    // sessions_list's where event keys file and file.read add 14 bytes; score.<name> and has:score.<name> add 26.
     // sql (the 28th: one read-only query on the index and its derived views, for the questions no
     // other tool answers, in place of a tool per question) adds about 1.1 KB, 0.37 KB of it descriptions.
     assert.ok(s.surfaceBytes < 46_150, `surface is ${s.surfaceBytes} bytes`);
