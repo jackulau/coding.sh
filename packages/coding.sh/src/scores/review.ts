@@ -1,14 +1,16 @@
-// Review queues: the sessions a --where query matched, scored by hand one at a time with
-// one score config. `coding.sh review` and /api/review (src/viewer/server.ts) both go
-// through here; a done item's score is written by the caller's own score path (addScore
-// for the CLI, postScore for the API), so it is checked against the config the same way
-// a score from `coding.sh score add` or POST /api/scores is.
+// Review queues: the sessions a --where query matched, or their turns, scored by hand one at a
+// time with one score config. A turn's item is its opening prompt event (target "event"), where
+// `judge label --grain turn` puts its label, so judge agreement pairs the two. `coding.sh review`
+// and /api/review (src/viewer/server.ts) both go through here; a done item's score is written
+// by the caller's own score path (addScore for the CLI, postScore for the API), so it is checked
+// against the config the same way a score from `coding.sh score add` or POST /api/scores is.
 import { findSessionRef } from "../core/session-ref.ts";
 import { isEmptySession } from "../core/sessions.ts";
 import type { IndexStore, ReviewItem, ReviewQueue, Score, ScoreConfig, SessionFilter } from "../core/types.ts";
+import { matchesSession } from "../query/match.ts";
 import { resolveWhereRefs } from "../query/refs.ts";
 import { findSessions } from "../query/run.ts";
-import { parseWhere, scopesSubagents } from "../query/where.ts";
+import { parseWhere, scopesSubagents, scoreNames, splitTurnTerms, type Node } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
 import { listScoreConfigs, listScores, parseScore } from "./scores.ts";
 
@@ -81,24 +83,51 @@ export interface CreateQueueOptions {
   stratify?: string;
   /** Every item is for this person or API key name. */
   assign?: string;
+  /**
+   * "turn": an item is one turn that opens with a prompt, scored on that prompt event. The query's
+   * score.<name> terms are checked against each turn's own labels (splitTurnTerms). Default: "session".
+   */
+  grain?: "session" | "turn";
+  /** With grain "turn": each turn of these sessions that opens with a prompt (the turns view; judge-label.ts turnRefs). */
+  turns?: (sessions: readonly Session[]) => Promise<QueueTurn[]>;
   now?: number;
   /** Uniform in [0, 1); for tests. */
   random?: () => number;
 }
 
+/** One turn of a session: its number and the prompt event that opens it. */
+export interface QueueTurn {
+  sessionId: string;
+  turn: number;
+  promptId: string;
+}
+
+/** What one item of a new queue reviews: a session, or a turn by its prompt event. */
+interface Unit {
+  target: "session" | "event";
+  targetId: string;
+  sessionId: string;
+}
+
 /**
  * Makes a queue of the sessions the query matches (as `sessions --where` lists them: root
- * sessions unless the query names subagents, empty sessions left out), or `sample` of them
- * at random. The query is checked first (a QueryError), then the config(s), then the name.
+ * sessions unless the query names subagents, empty sessions left out), or of their turns, or
+ * `sample` of them at random. The query is checked first (a QueryError), then the config(s),
+ * then the name. `matched` counts the sessions or turns that match.
  */
 export async function createQueue(index: IndexStore, o: CreateQueueOptions): Promise<{ queue: ReviewQueue; items: ReviewItem[]; matched: number; strata?: Strata }> {
   const store = reviewStore(index);
   checkQueueName(o.name);
   const now = o.now ?? Date.now();
   const where = o.where.trim();
+  const turnGrain = o.grain === "turn";
+  const things = turnGrain ? "turns" : "sessions";
   if (!where) throw new ReviewError("bad_value", "a review queue needs a query, e.g. --where 'is:flagged agent:codex'");
-  if (o.stratify !== undefined && o.sample === undefined) throw new ReviewError("bad_value", "stratify needs sample: how many sessions to pick across the label's categories");
+  if (o.stratify !== undefined && o.sample === undefined) throw new ReviewError("bad_value", `stratify needs sample: how many ${things} to pick across the label's categories`);
   const q = await resolveWhereRefs(index, parseWhere(where, { now }), { now });
+  // Turns: the score.<name> terms are checked against each turn's labels, the rest pick the sessions.
+  const split = turnGrain ? splitTurnTerms(q.root) : undefined;
+  if (turnGrain && !o.turns) throw new ReviewError("bad_value", "a queue of turns reads the turns view of the SQLite index, and this store has none");
   const rawNames = o.configs !== undefined ? [...o.configs] : o.config !== undefined ? [o.config] : [];
   const requested: string[] = [];
   for (const raw of rawNames) {
@@ -117,15 +146,16 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
   const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
   const findOpts: { filter: SessionFilter; limit?: number } = { filter };
   if (q.limit !== undefined) findOpts.limit = q.limit;
-  const found = (await findSessions(index, q, findOpts)).sessions.filter((s) => !isEmptySession(s));
+  const found = (await findSessions(index, split ? { ...q, root: split.session } : q, findOpts)).sessions.filter((s) => !isEmptySession(s));
   if (!found.length) throw new ReviewError("no_match", `No sessions match ${JSON.stringify(where)}: there is nothing to review`);
+  const units: Unit[] = turnGrain ? await turnUnits(index, found, await o.turns!(found), split?.turn, where) : found.map((s) => ({ target: "session", targetId: s.id, sessionId: s.id }));
   const random = o.random ?? Math.random;
   let strata: Strata | undefined;
-  let picked: Session[];
-  if (o.stratify !== undefined) ({ picked, strata } = await stratified(index, found, o.stratify, o.sample!, random, where));
-  else picked = o.sample !== undefined ? sample(found, o.sample, random) : found;
-  const items: ReviewItem[] = picked.slice(0, MAX_QUEUE_ITEMS).map((s, i) => {
-    const it: ReviewItem = { queue: o.name, id: i + 1, target: "session", targetId: s.id, sessionId: s.id, status: "pending" };
+  let picked: Unit[];
+  if (o.stratify !== undefined) ({ picked, strata } = await stratified(index, units, o.stratify, o.sample!, random, where, turnGrain));
+  else picked = o.sample !== undefined ? sample(units, o.sample, random) : units;
+  const items: ReviewItem[] = picked.slice(0, MAX_QUEUE_ITEMS).map((u, i) => {
+    const it: ReviewItem = { queue: o.name, id: i + 1, target: u.target, targetId: u.targetId, sessionId: u.sessionId, status: "pending" };
     if (o.assign) it.assignee = o.assign;
     return it;
   });
@@ -137,57 +167,88 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
   };
   if (resolved.length > 1) queue.configs = resolved.map((c) => c.name);
   if (!(await store.createReviewQueue(queue, items))) throw new ReviewError("queue_exists", `A review queue named ${JSON.stringify(o.name)} exists already: pick another name`);
-  return strata ? { queue, items, matched: found.length, strata } : { queue, items, matched: found.length };
+  return strata ? { queue, items, matched: units.length, strata } : { queue, items, matched: units.length };
 }
 
-/** A stratified queue's sessions by the judge's label: how many matched and how many were picked. */
+/**
+ * The turns of `sessions`, in order, less those whose own labels (the scores on the prompt event)
+ * miss the query's turn terms. A no_match ReviewError when none is left.
+ */
+async function turnUnits(index: IndexStore, sessions: readonly Session[], turns: readonly QueueTurn[], terms: Node | undefined, where: string): Promise<Unit[]> {
+  const n = sessions.length;
+  if (!turns.length) throw new ReviewError("no_match", `The ${n} ${n === 1 ? "session" : "sessions"} ${JSON.stringify(where)} matches have no turn that opens with a prompt: there is nothing to review`);
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  let kept = turns;
+  if (terms) {
+    const byPrompt = new Map<string, Score[]>();
+    for (const name of scoreNames(terms)) {
+      for (const sc of await listScores(index, { name, target: "event" })) {
+        const list = byPrompt.get(sc.targetId);
+        if (list) list.push(sc);
+        else byPrompt.set(sc.targetId, [sc]);
+      }
+    }
+    kept = turns.filter((t) => {
+      const s = byId.get(t.sessionId);
+      return s !== undefined && matchesSession(terms, s, () => [], { sessionScores: () => byPrompt.get(t.promptId) ?? [] });
+    });
+    if (!kept.length) throw new ReviewError("no_match", `None of the ${turns.length} turns of the sessions ${JSON.stringify(where)} matches has the labels it asks for: there is nothing to review`);
+  }
+  return kept.map((t) => ({ target: "event", targetId: t.promptId, sessionId: t.sessionId }));
+}
+
+/** A stratified queue's sessions or turns by the judge's label: how many matched and how many were picked. */
 export interface Strata {
   label: string;
   categories: Record<string, { matched: number; picked: number }>;
-  /** Matched sessions the judge abstained on, left out. */
+  /** Matched sessions or turns the judge abstained on, left out. */
   abstained?: number;
-  /** Matched sessions without the label, left out. */
+  /** Matched sessions or turns without the label, left out. */
   unlabelled?: number;
 }
 
 /**
- * `n` of the sessions, split evenly across the judge's categories of the label `name`: each
- * category gets an equal share, a category with fewer sessions gives its rest to the others.
- * The picks are shuffled, so the queue's order does not give away the judge's label.
+ * `n` of the units, split evenly across the judge's categories of the label `name` (on sessions,
+ * or with `turns` on prompt events): each category gets an equal share, a category with fewer
+ * gives its rest to the others. The picks are shuffled, so the queue's order does not give away
+ * the judge's label.
  */
-async function stratified(index: IndexStore, found: readonly Session[], name: string, n: number, random: () => number, where: string): Promise<{ picked: Session[]; strata: Strata }> {
+async function stratified(index: IndexStore, units: readonly Unit[], name: string, n: number, random: () => number, where: string, turns: boolean): Promise<{ picked: Unit[]; strata: Strata }> {
   const latest = new Map<string, Score>();
-  for (const s of await listScores(index, { name, source: "judge", target: "session" })) {
+  for (const s of await listScores(index, { name, source: "judge", target: turns ? "event" : "session" })) {
     const prev = latest.get(s.targetId);
     if (!prev || s.ts > prev.ts || (s.ts === prev.ts && s.id > prev.id)) latest.set(s.targetId, s);
   }
-  const groups = new Map<string, Session[]>();
+  const groups = new Map<string, Unit[]>();
   let abstained = 0;
   let unlabelled = 0;
-  for (const s of found) {
-    const label = latest.get(s.id);
+  for (const u of units) {
+    const label = latest.get(u.targetId);
     if (!label) unlabelled++;
     else if (label.value === "abstained") abstained++;
     else {
       const v = String(label.value);
       const group = groups.get(v);
-      if (group) group.push(s);
-      else groups.set(v, [s]);
+      if (group) group.push(u);
+      else groups.set(v, [u]);
     }
   }
   if (!groups.size) {
-    const turns = (await listScores(index, { name, source: "judge", target: "event", limit: 1 })).length > 0;
+    const other = (await listScores(index, { name, source: "judge", target: turns ? "session" : "event", limit: 1 })).length > 0;
+    const label = JSON.stringify(name);
     throw new ReviewError(
       "no_match",
-      turns
-        ? `${JSON.stringify(name)} labels turns, and a review queue holds sessions: there is nothing to stratify by`
-        : `None of the ${found.length} sessions ${JSON.stringify(where)} matches has a judge label ${JSON.stringify(name)} other than "abstained": there is nothing to stratify by`,
+      other && turns
+        ? `${label} labels sessions, and this queue holds turns: leave out --grain turn to stratify by it`
+        : other
+          ? `${label} labels turns, and this queue holds sessions: make a queue of turns with --grain turn to stratify by it`
+          : `None of the ${units.length} ${turns ? "turns of the sessions" : "sessions"} ${JSON.stringify(where)} matches has a judge label ${label} other than "abstained": there is nothing to stratify by`,
     );
   }
   const sizes = new Map([...groups].map(([k, v]) => [k, v.length]));
   const share = allocate(sizes, n);
   const categories: Strata["categories"] = {};
-  const picked: Session[] = [];
+  const picked: Unit[] = [];
   for (const [k, v] of [...groups].sort((a, b) => b[1].length - a[1].length || (a[0] < b[0] ? -1 : 1))) {
     const take = sample(v, share.get(k) ?? 0, random);
     categories[k] = { matched: v.length, picked: take.length };
@@ -337,6 +398,12 @@ export interface NextItem {
   assignee?: string;
   title?: string;
   agent?: string;
+  /** A turn's item: the turn's number in its session, when the caller reads the turns view (NextOptions.turnOf). */
+  turn?: number;
+  /** A turn's item: the text of the prompt that opens it, clipped to PROMPT_CHARS. */
+  prompt?: string;
+  /** A turn's item: where its prompt event is among the session's events, from 0, in the order the events API lists them. */
+  eventOffset?: number;
   flags: string[];
   config: string;
   /** All score configs and their value hints when the queue has more than one config. */
@@ -361,6 +428,26 @@ export function configValues(c: ScoreConfig | undefined): string {
 export interface NextOptions extends QueueScopeOptions {
   /** Only items for this person or key, or for no one. Undefined: every item. */
   assignee?: string;
+  /** The number of the turn this prompt event opens (the turns view), or undefined when it can't tell. */
+  turnOf?: (sessionId: string, promptId: string) => Promise<number | undefined>;
+}
+
+/** How much of a turn's prompt NextItem.prompt keeps. */
+export const PROMPT_CHARS = 500;
+/** How many events nextItem reads at a time while it looks for a turn's prompt event. */
+const EVENT_PAGE = 5000;
+
+/** The prompt event `id` of a session and where it is among the session's events, or undefined when it is gone. */
+async function promptAt(index: IndexStore, sessionId: string, id: string): Promise<{ text?: string; offset: number } | undefined> {
+  for (let offset = 0; ; offset += EVENT_PAGE) {
+    const page = await index.listEvents(sessionId, { limit: EVENT_PAGE, offset });
+    const i = page.findIndex((e) => e.id === id);
+    if (i >= 0) {
+      const text = (page[i]!.payload as { text?: unknown } | undefined)?.text;
+      return typeof text === "string" ? { text, offset: offset + i } : { offset: offset + i };
+    }
+    if (page.length < EVENT_PAGE) return undefined;
+  }
 }
 
 /** The first pending item the caller may take, or undefined when there is none. */
@@ -383,11 +470,18 @@ export async function nextItem(index: IndexStore, name: string, o: NextOptions =
   const command = multi
     ? `coding.sh review done ${q.name} ${it.id} ${values}`
     : `coding.sh review done ${q.name} ${it.id} <${values}>`;
-  const about: Pick<NextItem, "sessionId" | "assignee" | "title" | "agent"> = {};
+  const about: Pick<NextItem, "sessionId" | "assignee" | "title" | "agent" | "turn" | "prompt" | "eventOffset"> = {};
   if (it.sessionId !== undefined) about.sessionId = it.sessionId;
   if (it.assignee !== undefined) about.assignee = it.assignee;
   if (s?.title !== undefined) about.title = s.title;
   if (s) about.agent = s.agent;
+  if (it.target === "event" && it.sessionId !== undefined) {
+    const turn = o.turnOf ? await o.turnOf(it.sessionId, it.targetId).catch(() => undefined) : undefined;
+    if (turn !== undefined) about.turn = turn;
+    const at = await promptAt(index, it.sessionId, it.targetId);
+    if (at?.text !== undefined) about.prompt = at.text.length > PROMPT_CHARS ? `${at.text.slice(0, PROMPT_CHARS - 1)}…` : at.text;
+    if (at) about.eventOffset = at.offset;
+  }
   const out: NextItem = {
     queue: q.name,
     item: it.id,
@@ -405,22 +499,33 @@ export async function nextItem(index: IndexStore, name: string, o: NextOptions =
 }
 
 /**
- * The item `id` of the queue: a number, or the item's session, by its id or by a reference that opens
- * it (findSessionRef, so the one review next prints). A number no item has is read as a session
- * reference, since a printed one can be all digits. A ReviewError when there is none.
+ * The item `id` of the queue: a number, or the item's target id (a session's, or a turn's prompt
+ * event's), or its session by a reference that opens it (findSessionRef, so the one review next
+ * prints). A number no item has is read as a session reference, since a printed one can be all
+ * digits. In a queue of turns a session names no one item: a bad_value ReviewError. A ReviewError
+ * when there is none.
  */
 export async function getItem(index: IndexStore, q: ReviewQueue, id: string | number): Promise<ReviewItem> {
   const items = await reviewStore(index).listReviewItems(q.name);
   const raw = String(id);
-  const it = (/^\d+$/.test(raw) ? items.find((x) => x.id === Number(raw)) : undefined) ?? items.find((x) => x.targetId === raw) ?? (await itemOfSession(index, items, raw));
+  const it = (/^\d+$/.test(raw) ? items.find((x) => x.id === Number(raw)) : undefined) ?? items.find((x) => x.targetId === raw) ?? (await itemOfSession(index, q, items, raw));
   if (!it) throw new ReviewError("unknown_item", `Review queue ${q.name} has no item ${raw}: its items are 1 to ${items.length}`);
   return it;
 }
 
-/** The item whose session `ref` opens anywhere a session id is taken (findSessionRef), when the queue holds it. */
-async function itemOfSession(index: IndexStore, items: readonly ReviewItem[], ref: string): Promise<ReviewItem | undefined> {
+/**
+ * The item whose session `ref` opens anywhere a session id is taken (findSessionRef), when the
+ * queue holds it. A queue of turns refuses a session: it can hold several of its turns.
+ */
+async function itemOfSession(index: IndexStore, q: ReviewQueue, items: readonly ReviewItem[], ref: string): Promise<ReviewItem | undefined> {
   const s = await findSessionRef(index, ref).catch(() => undefined);
-  return s ? items.find((x) => x.targetId === s.id) : undefined;
+  if (!s) return undefined;
+  if (items.some((x) => x.target === "event")) {
+    const own = items.filter((x) => x.sessionId === s.id).map((x) => x.id);
+    const held = own.length ? `; this session's turns are item${own.length === 1 ? "" : "s"} ${own.join(", ")}` : "";
+    throw new ReviewError("bad_value", `Review queue ${q.name} holds turns, and a session can have several: name the item by its number or by its prompt's event id${held}`);
+  }
+  return items.find((x) => x.targetId === s.id);
 }
 
 export interface CompleteOptions {

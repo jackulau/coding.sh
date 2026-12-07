@@ -1561,12 +1561,22 @@ coding.sh review list
 label, the same number from each where a category has enough sessions. It is how you
 [check a label against your own](#checking-a-label-against-your-own).
 
+`--grain turn` makes a queue of turns: one item for each turn of the matched sessions that opens
+with a prompt. A `score.<name>` term of `--where` is checked against each turn's own labels, and
+`--stratify` reads the judge's labels on turns. Queues of turns need the SQLite store.
+
+In a queue of turns, `review next` shows the turn's number and its prompt. `review done` scores the
+prompt event, where `judge label --grain turn` puts its label. An item is its number or its prompt's
+event id. A session id is refused, since a session can hold several turns.
+
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
-item done with that score's id. An item is its number or its session id. `coding.sh ui` and
-`coding.sh serve` take the same steps at `/api/review` ([API](../reference/api.md#get-apireview-get-apireviewqueue-get-apireviewqueuenext-post-apireviewqueueitem)).
+item done with that score's id. In a queue of sessions, an item is its number or its session id.
+
+`coding.sh ui` and `coding.sh serve` take the same steps at `/api/review` ([API](../reference/api.md#get-apireview-get-apireviewqueue-get-apireviewqueuenext-post-apireviewqueueitem)).
 On `serve` the person is the read key's name, and `next` shows only the items assigned to that
 name or to no one. Review queues are kept in the SQLite store; the other stores exit 1.
+
 Over MCP, the `review_queues` tool lists the queues newest first, with how many items each has
 done, skipped and left, and the `review next` command for a queue with items left.
 
@@ -1578,6 +1588,9 @@ A queue's page shows its next item: the session's title, agent, repo, start, cos
 conversation (each prompt, one line for the steps after it, then the replies) and its other
 scores. Beside them is one control per config (Yes and No, one button per category, a number box
 with the config's range, or a text box) and an optional comment.
+
+For a turn, the conversation is the page of events that holds its prompt. The turn is marked, and
+the conversation scrolls to it.
 
 Enter is Done, `s` skips, `o` opens the session, `c` goes to the comment, `y` and `n` answer a
 boolean config, and 1 to 9 pick a category. With several configs, a key goes to the control of its
@@ -1650,7 +1663,7 @@ query matches count. With `--grain turn`, a turn's note is a score on its openin
 note is redacted and cut to 300 characters, and the grouping is the one model call. `--sample N`
 groups a seeded N of the notes; the default is all of them, at most 200. A category's examples are
 the noted sessions or turns. When the matched items have no notes, the command exits 1 and prints
-the commands that write them: `review create` and `review done`, or `score add` for a turn.
+the commands that write them: `review create` and `review done`, with `--grain turn` for turns.
 
 The grouping call makes at most `--max-categories` categories (default 8, at most 8). Names become
 lowercase words joined by dashes, and two categories with the same name merge. When the model makes
@@ -1971,6 +1984,15 @@ coding.sh review next task-type-check
 coding.sh judge agreement task-type
 ```
 
+For a label on turns (`judge label --grain turn`), the steps add `--grain turn`. The queue then
+holds turns, and each of your labels goes on the turn's prompt event, next to the judge's:
+
+```sh
+coding.sh review create intent-check --grain turn --where has:score.intent@judge --config intent --sample 30 --stratify intent
+coding.sh review next intent-check
+coding.sh judge agreement intent --grain turn
+```
+
 The examples below ran on a throwaway store of 40 sessions, labelled by `judge label --provider
 mock`, with the person's labels given through `review done`. Before anyone has labelled a session,
 `judge agreement` says so and prints the steps, then exits 1:
@@ -2082,9 +2104,9 @@ value, with how many came from people and from the judge. Relabel them, or add t
 with `score config`.
 
 `--where` compares only the sessions a [query](../reference/query.md) matches, for example one
-agent. `--grain turn` compares turn labels, which target each turn's prompt event. A review queue
-holds sessions, so for turns the steps print a SQL query that picks the same number of turns from
-each category, and `score add event:<EVENT>` for each label. The command needs a store that keeps
+agent. `--grain turn` compares turn labels, which target each turn's prompt event. For turns the
+steps make a [queue of turns](#review-queues) with `review create --grain turn`, which takes the same
+number of turns from each category. The command needs a store that keeps
 scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
 
 `--json` prints the report: `judged`, `n`, `people`, `agreement`, `kappa` and `kappaCI`, one entry
