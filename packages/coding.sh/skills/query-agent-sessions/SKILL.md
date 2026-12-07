@@ -66,6 +66,10 @@ are built from them for each query and are read-only like the tables:
   the first 100 characters of the prompt.
 - sessions.stats and sessions.flags are JSON: json_extract(stats, '$.usage.costUsd'),
   json_each(flags). A flag with a colon, such as skill:pdf, is a tag, not a failure.
+- scores is a table of scores and labels: name, value for a number, string_value for a category,
+  source such as judge or api, comment, and session_id. A label on a session has target session;
+  one on a turn has target event and target_id the turn's prompt_event_id. The
+  analyze-agent-failures skill counts and costs sessions by a label.
 
 ## Worked queries
 

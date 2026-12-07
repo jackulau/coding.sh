@@ -1525,6 +1525,11 @@ definition. A file of your own works too: a JSON list of names, or of
 `{"name": ..., "definition": ...}` objects. All flags are in the
 [CLI reference](../reference/cli.md#codingsh-judge-discover).
 
+Over MCP, the `analyze-agent-failures` [skill](https://coding.sh/docs/mcp#skills) walks an agent
+through this loop: discover, label, then count and cost each category. `judge discover` and
+`judge label` are not MCP tools, so the agent gives you each command, or runs it in a shell once
+you agree to its cost.
+
 ### Labelling sessions with a model
 
 `judge label` asks a model to put each session a [query](../reference/query.md) matches into one of

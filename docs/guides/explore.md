@@ -363,8 +363,8 @@ with no `truncated`.
 `coding.sh init` registers an MCP server with your agents, so an agent can read its own past
 sessions. See [Let your agent read its own runs](https://coding.sh/docs/mcp).
 
-It also serves four skills to hosts that load them: reviewing a session, improving and trimming
-your setup, and building evals. See [Skills](https://coding.sh/docs/mcp#skills) and
+It also serves skills to hosts that load them, from reviewing one session to sorting many into
+failure categories. See [Skills](https://coding.sh/docs/mcp#skills) and
 [Tools](https://coding.sh/docs/mcp#tools).
 
 ## Next steps
