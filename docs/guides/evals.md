@@ -1491,13 +1491,26 @@ item done with that score's id. An item is its number or its session id. `coding
 On `serve` the person is the read key's name, and `next` shows only the items assigned to that
 name or to no one. Review queues are kept in the SQLite store; the other stores exit 1.
 
-The viewer's Review page (`#/review`, or `g r`) lists the queues with their progress. A queue's
-page shows its next item: the session's title, agent, repo, start, cost and flags, a control for
-the config (Yes and No, one button per category, a number box with the config's range, or a text
-box) and an optional comment. Enter is Done, `s` skips, `o` opens the session, `y` and `n` answer a
-boolean config, and 1 to 9 pick a category. No key acts while a box has focus. A value the server
-refuses shows its message next to the control and keeps what you typed. The tab is hidden when the
-server has no review queues.
+The viewer's Review page (`#/review`, or `g r`) lists the queues with their done, skipped and
+pending counts, and who the items are for. With no queue it shows the `review create` command. The
+tab is hidden when the server has no review queues.
+
+A queue's page shows its next item: the session's title, agent, repo, start, cost and flags, its
+conversation (each prompt, one line for the steps after it, then the replies) and its other
+scores. Beside them is one control per config (Yes and No, one button per category, a number box
+with the config's range, or a text box) and an optional comment.
+
+Enter is Done, `s` skips, `o` opens the session, `c` goes to the comment, `y` and `n` answer a
+boolean config, and 1 to 9 pick a category. With several configs, a key goes to the control of its
+kind that has focus, else to the first one still empty, which the page marks. No key acts while a
+box has focus. Done and Skip move on to the next item, and the page says when the queue is finished.
+A value the server refuses shows its message next to the control and keeps what you typed.
+
+While you label, the page hides the item's scores named like one of the queue's configs, whoever gave
+them (a judge, a script or another person), and says how many it hid, so they do not sway your
+answer. Only the Review page hides them; `score list` and the API return them. On `serve` the page
+offers the items assigned to your read key's name or to no one, and says so when the pending items
+left are someone else's.
 
 ### Finding categories with a model
 

@@ -119,8 +119,8 @@ describe("Review page in a browser", { skip: chrome ? false : "no Chrome/Chromiu
     assert.equal(await p.eval("document.querySelector('[data-nav=review]').hidden"), false);
     const rows = await p.eval("[...document.querySelectorAll('.review-row')].map((r) => [r.querySelector('h2 a').getAttribute('href'), r.querySelector('.badge').textContent, r.querySelector('.bar > i').style.width, r.querySelector('.bar').getAttribute('aria-valuenow'), r.querySelectorAll('.meta')[0].textContent])");
     assert.deepEqual(rows, [
-      ["#/review/q1", "correct", "50%", "4", "3 done · 1 skipped · 8 in all"],
-      ["#/review/nightly", "tone", "0%", "0", "0 done · 0 skipped · 0 in all"],
+      ["#/review/q1", "correct", "50%", "4", "3 done · 1 skipped · 4 pending of 8"],
+      ["#/review/nightly", "tone", "0%", "0", "0 done · 0 skipped · 0 pending of 0"],
     ]);
     assert.equal(await p.eval("document.querySelector('.page-head .meta').textContent"), "2 queues");
     assert.deepEqual(p.errors, []);
@@ -151,7 +151,7 @@ describe("Review page in a browser", { skip: chrome ? false : "no Chrome/Chromiu
     const facts: string = await p.eval("document.querySelector('.review-facts').textContent");
     for (const part of ["claude-code", "demo", "started ", "$0.42"]) assert.ok(facts.includes(part), `${part} in ${facts}`);
     assert.deepEqual(await p.eval("[...document.querySelectorAll('.review-item .badge.flag')].map((b) => b.textContent)"), ["loop"]);
-    assert.equal(await p.eval("document.querySelector('.page-head .meta').textContent"), "0 done · 0 skipped · 2 in all · score config correct");
+    assert.equal(await p.eval("document.querySelector('.page-head .meta').textContent"), "0 done · 0 skipped · 2 pending of 2 · score config correct");
     assert.deepEqual(await p.eval("[...document.querySelectorAll('.review-opts button')].map((b) => b.textContent)"), ["Yes", "No"]);
     await p.press("y");
     assert.deepEqual(await p.eval("[...document.querySelectorAll('.review-opts button')].map((b) => b.getAttribute('aria-pressed'))"), ["true", "false"]);
@@ -222,7 +222,7 @@ describe("Review page in a browser", { skip: chrome ? false : "no Chrome/Chromiu
     await p.press("s");
     await p.waitFor(`${item} === "2"`, "the next item");
     assert.deepEqual(await p.eval(posts), [{ url: "/api/review/q1/1", method: "POST", body: { skip: true } }]);
-    assert.equal(await p.eval("document.querySelector('.page-head .meta').textContent"), "0 done · 1 skipped · 2 in all · score config correct");
+    assert.equal(await p.eval("document.querySelector('.page-head .meta').textContent"), "0 done · 1 skipped · 1 pending of 2 · score config correct");
     await p.press("o");
     await p.waitFor("location.hash === '#/s/sess-2'", "the session");
     // The session page has loaded (its loading panel is gone), so an error it throws is caught here on every OS.
@@ -270,7 +270,7 @@ describe("Review page in a browser", { skip: chrome ? false : "no Chrome/Chromiu
         items: ITEMS,
       },
     }, "document.querySelector('.review-item')");
-    assert.equal(await p.eval("document.querySelector('.page-head .meta').textContent"), "0 done · 0 skipped · 2 in all · score configs correct, quality");
+    assert.equal(await p.eval("document.querySelector('.page-head .meta').textContent"), "0 done · 0 skipped · 2 pending of 2 · score configs correct, quality");
     assert.deepEqual(
       await p.eval("[...document.querySelectorAll('.review-score[data-config]')].map((el) => el.dataset.config)"),
       ["correct", "quality"],

@@ -144,10 +144,14 @@ describe("createQueue, nextItem, completeItem, skipItem", () => {
     const hidden = await nextItem(index, "bobs", { visible: async (sid) => sid !== "c3" });
     assert.equal(hidden?.targetId, "c2");
     assert.equal(hidden?.pending, 2, "pending counts only visible items");
-    assert.deepEqual(await queueStatus(index, "bobs", { visible: async (sid) => sid === "c1" }), { queue: "bobs", config: "correct", done: 0, skipped: 0, total: 1 });
+    assert.deepEqual(await queueStatus(index, "bobs", { visible: async (sid) => sid === "c1" }), { queue: "bobs", config: "correct", done: 0, skipped: 0, total: 1, assignees: ["bob"] });
     assert.deepEqual((await listQueues(index, { visible: async (sid) => sid === "c1" })).map(({ createdAt: _c, ...q }) => q), [
-      { queue: "bobs", config: "correct", done: 0, skipped: 0, total: 1, where: "agent:codex" },
+      { queue: "bobs", config: "correct", done: 0, skipped: 0, total: 1, assignees: ["bob"], where: "agent:codex" },
     ]);
+    // Assignees come from the items the caller may see: none seen, none named.
+    const [unseen] = await listQueues(index, { visible: async () => false });
+    assert.equal(unseen?.total, 0);
+    assert.equal(unseen && "assignees" in unseen, false);
     await assert.rejects(completeItem(index, "bobs", 1, true, humanWrite(index), { assignee: "alice" }), (e: unknown) => e instanceof ReviewError && e.status === 403);
   });
 
@@ -337,6 +341,8 @@ describe("/api/review through the viewer handler (as serve mounts it)", () => {
     await createQueue(index, { name: "bobs", where: "agent:codex", config: "correct", assign: "bob" });
     await createQueue(index, { name: "open", where: "agent:codex", config: "correct" });
     const http = await mount(index);
+    const listed = (await http("GET", "/api/review", undefined, { "x-key": "alice" })).json.items as Record<string, unknown>[];
+    assert.deepEqual(listed.map((q) => [q.queue, q.assignees]), [["bobs", ["bob"]], ["open", undefined]]);
     assert.equal((await http("GET", "/api/review/bobs/next", undefined, { "x-key": "alice" })).status, 204);
     const bob = await http("GET", "/api/review/bobs/next", undefined, { "x-key": "bob" });
     assert.equal(bob.status, 200);

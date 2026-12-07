@@ -1613,7 +1613,7 @@ a.wfg-bar:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 @media (hover: hover) and (pointer: fine) {
   .bench-card:hover .chev { color: var(--text); }
   .work-title:hover { text-decoration-color: var(--line-strong); }
-  .chat-work:hover { color: var(--text); box-shadow: inset 0 0 0 1px var(--line-strong); }
+  :is(a, button).chat-work:hover { color: var(--text); box-shadow: inset 0 0 0 1px var(--line-strong); }
   .nav a:hover:not([aria-current="page"]) { color: var(--text); transition-duration: var(--dur-hover-in); }
   .cmdk:hover { box-shadow: inset 0 0 0 1px var(--line-strong); color: var(--text-2); transition-duration: var(--dur-hover-in); }
   .icon-btn:hover { background: var(--hover); color: var(--text); transition-duration: var(--dur-hover-in); }
@@ -1715,7 +1715,31 @@ a.wfg-bar:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .review-bar { max-width: 28rem; }
 .review-progress { max-width: 46rem; margin: -0.4rem 0 1rem; }
 .review-progress .review-bar { max-width: none; }
-.review-item { display: grid; gap: 0.8rem; min-width: 0; max-width: 46rem; padding: 1rem 1.1rem; }
+/* The item: what it is on top, then the session's conversation and the score form. From 1024px they
+   sit side by side, and the form stays in view while the conversation scrolls. */
+.review-item { display: grid; gap: 0.8rem; min-width: 0; align-items: start; }
+.review-item:not(.has-session) { max-width: 46rem; }
+.review-item-top { display: grid; gap: 0.45rem; min-width: 0; }
+.review-form { display: grid; gap: 0.8rem; min-width: 0; padding: 1rem 1.1rem; }
+.review-session { display: grid; min-width: 0; padding: 0.85rem 0 0; }
+.review-session-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.6rem; padding: 0 1.1rem 0.5rem; }
+.review-session h3 { font-size: 12.5px; font-weight: 540; color: var(--text); }
+.review-blind { padding: 0 1.1rem 0.5rem; }
+.review-other { display: grid; gap: 0.3rem; padding: 0 1.1rem 0.6rem; }
+.review-other ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.15rem; font-size: 12.5px; }
+.review-other li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.1rem 0.6rem; min-width: 0; overflow-wrap: anywhere; }
+.review-session > .note { padding: 0 1.1rem 1rem; }
+.review-chat { max-height: min(60vh, 36rem); overflow-y: auto; overscroll-behavior: contain; padding: 0 1.1rem; box-shadow: inset 0 1px 0 var(--line); scrollbar-width: thin; }
+.review-chat .chat-turn { max-width: none; }
+.review-chat .chat-work { box-shadow: none; padding-left: 0; }
+.review-chat > .note { padding: 0 0 1rem; }
+.review-score.is-keyed { box-shadow: inset 2px 0 0 var(--text-2); padding-left: 0.6rem; margin-left: -0.6rem; }
+@media (min-width: 1024px) {
+  .review-item.has-session { grid-template-columns: minmax(0, 1fr) minmax(19rem, 24rem); }
+  .review-item.has-session .review-item-top { grid-column: 1 / -1; }
+  .review-item.has-session .review-form { position: sticky; top: calc(var(--top) + 1rem); }
+  .review-chat { max-height: max(18rem, calc(100vh - var(--top) - 13rem)); }
+}
 .review-facts { display: flex; flex-wrap: wrap; gap: 0.15rem 0.9rem; min-width: 0; }
 .review-score { display: grid; gap: 0.4rem; min-width: 0; }
 .review-label { font-size: 12.5px; font-weight: 500; color: var(--text); }
@@ -1724,7 +1748,7 @@ a.wfg-bar:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .review-err:empty { display: none; }
 .review-note { max-width: 46rem; margin-bottom: 0.6rem; font-size: 12.5px; color: var(--text-2); }
 .review-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
-@media (max-width: 640px) { .review-item { padding: 0.85rem; } }
+@media (max-width: 640px) { .review-form { padding: 0.85rem; } .review-session-head, .review-blind, .review-other, .review-chat, .review-session > .note { padding-left: 0.85rem; padding-right: 0.85rem; } }
 /* On a phone or a touch screen every Review control is a full 44px target, with a gap between
    neighbours, so a tap does not land on the one beside it. */
 @media (max-width: 640px), (pointer: coarse) {
@@ -2625,6 +2649,7 @@ const KEYMAP = [
   { scope: "review", id: "done", keys: ["Enter"], label: "Done: save the score, then the next item" },
   { scope: "review", id: "skip", keys: ["s"], label: "Skip the item" },
   { scope: "review", id: "session", keys: ["o"], label: "Open the item's session" },
+  { scope: "review", id: "comment", keys: ["c"], label: "Write a comment" },
   { scope: "review", id: "yes", keys: ["y"], label: "Yes (a yes or no score)" },
   { scope: "review", id: "no", keys: ["n"], label: "No (a yes or no score)" },
   { scope: "review", id: "pick", keys: ["1–9"], alt: ["1", "2", "3", "4", "5", "6", "7", "8", "9"], label: "Pick a category" },
@@ -4732,6 +4757,57 @@ function eventView(ev) {
   }
 }
 
+// ---- chat: the session page's Chat view and the Review page draw prompts, replies and turns alike.
+const isChatMsg = (it) => it.type === "user.message" || it.type === "assistant.message";
+const CHAT_LIFECYCLE = new Set(["session.start", "session.end"]);
+/** One prompt or reply: who and when (from the session's start), then its text as markdown. */
+function chatMessage(it, who, startedAt) {
+  const user = it.type === "user.message";
+  const text = String(((it.ev || {}).payload || {}).text ?? "");
+  return h("div", { class: "chat-msg " + (user ? "is-user" : "is-agent") },
+    h("div", { class: "chat-who" }, h("span", null, who), h("time", { datetime: isoMs(it.ts) }, fmtClock(it.ts - startedAt))),
+    text.trim() ? clipped(text, (x) => mdView(x, "chat-text"), { lines: 400 }) : h("p", { class: "note" }, "No inline text."));
+}
+/**
+ * What steps from..to did, in words drawn from them: "read 6 files, 2 edits +40 −12, 3 commands".
+ * `infoOf(k)` gives step k's tool name and itemView (the session page's meta[k]).
+ */
+function stepWords(items, from, to, infoOf) {
+  const files = new Set();
+  let tools = 0, edits = 0, adds = 0, dels = 0, cmds = 0, searches = 0, other = 0, changes = 0;
+  for (let k = from; k < to; k++) {
+    const it = items[k], m = infoOf(k);
+    // Line counts come from the recorded file changes; an edit tool's own row has none.
+    if (it.type === "file.change") { changes++; adds += m.v.adds || 0; dels += m.v.dels || 0; continue; }
+    if (it.type !== "tool") continue;
+    tools++;
+    const inp = ((it.start || {}).payload || {}).input || {};
+    if (READ_TOOL.test(m.tool)) files.add(String(inp.file_path || inp.path || inp.notebook_path || "#" + k));
+    else if (EDIT_TOOLS.has(m.tool)) edits++;
+    else if (SHELL_TOOL.test(m.tool)) cmds++;
+    else if (SEARCH_TOOL.test(m.tool)) searches++;
+    else other++;
+  }
+  if (!edits) edits = changes;
+  const parts = [
+    files.size ? "read " + plural(files.size, "file") : "",
+    edits ? plural(edits, "edit") + (adds || dels ? " +" + adds + " −" + dels : "") : "",
+    cmds ? plural(cmds, "command") : "",
+    searches ? plural(searches, "search", "searches") : "",
+    other ? plural(other, "other tool") : "",
+  ].filter(Boolean);
+  return { tools, words: parts.join(", ") || "no tool calls" };
+}
+/** A turn's one line for its steps: "12 steps · read 3 files, 2 commands · 1 failed step". `go` is {title, href} or {title, onclick}. */
+/** One line for a turn's steps; with `go` (an href, or an onclick) a link or button to them, else plain text. */
+function chatWorkLine(steps, w, fails, go) {
+  const text = plural(steps, "step") + (w.tools ? " · " + w.words : "") + (fails ? " · " : "");
+  const body = [h("span", { class: "caret", "aria-hidden": "true" }, "▸"), h("span", null, text, fails ? h("span", { class: "err" }, plural(fails, "failed step")) : null)];
+  if (!go) return h("p", { class: "chat-work" }, body);
+  const attrs = { class: "chat-work", title: go.title, "aria-label": text + (fails ? plural(fails, "failed step") : "") + ". " + go.title };
+  return go.href ? h("a", { ...attrs, href: go.href }, body) : h("button", { ...attrs, type: "button", onclick: go.onclick }, body);
+}
+
 // Session view state that outlives one session (a user preference, not data).
 const prefs = {
   get(k, d) { try { const v = localStorage.getItem("csh-" + k); return v === null ? d : v === "1"; } catch { return d; } },
@@ -5176,32 +5252,7 @@ async function showSession(seq, id, eventId, where = "", linkStep = 0, linkView 
   let rendered = new Map();
   let winFrom = -1, winTo = -1;
   // What a turn did, in words drawn from its steps: "read 6 files, 2 edits +40 −12, 3 commands".
-  function turnWords(from, to) {
-    const files = new Set();
-    let tools = 0, edits = 0, adds = 0, dels = 0, cmds = 0, searches = 0, other = 0, changes = 0;
-    for (let k = from; k < to; k++) {
-      const it = items[k], m = meta[k];
-      // Line counts come from the recorded file changes; an edit tool's own row has none.
-      if (it.type === "file.change") { changes++; adds += m.v.adds || 0; dels += m.v.dels || 0; continue; }
-      if (it.type !== "tool") continue;
-      tools++;
-      const inp = ((it.start || {}).payload || {}).input || {};
-      if (READ_TOOL.test(m.tool)) files.add(String(inp.file_path || inp.path || inp.notebook_path || "#" + k));
-      else if (EDIT_TOOLS.has(m.tool)) edits++;
-      else if (SHELL_TOOL.test(m.tool)) cmds++;
-      else if (SEARCH_TOOL.test(m.tool)) searches++;
-      else other++;
-    }
-    if (!edits) edits = changes;
-    const parts = [
-      files.size ? "read " + plural(files.size, "file") : "",
-      edits ? plural(edits, "edit") + (adds || dels ? " +" + adds + " −" + dels : "") : "",
-      cmds ? plural(cmds, "command") : "",
-      searches ? plural(searches, "search", "searches") : "",
-      other ? plural(other, "other tool") : "",
-    ].filter(Boolean);
-    return { tools, words: parts.join(", ") || "no tool calls" };
-  }
+  function turnWords(from, to) { return stepWords(items, from, to, (k) => meta[k]); }
   function turnRowEl(r, x) {
     const it = items[x.from], t = turnInfo[x.turn], w = turnWords(x.from, x.to);
     const el = h("div", { class: "st turn fold" + (x.from === 0 ? " first" : "") + (t.fails ? " is-fail" : ""), role: "option", id: "st-" + r, "aria-selected": String(r === activeRow), "aria-expanded": "false", "aria-setsize": String(rows.length), "aria-posinset": String(r + 1),
@@ -5432,19 +5483,13 @@ async function showSession(seq, id, eventId, where = "", linkStep = 0, linkView 
       h("button", { class: "btn btn-sm", type: "button", onclick: () => ctx.openFold(x.key) }, "Expand"));
   }
   // ---- chat view
-  const isMsg = (it) => it.type === "user.message" || it.type === "assistant.message";
-  const LIFECYCLE = new Set(["session.start", "session.end"]);
+  const isMsg = isChatMsg;
+  const LIFECYCLE = CHAT_LIFECYCLE;
   function chatSig(k) {
     const t = turnInfo[k];
     return items[t.from].id + "|" + items[t.to - 1].id + "|" + (t.to - t.from) + "|" + t.fails + "|" + Math.round(t.dur / 1000);
   }
-  function chatMsg(i) {
-    const it = items[i], user = it.type === "user.message";
-    const text = String(((it.ev || {}).payload || {}).text ?? "");
-    return h("div", { class: "chat-msg " + (user ? "is-user" : "is-agent") },
-      h("div", { class: "chat-who" }, h("span", null, user ? "Prompt " + meta[i].prompt : "Assistant"), h("time", { datetime: isoMs(it.ts) }, fmtClock(it.ts - session.startedAt))),
-      text.trim() ? clipped(text, (x) => mdView(x, "chat-text"), { lines: 400 }) : h("p", { class: "note" }, "No inline text."));
-  }
+  function chatMsg(i) { return chatMessage(items[i], items[i].type === "user.message" ? "Prompt " + meta[i].prompt : "Assistant", session.startedAt); }
   // A turn: its prompt, one line for the steps between prompt and replies, then the replies in order.
   function chatTurnEl(k) {
     const t = turnInfo[k];
@@ -5456,14 +5501,7 @@ async function showSession(seq, id, eventId, where = "", linkStep = 0, linkView 
     }
     // Before the first prompt, a session that only started has nothing to read: no line, no section.
     if (!t.prompt && !replies.length && work === lifecycle) return h("section", { class: "chat-turn", hidden: true });
-    let line = null;
-    if (work) {
-      const w = turnWords(t.from, t.to);
-      const text = plural(work, "step") + (w.tools ? " · " + w.words : "") + (t.fails ? " · " : "");
-      line = h("button", { class: "chat-work", type: "button", title: "Show this turn in Steps",
-        "aria-label": text + (t.fails ? plural(t.fails, "failed step") : "") + ". Show this turn in Steps", onclick: () => toSteps(t.from) },
-        h("span", { class: "caret", "aria-hidden": "true" }, "▸"), h("span", null, text, t.fails ? h("span", { class: "err" }, plural(t.fails, "failed step")) : null));
-    }
+    const line = work ? chatWorkLine(work, turnWords(t.from, t.to), t.fails, { title: "Show this turn in Steps", onclick: () => toSteps(t.from) }) : null;
     return h("section", { class: "chat-turn", "aria-label": t.prompt ? "Prompt " + meta[t.from].prompt : "Before the first prompt" },
       t.prompt ? chatMsg(t.from) : null, line, replies);
   }
@@ -9431,7 +9469,12 @@ async function loadReviewNav() {
   } catch { /* the tab stays */ }
 }
 function reviewCounts(q) {
-  return fmtNum(q.done || 0) + " done · " + fmtNum(q.skipped || 0) + " skipped · " + fmtNum(q.total || 0) + " in all";
+  const done = q.done || 0, skipped = q.skipped || 0, total = q.total || 0;
+  return fmtNum(done) + " done · " + fmtNum(skipped) + " skipped · " + fmtNum(Math.max(0, total - done - skipped)) + " pending of " + fmtNum(total);
+}
+/** "for alice" or "for alice, bob": who the queue's items are for; empty when they are for anyone. */
+function reviewFor(q) {
+  return Array.isArray(q.assignees) && q.assignees.length ? "for " + q.assignees.join(", ") : "";
 }
 function reviewBar(q) {
   const seen = (q.done || 0) + (q.skipped || 0), total = q.total || 0;
@@ -9486,12 +9529,12 @@ async function showReviews(seq) {
         h("h2", null, h("a", { href: "#/review/" + encodeURIComponent(q.queue) }, q.queue)),
         ...qConfigs.map((c) => h("span", { class: "badge", title: "Score config" }, c))),
       reviewBar(q),
-      h("p", { class: "meta" }, reviewCounts(q)),
+      h("p", { class: "meta" }, [reviewCounts(q), reviewFor(q)].filter(Boolean).join(" · ")),
       q.where ? h("p", { class: "meta mono truncate", title: q.where }, q.where) : null);
   })));
   announce(plural(items.length, "review queue"));
 }
-/** The score control for a config: the value it holds (undefined while none is given), and the y, n and 1 to 9 keys (when single). */
+/** The score control for a config: the value it holds (undefined while none is given), and its y and n or 1 to 9 keys. */
 function reviewControl(cfg, values, idx, nameFallback) {
   const multi = idx !== undefined && idx !== null;
   const labelId = multi ? "rv-label-" + idx : "rv-label";
@@ -9502,7 +9545,7 @@ function reviewControl(cfg, values, idx, nameFallback) {
   // Buttons take their group's name from a plain heading: a <label> needs a field to point at.
   const label = h(choice ? "p" : "label", { class: "review-label", for: choice ? null : valueId, id: labelId }, cfgName, cfg && cfg.description ? h("span", { class: "meta" }, " · " + cfg.description) : null);
   if (choice) {
-    const opts = type === "boolean" ? [[true, "Yes", multi ? "" : "y"], [false, "No", multi ? "" : "n"]] : (cfg.categories || []).map((c, i) => [c, c, !multi && i < 9 ? String(i + 1) : ""]);
+    const opts = type === "boolean" ? [[true, "Yes", "y"], [false, "No", "n"]] : (cfg.categories || []).map((c, i) => [c, c, i < 9 ? String(i + 1) : ""]);
     let picked;
     const pick = (v) => { picked = v; opts.forEach(([o], i) => btns[i].setAttribute("aria-pressed", String(o === v))); };
     const btns = opts.map(([v, text, key]) => h("button", { class: type === "boolean" ? "btn btn-label " + (v ? "is-pass" : "is-fail") : "chip", type: "button", "aria-pressed": "false", "aria-keyshortcuts": key || null,
@@ -9520,6 +9563,71 @@ function reviewControl(cfg, values, idx, nameFallback) {
   const input = h("textarea", { class: "cmt-input", id: valueId, name: multi ? "value-" + cfgName : "value", rows: "3", placeholder: cfg ? "Your score, in words" : values || "Your score" });
   return { name: cfgName, type, el: [label, input], value: () => (input.value.trim() ? input.value : undefined), byKey: () => false, need: "Write the score first" };
 }
+/**
+ * The item's conversation, drawn as the session page's Chat view draws it: each prompt, one line for
+ * the steps that followed, then the replies. From the first page of events (`events`, expanded rows).
+ */
+function reviewChat(events, s) {
+  const items = buildTimeline(events);
+  const info = items.map((it) => ({ tool: it.type === "tool" ? String(((it.start || it.end).payload || {}).tool || "") : "", v: itemView(it) }));
+  const t0 = s && dateMs(s.startedAt) !== undefined ? s.startedAt : items.length ? items[0].ts : 0;
+  const starts = [];
+  items.forEach((it, i) => { if (i === 0 || it.type === "user.message") starts.push(i); });
+  const turns = [];
+  let prompts = 0;
+  starts.forEach((from, k) => {
+    const to = k + 1 < starts.length ? starts[k + 1] : items.length;
+    const prompt = items[from].type === "user.message";
+    if (prompt) prompts++;
+    const replies = [];
+    let work = 0, lifecycle = 0, fails = 0;
+    for (let i = from; i < to; i++) {
+      if (isChatMsg(items[i])) { if (!(prompt && i === from)) replies.push(chatMessage(items[i], "Assistant", t0)); continue; }
+      work++;
+      if (CHAT_LIFECYCLE.has(items[i].type)) lifecycle++;
+      if (info[i].v.tone === "fail") fails++;
+    }
+    // Before the first prompt, a session that only started has nothing to read.
+    if (!prompt && !replies.length && work === lifecycle) return;
+    turns.push(h("section", { class: "chat-turn", "aria-label": prompt ? "Prompt " + prompts : "Before the first prompt" },
+      prompt ? chatMessage(items[from], "Prompt " + prompts, t0) : null,
+      work ? chatWorkLine(work, stepWords(items, from, to, (j) => info[j]), fails) : null,
+      replies));
+  });
+  return { turns, prompts, steps: items.length };
+}
+function reviewScoreValue(v) {
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number") return fmtScore(v);
+  return clip(oneLine(String(v ?? "")), 80);
+}
+/**
+ * The session beside the score controls: its other scores and its conversation. Scores named like
+ * one of the queue's configs (a judge's, another person's) stay hidden, so they do not sway the
+ * answer; the page says how many it hides. `extra.events` and `extra.scores` are null when they did not load.
+ */
+function reviewSessionPane(s, extra, names, href) {
+  const scores = extra.scores || [];
+  const hidden = scores.filter((x) => names.includes(x.name));
+  const shown = scores.filter((x) => !names.includes(x.name) && x.name !== "comment");
+  const hiddenNames = [...new Set(hidden.map((x) => x.name))];
+  const chat = extra.events ? reviewChat(extra.events.items || [], s) : null;
+  const MAX_SHOWN = 20;
+  return h("div", { class: "panel review-session" },
+    h("div", { class: "review-session-head" },
+      h("h3", { id: "rv-chat-h" }, "Conversation"),
+      chat ? h("span", { class: "meta" }, plural(chat.prompts, "prompt") + " · " + plural(chat.steps, "step")) : null),
+    hidden.length ? h("p", { class: "meta review-blind" }, plural(hidden.length, "score") + " named " + hiddenNames.join(", ") + (hidden.length === 1 ? " is hidden while you label, so it does not sway your answer." : " are hidden while you label, so they do not sway your answer.")) : null,
+    shown.length ? h("div", { class: "review-other" }, h("h3", null, "Other scores"),
+      h("ul", null, shown.slice(0, MAX_SHOWN).map((x) => h("li", { "data-score-name": x.name },
+        h("span", { class: "mono" }, x.name), h("span", null, reviewScoreValue(x.value)),
+        h("span", { class: "meta" }, [x.source, x.by && x.by !== x.source ? x.by : "", x.target === "event" ? "on a step" : ""].filter(Boolean).join(" · "))))),
+      shown.length > MAX_SHOWN ? h("p", { class: "meta" }, fmtNum(shown.length - MAX_SHOWN) + " more on the session page") : null) : null,
+    !chat ? h("p", { class: "note" }, "The conversation did not load. Open the session to read it.")
+      : !chat.turns.length ? h("p", { class: "note" }, "This session has no prompts or replies to show.")
+      : h("div", { class: "review-chat", tabindex: "0", role: "region", "aria-labelledby": "rv-chat-h" }, chat.turns,
+          extra.events.hasMore ? h("p", { class: "note" }, "This is the first " + fmtNum(EVENTS_PAGE) + " events. ", href ? h("a", { href }, "Open the session") : null, href ? " for the rest." : null) : null));
+}
 async function showReviewQueue(seq, name) {
   const keys = { scope: "review", actions: {} };
   const meta = h("p", { class: "meta" }, "Loading…");
@@ -9528,7 +9636,7 @@ async function showReviewQueue(seq, name) {
   setView(h("section", { class: "wrap view review", "aria-labelledby": "review-h" }, reviewHead(name, meta, true), barSlot, slot), true, keys);
   const path = "/api/review/" + encodeURIComponent(name);
   let configs = null;
-  const item = (it, s, allConfigs) => {
+  const item = (it, s, allConfigs, extra) => {
     const multi = Array.isArray(it.configs) && it.configs.length > 1;
     const specs = multi ? it.configs : [{ name: it.config, values: it.values }];
     const ctls = specs.map((spec, idx) => reviewControl(allConfigs.find((c) => c.name === spec.name), spec.values, multi ? idx : null, spec.name));
@@ -9586,44 +9694,67 @@ async function showReviewQueue(seq, name) {
     };
     const doneBtn = h("button", { class: "btn btn-primary", type: "button", "aria-keyshortcuts": "Enter", title: "Done (Enter)", onclick: done }, "Done");
     const skipBtn = h("button", { class: "btn", type: "button", "aria-keyshortcuts": "s", title: "Skip (s)", onclick: () => send({ skip: true }, skipBtn) }, "Skip");
+    for (const ctl of ctls) ctl.box = h("div", { class: "review-score", "data-config": multi ? ctl.name : null }, ctl.el, multi ? null : err);
+    // y and n, and 1 to 9, go to the yes-or-no or category control that has focus, else to the
+    // first of that kind still without a value. With more than one config that control is marked.
+    const keyed = (type) => {
+      const own = ctls.find((c) => c.box.contains(document.activeElement));
+      if (own && own.type === type) return own;
+      return ctls.find((c) => c.type === type && c.value() === undefined) || ctls.find((c) => c.type === type);
+    };
+    const mark = () => { if (multi) for (const c of ctls) c.box.classList.toggle("is-keyed", c === keyed(c.type) && (c.type === "boolean" || c.type === "categorical")); };
+    const byKey = (type, k) => { const c = keyed(type); if (!c) return false; const r = c.byKey(k); mark(); return r; };
     keys.actions.done = done;
     keys.actions.skip = () => { void send({ skip: true }, skipBtn); };
     keys.actions.session = () => { if (!href) return false; location.hash = href; };
-    if (!multi) {
-      keys.actions.yes = () => (single.type === "boolean" ? single.byKey("y") : false);
-      keys.actions.no = () => (single.type === "boolean" ? single.byKey("n") : false);
-      keys.actions.pick = (e) => (single.type === "categorical" ? single.byKey(e.key) : false);
-    }
+    keys.actions.comment = () => { comment.focus(); };
+    keys.actions.yes = () => byKey("boolean", "y");
+    keys.actions.no = () => byKey("boolean", "n");
+    keys.actions.pick = (e) => byKey("categorical", e.key);
     const u = s ? usageCost(s.stats && s.stats.usage, s.model) : null;
     const repo = s ? repoLabel(s) : "";
     const agent = it.agent || (s && s.agent);
     const flags = (it.flags && it.flags.length ? it.flags : s && s.flags) || [];
-    const scoreBlocks = multi
-      ? [...ctls.map((ctl) => h("div", { class: "review-score", "data-config": ctl.name }, ctl.el)), err]
-      : [h("div", { class: "review-score" }, single.el, err)];
-    return h("article", { class: "panel review-item", "aria-labelledby": "rv-title", "data-item": String(it.item) },
-      h("div", { class: "review-item-head" },
-        h("h2", { id: "rv-title" }, href ? h("a", { href }, oneLine(it.title || (s && s.title)) || "Untitled session") : it.targetId),
-        h("span", { class: "meta" }, "Item " + it.item + " · " + plural(it.pending, "item") + " to go")),
-      h("p", { class: "meta review-facts" },
-        agent ? h("span", null, agent) : null,
-        repo ? h("span", { class: "truncate", title: repoDir(s) }, repo) : null,
-        s && dateMs(s.startedAt) !== undefined ? h("span", { title: fmtLocale(s.startedAt) }, "started " + fmtDate(s.startedAt)) : null,
-        u && !u.none ? h("span", { title: u.title }, u.text) : null,
-        it.assignee ? h("span", null, "for " + it.assignee) : null),
-      flags.length ? h("div", { class: "badges" }, flagBadges(flags)) : null,
-      ...scoreBlocks,
-      h("div", { class: "review-score" }, h("label", { class: "review-label", for: "rv-comment" }, "Comment ", h("span", { class: "meta" }, "(optional)")), comment),
+    const form = h("div", { class: "panel review-form" + (multi ? " is-multi" : "") },
+      ctls.map((c) => c.box), multi ? err : null,
+      h("div", { class: "review-score" }, h("label", { class: "review-label", for: "rv-comment" }, "Comment ", h("span", { class: "meta" }, "(optional, c)")), comment),
       h("div", { class: "review-actions" }, doneBtn, skipBtn,
         href ? h("a", { class: "btn btn-ghost", href, "aria-keyshortcuts": "o", title: "Open the session (o)" }, "Open session") : null,
         copyBtn(forShell(it.command), "Copy the CLI command for this item", "command", "Copy CLI")));
+    form.addEventListener("click", mark);
+    form.addEventListener("focusin", mark);
+    form.addEventListener("focusout", () => setTimeout(mark));
+    mark();
+    const pane = it.sessionId ? reviewSessionPane(s, extra, specs.map((x) => x.name), href) : null;
+    return h("article", { class: "review-item" + (pane ? " has-session" : ""), "aria-labelledby": "rv-title", "data-item": String(it.item) },
+      h("div", { class: "review-item-top" },
+        h("div", { class: "review-item-head" },
+          h("h2", { id: "rv-title" }, href ? h("a", { href }, oneLine(it.title || (s && s.title)) || "Untitled session") : it.targetId),
+          h("span", { class: "meta" }, "Item " + it.item + " · " + plural(it.pending, "item") + " to go")),
+        h("p", { class: "meta review-facts" },
+          agent ? h("span", null, agent) : null,
+          repo ? h("span", { class: "truncate", title: repoDir(s) }, repo) : null,
+          s && dateMs(s.startedAt) !== undefined ? h("span", { title: fmtLocale(s.startedAt) }, "started " + fmtDate(s.startedAt)) : null,
+          u && !u.none ? h("span", { title: u.title }, u.text) : null,
+          it.assignee ? h("span", null, "for " + it.assignee) : null),
+        flags.length ? h("div", { class: "badges" }, flagBadges(flags)) : null),
+      pane, form);
   };
   /** Loads the queue and its next item; `note` (plain words) goes above the item, as the person should know why it changed. */
   async function load(note) {
     let st, it, s = null;
+    const extra = { events: null, scores: null };
     try {
       [st, it, configs] = await Promise.all([api(path), api(path + "/next"), configs || api("/api/score-configs").then((b) => b.items || [])]);
-      if (it && it.sessionId) s = await api(sessionRecordPath(it.sessionId), null, true).catch(() => null);
+      if (it && it.sessionId) {
+        const base = "/api/sessions/" + encodeURIComponent(it.sessionId);
+        // The record, the first page of events and the session's scores; the item shows without any of them.
+        [s, extra.events, extra.scores] = await Promise.all([
+          api(sessionRecordPath(it.sessionId), null, true).catch(() => null),
+          api(base + "/events" + qs({ limit: EVENTS_PAGE, rows: 1, missing: "null" }), null, true).then((b) => (b ? expandRows(b) : null), () => null),
+          api("/api/scores" + qs({ sessionId: it.sessionId, limit: 500 }), null, true).then((b) => (b && b.items) || [], () => null),
+        ]);
+      }
     } catch (e) {
       if (!current(seq)) return;
       meta.textContent = "";
@@ -9635,22 +9766,23 @@ async function showReviewQueue(seq, name) {
     if (!current(seq)) return;
     slot.removeAttribute("aria-busy");
     const stConfigs = st.configs && st.configs.length > 1 ? st.configs : null;
-    meta.textContent = reviewCounts(st) + " · " + (stConfigs ? "score configs " + stConfigs.join(", ") : "score config " + st.config);
+    meta.textContent = [reviewCounts(st), reviewFor(st), stConfigs ? "score configs " + stConfigs.join(", ") : "score config " + st.config].filter(Boolean).join(" · ");
     swap(barSlot, reviewBar(st));
     for (const k of Object.keys(keys.actions)) delete keys.actions[k];
     // The control that had focus goes with the old item: the page takes it, so the keys go on working.
     if (slot.contains(document.activeElement)) main.focus({ preventScroll: true });
     const noted = (el) => (note ? [h("p", { class: "review-note", role: "status" }, note), el] : [el]);
     if (!it) {
-      // 204: nothing is left for this reviewer.
+      // 204: nothing is left for this reviewer. On coding.sh serve the pending items left can be someone else's.
+      const open = Math.max(0, (st.total || 0) - (st.done || 0) - (st.skipped || 0));
       swap(slot, ...noted(h("div", { class: "panel empty" },
-        h("h2", { text: "This queue is finished" }),
-        h("p", { text: "No items are left to review: " + reviewCounts(st) + "." }),
+        h("h2", { text: open ? "Nothing is left for you here" : "This queue is finished" }),
+        h("p", { text: open ? plural(open, "pending item") + (open === 1 ? " is" : " are") + " assigned to someone else: " + reviewCounts(st) + "." : "No items are left to review: " + reviewCounts(st) + "." }),
         h("a", { class: "btn", href: "#/review" }, "Back to review queues"))));
-      announce(note ? note : "Review queue finished");
+      announce(note ? note : open ? "Nothing is left for you in this queue" : "Review queue finished");
       return;
     }
-    swap(slot, ...noted(item(it, s, configs)));
+    swap(slot, ...noted(item(it, s, configs, extra)));
     announce((note ? note + " " : "") + "Item " + it.item + ", " + plural(it.pending, "item") + " to go");
   }
   await load();
