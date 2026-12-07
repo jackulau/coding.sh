@@ -162,10 +162,12 @@ viewer needs.
   cost, tokens, tool error rate and p95 model-call time, split by agent, model, repo or flag.
 - **Events** (<kbd>e</kbd>). The same query as event rows, newest first. Enter opens the event's
   step in its session.
-- **Workflows.** The top bar's last tab lists workflow runs (Flows on a phone). See
-  [Workflow experiments](https://coding.sh/docs/workflows).
-- **Replay** (<kbd>R</kbd> on a session). Plays the session back one step at a time. See
-  [Replay a session](https://coding.sh/docs/use-cases/replay-agent-session).
+- **Review** (<kbd>g</kbd> <kbd>r</kbd>). Score [review queues](https://coding.sh/docs/cli/review)
+  from the keyboard.
+- **Workflows.** The top bar's last tab lists [workflow runs](https://coding.sh/docs/workflows)
+  (Flows on a phone).
+- **Replay** (<kbd>R</kbd> on a session). Plays the session back
+  [one step at a time](https://coding.sh/docs/use-cases/replay-agent-session).
 - **Keys.** <kbd>?</kbd> lists every shortcut. <kbd>j</kbd> and <kbd>k</kbd> move through the
   list outside a text field. A focused button keeps Enter and Space, a focused link keeps Enter,
   and the arrow keys scroll the focused step detail.
