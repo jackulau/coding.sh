@@ -120,7 +120,15 @@ async function readPlan(c: CommandContext): Promise<Plan> {
   if (file !== undefined && c.flags.categories !== undefined) throw new UsageError("Pass --categories or --categories-file, not both", { reason: "invalid_argument" });
   const read = file !== undefined ? await readCategoriesFile(resolve(c.cwd, file), file) : { categories: list(c.flags.categories), definitions: {} };
   const flag = file !== undefined ? "--categories-file" : "--categories";
-  const categories = [...new Set(read.categories.map((s) => s.trim()).filter((s) => s !== ""))];
+  const categories = read.categories.map((s) => s.trim()).filter((s) => s !== "");
+  // A category listed twice, or in two cases (A and a): the model can't tell them apart.
+  const seen = new Map<string, string>();
+  for (const x of categories) {
+    const first = seen.get(x.toLowerCase());
+    if (first === undefined) seen.set(x.toLowerCase(), x);
+    else if (first === x) throw new UsageError(`${flag} lists ${JSON.stringify(x)} twice: list each category once`, { reason: "invalid_argument" });
+    else throw new UsageError(`${flag} lists ${JSON.stringify(first)} and ${JSON.stringify(x)}, which differ only in case: the model can't tell them apart, so keep one`, { reason: "invalid_argument" });
+  }
   if (categories.length < 2) throw new UsageError(`${flag} needs at least two categories, e.g. --categories bug,feature,question`, { reason: "missing_argument" });
   if (categories.length > MAX_CATEGORIES) throw new UsageError(`${flag} takes at most ${MAX_CATEGORIES} categories, got ${categories.length}`, { reason: "invalid_argument" });
   const long = categories.find((x) => x.length > MAX_CATEGORY);

@@ -419,6 +419,20 @@ export function runIndexStoreConformance(name: string, make: () => Promise<Index
       await s.putScore(moved);
       assert.deepEqual(await s.listScores({ id: "sc1" }), [moved], "upsert by id replaces every field");
       assert.equal((await s.listScores()).length, 4);
+      if (s.scoreNames) {
+        await s.putScore({ ...bool, id: "sc5", targetId: "e2", ts: 21 });
+        assert.deepEqual(
+          await s.scoreNames(),
+          [
+            { name: "correct", source: "code", count: 2 },
+            { name: "helpfulness", source: "judge", count: 1 },
+            { name: "tone", source: "api", count: 1 },
+            { name: "why", source: "monitor", count: 1 },
+          ],
+          "each name and source once, the most scores first, then by name",
+        );
+        await s.deleteScores?.({ id: "sc5" });
+      }
       // Scores are not labels unless a person gave a pass/fail/skip on a session or case.
       assert.deepEqual(await s.listLabels(), []);
 

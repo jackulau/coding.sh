@@ -1467,12 +1467,12 @@ coding.sh judge discover failure --where 'is:flagged' --max-usd 1 --json > categ
 coding.sh judge label failure --where 'is:flagged' --categories-file categories.json --max-usd 2
 ```
 
-Here is the second command run with `--provider mock --max-categories 4` on six flagged sessions.
+Here is the second command run with `--provider mock --max-categories 4` on five flagged sessions.
 The mock's note only says how a session ended, so its categories group sessions that ended alike.
 A real model's notes say what went wrong.
 
 ```text
-4 categories from 6 notes on failure: 7 model calls, 0 cached, $0.0000 of $1.00
+4 categories from 5 notes on failure: 6 model calls, 0 cached, $0.0000 of $1.00
   mock-1  2  The items whose mock note reads: ended; some tool calls; no tool errors; flags api-stall
              e.g. a02db658-05c8-4147-9d3b-1bceaf81e223, f3205161-efab-4b61-bb5e-4f1195467e35
   mock-2  1  The items whose mock note reads: ended; some tool calls; some tool errors; flags unapproved-action
@@ -1481,13 +1481,19 @@ A real model's notes say what went wrong.
              e.g. 61d9dae2-ad59-4cd4-9234-6ddfc6d1f1a7
   mock-4  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags no-verification, compaction
              e.g. cd0185b0-305a-4df2-92fa-6fc6caffdb55
-  other   1  Fits none of the other categories.
-             e.g. 11111111-2222-4333-8444-555555555555
+  other   0  Fits none of the other categories.
 
-Label every session the query matches with these categories (add --dry-run to see the cost first):
-  coding.sh judge label failure --where is:flagged --categories mock-1,mock-2,mock-3,mock-4,other --provider mock --max-usd 1
+Label all 5 sessions the query matches with these categories, estimated $0.0000 (add --dry-run to check the cost first):
+  coding.sh judge label failure --where is:flagged --categories mock-1,mock-2,mock-3,mock-4,other --provider mock --max-usd 0.01
+  The estimate prices each noted session's label call and scales the mean to all 5; --max-usd is twice it, rounded up to a cent.
   To give the label model each category's definition too, save this run with --json (a rerun is cached) and pass the file as --categories-file in place of --categories.
 ```
+
+The `judge label` command's `--max-usd` fits the label run, not this one: it covers every match, and
+`judge discover` only notes a sample. Each noted item's label call is priced as `judge label` prices
+it, and the mean is scaled to every match. The cap is twice that estimate, rounded up to a cent, so
+it is at least $0.01; the mock costs nothing, so its cap is $0.01. With `--dry-run`, `judge label`
+counts every match and its estimate.
 
 `--sample N` notes a seeded random N of the matches: 50 by default, at most 200, since every note
 goes into the one grouping call. It picks items the way `judge label` does, so the same `--seed`
@@ -1513,9 +1519,10 @@ sample costs nothing. The mock provider is not cached.
 
 `judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
 lasts. `--json` prints the categories with their definitions, counts and examples, each note with
-its category, and the `judge label` command. `judge label --categories-file` reads that file and
-gives the label model each category's definition. A file of your own works too: a JSON list of
-names, or of `{"name": ..., "definition": ...}` objects. All flags are in the
+its category, the `judge label` command, and that command's estimate as `labelEstimatedUsd`.
+`judge label --categories-file` reads that file and gives the label model each category's
+definition. A file of your own works too: a JSON list of names, or of
+`{"name": ..., "definition": ...}` objects. All flags are in the
 [CLI reference](../reference/cli.md#codingsh-judge-discover).
 
 Over MCP, the `analyze-agent-failures` [skill](https://coding.sh/docs/mcp#skills) walks an agent
@@ -1539,18 +1546,20 @@ coding.sh judge label outcome --where 'agent:codex' --grain turn --categories do
 
 The second command prints counts per category, then four commands to run next. The third lists
 the sessions with the most common label. The fourth gives sessions, failures and cost per label,
-one row each with its trend ([Count by a score](../reference/query.md#count-by-a-score)):
+one row each with its trend ([Count by a score](../reference/query.md#count-by-a-score)). Here it
+is run with `--provider mock` on two sessions; the mock answers the first category. Each printed
+command is quoted for your shell, so in sh the SQL's own single quotes are written `'\''`:
 
 ```text
-Labelled 12 sessions as task-type: 12 model calls, 0 cached, $0.0381 of $2.00
-  bug        5
-  feature    4
-  refactor   2
-  question   1
+Labelled 2 sessions as task-type: 2 model calls, 0 cached, $0.0000 of $2.00
+  bug        2
+  feature    0
+  refactor   0
+  question   0
   abstained  0
 
 Count the labels by model:
-  coding.sh sql "SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = 'session' AND s.name = 'task-type' AND s.source = 'judge' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2"
+  coding.sh sql 'SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = '\''session'\'' AND s.name = '\''task-type'\'' AND s.source = '\''judge'\'' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2'
 Check labels by hand:
   coding.sh score list --name task-type --source judge
 List the sessions labelled bug:

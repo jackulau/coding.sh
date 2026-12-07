@@ -6,9 +6,10 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { discover } from "../../src/cli/commands/judge-discover.ts";
+import { discover, labelCap } from "../../src/cli/commands/judge-discover.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
+import { LABEL_SYSTEM } from "../../src/judge/label.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
 import { runSql } from "../../src/query/sql.ts";
 import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
@@ -111,7 +112,9 @@ describe("judge discover", () => {
       ],
     );
     assert.equal(r.json.next.length, 1);
-    assert.match(r.json.next[0], /judge label failure --where agent:claude-code --categories "?mock-1,mock-2,other"? --provider mock --max-usd 0\.000001$/);
+    // The mock costs nothing, so the label run is estimated at nothing and capped at a cent, not at this run's --max-usd.
+    assert.equal(r.json.labelEstimatedUsd, 0);
+    assert.match(r.json.next[0], /judge label failure --where agent:claude-code --categories "?mock-1,mock-2,other"? --provider mock --max-usd 0\.01$/);
     // Nothing is stored: the labels come from judge label.
     assert.deepEqual(await sql(sb, "SELECT count(*) FROM scores"), [[0]]);
 
@@ -120,7 +123,51 @@ describe("judge discover", () => {
     assert.match(text.stdout, /^2 categories from 5 notes on failure: 6 model calls, 0 cached, \$0\.0000 of \$1\.00\n/);
     assert.match(text.stdout, /\n {2}mock-1 {2}3 {2}The items whose mock note reads: ended; some tool calls; some tool errors\n {13}e\.g\. s1, s3, s4\n/);
     assert.match(text.stdout, /\n {2}other {3}0 {2}Fits none of the other categories\.\n/);
-    assert.match(text.stdout, /Label every session the query matches with these categories \(add --dry-run to see the cost first\):\n {2}\S+ judge label failure --where agent:claude-code --categories "?mock-1,mock-2,other"? --provider mock --max-usd 1\n/);
+    assert.match(text.stdout, /Label all 5 sessions the query matches with these categories, estimated \$0\.0000 \(add --dry-run to check the cost first\):\n {2}\S+ judge label failure --where agent:claude-code --categories "?mock-1,mock-2,other"? --provider mock --max-usd 0\.01\n/);
+    assert.match(text.stderr, /The estimate prices each noted session's label call and scales the mean to all 5; --max-usd is twice it, rounded up to a cent\./);
+  });
+
+  test("the judge label command's --max-usd covers every match, not this run's cap", async () => {
+    // 30 sessions alike; discover notes 5 of them under a cap far below what labelling all 30 costs.
+    const long = "x".repeat(4000);
+    await seed(sb, Array.from({ length: 30 }, (_, i) => oneTurn(`s${String(i).padStart(2, "0")}`, `${long} ${i}`)));
+    const model = fake({ note: (req) => (req.system === LABEL_SYSTEM ? { category: "all", reason: "it fits" } : { note: "the agent ran no tests" }) });
+    const found = await run(sb, model, { sample: 5, "max-usd": 0.05 });
+    assert.equal(found.error, undefined, String(found.error));
+    assert.equal(found.code, 0);
+    assert.equal(found.json.items, 5);
+    const cap = Number(/ --max-usd (\S+)$/.exec(found.json.next[0])?.[1]);
+    assert.equal(cap, labelCap(found.json.labelEstimatedUsd));
+    assert.ok(cap > 0.05, `a cap of ${cap} is above discover's own`);
+
+    // The estimate from 5 matches judge label's own for all 30 (the sessions are alike), and the cap leaves room over it.
+    const labelFlags = { where: "agent:claude-code", categories: ["all", "other"], "max-usd": cap };
+    const dry = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["failure"], flags: { ...labelFlags, "dry-run": true }, json: true });
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.equal(dry.json.items, 30);
+    assert.ok(Math.abs(found.json.labelEstimatedUsd - dry.json.estimatedUsd) < dry.json.estimatedUsd * 0.01, `${found.json.labelEstimatedUsd} is close to ${dry.json.estimatedUsd}`);
+    assert.ok(cap > 1.9 * dry.json.estimatedUsd, `a cap of ${cap} leaves room over ${dry.json.estimatedUsd}`);
+
+    // The printed command labels all 30 without stopping at its cap.
+    const labelled = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["failure"], flags: labelFlags, json: true });
+    assert.equal(labelled.error, undefined, String(labelled.error));
+    assert.equal(labelled.code, 0);
+    assert.equal(labelled.json.labelled, 30);
+    assert.equal(labelled.json.stopped, false);
+
+    const text = await run(sb, model, { sample: 5, "max-usd": 0.05 }, { json: false });
+    assert.match(text.stdout, /Label all 30 sessions the query matches with these categories, estimated \$0\.\d{4} \(add --dry-run to check the cost first\):\n {2}\S+ judge label failure --where agent:claude-code --categories "?all,other"? --max-usd (\S+)\n/);
+    assert.equal(Number(/ --max-usd (\S+)\n/.exec(text.stdout)?.[1]), cap);
+    assert.match(text.stderr, /scales the mean to all 30; --max-usd is twice it/);
+  });
+
+  test("labelCap is twice the estimate, rounded up to a cent, at least a cent", () => {
+    assert.equal(labelCap(0), 0.01);
+    assert.equal(labelCap(0.001), 0.01);
+    assert.equal(labelCap(0.035), 0.07);
+    assert.equal(labelCap(0.0351), 0.08);
+    assert.equal(labelCap(1.5), 3);
+    assert.equal(labelCap(12.344), 24.69);
   });
 
   test("judge label --categories-file reads its --json output and gives the model each definition", async () => {
@@ -328,7 +375,7 @@ describe("judge discover", () => {
     assert.match(r.json.next[0], / --grain turn /);
     const text = await run(sb, undefined, { provider: "mock", grain: "turn", "max-usd": 1 }, { json: false });
     assert.match(text.stdout, /e\.g\. s1 turn 1\n/);
-    assert.match(text.stdout, /Label every turn the query matches/);
+    assert.match(text.stdout, /Label all 2 turns the query matches/);
   });
 
   test("--dry-run prints the count and the estimate and calls no model", async () => {

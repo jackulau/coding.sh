@@ -411,4 +411,24 @@ describe("judge label", () => {
     const r3 = await runCmd({ run: (c) => label(c) }, sb, { action: "label", positionals: ["bad name"], flags: { where: "x", categories: ["a", "b"], "dry-run": true } });
     assert.equal(r3.error?.reason, "invalid_argument");
   });
+
+  test("names a category listed twice, or in two cases, instead of asking for two categories", async () => {
+    const home = sb.env.HOME!;
+    writeFileSync(join(home, "twice.json"), JSON.stringify([{ name: "bug", definition: "Something broke." }, "feature", " bug"]));
+    writeFileSync(join(home, "cased.json"), '{"categories": ["Bug", "feature", "bug"]}');
+    const r = (flags: Record<string, string | string[] | boolean>) => runCmd({ run: (c) => label(c) }, sb, { action: "label", positionals: ["kind"], flags: { where: "x", "dry-run": true, ...flags } });
+    const cases: [Record<string, string | string[] | boolean>, RegExp][] = [
+      [{ categories: ["a", "a"] }, /^--categories lists "a" twice: list each category once$/],
+      [{ categories: ["bug", "feature", " bug "] }, /^--categories lists "bug" twice/],
+      [{ categories: ["A", "a"] }, /^--categories lists "A" and "a", which differ only in case: the model can't tell them apart, so keep one$/],
+      [{ "categories-file": "twice.json" }, /^--categories-file lists "bug" twice/],
+      [{ "categories-file": "cased.json" }, /^--categories-file lists "Bug" and "bug", which differ only in case/],
+    ];
+    for (const [flags, message] of cases) {
+      const res = await r(flags);
+      assert.equal(res.error?.reason, "invalid_argument", JSON.stringify(flags));
+      assert.match(res.error.message, message);
+      assert.doesNotMatch(res.error.message, /at least two/);
+    }
+  });
 });

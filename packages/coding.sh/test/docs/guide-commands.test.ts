@@ -11,11 +11,13 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, UsageError } from "../../src/cli/args.ts";
 import { extractGlobals } from "../../src/cli/main.ts";
 import { findCommand } from "../../src/cli/registry.ts";
-import type { HarnessBundle } from "../../src/core/types.ts";
+import { label } from "../../src/cli/commands/judge-label.ts";
+import type { AgentEvent, HarnessBundle } from "../../src/core/types.ts";
 import { bundleItemChange } from "../../src/runner/harness-report.ts";
 import { fixtureBundle, fixtureRun } from "../../src/store/conformance.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
+import { mkSession, runCmd, sandbox } from "../cli/_cmd.ts";
 import { ok } from "../query/_seed.ts";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
@@ -309,5 +311,32 @@ process.stdout.write(JSON.stringify({answer:right?String(n):"?",finish_reason:do
   it("fails when the section is gone", () => {
     const without = md.replace(/^### Compare an edited model with its base\n[\s\S]*?(?=^### )/m, "");
     assert.throws(() => section(without, "Compare an edited model with its base"), /has a section/);
+  });
+});
+
+describe("evals.md: labelling sessions with a model", () => {
+  it("shows what the second command prints with --provider mock, in sh", async () => {
+    const recipe = section(read("guides/evals.md"), "Labelling sessions with a model");
+    const shown = /^```text\n(Labelled [\s\S]*?)^```/m.exec(recipe)?.[1];
+    assert.ok(shown, "the section shows judge label's output");
+    const argv = commandsOf(recipe).find((c) => c[0] === "judge" && c[1] === "label" && c.includes("--max-usd") && !c.includes("--grain"));
+    assert.ok(argv, "the section has the second command");
+
+    // Two sessions from the last week, in a store of its own; sh prints its commands with sh quoting.
+    const sb = sandbox({ SHELL: "/bin/sh" });
+    try {
+      const T0 = Date.parse("2026-11-01T10:00:00Z");
+      const ids = ["s1", "s2"];
+      await sb.seed(
+        ids.map((id, i) => mkSession(id, T0 + i * 1000)),
+        ids.map((id, i) => ({ id: `${id}-e1`, v: 0, sessionId: id, ts: T0 + i * 1000, agent: "claude-code", kind: "user.message", payload: { text: "fix the bug" } }) as AgentEvent),
+      );
+      const { positionals, flags } = parseArgs(argv.slice(2), findCommand("judge")!.actions!.find((a) => a.name === "label")!.flags ?? []);
+      const r = await runCmd({ run: (c) => label(c, { now: () => T0 + 86_400_000 }) }, sb, { action: "label", positionals, flags: { ...flags, provider: "mock" } });
+      assert.equal(r.error, undefined, String(r.error));
+      assert.equal(r.stdout, shown);
+    } finally {
+      sb.cleanup();
+    }
   });
 });

@@ -2,11 +2,12 @@
 import type { IndexStore, SessionFilter } from "../../core/types.ts";
 import { failureFlags, FLAGS, isEmptySession } from "../../core/sessions.ts";
 import { facetCounts, findSessions, scoreFacetRef } from "../../query/run.ts";
-import { andQuery, FACET_KEYS, scopesSubagents, type Node, type Query } from "../../query/where.ts";
+import { andQuery, FACET_KEYS, sameScoreRef, scopesSubagents, type Node, type Query } from "../../query/where.ts";
 import { parsePlace, placeNode } from "../../mcp/data.ts";
 import { userHome } from "../../core/paths.ts";
 import { viewQuery } from "../../query/views.ts";
 import { rejectFlagTypos } from "../../query/flag-typos.ts";
+import { missingScoreLines, scoreRefs } from "../../query/missing-scores.ts";
 import { viewCliError } from "./views.ts";
 import type { Session } from "../../schema/index.ts";
 import { parseSinceWhen, positiveInt, UsageError } from "../args.ts";
@@ -112,7 +113,18 @@ export async function run(c: CommandContext): Promise<number> {
     windowNote(out, window);
     const facets = facetKeys(c.flags.facets, ctx.index.queryFacets !== undefined || ctx.index.kind === "memory");
     if (facets && fields) throw new UsageError("--fields picks from the session rows: drop --facets", { reason: "invalid_argument" });
-    if (facets) return printFacets(c, await counts(ctx.index, scoped ?? {}, facets, filter, positiveInt(c.flags.limit, "limit") ?? 10), backlog);
+    if (facets) {
+      const counted = await counts(ctx.index, scoped ?? {}, facets, filter, positiveInt(c.flags.limit, "limit") ?? 10);
+      printFacets(c, counted, backlog);
+      if (!out.json) {
+        // A score key that counts nothing, and the query's scores when no key counts anything: is the name one that exists?
+        const none = facets.filter((k) => !counted[k]?.length);
+        const refs = none.flatMap((k) => scoreFacetRef(k) ?? []);
+        if (none.length === facets.length) refs.push(...scoreRefs(where?.root).filter((r) => !refs.some((x) => sameScoreRef(x, r))));
+        for (const line of await missingScoreLines(ctx.index, refs)) out.note(line);
+      }
+      return 0;
+    }
     const empty = c.flags.empty === true;
     let listing: Listing;
     if (where || repo !== undefined) listing = await query(ctx.index, scoped ?? {}, filter, positiveInt(c.flags.limit, "limit") ?? where?.limit ?? 20, empty);
@@ -160,7 +172,7 @@ export async function run(c: CommandContext): Promise<number> {
       if (!(await ctx.index.listSessions({ limit: 1 })).length) {
         const n = noSessionsNext(c.env);
         out.next(n.label, n.command);
-      }
+      } else for (const line of await missingScoreLines(ctx.index, scoreRefs(where?.root))) out.note(line);
       childLine();
       return 0;
     }
@@ -289,11 +301,11 @@ async function counts(index: IndexStore, q: Query, keys: string[], filter: Sessi
   }
 }
 
-function printFacets(c: CommandContext, facets: Record<string, { value: string; count: number }[]>, backlog: IngestBacklog): number {
+function printFacets(c: CommandContext, facets: Record<string, { value: string; count: number }[]>, backlog: IngestBacklog): void {
   const { out } = c;
   if (out.json) {
     out.data({ facets, ...pendingField(backlog) });
-    return 0;
+    return;
   }
   let first = true;
   for (const [key, rows] of Object.entries(facets)) {
@@ -301,5 +313,4 @@ function printFacets(c: CommandContext, facets: Record<string, { value: string; 
     first = false;
     out.table([key.toUpperCase(), "SESSIONS"], rows.length ? rows.map((r) => [clean(r.value), String(r.count)]) : [["(none)", "0"]]);
   }
-  return 0;
 }

@@ -86,7 +86,7 @@ export function checkReadOnlySql(sql: string): void {
   for (const w of words) {
     if (!FORBIDDEN.has(w.word)) continue;
     if (w.word === "REPLACE" && w.next === "(") continue;
-    throw new SqlRejected(`${w.word} is not allowed: coding.sh sql is read-only`);
+    throw new SqlRejected(`${w.word} is not allowed: sql is read-only`);
   }
 }
 
