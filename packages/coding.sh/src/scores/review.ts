@@ -9,7 +9,7 @@ import type { IndexStore, ReviewItem, ReviewQueue, Score, ScoreConfig, SessionFi
 import { findSessions } from "../query/run.ts";
 import { parseWhere, scopesSubagents } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
-import { listScoreConfigs, parseScore } from "./scores.ts";
+import { listScoreConfigs, listScores, parseScore } from "./scores.ts";
 
 export const QUEUE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const NO_REVIEW = "review queues need the local index (this store has no review queues)";
@@ -72,6 +72,12 @@ export interface CreateQueueOptions {
   configs?: readonly string[];
   /** Pick this many of the matches at random. */
   sample?: number;
+  /**
+   * With `sample`: the name of a judge label (`judge label`). The sample is split evenly across
+   * the label's categories, so rare ones get items; sessions without the label, or that the
+   * judge abstained on, are left out.
+   */
+  stratify?: string;
   /** Every item is for this person or API key name. */
   assign?: string;
   now?: number;
@@ -84,12 +90,13 @@ export interface CreateQueueOptions {
  * sessions unless the query names subagents, empty sessions left out), or `sample` of them
  * at random. The query is checked first (a QueryError), then the config(s), then the name.
  */
-export async function createQueue(index: IndexStore, o: CreateQueueOptions): Promise<{ queue: ReviewQueue; items: ReviewItem[]; matched: number }> {
+export async function createQueue(index: IndexStore, o: CreateQueueOptions): Promise<{ queue: ReviewQueue; items: ReviewItem[]; matched: number; strata?: Strata }> {
   const store = reviewStore(index);
   checkQueueName(o.name);
   const now = o.now ?? Date.now();
   const where = o.where.trim();
   if (!where) throw new ReviewError("bad_value", "a review queue needs a query, e.g. --where 'is:flagged agent:codex'");
+  if (o.stratify !== undefined && o.sample === undefined) throw new ReviewError("bad_value", "stratify needs sample: how many sessions to pick across the label's categories");
   const q = parseWhere(where, { now });
   const rawNames = o.configs !== undefined ? [...o.configs] : o.config !== undefined ? [o.config] : [];
   const requested: string[] = [];
@@ -111,7 +118,11 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
   if (q.limit !== undefined) findOpts.limit = q.limit;
   const found = (await findSessions(index, q, findOpts)).sessions.filter((s) => !isEmptySession(s));
   if (!found.length) throw new ReviewError("no_match", `No sessions match ${JSON.stringify(where)}: there is nothing to review`);
-  const picked = o.sample !== undefined ? sample(found, o.sample, o.random ?? Math.random) : found;
+  const random = o.random ?? Math.random;
+  let strata: Strata | undefined;
+  let picked: Session[];
+  if (o.stratify !== undefined) ({ picked, strata } = await stratified(index, found, o.stratify, o.sample!, random, where));
+  else picked = o.sample !== undefined ? sample(found, o.sample, random) : found;
   const items: ReviewItem[] = picked.slice(0, MAX_QUEUE_ITEMS).map((s, i) => {
     const it: ReviewItem = { queue: o.name, id: i + 1, target: "session", targetId: s.id, sessionId: s.id, status: "pending" };
     if (o.assign) it.assignee = o.assign;
@@ -125,7 +136,90 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
   };
   if (resolved.length > 1) queue.configs = resolved.map((c) => c.name);
   if (!(await store.createReviewQueue(queue, items))) throw new ReviewError("queue_exists", `A review queue named ${JSON.stringify(o.name)} exists already: pick another name`);
-  return { queue, items, matched: found.length };
+  return strata ? { queue, items, matched: found.length, strata } : { queue, items, matched: found.length };
+}
+
+/** A stratified queue's sessions by the judge's label: how many matched and how many were picked. */
+export interface Strata {
+  label: string;
+  categories: Record<string, { matched: number; picked: number }>;
+  /** Matched sessions the judge abstained on, left out. */
+  abstained?: number;
+  /** Matched sessions without the label, left out. */
+  unlabelled?: number;
+}
+
+/**
+ * `n` of the sessions, split evenly across the judge's categories of the label `name`: each
+ * category gets an equal share, a category with fewer sessions gives its rest to the others.
+ * The picks are shuffled, so the queue's order does not give away the judge's label.
+ */
+async function stratified(index: IndexStore, found: readonly Session[], name: string, n: number, random: () => number, where: string): Promise<{ picked: Session[]; strata: Strata }> {
+  const latest = new Map<string, Score>();
+  for (const s of await listScores(index, { name, source: "judge", target: "session" })) {
+    const prev = latest.get(s.targetId);
+    if (!prev || s.ts > prev.ts || (s.ts === prev.ts && s.id > prev.id)) latest.set(s.targetId, s);
+  }
+  const groups = new Map<string, Session[]>();
+  let abstained = 0;
+  let unlabelled = 0;
+  for (const s of found) {
+    const label = latest.get(s.id);
+    if (!label) unlabelled++;
+    else if (label.value === "abstained") abstained++;
+    else {
+      const v = String(label.value);
+      groups.set(v, [...(groups.get(v) ?? []), s]);
+    }
+  }
+  if (!groups.size) {
+    const turns = (await listScores(index, { name, source: "judge", target: "event", limit: 1 })).length > 0;
+    throw new ReviewError(
+      "no_match",
+      turns
+        ? `${JSON.stringify(name)} labels turns, and a review queue holds sessions: there is nothing to stratify by`
+        : `None of the ${found.length} sessions ${JSON.stringify(where)} matches has a judge label ${JSON.stringify(name)} other than "abstained": there is nothing to stratify by`,
+    );
+  }
+  const sizes = new Map([...groups].map(([k, v]) => [k, v.length]));
+  const share = allocate(sizes, n);
+  const categories: Strata["categories"] = {};
+  const picked: Session[] = [];
+  for (const [k, v] of [...groups].sort((a, b) => b[1].length - a[1].length || (a[0] < b[0] ? -1 : 1))) {
+    const take = sample(v, share.get(k) ?? 0, random);
+    categories[k] = { matched: v.length, picked: take.length };
+    picked.push(...take);
+  }
+  const strata: Strata = { label: name, categories };
+  if (abstained) strata.abstained = abstained;
+  if (unlabelled) strata.unlabelled = unlabelled;
+  return { picked: sample(picked, picked.length, random), strata };
+}
+
+/**
+ * `n` split across groups of the given sizes as evenly as they allow: each gets an equal share,
+ * capped at its size, and what a small group can't take goes to the others. A remainder smaller
+ * than the groups left goes one each to the largest.
+ */
+export function allocate(sizes: ReadonlyMap<string, number>, n: number): Map<string, number> {
+  const out = new Map([...sizes.keys()].map((k) => [k, 0]));
+  let left = Math.min(n, [...sizes.values()].reduce((a, b) => a + b, 0));
+  let open = [...sizes.keys()].filter((k) => sizes.get(k)! > 0);
+  while (left > 0 && open.length) {
+    const each = Math.floor(left / open.length);
+    if (each === 0) {
+      const room = (k: string) => sizes.get(k)! - out.get(k)!;
+      for (const k of [...open].sort((a, b) => room(b) - room(a) || (a < b ? -1 : 1)).slice(0, left)) out.set(k, out.get(k)! + 1);
+      break;
+    }
+    for (const k of open) {
+      const take = Math.min(each, sizes.get(k)! - out.get(k)!);
+      out.set(k, out.get(k)! + take);
+      left -= take;
+    }
+    open = open.filter((k) => out.get(k)! < sizes.get(k)!);
+  }
+  return out;
 }
 
 /** `n` of `xs` at random, in the order they were drawn (a partial Fisher-Yates shuffle). */

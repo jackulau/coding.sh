@@ -10,8 +10,9 @@ import { after, before, describe, test } from "node:test";
 import type { IndexStore, ReviewItem } from "../../src/core/types.ts";
 import { reviewCliError } from "../../src/cli/commands/review.ts";
 import { CliError } from "../../src/cli/output.ts";
-import { completeItem, completeItemMulti, createQueue, listQueues, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
+import { allocate, completeItem, completeItemMulti, createQueue, listQueues, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
 import { addScore, addScoreConfig, listScores } from "../../src/scores/scores.ts";
+import { mulberry32 } from "../../src/stats/prng.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -523,3 +524,82 @@ function projectOf(h: string | string[] | undefined): { project?: string } {
   if (h) out.project = String(h);
   return out;
 }
+
+describe("review create --stratify: the sample split across the judge's categories", () => {
+  const sizes = (o: Record<string, number>) => new Map(Object.entries(o));
+  const split = (o: Record<string, number>, n: number) => Object.fromEntries(allocate(sizes(o), n));
+
+  test("allocate: an even split; a small group's rest goes to the others; a remainder to the most room", () => {
+    assert.deepEqual(split({ a: 100, b: 100, c: 100 }, 30), { a: 10, b: 10, c: 10 });
+    // 10 each, c can take 3; the 7 left split 3 and 3; the last 1 goes to a, which has the most room.
+    assert.deepEqual(split({ a: 100, b: 40, c: 3 }, 30), { a: 14, b: 13, c: 3 });
+    assert.deepEqual(split({ a: 5, b: 5, c: 5 }, 4), { a: 2, b: 1, c: 1 });
+    assert.deepEqual(split({ a: 2, b: 1 }, 10), { a: 2, b: 1 });
+    assert.deepEqual(split({ a: 2, b: 1 }, 0), { a: 0, b: 0 });
+    // Always min(n, total), never more than a group holds.
+    const rand = mulberry32(7);
+    for (let t = 0; t < 200; t++) {
+      const o = Object.fromEntries(Array.from({ length: 1 + Math.floor(rand() * 6) }, (_, i) => [`g${i}`, Math.floor(rand() * 20)]));
+      const n = Math.floor(rand() * 60);
+      const got = allocate(sizes(o), n);
+      const total = Object.values(o).reduce((a, b) => a + b, 0);
+      assert.equal([...got.values()].reduce((a, b) => a + b, 0), Math.min(n, total), JSON.stringify({ o, n }));
+      for (const [k, v] of got) assert.ok(v >= 0 && v <= o[k]!);
+    }
+  });
+
+  for (const [kind, open] of [["sqlite", () => SqliteIndexStore.open(":memory:")], ["memory", async () => new MemoryIndexStore()]] as const) {
+    test(`${kind}: picks evenly from each category, leaves out unlabelled and abstained sessions, and hides the order`, async () => {
+      const index: IndexStore = await open();
+      try {
+        const ids = Array.from({ length: 12 }, (_, i) => `x${String(i + 1).padStart(2, "0")}`);
+        for (const [i, id] of ids.entries()) await index.upsertSession(session(id, { startedAt: T0 + i }));
+        await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "feature", "abstained"] }, T0);
+        const judge = (id: string, value: string) => addScore(index, { target: "session", targetId: id, name: "kind", dataType: "categorical", value, source: "judge" }, { by: "judge", source: "judge", now: T0 });
+        // x01-x08 bug, x09-x10 feature, x11 abstained, x12 no label. A person's label never counts.
+        for (const id of ids.slice(0, 8)) await judge(id, "bug");
+        for (const id of ids.slice(8, 10)) await judge(id, "feature");
+        await judge("x11", "abstained");
+        await addScore(index, { target: "session", targetId: "x12", name: "kind", dataType: "categorical", value: "feature" }, { by: "alice", source: "human", now: T0 });
+
+        const r = await createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 4, stratify: "kind", random: mulberry32(1) });
+        assert.equal(r.matched, 12);
+        assert.deepEqual(r.strata, { label: "kind", categories: { bug: { matched: 8, picked: 2 }, feature: { matched: 2, picked: 2 } }, abstained: 1, unlabelled: 1 });
+        const picked = r.items.map((i) => i.targetId);
+        assert.equal(picked.length, 4);
+        assert.deepEqual(picked.filter((id) => id === "x09" || id === "x10").sort(), ["x09", "x10"]);
+        assert.equal(picked.filter((id) => ids.slice(0, 8).includes(id)).length, 2);
+
+        // An odd n: one each, then the rest to the category with more left.
+        const odd = await createQueue(index, { name: "odd", where: "agent:claude-code", config: "kind", sample: 3, stratify: "kind" });
+        assert.deepEqual(odd.strata?.categories, { bug: { matched: 8, picked: 2 }, feature: { matched: 2, picked: 1 } });
+        // More than there are: every labelled session, none of the others.
+        const all = await createQueue(index, { name: "all", where: "agent:claude-code", config: "kind", sample: 100, stratify: "kind" });
+        assert.deepEqual(all.items.map((i) => i.targetId).sort(), ids.slice(0, 10));
+
+        // The queue's order does not give the label away: the rare category is not always first or last.
+        const firsts = new Set<string>();
+        for (let seed = 0; seed < 12; seed++) {
+          const q = await createQueue(index, { name: `s${seed}`, where: "agent:claude-code", config: "kind", sample: 4, stratify: "kind", random: mulberry32(seed) });
+          firsts.add(["x09", "x10"].includes(q.items[0]!.targetId) ? "feature" : "bug");
+        }
+        assert.deepEqual([...firsts].sort(), ["bug", "feature"]);
+      } finally {
+        await index.close();
+      }
+    });
+  }
+
+  test("stratify needs sample, and a judge label on some of the matched sessions", async () => {
+    const index = new MemoryIndexStore();
+    await index.upsertSession(session("s1"));
+    await index.putEvents([{ id: "s1-e1", v: 0, sessionId: "s1", ts: T0, agent: "claude-code", kind: "user.message", payload: { text: "hi" } }]);
+    await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "abstained"] }, T0);
+    const is = (reason: string, re: RegExp) => (e: unknown) => e instanceof ReviewError && e.reason === reason && re.test(e.message);
+    await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", stratify: "kind" }), is("bad_value", /stratify needs sample/));
+    await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 5, stratify: "kind" }), is("no_match", /None of the 1 sessions "agent:claude-code" matches has a judge label "kind" other than "abstained"/));
+    await addScore(index, { target: "event", targetId: "s1-e1", name: "kind", dataType: "categorical", value: "bug", source: "judge" }, { by: "judge", source: "judge", now: T0 });
+    await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 5, stratify: "kind" }), is("no_match", /"kind" labels turns, and a review queue holds sessions/));
+    assert.deepEqual(await reviewStore(index).listReviewQueues(), [], "a refused queue is not made");
+  });
+});
