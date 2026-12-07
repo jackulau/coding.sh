@@ -634,6 +634,8 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
   cost.
 - `stats.usage` also folds gateway bills, nested calls and usage snapshots, so its totals can
   differ from a sum over `llm_calls`.
+- Durations are REAL milliseconds, as the capture stored them. A start or end worked out from a
+  duration is rounded to a whole millisecond.
 - `file_changes.path` is the path as the capture recorded it. The view does not resolve it
   against the working directory.
 
@@ -650,7 +652,7 @@ One row per turn: a person's prompt and everything until the next one. Keys: `se
 |---|---|---|
 | `session_id` | TEXT | The session (sessions.id) |
 | `turn` | INTEGER | Turn number, from 1. Events before the first prompt belong to turn 1 |
-| `turn_id` | TEXT | The turn id the capture stored on the turn's events, when it stores one |
+| `turn_id` | TEXT | The first turn id by time on the turn's own-thread events, when the capture stores one |
 | `started_at` | INTEGER | Time of the turn's first event |
 | `ended_at` | INTEGER | When the turn's last event ended |
 | `prompt` | TEXT | First 100 characters of the prompt; NULL for a turn 1 with no prompt or a prompt captured without its text |
@@ -676,8 +678,8 @@ One row per model call (an llm.call event; a replay, a repeated response id or a
 | `ts` | INTEGER | Time of the call |
 | `model` | TEXT | Model |
 | `provider` | TEXT | Provider, when the capture names it |
-| `duration_ms` | INTEGER | How long the call took |
-| `ttft_ms` | INTEGER | Time to the first token, when recorded |
+| `duration_ms` | REAL | How long the call took, in milliseconds |
+| `ttft_ms` | REAL | Time to the first token in milliseconds, when recorded |
 | `input_tokens` | INTEGER | Input tokens |
 | `output_tokens` | INTEGER | Output tokens |
 | `cache_read_tokens` | INTEGER | Tokens read from the prompt cache |
@@ -701,7 +703,7 @@ One row per tool call: its tool.start and tool.end paired on the tool use id (ca
 | `mcp` | TEXT | MCP server, for a call to an MCP tool |
 | `started_at` | INTEGER | Time of the start |
 | `ended_at` | INTEGER | Time of the end; NULL when the call has no end |
-| `duration_ms` | INTEGER | Duration the end records, else ended_at - started_at |
+| `duration_ms` | REAL | Duration the end records, else ended_at - started_at |
 | `ok` | INTEGER | 1 or 0 from the end; NULL when the call has no end (still running, or the capture stopped) |
 | `error` | TEXT | Error text from the end, for a failed call |
 | `subagent_id` | TEXT | Subagent that made it (events.subagent_id); NULL for the main agent's events in a top-level session |
@@ -759,7 +761,7 @@ One row per subagent a session launched: its subagent.start and subagent.end pai
 | `child_session_id` | TEXT | The subagent's own session, when it has one (sessions.id) |
 | `started_at` | INTEGER | Time of the start |
 | `ended_at` | INTEGER | Time of the end; NULL when it has no end |
-| `duration_ms` | INTEGER | Duration the end records, else ended_at - started_at |
+| `duration_ms` | REAL | Duration the end records, else ended_at - started_at |
 | `ok` | INTEGER | 1 or 0 from the end; NULL when it has no end |
 | `status` | TEXT | Status the end reports, such as completed |
 | `start_event_id` | TEXT | The subagent.start event |

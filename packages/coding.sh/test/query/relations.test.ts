@@ -388,6 +388,8 @@ describe("derived views: one session per counting rule", () => {
   const ENDS = "end-kinds";
   const BOUNDS = "start-end";
   const BARE = "bare";
+  const TIDS = "turn-ids";
+  const FRAC = "fractions";
   const built: Session[] = [];
   const at = (ms: number) => T0 + ms;
   const ev = (sid: string, name: string, ms: number, kind: AgentEvent["kind"], payload: Record<string, unknown> = {}, over: Partial<AgentEvent> = {}): AgentEvent =>
@@ -466,8 +468,18 @@ describe("derived views: one session per counting rule", () => {
       ev(BOUNDS, "z", 5000, "session.end"),
       ev(BARE, "a", 0, "session.start"),
       ev(BARE, "z", 1000, "session.end"),
+      // Two turn ids on the session's own thread (the later sorts first) and one on a subagent's event.
+      ev(TIDS, "p", 0, "user.message", { text: "go" }),
+      ev(TIDS, "s", 50, "llm.call", {}, { model: "m", turnId: "AA", subagentId: "sub" }),
+      ev(TIDS, "a", 100, "tool.start", { tool: "Read", toolUseId: "r" }, { turnId: "Z" }),
+      ev(TIDS, "b", 200, "tool.end", { tool: "Read", toolUseId: "r", ok: true }, { turnId: "A" }),
+      // Durations with a fraction.
+      ev(FRAC, "p", 0, "user.message", { text: "go" }),
+      ev(FRAC, "e", 1000, "tool.end", { tool: "Glob", ok: true }, { durationMs: 10.6 }),
+      ev(FRAC, "se", 2000, "subagent.end", { subagentId: "q", ok: true }, { durationMs: 20.4 }),
+      ev(FRAC, "l", 2500, "llm.call", { ttftMs: 12.5 }, { model: "m", durationMs: 100.4 }),
     ];
-    const plain = [MS, IDLESS, ENDS, BOUNDS, BARE].map((id) => session(id));
+    const plain = [MS, IDLESS, ENDS, BOUNDS, BARE, TIDS, FRAC].map((id) => session(id));
     db = await seed(env.dataHome, { sessions: [...built, ...plain], events });
   });
   after(() => env.restore());
@@ -541,6 +553,27 @@ describe("derived views: one session per counting rule", () => {
     assert.deepEqual(await rows(db, `SELECT turn, started_at, ended_at FROM turns WHERE session_id = '${ENDS}'`), [{ turn: 1, started_at: at(0), ended_at: at(1800) }]);
     assert.deepEqual(await rows(db, `SELECT turn, started_at, ended_at, prompt FROM turns WHERE session_id = '${BOUNDS}'`), [{ turn: 1, started_at: at(100), ended_at: at(300), prompt: "go" }]);
     assert.deepEqual(await rows(db, `SELECT * FROM turns WHERE session_id = '${BARE}'`), []);
+  });
+
+  test("turns.turn_id is the first turn id by time on the session's own thread", async () => {
+    assert.deepEqual(await rows(db, `SELECT turn, turn_id FROM turns WHERE session_id = '${TIDS}'`), [{ turn: 1, turn_id: "Z" }]);
+  });
+
+  test("durations keep their fraction, and times worked out from them are whole milliseconds", async () => {
+    assert.deepEqual(await rows(db, `SELECT started_at, duration_ms FROM tool_calls WHERE session_id = '${FRAC}'`), [{ started_at: at(989), duration_ms: 10.6 }]);
+    assert.deepEqual(await rows(db, `SELECT started_at, duration_ms FROM subagents WHERE session_id = '${FRAC}'`), [{ started_at: at(1980), duration_ms: 20.4 }]);
+    assert.deepEqual(await rows(db, `SELECT duration_ms, ttft_ms FROM llm_calls WHERE session_id = '${FRAC}'`), [{ duration_ms: 100.4, ttft_ms: 12.5 }]);
+    assert.deepEqual(await rows(db, `SELECT ended_at FROM turns WHERE session_id = '${FRAC}'`), [{ ended_at: at(2600) }]);
+  });
+
+  test("every value has the type DERIVED gives its column", async () => {
+    const allowed: Record<string, string[]> = { INTEGER: ["integer", "null"], REAL: ["integer", "real", "null"], TEXT: ["text", "null"] };
+    for (const d of DERIVED) {
+      const cols = d.columns.map((c) => `typeof(${c.name}) AS ${c.name}`).join(", ");
+      const types = await rows(db, `SELECT DISTINCT ${cols} FROM ${d.name}`);
+      assert.ok(types.length > 0, `${d.name} has rows`);
+      for (const r of types) for (const c of d.columns) assert.ok(allowed[c.type]!.includes(r[c.name] as string), `${d.name}.${c.name} is ${r[c.name]}, not ${c.type}`);
+    }
   });
 });
 

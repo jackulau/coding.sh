@@ -89,6 +89,9 @@ const turnOf = (prompt: string, session = "e.session_id", ts = "e.ts"): string =
  */
 const E_TURN = turnOf(IS_PROMPT);
 
+/** A time in whole milliseconds: a start or end worked out from a duration (events.duration_ms is REAL) can have a fraction. */
+const wholeMs = (x: string): string => `CAST(round(${x}) AS INTEGER)`;
+
 /** A tool use id; an empty one is no id, as in the session stats. */
 const USE_ID = "nullif(json_extract(e.payload, '$.toolUseId'), '')";
 
@@ -133,7 +136,7 @@ const paired = (rows: string, partition: string): string => `SELECT session_id, 
 // takes the turn at its start (its end when it has no start), counted with the session's prompts.
 // Window functions, not GROUP BY, keep a filter on session_id reaching the events index: SQLite
 // pushes it into a subquery partitioned by session_id, not under a GROUP BY.
-const TOOL_CALLS = `SELECT session_id, turn, use_id, call_tool, call_mcp, coalesce(s_ts, e_ts - dur), e_ts,
+const TOOL_CALLS = `SELECT session_id, turn, use_id, call_tool, call_mcp, coalesce(s_ts, ${wholeMs("e_ts - dur")}), e_ts,
   coalesce(dur, e_ts - s_ts), call_ok, call_error, call_subagent, call_parent, s_id, e_id
 FROM (SELECT *, ${turnOf("prompt", "session_id", "coalesce(s_ts, e_ts)")} AS turn
   FROM (${paired(toolRows(true), "session_id, use_id")}
@@ -191,12 +194,13 @@ const END_KINDS = "'turn.end', 'tool.end', 'subagent.end'";
 // The turn's span, turn id and prompt come from its events; the counts and tokens from the rows of
 // llm_calls and tool_calls, so they agree with those views. The sums are window aggregates over
 // (session_id, turn) with one row kept per turn, not a GROUP BY, so a filter on session_id reaches
-// each source. The turn id is read from the session's own thread only.
-const TURNS = `SELECT t.session_id, t.turn, t.turn_id, t.started_at, t.ended_at,
+// each source. The turn id is the first one by time on the session's own thread: `w` orders the
+// rows that have one first, by time, and its frame is the whole turn, so the sums stay whole.
+const TURNS = `SELECT t.session_id, t.turn, t.turn_id, t.started_at, ${wholeMs("t.ended_at")},
   (SELECT substr(trim(json_extract(p.payload, '$.text'), ${WS}), 1, 100) FROM events p WHERE p.id = t.prompt_id),
   t.prompt_id, t.llm_calls, t.tool_calls, t.tool_errors,
   t.input_tokens, t.output_tokens, t.cache_read_tokens, t.cache_write_tokens, t.cost_usd
-FROM (SELECT session_id, turn, min(turn_id) OVER w AS turn_id, min(started_at) OVER w AS started_at, max(ended_at) OVER w AS ended_at,
+FROM (SELECT session_id, turn, first_value(turn_id) OVER w AS turn_id, min(started_at) OVER w AS started_at, max(ended_at) OVER w AS ended_at,
     max(prompt_id) OVER w AS prompt_id, count(llm) OVER w AS llm_calls, count(tool) OVER w AS tool_calls,
     count(CASE WHEN tool_ok = 0 THEN 1 END) OVER w AS tool_errors,
     sum(input_tokens) OVER w AS input_tokens, sum(output_tokens) OVER w AS output_tokens,
@@ -220,7 +224,8 @@ FROM (SELECT session_id, turn, min(turn_id) OVER w AS turn_id, min(started_at) O
     SELECT session_id, turn, NULL, NULL, NULL, NULL, NULL, 1, ok, NULL, NULL, NULL, NULL, NULL
     FROM tool_calls
   )
-  WINDOW w AS (PARTITION BY session_id, turn)) t
+  WINDOW w AS (PARTITION BY session_id, turn ORDER BY turn_id IS NULL, started_at, turn_id
+    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) t
 WHERE t.row = 1`;
 
 const FILE_CHANGES = `SELECT session_id, turn, id, ts, path, op, additions, deletions, tool, use_id, subagent_id
@@ -247,7 +252,7 @@ WHERE kind = 'test.result'`;
 const SUBAGENTS = `SELECT session_id, coalesce(s_turn, any_turn), sid, type, description, use_id,
   coalesce(child, (SELECT c.id FROM sessions c
     WHERE c.parent_session_id = x.session_id AND json_extract(c.parent, '$.subagentId') = x.sid ORDER BY c.started_at LIMIT 1)),
-  coalesce(s_ts, e_ts - dur), e_ts, coalesce(dur, e_ts - s_ts), ok, status, s_id, e_id
+  coalesce(s_ts, ${wholeMs("e_ts - dur")}), e_ts, coalesce(dur, e_ts - s_ts), ok, status, s_id, e_id
 FROM (SELECT session_id, sid,
     min(CASE WHEN kind = 'subagent.start' THEN turn END) OVER p AS s_turn, min(turn) OVER p AS any_turn,
     max(type) OVER p AS type, max(description) OVER p AS description, max(use_id) OVER p AS use_id, max(child) OVER p AS child,
@@ -291,7 +296,7 @@ export const DERIVED: readonly DerivedRelation[] = [
     columns: [
       SESSION_ID,
       { name: "turn", type: "INTEGER", desc: "Turn number, from 1. Events before the first prompt belong to turn 1" },
-      { name: "turn_id", type: "TEXT", desc: "The turn id the capture stored on the turn's events, when it stores one" },
+      { name: "turn_id", type: "TEXT", desc: "The first turn id by time on the turn's own-thread events, when the capture stores one" },
       { name: "started_at", type: "INTEGER", desc: "Time of the turn's first event" },
       { name: "ended_at", type: "INTEGER", desc: "When the turn's last event ended" },
       { name: "prompt", type: "TEXT", desc: "First 100 characters of the prompt; NULL for a turn 1 with no prompt or a prompt captured without its text" },
@@ -319,8 +324,8 @@ export const DERIVED: readonly DerivedRelation[] = [
       { name: "ts", type: "INTEGER", desc: "Time of the call" },
       { name: "model", type: "TEXT", desc: "Model" },
       { name: "provider", type: "TEXT", desc: "Provider, when the capture names it" },
-      { name: "duration_ms", type: "INTEGER", desc: "How long the call took" },
-      { name: "ttft_ms", type: "INTEGER", desc: "Time to the first token, when recorded" },
+      { name: "duration_ms", type: "REAL", desc: "How long the call took, in milliseconds" },
+      { name: "ttft_ms", type: "REAL", desc: "Time to the first token in milliseconds, when recorded" },
       { name: "input_tokens", type: "INTEGER", desc: "Input tokens" },
       { name: "output_tokens", type: "INTEGER", desc: "Output tokens" },
       { name: "cache_read_tokens", type: "INTEGER", desc: "Tokens read from the prompt cache" },
@@ -346,7 +351,7 @@ export const DERIVED: readonly DerivedRelation[] = [
       { name: "mcp", type: "TEXT", desc: "MCP server, for a call to an MCP tool" },
       { name: "started_at", type: "INTEGER", desc: "Time of the start" },
       { name: "ended_at", type: "INTEGER", desc: "Time of the end; NULL when the call has no end" },
-      { name: "duration_ms", type: "INTEGER", desc: "Duration the end records, else ended_at - started_at" },
+      { name: "duration_ms", type: "REAL", desc: "Duration the end records, else ended_at - started_at" },
       { name: "ok", type: "INTEGER", desc: "1 or 0 from the end; NULL when the call has no end (still running, or the capture stopped)" },
       { name: "error", type: "TEXT", desc: "Error text from the end, for a failed call" },
       SUBAGENT_ID,
@@ -410,7 +415,7 @@ export const DERIVED: readonly DerivedRelation[] = [
       { name: "child_session_id", type: "TEXT", desc: "The subagent's own session, when it has one (sessions.id)" },
       { name: "started_at", type: "INTEGER", desc: "Time of the start" },
       { name: "ended_at", type: "INTEGER", desc: "Time of the end; NULL when it has no end" },
-      { name: "duration_ms", type: "INTEGER", desc: "Duration the end records, else ended_at - started_at" },
+      { name: "duration_ms", type: "REAL", desc: "Duration the end records, else ended_at - started_at" },
       { name: "ok", type: "INTEGER", desc: "1 or 0 from the end; NULL when it has no end" },
       { name: "status", type: "TEXT", desc: "Status the end reports, such as completed" },
       { name: "start_event_id", type: "TEXT", desc: "The subagent.start event" },
