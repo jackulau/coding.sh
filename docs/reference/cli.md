@@ -3250,6 +3250,7 @@ coding.sh judge <action>
 - judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.
 - judge label caches verdicts by label name, categories and their definitions, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.
 - judge label --escalate-to asks both models for a confidence (unless --escalate-below is 0), and --max-usd caps both passes together. Each model's labels get a judge version of their own, so the stored score says which model gave it; the dry run assumes a quarter of the uncached first labels go on.
+- judge label stores each run's labels with the run's start time. When the judge's labels in scope come from more than one run of different versions, judge agreement warns, lists each version with its count, and counts only the newest run's labels, the ones with the most recent time; a cascade's two versions count as one run. judge label says how many items in scope (the --where matches, before --sample) still have a label from another version, and prints the command that labels them again.
 - judge agreement reads the labels people gave under the same name (score add, or review done on a queue scored with that name). With several people on one item it takes each one's latest label, then the most common value; a tie, or an item every person marked abstained, is left out, and so is an item the judge abstained on. When the sample is stratified by the judge's label (review create --stratify), each item counts for the judge's sessions in its category.
 - judge extract sends the same redacted text as judge label and stores each answer as a judge score on the session or the turn's opening prompt event. An answer the model abstains on, a number outside --min and --max, or a reply that can't be read stores no score and removes that item's earlier answer. A score config of another type, a config whose bounds the field's --min or --max passes, or judge scores of another type already stored under the name (such as judge label's) exit 2. Answers are cached by field name, type, prompt, bounds, model and input text; the value and the comment are redacted before they are stored. It exits 1 when --max-usd stopped the run.
 - judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.
@@ -3465,11 +3466,13 @@ coding.sh judge agreement <NAME> [options]
 | `--grain <GRAIN>` |  | Compare labels on sessions, or on turns (default: the grain the judge's labels have, session when it has both) One of: `session`, `turn`. |
 | `--threshold <KAPPA>` | `0.6` | Minimum kappa. |
 | `--min-n <N>` | `20` | Minimum items with both labels. |
+| `--by <KEY>` |  | Also report each judge version, or each month (UTC) of the judge's label time. One of: `version`, `month`. |
 
 ```sh
 coding.sh judge agreement task-type
 coding.sh judge agreement outcome --grain turn --json
 coding.sh judge agreement task-type --where 'agent:codex' --threshold 0.7
+coding.sh judge agreement task-type --by version
 ```
 
 ### `coding.sh judge discover`

@@ -3,15 +3,19 @@
 // and judge agreement compares. The model is a fake that labels by the prompt; no test calls a
 // real model API. Each test runs in a sandbox with its own CODING_SH_HOME.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import type { FlagValue } from "../../src/cli/args.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
 import * as review from "../../src/cli/commands/review.ts";
 import type { AgentEvent, IndexStore, Session } from "../../src/core/types.ts";
 import type { ChatProvider } from "../../src/judge/providers.ts";
 import * as score from "../../src/scores/cli.ts";
+import { addScore } from "../../src/scores/scores.ts";
 import { registerIndexStore } from "../../src/store/factory.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
 
 const T0 = Date.parse("2026-11-01T10:00:00Z");
@@ -220,6 +224,98 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     // --stratify picks across categories, so it needs a sample size.
     const noSample = await runCmd(review, sb, { action: "create", positionals: ["q1"], flags: { where: "has:score.kind@judge", config: "kind", stratify: "kind" } });
     assert.equal(noSample.error?.reason, "missing_value");
+  });
+
+  test("labels from two judge versions: a warning, a verdict on the newest run's, and --by version or month", async () => {
+    // November: a model that calls every session a feature labels all 30. December: the model
+    // that labels by the prompt, with a prompt of its own (another version), labels again the 12
+    // that are not crash sessions. A person labels all 30 as what they are.
+    const allFeature: ChatProvider = { ...byPrompt, complete: async () => ({ text: JSON.stringify({ category: "feature", reason: "always" }), model: "unpriced-test-model" }) };
+    const labelAt = async (provider: ChatProvider, at: string, flags: Record<string, FlagValue>) => {
+      const r = await runCmd({ run: (c) => label(c, { provider, now: () => Date.parse(at) }) }, sb, { action: "label", positionals: ["kind"], flags: { categories: ["bug", "feature", "question"], "max-usd": 1, ...flags }, json: true });
+      assert.equal(r.error, undefined, String(r.error));
+      return r.json;
+    };
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    const nov = await labelAt(allFeature, "2026-11-20T10:00:00Z", { where: "agent:claude-code" });
+    const dec = await labelAt(byPrompt, "2026-12-02T10:00:00Z", { where: "-title:crash", prompt: "Label by what the prompt asks for." });
+    assert.notEqual(nov.judgeVersion, dec.judgeVersion);
+    assert.equal(dec.items, 12);
+    assert.equal(dec.olderVersion, undefined, "every session in its scope has its label");
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      for (const s of sessions) {
+        const value = s.id.startsWith("b") ? "bug" : s.id.startsWith("f") ? "feature" : "question";
+        await addScore(index, { target: "session", targetId: s.id, name: "kind", dataType: "categorical", value }, { by: "ana", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+
+    // Pooled, 12 of 30 agree and kappa is about 0.2. The newest run agrees on all 12 it labelled.
+    const r = await agreement(sb, ["kind"], { "min-n": 10 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 0);
+    assert.deepEqual(r.json.versions, [
+      { version: nov.judgeVersion, judged: 18 },
+      { version: dec.judgeVersion, judged: 12, newest: true },
+    ]);
+    assert.deepEqual([r.json.judged, r.json.n, r.json.kappa, r.json.verdict], [12, 12, 1, "trusted"]);
+    assert.deepEqual(r.json.excluded, { olderVersion: 18 });
+    assert.equal(r.json.reasons.at(-1), `the judge's labels mix 2 versions: only the labels of the newest run count (${dec.judgeVersion}, on 12 sessions); 18 sessions with an older label are left out`);
+    assert.equal(r.json.by, undefined);
+    assert.equal(r.json.groups, undefined);
+    assert.match(r.json.next.at(-1), /judge agreement kind --by version$/);
+
+    const text = await agreement(sb, ["kind"], { "min-n": 10 }, false);
+    assert.equal(text.code, 0);
+    assert.ok(
+      text.stderr.includes(`The judge's labels of kind come from 2 versions: ${nov.judgeVersion} on 18 sessions, ${dec.judgeVersion} on 12 sessions (newest). Only the newest run's labels count toward the verdict. To count them all, label the rest again as the newest run did; to see how each version agrees, add --by version.`),
+      text.stderr,
+    );
+    assert.match(text.stdout, /^Agreement on kind, by session: 12 compared of 12 judged, 1 person$/m);
+    assert.match(text.stdout, /^Left out of 18 labelled items: 18 with a judge label from an older version.$/m);
+    assert.match(text.stdout, /Trusted: kappa 1\.00 is at or above 0\.6/);
+
+    // --by version: November's version never agrees (kappa 0), December's always does.
+    const byVersion = await agreement(sb, ["kind"], { "min-n": 10, by: "version" });
+    assert.equal(byVersion.code, 0);
+    assert.equal(byVersion.json.by, "version");
+    assert.deepEqual(
+      byVersion.json.groups.map((g: Record<string, unknown>) => [g.version, g.judged, g.n, g.agreement, g.kappa, g.verdict, g.excluded]),
+      [
+        [nov.judgeVersion, 18, 18, 0, 0, "not-trusted", undefined],
+        [dec.judgeVersion, 12, 12, 1, 1, "trusted", undefined],
+      ],
+    );
+    assert.equal(byVersion.json.verdict, "trusted");
+    assert.ok(!(byVersion.json.next ?? []).some((x: string) => x.includes("--by")), "the report on each version is here already");
+    const versionText = await agreement(sb, ["kind"], { "min-n": 10, by: "version" }, false);
+    assert.match(versionText.stdout, /^Agreement on kind for each judge version, by session:\nVERSION\s+JUDGED\s+COMPARED\s+AGREEMENT\s+KAPPA\s+CI\s+VERDICT\n/m);
+    assert.match(versionText.stdout, new RegExp(`^${nov.judgeVersion}\\s+18\\s+18\\s+0%\\s+0\\.00\\s+\\S+ to \\S+\\s+not-trusted$`, "m"));
+    assert.match(versionText.stdout, new RegExp(`^${dec.judgeVersion} \\(newest\\)\\s+12\\s+12\\s+100%\\s+1\\.00\\s+\\S+ to 1\\.00\\s+trusted$`, "m"));
+    assert.match(versionText.stdout, /^ {2}JUDGED counts the sessions whose judge label is in the row; COMPARED, those a person labelled too\.$/m);
+    assert.ok(!versionText.stderr.includes("add --by version"), versionText.stderr);
+
+    // --by month: the UTC month of each run's label time.
+    const byMonth = await agreement(sb, ["kind"], { "min-n": 10, by: "month" });
+    assert.deepEqual(
+      byMonth.json.groups.map((g: Record<string, unknown>) => [g.month, g.judged, g.n, g.kappa, g.verdict]),
+      [
+        ["2026-11", 18, 18, 0, "not-trusted"],
+        ["2026-12", 12, 12, 1, "trusted"],
+      ],
+    );
+    assert.equal(byMonth.json.by, "month");
+    const monthText = await agreement(sb, ["kind"], { "min-n": 10, by: "month" }, false);
+    assert.match(monthText.stdout, /^Agreement on kind for each month the judge's labels were stored \(UTC\), by session:\nMONTH\s+JUDGED/m);
+    assert.match(monthText.stdout, /^2026-11\s+18\s+18\s+0%\s+0\.00\s.*not-trusted$/m);
+    assert.match(monthText.stdout, /^2026-12\s+12\s+12\s+100%\s+1\.00\s.*\strusted$/m);
+
+    const bad = await agreement(sb, ["kind"], { by: "day" });
+    assert.equal(bad.error?.reason, "invalid_argument");
+    assert.match(bad.error.message, /--by must be version or month, got "day"/);
   });
 
   test("a store without scores refuses with unsupported_store", async () => {

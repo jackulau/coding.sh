@@ -215,6 +215,103 @@ describe("agreement: people, abstentions and values off the judge's list", () =>
   });
 });
 
+describe("agreement: judge versions", () => {
+  /** The judge's labels from `list`, stored by one run: each with the version and time given. */
+  const run = (list: readonly (readonly [string, string])[], from: number, judgeVersion: string | undefined, ts: number) => {
+    const { judge, human } = pairs(list, from);
+    return { judge: judge.map((s) => (judgeVersion === undefined ? { ...s, ts } : { ...s, judgeVersion, ts })), human };
+  };
+  // The older run disagrees with the person on every session (κ = −1); the newest agrees on 23 of
+  // 24: judge a 13, b 11, person a 12, b 12, p_o = 23/24, p_e = 1/2, κ = 11/12.
+  const older = run([...times(12, ["a", "b"] as const), ...times(12, ["b", "a"] as const)], 0, "label:kind@old", T0);
+  const newer = run([...times(12, ["a", "a"] as const), ...times(11, ["b", "b"] as const), ["a", "b"]], 24, "label:kind@new", T0 + 60_000);
+  const judge = [...older.judge, ...newer.judge];
+  const human = [...older.human, ...newer.human];
+
+  test("labels from two runs: a warning naming each version, and a verdict on the newest run's only", () => {
+    const r = agreement(judge, human, { name: "kind", grain: "session" });
+    assert.deepEqual(r.versions, [
+      { version: "label:kind@old", judged: 24 },
+      { version: "label:kind@new", judged: 24, newest: true },
+    ]);
+    assert.equal(r.judged, 24, "the newest run's labels only");
+    assert.equal(r.n, 24);
+    close(r.kappa, 11 / 12);
+    assert.equal(r.verdict, "trusted", "pooled, the two runs agree on 23 of 48 and κ is near 0");
+    assert.deepEqual(r.excluded, { olderVersion: 24 });
+    assert.ok(r.reasons.some((x) => x.includes("mix 2 versions") && x.includes("label:kind@new") && x.includes("24 sessions with an older label")), r.reasons.join("; "));
+    // The JSON keeps every field it had, in its order, and adds versions after them.
+    assert.deepEqual(Object.keys(r).slice(-5), ["threshold", "minN", "verdict", "reasons", "versions"]);
+  });
+
+  test("--by version: a report for each version, oldest first", () => {
+    const r = agreement(judge, human, { name: "kind", grain: "session", by: "version" });
+    assert.equal(r.by, "version");
+    assert.deepEqual(
+      r.groups!.map((g) => [g.version, g.judged, g.n, g.verdict]),
+      [
+        ["label:kind@old", 24, 24, "not-trusted"],
+        ["label:kind@new", 24, 24, "trusted"],
+      ],
+    );
+    close(r.groups![0]!.kappa, -1);
+    close(r.groups![1]!.kappa, 11 / 12);
+    // A person's labels on the other version's sessions are not this version's to compare.
+    assert.equal(r.groups![0]!.excluded, undefined);
+    assert.equal(r.verdict, "trusted", "the verdict is still the newest run's");
+  });
+
+  test("--by month: a report for each UTC month of the judge's label time", () => {
+    const nov = run(times(20, ["a", "a"] as const), 0, "label:kind@x", Date.parse("2026-11-30T23:59:00Z"));
+    const dec = run(times(20, ["a", "b"] as const), 20, "label:kind@x", Date.parse("2026-12-01T00:01:00Z"));
+    const r = agreement([...nov.judge, ...dec.judge], [...nov.human, ...dec.human], { name: "kind", grain: "session", by: "month" });
+    assert.equal(r.versions, undefined, "one version");
+    assert.deepEqual(
+      r.groups!.map((g) => [g.month, g.judged, g.n, g.agreement]),
+      [
+        ["2026-11", 20, 20, 1],
+        ["2026-12", 20, 20, 0],
+      ],
+    );
+    assert.equal(r.n, 40);
+  });
+
+  test("a cascade's two versions share the run's time: one run, no warning", () => {
+    const first = run(times(15, ["a", "a"] as const), 0, "label:kind@first", T0);
+    const strong = run(times(10, ["b", "b"] as const), 15, "label:kind@strong", T0);
+    const r = agreement([...first.judge, ...strong.judge], [...first.human, ...strong.human], { name: "kind", grain: "session" });
+    assert.equal(r.versions, undefined);
+    assert.deepEqual([r.judged, r.n, r.excluded], [25, 25, undefined]);
+    assert.ok(!r.reasons.some((x) => x.includes("versions")));
+  });
+
+  test("labels with no version are a version of their own, and a newer run of them wins", () => {
+    const plain = run(times(4, ["a", "a"] as const), 0, undefined, T0);
+    const labelled = run(times(3, ["b", "b"] as const), 4, "label:kind@v", T0 + 1);
+    const r = agreement([...plain.judge, ...labelled.judge], [...plain.human, ...labelled.human], { name: "kind", grain: "session", minN: 1, by: "version" });
+    assert.deepEqual(r.versions, [
+      { version: null, judged: 4 },
+      { version: "label:kind@v", judged: 3, newest: true },
+    ]);
+    assert.deepEqual(
+      r.groups!.map((g) => [g.version, g.judged]),
+      [
+        [null, 4],
+        ["label:kind@v", 3],
+      ],
+    );
+    const flipped = agreement([...plain.judge.map((s) => ({ ...s, ts: T0 + 2 })), ...labelled.judge], [...plain.human, ...labelled.human], { name: "kind", grain: "session", minN: 1 });
+    assert.deepEqual(
+      flipped.versions!.map((v) => [v.version, v.newest]),
+      [
+        ["label:kind@v", undefined],
+        [null, true],
+      ],
+    );
+    assert.equal(flipped.judged, 4);
+  });
+});
+
 describe("readLabels on SQLite and memory", () => {
   const stores = [
     ["sqlite", () => SqliteIndexStore.open(":memory:")],

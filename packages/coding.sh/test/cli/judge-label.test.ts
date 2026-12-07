@@ -378,6 +378,35 @@ describe("judge label", () => {
     assert.ok(others.some((x) => x !== a.join(",")), `seeds 2-4 all picked ${a.join(",")}`);
   });
 
+  test("after a run on a sample, it counts the items in scope with an older version's label and prints the command that labels them again", async () => {
+    const items = ["s1", "s2", "s3", "s4", "s5"].map((id) => oneTurn(id, `task ${id}`));
+    await sb.seed(
+      items.map((x) => x.session),
+      items.flatMap((x) => x.events),
+    );
+    const a = await run(sb, fake(), { "max-usd": 1, prompt: "Prompt A." });
+    assert.equal(a.json.labelled, 5);
+    assert.equal(a.json.olderVersion, undefined);
+
+    // Another prompt is another version. It labels a sample of 2; the other 3 in scope keep prompt A's label.
+    const b = await run(sb, fake(), { "max-usd": 1, prompt: "Prompt B.", sample: 2, seed: 1 });
+    assert.equal(b.error, undefined, String(b.error));
+    assert.notEqual(b.json.judgeVersion, a.json.judgeVersion);
+    assert.deepEqual([b.json.matched, b.json.items], [5, 2]);
+    assert.equal(b.json.olderVersion.items, 3);
+    assert.match(b.json.olderVersion.command, /judge label kind --where .?agent:claude-code.? --categories .?bug,feature,question.? --prompt .?Prompt B\..? --max-usd 1$/);
+    assert.deepEqual(Object.keys(b.json).slice(-3), ["olderVersion", "scores", "next"]);
+
+    const text = await runCmd({ run: (c) => label(c, { provider: fake() }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), "max-usd": 1, prompt: "Prompt B.", sample: 2, seed: 1 } });
+    assert.equal(text.code, 0);
+    assert.match(text.stderr, /3 sessions in scope still have a kind label from an older judge version; judge agreement counts only this run's\. Label them again with this version:\n {4}.*judge label kind --where .?agent:claude-code.? --categories .?bug,feature,question.? --prompt .?Prompt B\..? --max-usd 1\n/);
+
+    // The printed command: the 2 from the sample come from the cache, and no older label is left.
+    const all = await run(sb, fake(), { "max-usd": 1, prompt: "Prompt B." });
+    assert.deepEqual([all.json.calls, all.json.cached], [3, 2]);
+    assert.equal(all.json.olderVersion, undefined);
+  });
+
   test("--categories-file gives the model a definition for each category, and is another label version", async () => {
     const a = oneTurn("s1", "fix the crash");
     await sb.seed([a.session], a.events);

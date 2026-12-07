@@ -1743,6 +1743,16 @@ costs nothing; changed text is labelled again.
 `--sample N` labels a seeded random N, not the first N. Each item is ranked by a hash of `--seed`
 (default 0) and its id, so the same seed picks the same items.
 
+Each label carries a judge version: a hash of the label name, the categories and their definitions,
+the prompt, the system prompt, the provider, model and params. A run stores all its labels with the
+time it started, cached ones too. After the run, it counts the items in scope that still have a
+label from another version. In scope means the items `--where` matches at the grain, before
+`--sample`. When there are any, it says how many and prints the command that labels them again
+with this version: the same `--where`, categories, prompt, models and `--max-usd`, without
+`--sample`. `--json` adds `olderVersion` with `items` and `command`.
+[`judge agreement`](#labels-from-more-than-one-judge-version) counts only this run's labels until
+then.
+
 `--provider` picks `anthropic`, `openai`, `gateway`, `gemini` or `mock`. Without it, the first of
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AI_GATEWAY_API_KEY` and `GEMINI_API_KEY` that is set picks
 it. `--model` picks the model. The `mock` provider answers the first category offline. It costs
@@ -2036,6 +2046,8 @@ Some labels are left out, and the report says which:
 - **Values the judge never gave.** A person's category that is not one of the judge's counts as a
   disagreement and is listed, so you can add it to the categories.
 - **No judge label.** A person's label on an item the judge did not label is left out.
+- **An older judge version.** When the judge's labels mix versions, a person's label on an item
+  whose judge label is from an older run is left out.
 
 `--where` compares only the sessions a [query](../reference/query.md) matches, for example one
 agent. `--grain turn` compares turn labels, which target each turn's prompt event. A review queue
@@ -2046,13 +2058,51 @@ scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
 `--json` prints the report: `judged`, `n`, `people`, `agreement`, `kappa` and `kappaCI`, one entry
 per category with `precision` and `recall`, the confusion pairs with up to three example ids each,
 `verdict` and `reasons`. Fields with nothing to report are left out: `weighted`, `outside`,
-`abstained`, `excluded` and `confused`. `next` holds the printed commands when there are any. All
+`abstained`, `excluded`, `confused` and `versions`. With `--by`, `by` names the split and `groups`
+holds a report for each version or month. `next` holds the printed commands when there are any. All
 flags are in the [CLI reference](../reference/cli.md#codingsh-judge-agreement).
 
 Over MCP, the `judge_agreement` tool returns the same report. It takes `name`, `where`, `grain`,
 `threshold` and `minN`, as the command takes its flags, and calls no model. An answer over 25,000
 characters keeps the most frequent confusion pairs that fit and counts the rest in
 `moreConfusions`. A store that keeps no scores is a tool error with `reason: unsupported_store`.
+
+#### Labels from more than one judge version
+
+A new prompt, new categories or another model is a new [judge version](#labelling-sessions-with-a-model).
+Label only some items with it, and the label mixes versions. Pooled, one kappa can hide a version
+that agrees with people and one that doesn't.
+
+When the judge's labels in scope come from more than one run of different versions, `judge
+agreement` warns and names each version with its count. The verdict, the report and the exit code
+then count only the newest run's labels. The newest run is the one whose labels have the most
+recent time: `judge label` stores every label of a run with the run's start time. A cascade
+(`--escalate-to`) stores two versions in one run, and they count together. A label stored without
+a version is a version of its own. To count every item, label the rest again with the newest
+version; `judge label` prints that command.
+
+This changes the verdict of a label that mixed versions before: it was the verdict on all of them
+pooled.
+
+`--by version` adds a report for each version, oldest first: the items judged and compared,
+agreement, kappa with its CI, and the verdict. `--by month` splits by the UTC month of the judge's
+label time instead. The verdict and the exit code stay the newest run's.
+
+Here a test model called all 30 sessions a feature. Then a model with a new prompt labelled the 12
+that are not crash sessions again, and a person labelled all 30. `judge agreement kind --by version
+--min-n 10` prints this, then the report on the newest run:
+
+```text
+! The judge's labels of kind come from 2 versions: label:kind@d3238c880d07 on 18 sessions, label:kind@854db6e5404d on 12 sessions (newest). Only the newest run's labels count toward the verdict. To count them all, label the rest again as the newest run did.
+Agreement on kind for each judge version, by session:
+VERSION                           JUDGED  COMPARED  AGREEMENT  KAPPA  CI            VERDICT
+label:kind@d3238c880d07           18      18        0%         0.00   0.00 to 0.00  not-trusted
+label:kind@854db6e5404d (newest)  12      12        100%       1.00   0.40 to 1.00  trusted
+  JUDGED counts the sessions whose judge label is in the row; COMPARED, those a person labelled too.
+```
+
+Without `--by`, the warning ends with a hint to add `--by version`, and the steps include that
+command.
 
 ## Judges
 
