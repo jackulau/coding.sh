@@ -75,7 +75,8 @@ session, linked to its parent.
 
 ### Grains
 
-A [grain](reference/query.md#derived-views) is what one SQL row stands for, such as a turn.
+A [grain](reference/query.md#derived-views) is what one SQL row stands for, such as a turn or
+[step](reference/query.md#steps).
 
 ### Flag
 

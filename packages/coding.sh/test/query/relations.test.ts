@@ -2,19 +2,21 @@
 // real captures and on hand-written edge cases, that neither the CLI nor the connection lets a
 // query write through them, `--schema` in text and JSON, and the worked queries in the docs.
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { INTERRUPT_PROMPT } from "../../src/adapters/_shared/claude-transcript.ts";
 import { aiderAdapter } from "../../src/adapters/more/aider.ts";
 import { devinAdapter } from "../../src/adapters/more/devin.ts";
 import { buildSession, DELEGATED_NOTICE, isSyntheticPrompt } from "../../src/core/sessions.ts";
+import { toAtif, type AtifTrajectory } from "../../src/eval/atif.ts";
 import { generationEvent } from "../../src/integrations/gateway/enrich.ts";
 import { decodeLogsJson } from "../../src/otel/json.ts";
 import { mapLogs, TraceSessionMap } from "../../src/otel/map.ts";
 import { BASE_RELATIONS, DERIVED, NOT_PERSON_GLOBS } from "../../src/query/relations.ts";
 import { runSql, runUnchecked, SqlFailed } from "../../src/query/sql.ts";
 import type { AgentEvent, Session } from "../../src/schema/index.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { FIXTURES, loadSpool, local, PKG_ROOT, testCtx, tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
 import { fixture as otelFixture } from "../otel/_encode.ts";
 import { MemBlobs } from "../otel/_memstore.ts";
@@ -174,6 +176,137 @@ describe("derived views over real captures", () => {
     // The real captures have failing tool calls and failing tests, so those two queries find rows.
     assert.ok(results[0]!.length > 0, "tool error rate");
     assert.ok(results[1]!.length > 0, "turns that ended with failing tests");
+  });
+});
+
+/** A step as the comparison reads it: the call that opened it (null for none), its model calls and its tool call ids, sorted. */
+interface StepShape {
+  call: string | null;
+  calls: number;
+  tools: string[];
+}
+
+/**
+ * toAtif()'s agent steps that called a model or ran a tool. A tool call id counts in the first step
+ * it appears in: a hook and a transcript can each record the start of one call.
+ */
+function atifSteps(t: AtifTrajectory): StepShape[] {
+  const seen = new Set<string>();
+  const out: StepShape[] = [];
+  for (const s of t.steps) {
+    if (s.source !== "agent") continue;
+    const tools = (s.tool_calls ?? []).map((c) => c.tool_call_id).filter((id) => !seen.has(id) && Boolean(seen.add(id)));
+    const meta = s.extra?.coding_sh;
+    const id = typeof meta === "object" && meta !== null && "event_id" in meta && typeof meta.event_id === "string" ? meta.event_id : null;
+    const call = s.llm_call_count ? id : null;
+    if (call === null && !tools.length) continue;
+    out.push({ call, calls: s.llm_call_count ?? 0, tools: tools.sort() });
+  }
+  return out;
+}
+
+/**
+ * The events in time order, with the steps view's order at one millisecond: a prompt or compaction,
+ * then a model call, then an advisor call, then a tool start, then by id. toAtif() keeps the stored
+ * order there; other kinds keep their places.
+ */
+function stepOrder(events: readonly AgentEvent[]): AgentEvent[] {
+  const rank = (e: AgentEvent): number | undefined =>
+    e.kind === "user.message" || e.kind === "context.compact" ? 0 : e.kind === "llm.call" ? (e.payload.advisor === true ? 2 : 1) : e.kind === "tool.start" ? 3 : undefined;
+  const out = [...events].sort((a, b) => a.ts - b.ts);
+  for (let i = 0, j = 0; i < out.length; i = j) {
+    while (j < out.length && out[j]!.ts === out[i]!.ts) j++;
+    const slots = [...Array(j - i).keys()].map((k) => i + k).filter((k) => rank(out[k]!) !== undefined);
+    const ranked = slots.map((k) => out[k]!).sort((a, b) => rank(a)! - rank(b)! || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    slots.forEach((k, n) => (out[k] = ranked[n]!));
+  }
+  return out;
+}
+
+/** The steps view's steps of a session, with the tool calls that have a start (toAtif() reads starts). */
+async function viewSteps(db: string, sid: string): Promise<StepShape[]> {
+  const steps = await rows(db, `SELECT step, llm_event_id, llm_calls FROM steps WHERE session_id = '${sid}' ORDER BY step`);
+  const tools = await rows(db, `SELECT step, coalesce(tool_use_id, start_event_id) AS id FROM tool_calls
+    WHERE session_id = '${sid}' AND start_event_id IS NOT NULL`);
+  return steps.map((s) => ({
+    call: s.llm_event_id === null ? null : String(s.llm_event_id),
+    calls: Number(s.llm_calls),
+    tools: tools.filter((t) => t.step === s.step).map((t) => String(t.id)).sort(),
+  })).filter((s) => s.call !== null || s.tools.length);
+}
+
+describe("steps over every Claude Code and Codex adapter fixture", () => {
+  // Every Claude Code transcript fixture in one config dir, every Codex rollout in one sessions
+  // tree and both hook spools, ingested by the CLI into a throwaway store.
+  let env: TmpEnv;
+  let db = "";
+  let store: SqliteIndexStore;
+
+  before(async () => {
+    env = tmpEnv();
+    const claude = join(env.root, "claude");
+    const codex = join(env.root, "codex");
+    const cc = join(FIXTURES, "claude-code");
+    for (const dir of readdirSync(cc)) {
+      const projects = dir === "config" ? join(cc, dir, "projects") : join(cc, dir, "config", "projects");
+      if (existsSync(projects)) cpSync(projects, join(claude, "projects"), { recursive: true });
+    }
+    const cx = join(FIXTURES, "codex");
+    for (const dir of readdirSync(cx)) if (existsSync(join(cx, dir, "sessions"))) cpSync(join(cx, dir, "sessions"), join(codex, "sessions"), { recursive: true });
+    const rollout = "rollout-2026-11-01T10-00-00-0193dddd-1111-7222-8333-444455556666.jsonl";
+    cpSync(join(cx, "code-mode", rollout), join(codex, "sessions", "2026", "11", "01", rollout));
+    for (const agent of ["claude-code", "codex"]) {
+      const dir = join(env.dataHome, "spool", agent);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "2026-11-01.jsonl"), local(readFileSync(join(FIXTURES, agent, "hooks.spool.jsonl"), "utf8")));
+    }
+    ok(["ingest", "--backfill", "--since", "3650d"], { CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude });
+    db = join(env.dataHome, "index.db");
+    store = await SqliteIndexStore.open(db);
+  });
+  after(async () => {
+    await store?.close();
+    env.restore();
+  });
+
+  test("each session's steps group its tool calls as toAtif()'s agent steps do", async () => {
+    const ids = (await rows(db, "SELECT id, agent FROM sessions ORDER BY agent, id")).map((r) => ({ id: String(r.id), agent: String(r.agent) }));
+    assert.ok(ids.filter((s) => s.agent === "claude-code").length >= 10, "the Claude Code fixtures");
+    assert.ok(ids.filter((s) => s.agent === "codex").length >= 6, "the Codex fixtures");
+    let tools = 0;
+    let advisors = 0;
+    for (const { id } of ids) {
+      const session = (await store.getSession(id))!;
+      const want = atifSteps(toAtif(session, stepOrder(await store.listEvents(id))));
+      assert.deepEqual(await viewSteps(db, id), want, id);
+      tools += want.reduce((n, s) => n + s.tools.length, 0);
+      advisors += want.filter((s) => s.calls > 1).length;
+    }
+    assert.ok(tools > 30, `the fixtures have tool calls (${tools})`);
+    assert.ok(advisors > 0, "a step folds an advisor call");
+  });
+
+  test("every tool call is in a step of its session, and each step's counts are its rows", async () => {
+    assert.deepEqual(await rows(db, "SELECT count(*) AS n FROM tool_calls WHERE step IS NULL"), [{ n: 0 }]);
+    assert.deepEqual(
+      await rows(db, `SELECT s.session_id, s.step FROM steps s
+        WHERE s.tool_calls <> (SELECT count(*) FROM tool_calls t WHERE t.session_id = s.session_id AND t.step = s.step)
+          OR s.failed_tools <> (SELECT count(*) FROM tool_calls t WHERE t.session_id = s.session_id AND t.step = s.step AND t.ok = 0)
+          OR s.llm_event_id IS NOT (SELECT max(t.llm_event_id) FROM tool_calls t WHERE t.session_id = s.session_id AND t.step = s.step)
+            AND s.tool_calls > 0`),
+      [],
+    );
+    // The steps' calls are llm_calls' rows, each once, and their tokens add up to the session's.
+    assert.deepEqual(
+      await rows(db, `SELECT l.session_id, l.event_id FROM llm_calls l
+        WHERE (SELECT count(*) FROM steps s WHERE s.llm_event_id = l.event_id) <> 1
+          AND l.event_id NOT IN (SELECT e.id FROM events e WHERE e.kind = 'llm.call' AND json_extract(e.payload, '$.advisor') IS 1)`),
+      [],
+    );
+    const [sums] = await rows(db, `SELECT (SELECT sum(input_tokens) FROM steps) AS steps, (SELECT sum(input_tokens) FROM llm_calls) AS calls,
+      (SELECT sum(llm_calls) FROM steps) AS step_calls, (SELECT count(*) FROM llm_calls) AS call_rows`);
+    assert.equal(sums!.steps, sums!.calls);
+    assert.equal(sums!.step_calls, sums!.call_rows);
   });
 });
 
@@ -340,7 +473,7 @@ describe("derived views on hand-written edge cases", () => {
       relations: { name: string; type: string; derived: boolean; grain?: string; keys?: string[]; joins?: string[]; columns: { name: string; type: string; desc?: string }[] }[];
     };
     const names = relations.map((r) => r.name);
-    assert.deepEqual(names.slice(0, 9), ["sessions", "session_state", "turns", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"]);
+    assert.deepEqual(names.slice(0, 10), ["sessions", "session_state", "turns", "steps", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"]);
     for (const r of relations) {
       assert.ok(r.grain, `${r.name} has a grain`);
       assert.ok(r.keys?.length, `${r.name} has keys`);
@@ -402,6 +535,7 @@ describe("derived views: one session per counting rule", () => {
   const TWO = "two-copies";
   const EDGE = "copy-5s-before";
   const LATE = "copy-late";
+  const STEPS = "steps";
   const built: Session[] = [];
   const at = (ms: number) => T0 + ms;
   const ev = (sid: string, name: string, ms: number, kind: AgentEvent["kind"], payload: Record<string, unknown> = {}, over: Partial<AgentEvent> = {}): AgentEvent =>
@@ -411,6 +545,11 @@ describe("derived views: one session per counting rule", () => {
   const start = (sid: string) => ev(sid, "0", 0, "session.start", { entrypoint: "cli" });
   const otlp = { source: "otel-log" } as const;
   const gatewayCall = ev(ONLY, "x1", 100, "llm.call", {}, { source: "proxy", model: "m", usage: use(50, 5, 0.005) });
+  /** A tool call's start and end; the start's event name is `prefix` + the use id. */
+  const tool = (sid: string, id: string, name: string, s: number, e: number, ok: boolean, prefix = "s") => [
+    ev(sid, `${prefix}${id}`, s, "tool.start", { tool: name, toolUseId: id }, { source: "transcript" }),
+    ev(sid, `e${id}`, e, "tool.end", { tool: name, toolUseId: id, ok }, { source: "transcript" }),
+  ];
 
   before(async () => {
     env = tmpEnv();
@@ -539,8 +678,35 @@ describe("derived views: one session per counting rule", () => {
       ev(FRAC, "e", 1000, "tool.end", { tool: "Glob", ok: true }, { durationMs: 10.6 }),
       ev(FRAC, "se", 2000, "subagent.end", { subagentId: "q", ok: true }, { durationMs: 20.4 }),
       ev(FRAC, "l", 2500, "llm.call", { ttftMs: 12.5 }, { model: "m", durationMs: 100.4 }),
+      // Steps: a tool call before the turn's first model call; a call with a proxy copy, an OTLP logs
+      // copy and an advisor call; an agent's notice; a tool start in the millisecond of a call, stored
+      // before it; a compaction; a second copy of a call under its response id, and a replay; a call
+      // stamped after the tool call before it, as Codex stamps a late-written call; a second turn that
+      // starts with a tool call.
+      ev(STEPS, "p1", 0, "user.message", { text: "go" }, { source: "transcript" }),
+      ...tool(STEPS, "u0", "Read", 50, 60, true),
+      ev(STEPS, "c1", 100, "llm.call", { messageId: "m1" }, { source: "transcript", model: "m", usage: use(100, 10, 0.01), durationMs: 40 }),
+      ev(STEPS, "x1", 110, "llm.call", { messageId: "m1" }, { source: "proxy", model: "m", usage: use(100, 10, 0.01) }),
+      ev(STEPS, "o1", 120, "llm.call", {}, { source: "otel-log", model: "m", usage: use(100, 10, 0.01) }),
+      ev(STEPS, "v1", 130, "llm.call", { advisor: true, executorMessageId: "m1" }, { source: "transcript", model: "adv", usage: use(30, 3, 0.003) }),
+      ...tool(STEPS, "u1", "Bash", 200, 300, false),
+      ev(STEPS, "n", 350, "user.message", { text: "<task-notification>done</task-notification>" }, { source: "transcript" }),
+      ...tool(STEPS, "u2", "Grep", 400, 450, true),
+      ev(STEPS, "c2", 500, "llm.call", { messageId: "m2" }, { source: "transcript", model: "m", usage: use(200, 20, 0.02), durationMs: 50 }),
+      ...tool(STEPS, "u3", "Read", 500, 520, true, "a"),
+      ev(STEPS, "k", 600, "context.compact", { trigger: "auto" }),
+      ...tool(STEPS, "u4", "Edit", 700, 750, true),
+      ev(STEPS, "c3", 800, "llm.call", { messageId: "m3", responseId: "r3" }, { source: "transcript", model: "m", usage: use(50, 5, 0.005), durationMs: 20 }),
+      ev(STEPS, "d3", 850, "llm.call", { responseId: "r3" }, { source: "otel", model: "m", usage: use(50, 5, 0.005) }),
+      ...tool(STEPS, "u5", "Bash", 900, 950, true),
+      ev(STEPS, "r", 960, "llm.call", { replay: true }, { source: "transcript", model: "m", usage: use(999, 9, 0.9) }),
+      ...tool(STEPS, "u6", "Bash", 1000, 1050, true),
+      ev(STEPS, "c4", 1100, "llm.call", { messageId: "m4" }, { source: "transcript", model: "m", usage: use(60, 6, 0.006) }),
+      ev(STEPS, "p2", 2000, "user.message", { text: "next" }, { source: "transcript" }),
+      ...tool(STEPS, "u7", "Read", 2100, 2150, true),
+      ev(STEPS, "c5", 2200, "llm.call", { messageId: "m5" }, { source: "transcript", model: "m2" }),
     ];
-    const plain = [MS, IDLESS, ENDS, BOUNDS, BARE, TIDS, FRAC].map((id) => session(id));
+    const plain = [MS, IDLESS, ENDS, BOUNDS, BARE, TIDS, FRAC, STEPS].map((id) => session(id));
     db = await seed(env.dataHome, { sessions: [...built, ...plain], events });
   });
   after(() => env.restore());
@@ -675,6 +841,54 @@ describe("derived views: one session per counting rule", () => {
     assert.deepEqual(await rows(db, `SELECT started_at, duration_ms FROM subagents WHERE session_id = '${FRAC}'`), [{ started_at: at(1980), duration_ms: 20.4 }]);
     assert.deepEqual(await rows(db, `SELECT duration_ms, ttft_ms FROM llm_calls WHERE session_id = '${FRAC}'`), [{ duration_ms: 100.4, ttft_ms: 12.5 }]);
     assert.deepEqual(await rows(db, `SELECT ended_at FROM turns WHERE session_id = '${FRAC}'`), [{ ended_at: at(2600) }]);
+  });
+
+  test("steps: a call and the tool calls after it, up to the next call, turn or compaction", async () => {
+    const id = (name: string | null) => (name ? `${STEPS}-${name}` : null);
+    const got = await rows(db, `SELECT turn, step, llm_event_id, model, llm_calls, tool_calls, failed_tools,
+        input_tokens, output_tokens, cost_usd, first_ts, last_ts FROM steps WHERE session_id = '${STEPS}' ORDER BY step`);
+    const step = (turn: number, n: number, call: string | null, model: string | null, calls: number, tools: number, failed: number,
+      input: number | null, output: number | null, cost: number | null, first: number, last: number) =>
+      ({ turn, step: n, llm_event_id: id(call), model, llm_calls: calls, tool_calls: tools, failed_tools: failed,
+        input_tokens: input, output_tokens: output, cost_usd: cost, first_ts: at(first), last_ts: at(last) });
+    assert.deepEqual(got.map((r) => ({ ...r, cost_usd: r.cost_usd === null ? null : Math.round(Number(r.cost_usd) * 1e6) / 1e6 })), [
+      // The turn's tool call before its first model call: a step with no call.
+      step(1, 1, null, null, 0, 1, 0, null, null, null, 50, 60),
+      // The proxy's and the OTLP logs' copies open no step; the advisor call adds its tokens.
+      step(1, 2, "c1", "m", 2, 2, 1, 130, 13, 0.013, 100, 450),
+      step(1, 3, "c2", "m", 1, 1, 0, 200, 20, 0.02, 500, 550),
+      step(1, 4, null, null, 0, 1, 0, null, null, null, 700, 750),
+      step(1, 5, "c3", "m", 1, 2, 0, 50, 5, 0.005, 800, 1050),
+      step(1, 6, "c4", "m", 1, 0, 0, 60, 6, 0.006, 1100, 1100),
+      step(2, 7, null, null, 0, 1, 0, null, null, null, 2100, 2150),
+      step(2, 8, "c5", "m2", 1, 0, 0, null, null, null, 2200, 2200),
+    ]);
+    assert.deepEqual(await rows(db, `SELECT tool_use_id, turn, step, llm_event_id FROM tool_calls WHERE session_id = '${STEPS}' ORDER BY started_at`), [
+      { tool_use_id: "u0", turn: 1, step: 1, llm_event_id: null },
+      // After the call and its proxy and OTLP logs copies, and after an agent's notice, which opens no turn.
+      { tool_use_id: "u1", turn: 1, step: 2, llm_event_id: id("c1") },
+      { tool_use_id: "u2", turn: 1, step: 2, llm_event_id: id("c1") },
+      // In the call's millisecond: the call sorts first.
+      { tool_use_id: "u3", turn: 1, step: 3, llm_event_id: id("c2") },
+      // After a compaction, before the next call.
+      { tool_use_id: "u4", turn: 1, step: 4, llm_event_id: null },
+      // After a second copy of the call and after a replay.
+      { tool_use_id: "u5", turn: 1, step: 5, llm_event_id: id("c3") },
+      // Before a call stamped late, at its usage record: the step before it.
+      { tool_use_id: "u6", turn: 1, step: 5, llm_event_id: id("c3") },
+      { tool_use_id: "u7", turn: 2, step: 7, llm_event_id: null },
+    ]);
+    // Every model call llm_calls keeps is in a step, and the steps add up to the turns.
+    assert.deepEqual(
+      await rows(db, `SELECT t.turn, t.llm_calls, t.tool_calls, t.input_tokens, (SELECT sum(s.llm_calls) FROM steps s WHERE s.session_id = t.session_id AND s.turn = t.turn) AS step_calls,
+          (SELECT sum(s.tool_calls) FROM steps s WHERE s.session_id = t.session_id AND s.turn = t.turn) AS step_tools,
+          (SELECT sum(s.input_tokens) FROM steps s WHERE s.session_id = t.session_id AND s.turn = t.turn) AS step_input
+        FROM turns t WHERE t.session_id = '${STEPS}' ORDER BY t.turn`),
+      [
+        { turn: 1, llm_calls: 5, tool_calls: 7, input_tokens: 440, step_calls: 5, step_tools: 7, step_input: 440 },
+        { turn: 2, llm_calls: 1, tool_calls: 1, input_tokens: null, step_calls: 1, step_tools: 1, step_input: null },
+      ],
+    );
   });
 
   test("every value has the type DERIVED gives its column", async () => {
