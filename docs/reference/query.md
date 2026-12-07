@@ -244,6 +244,7 @@ not read labels.
 | `sort` | query | Order by `started` or any number key above; `-` for descending | `sort:-cost` |
 | `limit` | query | Maximum rows | `limit:50` |
 | `view` | query | A [saved view](#saved-views)'s query, joined with the other terms | `view:red-tests` |
+| `sql` | query | The sessions a [saved SQL query](#sqlname-in-a-query) returns in its `session_id` column | `sql:slow-tool-loops` |
 
 `sessions` and `export` leave out subagent sessions unless you pass `--subagents`. A query with
 `id:`, `parent:`, `is:root` or `is:child` decides that itself, so `--where is:child` lists
@@ -295,7 +296,7 @@ $ coding.sh sessions --where 'agent:codex modle:x'
 | `too_long` | The query is over 2,000 characters. |
 | `unknown_view` | `view:<name>` names no saved view. The message lists the views there are. |
 | `ref_cycle`, `ref_too_deep` | Views that use views form a loop, or nest more than 8 deep. The message names the chain. |
-| `ref_not_allowed` | A stored query, such as a budget, alert, monitor or invariant, uses `view:`. Write the view's query there instead. |
+| `ref_not_allowed` | A stored query, such as a budget, alert, monitor or invariant, uses `view:` or `sql:`. Write the clauses there instead. |
 
 With `--json` the error carries `reason`, `next` and `data.offset` (0-based). The viewer API
 answers 400 with `reason`, `offset` and `next`, and the viewer shows the error under its filter bar.
@@ -308,8 +309,9 @@ candidate event, so pair them with an indexed key (`kind:tool.end timeout`) on a
 `file` and `file.read` find events through the `kind` and `tool` indexes, then work out each path.
 
 The Postgres and ClickHouse store plugins run every session and event key, `has:`, `is:`, bare words,
-`sort:`, `limit:` and `--facets` in their own database. They keep no scores or saved views, so
-`invariant:`, `is:violating`, `score.<name>` and `view:` fail there with reason `unsupported_store`.
+`sort:`, `limit:` and `--facets` in their own database. They keep no scores, saved views or saved
+queries, so `invariant:`, `is:violating`, `score.<name>`, `view:` and `sql:` fail there with reason
+`unsupported_store`.
 
 A plugin older than coding.sh fails on a key it does not know, with reason `unsupported_store`.
 Event rows (`GET /api/events`) need the SQLite store.
@@ -373,6 +375,9 @@ coding.sh sessions --where '-view:red-tests since:7d'
 - An unknown name exits 2, points at it, and lists the views there are (reason `unknown_view`).
 - Budgets, alerts, monitors and invariants keep their query, and refuse `view:` with reason
   `ref_not_allowed`. Write the view's query there instead.
+
+[`sql:<name>`](#sqlname-in-a-query) does the same for a saved SQL query: it matches the sessions
+the query returns.
 
 ## Flags and derails
 
@@ -601,6 +606,40 @@ coding.sh sql --rm session-tools
   as `5` binds as a number, anything else as text.
 - An unknown name exits 1 and lists the saved queries. They live in the index, in the
   `saved_queries` table.
+
+### `sql:<name>` in a query
+
+`sql:<name>` matches the sessions a saved query returns in its `session_id` column. Use it for a
+filter the `--where` keys can't express, such as a join across the derived views. It works
+wherever `--where` does: every command that takes it, the MCP tools' `where` and the viewer's
+`?where=`.
+
+```sh
+coding.sh sql --save slow-tool-loops "select session_id from tool_calls where duration_ms > 30000 group by session_id, tool having count(*) >= 5"
+coding.sh judge label failure-mode --where 'sql:slow-tool-loops since:7d' --categories setup,logic,flaky
+coding.sh sessions --where '-sql:slow-tool-loops agent:codex'
+```
+
+- The query runs each time the `--where` does, with the read-only checks of `sql` and its
+  10-second timeout.
+- An id that comes back twice counts once. A NULL is skipped, and an id with no session matches
+  nothing.
+- It is one clause, so `-`, `OR` and parentheses work around it as around any key.
+- A [view](#viewname-in-a-query) may hold `sql:<name>`.
+- It needs the SQLite store. The memory store and the Postgres and ClickHouse plugins refuse it
+  with reason `unsupported_store`.
+- Budgets, alerts, monitors and invariants keep their query, and refuse `sql:` with reason
+  `ref_not_allowed`.
+
+A saved query that can't give session ids exits 2 and points at `sql:<name>`:
+
+| Reason | Means |
+|---|---|
+| `unknown_query` | No saved query has the name. The message lists them; `coding.sh sql --saved` shows them too. |
+| `query_params` | The query has `:name` placeholders, and a `--where` can't give them values. Save a copy with the values written in. |
+| `no_session_id` | The query returns no `session_id` column. The message names its columns. Add `AS session_id` to the column of ids. |
+| `too_many_rows` | The query returns more than 50,000 rows. Narrow it with `WHERE`, or put the rest of the filter in `--where`. |
+| `timeout`, `sql_error`, `read_only` | The query ran past 10 seconds, SQLite failed on it, or it is not one read-only `SELECT`. |
 
 ## `coding.sh export`
 

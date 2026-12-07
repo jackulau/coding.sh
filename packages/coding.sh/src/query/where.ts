@@ -72,10 +72,11 @@ export interface Not {
   item: Node;
 }
 /** The kinds of named query a `--where` can refer to. src/query/refs.ts loads each. */
-export type RefKind = "view";
+export type RefKind = "view" | "sql";
 /**
- * `view:<name>`: a saved view's query, put in its place by resolveWhereRefs
- * (src/query/refs.ts) once the store is open. compile.ts and match.ts throw on one that was not.
+ * `view:<name>` (a saved view's query) or `sql:<name>` (the sessions a saved SQL query returns),
+ * put in its place by resolveWhereRefs (src/query/refs.ts) once the store is open. compile.ts and
+ * match.ts throw on one that was not.
  */
 export interface Ref {
   t: "ref";
@@ -83,8 +84,18 @@ export interface Ref {
   name: string;
   at: number;
 }
-export type Node = Cmp | Has | Text | Ref | And | Or | Not;
-export type Leaf = Cmp | Has | Text | Ref;
+/** The sessions with these ids: what resolveWhereRefs puts in place of `sql:<name>`. */
+export interface Ids {
+  t: "ids";
+  /** Each once, no empty string. */
+  ids: readonly string[];
+  /** The ref it came from (`sql:<name>`), which is how it prints. */
+  from: string;
+  /** Where that ref (or the view that holds it) is in the caller's text. */
+  at: number;
+}
+export type Node = Cmp | Has | Text | Ref | Ids | And | Or | Not;
+export type Leaf = Cmp | Has | Text | Ref | Ids;
 
 export interface Query {
   /** Undefined when the string held only directives (or nothing). */
@@ -660,7 +671,7 @@ export const SCORE_SOURCE_LIST: readonly ScoreSource[] = ["human", "judge", "cod
 export const SORT_KEYS: readonly string[] = ["started", ...KEY_LIST.filter((k) => k.level === "session" && k.type === "number").map((k) => k.name)];
 /** Keys facets can count. */
 export const FACET_KEYS: readonly string[] = KEY_LIST.filter((k) => k.facet).map((k) => k.name);
-export const ALL_KEYS: readonly string[] = [...KEYS.keys(), "has", "is", "sort", "limit", "view"];
+export const ALL_KEYS: readonly string[] = [...KEYS.keys(), "has", "is", "sort", "limit", "view", "sql"];
 /** Saved view names: query/views.ts checks them with this too. */
 export const VIEW_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
@@ -673,6 +684,7 @@ export function keyDocs(): { name: string; level: string; doc: string; example: 
     { name: "sort", level: "query", doc: `Order by ${SORT_KEYS.join(", ")}; - for descending`, example: "sort:-cost" },
     { name: "limit", level: "query", doc: "Maximum rows", example: "limit:50" },
     { name: "view", level: "query", doc: "A saved view's query, joined with the other terms", example: "view:red-tests" },
+    { name: "sql", level: "query", doc: "The sessions a saved SQL query returns in its session_id column", example: "sql:slow-tool-loops" },
   ];
 }
 
@@ -814,7 +826,7 @@ export interface ParseOptions {
   now?: number;
   /** The zone `since:2026-11-09` and `since:today` are read in, as Date#getTimezoneOffset minutes. Default: this process's zone; an HTTP caller passes the request's. */
   tzOffsetMin?: number;
-  /** false: `view:<name>` is an error (a config file's query, read where no view can be loaded). */
+  /** false: `view:<name>` and `sql:<name>` are errors (a config file's query, read where neither can be loaded). */
   refs?: boolean;
 }
 
@@ -1199,6 +1211,12 @@ export function parseWhere(q: string, opts: ParseOptions = {}): Query {
       if (!VIEW_NAME_RE.test(rawValue)) throw new QueryError(`view: takes one view name of 1 to 64 letters, digits, '-', '_' and '.', got ${JSON.stringify(rawValue)}`, valueAt, { reason: "bad_value", next: ["coding.sh views list shows the saved views"] });
       return { t: "ref", kind: "view", name: rawValue, at: t.at };
     }
+    if (name === "sql") {
+      if (opts.refs === false) throw new QueryError(`${t.text}: a saved SQL query can't be used here`, t.at, { reason: "ref_not_allowed", next: ["write the query's clauses instead, or name the sessions with id:<id>,<id>"] });
+      if (op !== ":") throw new QueryError(`sql: takes ':'`, t.at, { reason: "bad_operator" });
+      if (!VIEW_NAME_RE.test(rawValue)) throw new QueryError(`sql: takes one saved query name of 1 to 64 letters, digits, '-', '_' and '.', got ${JSON.stringify(rawValue)}`, valueAt, { reason: "bad_value", next: ["coding.sh sql --saved lists the saved queries"] });
+      return { t: "ref", kind: "sql", name: rawValue, at: t.at };
+    }
     if (name === "has" || name === "is") {
       if (name === "has" && op === ":" && rawValue.startsWith("score.")) return hasScoreClause(rawValue, valueAt, t.at);
       const table = name === "has" ? HAS : IS;
@@ -1341,6 +1359,8 @@ function printNode(n: Node, parent?: Node["t"]): string {
       return `${n.t}:${n.name}`;
     case "ref":
       return `${n.kind}:${n.name}`;
+    case "ids":
+      return n.from;
     case "text":
       return n.words.map((w, i) => (n.quoted[i] ? quote(w) : w)).join(" ");
     case "not":
@@ -1381,6 +1401,7 @@ export function levelOf(n: Node): "session" | "event" | "text" | "mixed" {
     }
     case "has":
     case "is":
+    case "ids":
       return "session";
     case "ref":
       throw unresolvedRef(n);
@@ -1398,12 +1419,12 @@ export function levelOf(n: Node): "session" | "event" | "text" | "mixed" {
   }
 }
 
-/** A `view:` clause that reached a compiler or matcher without resolveWhereRefs (src/query/refs.ts). */
+/** A `view:` or `sql:` clause that reached a compiler or matcher without resolveWhereRefs (src/query/refs.ts). */
 export function unresolvedRef(n: Ref): QueryUnsupported {
   return new QueryUnsupported(`${n.kind}:${n.name} was not resolved to its query before the store read it.`);
 }
 
-/** True when the query holds a `view:` clause, which src/query/refs.ts resolves against the store. */
+/** True when the query holds a `view:` or `sql:` clause, which src/query/refs.ts resolves against the store. */
 export function hasRefs(n: Node | undefined): boolean {
   if (!n) return false;
   if (n.t === "and" || n.t === "or") return n.items.some(hasRefs);

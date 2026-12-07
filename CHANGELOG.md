@@ -52,6 +52,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `judge extract` has a model fill one typed field, text, a number or yes/no, on each session or turn a query matches. Each answer is a judge score, so `score.<name>@judge` in `--where`, `stats --by` and `sql` read it, and a yes/no field filters sessions. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#extracting-a-field-with-a-model))
 - **Query.** `coding.sh sql --save <name> "<query>"` keeps a read-only query in the index, and `sql --run <name> --param key=value` runs it again with its `:key` placeholders bound by SQLite. `sql --saved` lists them and `sql --rm <name>` removes one. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#saved-queries))
 - **Query.** `view:<name>` in any `--where` uses a saved view, joined with other terms. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#viewname-in-a-query))
+- **Query.** `sql:<name>` in any `--where` matches the sessions a saved SQL query returns in its `session_id` column. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#sqlname-in-a-query))
 
 ### Changed
 

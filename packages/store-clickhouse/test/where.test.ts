@@ -116,6 +116,15 @@ describe("clickhouse --where compiler", () => {
     assert.throws(() => compile("-(view:red OR agent:codex)"), (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store");
   });
 
+  it("refuses sql:<name>, and the ids coding.sh puts in its place: saved SQL queries need the SQLite store", () => {
+    const refused = (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store" && /keeps no saved SQL queries, so it can't read sql:red/.test(e.message);
+    assert.throws(() => compile("agent:codex sql:red"), refused);
+    assert.throws(() => compile("-(sql:red OR agent:codex)"), refused);
+    const ids: Node = { t: "ids", ids: ["s1"], from: "sql:red", at: 0 };
+    assert.throws(() => compileWhere(ids, () => "{p1:String}", "e"), refused);
+    assert.throws(() => compileWhere({ t: "not", item: ids } as Node, () => "{p1:String}", "e"), refused);
+  });
+
   it("facet rows: flags through arrayJoin, event keys over the selected sessions", () => {
     const params = new Params();
     assert.equal(
