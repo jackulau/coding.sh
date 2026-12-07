@@ -902,6 +902,142 @@ describe("derived views: one session per counting rule", () => {
   });
 });
 
+describe("steps and tool_calls on a generated store, against the step rule worked out in JS", () => {
+  // 60 sessions of random events, many in one millisecond: prompts, notices, compactions, model calls
+  // with copies, replays and advisor calls, tool calls with and without a use id. The expected steps
+  // and turns are worked out from llm_calls' and tool_calls' rows, the prompts and the compactions.
+  let env: TmpEnv;
+  let db = "";
+  const events: AgentEvent[] = [];
+  /** The prompts that open a turn, the compactions and the advisor calls, by event id. */
+  const prompts = new Set<string>();
+  const compacts = new Set<string>();
+  const advisors = new Set<string>();
+
+  before(async () => {
+    env = tmpEnv();
+    let state = 7;
+    const rnd = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), state | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T>(a: readonly T[]): T => a[Math.floor(rnd() * a.length)]!;
+    /** `o` without its undefined fields; an empty string or false stays. */
+    const given = <T extends object>(o: T): { [K in keyof T]?: Exclude<T[K], undefined> } =>
+      Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as { [K in keyof T]?: Exclude<T[K], undefined> };
+    const sessions: Session[] = [];
+    for (let i = 0; i < 60; i++) {
+      const sid = `gen${i}`;
+      sessions.push(session(sid));
+      for (let k = 0, n = 10 + Math.floor(rnd() * 30); k < n; k++) {
+        // Ids in random order, so a millisecond's rows are not in the order they were made.
+        const id = `${sid}-${Math.floor(rnd() * 1e6).toString(36)}-${k}`;
+        const ts = T0 + Math.floor(rnd() * 20) * 100;
+        const r = rnd();
+        const e = (kind: AgentEvent["kind"], payload: Record<string, unknown>, over: Partial<AgentEvent> = {}): void => {
+          events.push({ id, v: 0, sessionId: sid, ts, agent: "claude-code", kind, payload, ...over });
+        };
+        if (r < 0.15) {
+          const text = pick(["go", "next", "<task-notification>done</task-notification>", "  [Request interrupted by user]", "<system-reminder>x</system-reminder>"]);
+          const agent = rnd() < 0.1;
+          const sub = rnd() < 0.1;
+          if (!agent && !sub && (text === "go" || text === "next")) prompts.add(id);
+          e("user.message", given({ text, from: agent ? "agent" : undefined }), given({ subagentId: sub ? "sa" : undefined }));
+        } else if (r < 0.2) {
+          compacts.add(id);
+          e("context.compact", { trigger: "auto" });
+        } else if (r < 0.5) {
+          const advisor = rnd() < 0.15;
+          if (advisor) advisors.add(id);
+          const responseId = pick([undefined, "a", "b", "c"]);
+          const input = pick([undefined, 0, 10, 100]);
+          const duration = pick([undefined, 40, 12.6]);
+          const source = pick([undefined, "transcript", "proxy", "otel-log"]);
+          e(
+            "llm.call",
+            given({ responseId, replay: rnd() < 0.1 || undefined, advisor: advisor || undefined }),
+            given({ model: "m", usage: input === undefined ? undefined : { inputTokens: input }, durationMs: duration, source }),
+          );
+        } else {
+          const toolUseId = pick([undefined, "u1", "u2", "u3", ""]);
+          const payload = given({ tool: pick(["Read", "Bash"]), toolUseId });
+          if (rnd() < 0.5) e("tool.start", payload);
+          else {
+            const done = pick([undefined, true, false]);
+            const duration = pick([undefined, 30, 20.5]);
+            e("tool.end", { ...payload, ...given({ ok: done }) }, given({ durationMs: duration }));
+          }
+        }
+      }
+    }
+    db = await seed(env.dataHome, { sessions, events });
+  });
+  after(() => env.restore());
+
+  test("each tool call's turn, step and call, and each step's rows, follow the step rule", async () => {
+    const calls = await rows(db, "SELECT session_id, event_id, turn, ts, duration_ms, input_tokens FROM llm_calls");
+    const tools = await rows(db, "SELECT session_id, turn, started_at, ended_at, ok, start_event_id, end_event_id, step, llm_event_id FROM tool_calls");
+    const steps = await rows(db, "SELECT session_id, turn, step, llm_event_id, llm_calls, tool_calls, failed_tools, input_tokens, first_ts, last_ts FROM steps");
+    interface Mark { sid: string; ts: number; rank: number; id: string; row?: Row; last?: number }
+    const marks: Mark[] = [
+      ...events.filter((e) => prompts.has(e.id) || compacts.has(e.id)).map((e) => ({ sid: e.sessionId, ts: e.ts, rank: 0, id: e.id })),
+      ...calls.map((r) => ({ sid: String(r.session_id), ts: Number(r.ts), rank: advisors.has(String(r.event_id)) ? 2 : 1, id: String(r.event_id), row: r,
+        last: Math.round(Number(r.ts) + Number(r.duration_ms ?? 0)) })),
+      // A call seen only by its end takes its place at the end, not at the start its duration gives.
+      ...tools.map((r) => ({ sid: String(r.session_id), ts: Number(r.start_event_id === null ? r.ended_at : r.started_at), rank: 3,
+        id: String(r.start_event_id ?? r.end_event_id), row: r, last: Number(r.ended_at ?? r.started_at) })),
+    ].sort((a, b) => (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : a.ts - b.ts || a.rank - b.rank || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)));
+    // In step order: a prompt or a compaction ends the step; a model call opens one; an advisor or a
+    // tool call joins the open step, or opens one with no call when none is open.
+    const wantTools: Row[] = [];
+    const wantSteps: Row[] = [];
+    let sid = "";
+    let step = 0;
+    let open = false;
+    let call: string | null = null;
+    let turn = 0;
+    for (const m of marks) {
+      if (m.sid !== sid) [sid, step, open, call, turn] = [m.sid, 0, false, null, 0];
+      if (m.rank === 0) {
+        [open, call] = [false, null];
+        if (prompts.has(m.id)) turn++;
+        continue;
+      }
+      if (m.rank === 1 || !open) {
+        [step, open, call] = [step + 1, true, m.rank === 1 ? m.id : null];
+        wantSteps.push({ session_id: sid, turn: Math.max(1, turn), step, llm_event_id: call, llm_calls: 0, tool_calls: 0, failed_tools: 0, input_tokens: null, first_ts: m.ts, last_ts: m.last });
+      }
+      const s = wantSteps.at(-1)!;
+      s.last_ts = Math.max(Number(s.last_ts), m.last!);
+      if (m.rank === 3) {
+        s.tool_calls = Number(s.tool_calls) + 1;
+        if (m.row!.ok === 0) s.failed_tools = Number(s.failed_tools) + 1;
+        wantTools.push({ ...m.row, turn: Math.max(1, turn), step, llm_event_id: call });
+      } else {
+        // llm_calls takes its turn by its own windows: the rule's turn has to agree with it.
+        assert.equal(m.row!.turn, Math.max(1, turn), `${m.id} turn`);
+        s.llm_calls = Number(s.llm_calls) + 1;
+        if (m.row!.input_tokens !== null) s.input_tokens = Number(s.input_tokens ?? 0) + Number(m.row!.input_tokens);
+      }
+    }
+    const key = (r: Row): string => `${r.session_id}|${r.step}|${r.start_event_id}|${r.end_event_id}`;
+    const byKey = (a: Row, b: Row): number => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
+    assert.deepEqual([...tools].sort(byKey), wantTools.sort(byKey));
+    assert.deepEqual([...steps].sort(byKey), wantSteps.sort(byKey));
+    // The cases the rule turns on are there.
+    assert.ok(wantTools.filter((t) => t.llm_event_id === null).length > 50, "tool calls with no call before them since a prompt or compaction");
+    assert.ok(wantSteps.filter((s) => Number(s.llm_calls) > 1).length > 10, "steps that fold an advisor call");
+    assert.ok(new Set(wantTools.map((t) => t.session_id)).size > 50 && wantSteps.some((s) => Number(s.turn) > 3), "sessions with several turns");
+    // turns counts its tool calls on its own pairing of the starts and ends.
+    assert.deepEqual(await rows(db, `SELECT t.session_id, t.turn FROM turns t
+      WHERE t.tool_calls <> (SELECT count(*) FROM tool_calls c WHERE c.session_id = t.session_id AND c.turn = t.turn)`), []);
+    const [n] = await rows(db, "SELECT (SELECT sum(tool_calls) FROM turns) AS turns, (SELECT count(*) FROM tool_calls) AS calls");
+    assert.equal(n!.turns, n!.calls);
+  });
+});
+
 describe("derived views over Devin's hooks and OTLP logs", () => {
   // The real Devin capture: each prompt arrives from the hook and, a few milliseconds later, from the
   // agent's OTLP logs.
