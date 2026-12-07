@@ -1033,7 +1033,7 @@ function toolDefs(): PagedTool[] {
       name: "sql",
       title: "Run SQL",
       description:
-        "One read-only SELECT or WITH on the SQLite index: sessions, events and the views session_state, turns, llm_calls, tool_calls, file_changes, tests, subagents. schema: true lists columns and join keys. For questions the other tools don't answer.",
+        "One read-only SELECT or WITH on the SQLite index: sessions, events and the views session_state, turns, steps, llm_calls, tool_calls, file_changes, tests, subagents. schema: true lists columns and join keys. For questions the other tools don't answer.",
       inputSchema: input({
         query: { type: "string", description: "One SELECT or WITH statement." },
         schema: { type: "boolean", description: "List tables, views, columns and join keys instead." },

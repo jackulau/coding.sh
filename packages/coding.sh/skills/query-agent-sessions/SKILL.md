@@ -1,6 +1,6 @@
 ---
 name: query-agent-sessions
-description: "Answers questions about captured agent sessions with read-only SQL over the coding.sh index: sessions and their repo state, turns, model calls, tool calls, file changes, test runs and subagents, joined by session and turn. Use when a question needs a join, a group by or a filter the other coding.sh tools don't offer."
+description: "Answers questions about captured agent sessions with read-only SQL over the coding.sh index: sessions and their repo state, turns, steps, model calls, tool calls, file changes, test runs and subagents, joined by session and turn. Use when a question needs a join, a group by or a filter the other coding.sh tools don't offer."
 license: MIT
 ---
 
@@ -41,13 +41,14 @@ Try the tool made for the question first. It already pages, ranks and handles th
 
 ## Tables, views and join keys
 
-sessions (one row per session) and events (one row per captured event) are tables. Seven views
+sessions (one row per session) and events (one row per captured event) are tables. Eight views
 are built from them for each query and are read-only like the tables:
 
 | View | One row per | Keys |
 |---|---|---|
 | session_state | Session: its repo state at start and end, last test run, files changed | session_id |
 | turns | A prompt and everything until the next one | session_id, turn |
+| steps | Model call and the tool calls it asked for | session_id, step |
 | llm_calls | Model call | event_id |
 | tool_calls | Tool call, its start and end paired | session_id, tool_use_id |
 | file_changes | File one edit touched | event_id |
@@ -55,10 +56,12 @@ are built from them for each query and are read-only like the tables:
 | subagents | Subagent a session launched | session_id, subagent_id |
 
 - session_state.session_id and turns.session_id are sessions.id.
-- llm_calls, tool_calls, file_changes, tests and subagents join turns on (session_id, turn).
+- steps, llm_calls, tool_calls, file_changes, tests and subagents join turns on (session_id, turn).
+- tool_calls joins steps on (session_id, step). steps.llm_event_id is the llm_calls.event_id of the
+  call that started the step.
 - file_changes, tests and subagents join the tool call that made them on (session_id, tool_use_id).
 - subagents.child_session_id is the subagent's own session (sessions.id), when it has one.
-- event_id, start_event_id, end_event_id and prompt_event_id are events.id.
+- event_id, start_event_id, end_event_id, prompt_event_id and llm_event_id are events.id.
 - tool_calls.ok and llm_calls.ok are 1, 0, or NULL when the capture does not say. turns.prompt is
   the first 100 characters of the prompt.
 - sessions.stats and sessions.flags are JSON: json_extract(stats, '$.usage.costUsd'),
@@ -115,6 +118,18 @@ FROM session_state st
 JOIN sessions s ON s.id = st.session_id
 WHERE st.last_test_status = 'failed'
 ORDER BY s.started_at DESC
+```
+
+The steps that asked for the most tool calls, with the tools and how long each step took:
+
+```sql
+SELECT s.session_id, s.turn, s.step, s.model, s.tool_calls, s.failed_tools,
+  group_concat(c.tool) AS tools, s.last_ts - s.first_ts AS ms
+FROM steps s
+JOIN tool_calls c ON c.session_id = s.session_id AND c.step = s.step
+GROUP BY s.session_id, s.step
+ORDER BY s.tool_calls DESC, s.first_ts DESC
+LIMIT 20
 ```
 
 The slowest tool calls:
