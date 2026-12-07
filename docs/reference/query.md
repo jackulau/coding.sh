@@ -219,6 +219,9 @@ with `bad_value`, and the message shows both ways to read it.
 `score.helpful` alone, with no operator, is a search word: write `has:score.helpful` for any value.
 `score.helpful=true` fails with `bad_operator`.
 
+To count sessions per value, use `--facets score.<name>` or `stats --by score:<name>`
+([Count by a score](#count-by-a-score)).
+
 Scores are kept in the SQLite and memory stores. On a store that does not keep them, such as the
 Postgres and ClickHouse plugins, a query with `score.<name>` fails with `unsupported_store` instead
 of matching nothing. An invariant's `applies` and `expect` can't use `score.<name>`: invariants do
@@ -459,13 +462,44 @@ no-verification  6
 
 | Option | Default |
 |---|---|
-| Keys | `agent`, `model`, `provider`, `repo`, `launch`, `branch`, `flag`, `skill`, `hook`, `risk`, `risk.reason`, `proof.lang`, `kind`, `tool`, `mcp` |
+| Keys | `agent`, `model`, `provider`, `repo`, `launch`, `branch`, `flag`, `skill`, `hook`, `risk`, `risk.reason`, `proof.lang`, `kind`, `tool`, `mcp`, `score.<name>[@<source>]` |
 | With no keys | `agent`, `model`, `repo`, `flag`, `skill`, `tool` |
 | `--limit` | 10 values per key |
 
 Each key is counted over the query without that key's own top-level terms, so
 `--facets agent --where agent:codex` still shows every agent. A count is a number of sessions, not
 events. The MCP tool `sessions_list` takes `facets` too.
+
+### Count by a score
+
+`--facets score.<name>` counts sessions per value of that score, on the session or on one of its
+turns. `score.<name>@<source>` counts only that source's scores. `coding.sh stats --by
+score:<name>` gives the same groups, one row each, with their trend.
+
+```sh
+coding.sh sessions --facets score.failure --since 30d
+coding.sh stats --measure cost --by score:failure --since 30d
+```
+
+```text
+SCORE.FAILURE  SESSIONS
+auth           3
+timeout        3
+other          2
+flaky-test     1
+```
+
+- A session with several values, such as one per turn, counts once in each.
+- A boolean score counts under `true` and `false`. A numeric score counts per value, so `0.5` and
+  `1` are two rows.
+- A name no score has gives no rows, not an error.
+- The facet drops the query's top-level `score.<name>` clauses with the same `@<source>`, or with
+  none. So `--facets score.failure --where score.failure:timeout` still shows every category. A
+  clause on another source stays, and so does a negated one.
+- `stats --by score:<name>` puts a session with no value in `(none)`. Past the 6 largest groups the
+  rest add up in `(other)`, so a category named `other` keeps its own row.
+- In `stats --json` and `GET /api/metrics` the rollup line has `"other": true`.
+- The Postgres and ClickHouse plugins keep no scores. Both fail with `unsupported_store`.
 
 ## `coding.sh sql`
 

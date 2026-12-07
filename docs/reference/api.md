@@ -1776,8 +1776,8 @@ viewer's Explore page and `coding.sh stats --json`. Parameters:
 |---|---|---|
 | `since`, `until` | 30 days before `until`; now | epoch ms, a date, or an age such as `7d`. A date without a zone (`2026-11-09`, `yesterday`) is midnight in `tz`, so `until=2026-11-10` keeps the whole of the 9th there |
 | `bucket` | `day` | `day` or `week` (weeks start on Monday); at most 400 buckets |
-| `by` | none | `agent`, `model`, `repo`, `flag` or `prompt`: one series per group |
-| `groups` | 6 | how many groups get their own series (1 to 50); the rest add up in `other` |
+| `by` | none | `agent`, `model`, `repo`, `flag`, `prompt`, or `score:<name>[@<source>]`: one series per group |
+| `groups` | 6 | how many groups get their own series (1 to 50); the rest add up in `other`, or `(other)` with `by=score:<name>` |
 | `tz` | 0 | minutes behind UTC, as `Date#getTimezoneOffset` gives (360 for UTC-6); buckets start at local midnight. Without `tz` the buckets are UTC days and a date is read in the server's zone, so send `tz` with a date |
 | `scope` | `all` | `top` counts top-level sessions only, and adds each subagent's cost, tokens, tool calls and model calls to the session it ran under |
 | `measure` | | `sessions`, `failures`, `failure-rate`, `cost`, `tokens`, `tool-calls`, `tool-errors`, `tool-error-rate`, `llm-calls`, `llm-p95`, `ttft-p50`, or `score:<name>`. With `score:<name>`, adds `scoreMean` and `scoreCount` over numeric and boolean (`true` as 1, `false` as 0) session scores of that name; categorical and text scores are skipped |
@@ -1802,10 +1802,18 @@ latency.
 | `scoreCount` | With `measure=score:<name>`: count of numeric and boolean session scores averaged into `scoreMean` |
 | `costUsd` | The sum over sessions that have a cost (`pricedSessions` of them) |
 | `all` | Every session, whatever the split |
+| `other` | `true` on the series that adds up the groups past `groups`; absent on the others |
 | `truncated` | Set by a store without a session-stats query, which reads only the first 100,000 sessions |
 
 With `by=flag` a session with several flags counts in each series, and sessions without a flag form
 `(none)`.
+
+With `by=score:<name>` there is one series per value of that score, on the session or on one of its
+turns: a category, `true` or `false`, or a number. `@<source>` counts only that source's scores. A
+session with several values counts in each series, and one with none in `(none)`.
+
+The rollup's key is `(other)`, so a category named `other` keeps its own series. On a store that
+keeps no scores, `by=score:<name>` answers 400 with `unsupported_store`.
 
 ```sh
 curl -sS "$CSH/api/metrics?since=7d&by=agent&tz=-120" -H "Authorization: Bearer $READ_KEY"
@@ -1841,7 +1849,7 @@ own clauses, so a picked value does not hide the others.
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `keys` | `agent,model,repo,flag` | Comma-separated, at most 12, from `agent`, `model`, `provider`, `repo`, `branch`, `flag`, `skill`, `kind`, `tool` and `mcp` |
+| `keys` | `agent,model,repo,flag` | Comma-separated, at most 12, from `agent`, `model`, `provider`, `repo`, `branch`, `flag`, `skill`, `kind`, `tool` and `mcp`, or `score.<name>[@<source>]` ([Count by a score](query.md#count-by-a-score)) |
 | `limit` | 20 | Values per key, 1 to 200 |
 | `prefix` | | Keeps only values that start with it, ignoring case, for autocomplete (up to 200 characters) |
 | `where`, `project`, `scope`, `since`, `until` | | As on `/api/sessions` |

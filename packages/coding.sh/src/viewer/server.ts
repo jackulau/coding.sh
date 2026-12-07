@@ -44,7 +44,7 @@ import { WorkflowApiError, workflowsApi, type WorkflowViewSource } from "../work
 import { BOOT_LIST_PATHS, BOOT_MAX_BYTES, BOOT_SESSION_EVENTS, esc, renderPage, renderSessionsMain, sessionBootPaths } from "./ssr.ts";
 import { layoutRows, ModelCache, modelOutline, readRows, ROWS_LIMIT, ROWS_MAX } from "./model.ts";
 import { parseRequest as parsePlaygroundRequest, PlaygroundError, rebuildCall, type PlaygroundSource } from "./playground.ts";
-import { computeMetrics, DAY_MS, MAX_GROUPS, METRIC_BUCKETS, METRIC_GROUPS, MetricsError, parseMetricMeasure, type MetricBucket, type MetricGroup, type MetricsSpec } from "./metrics.ts";
+import { computeMetrics, DAY_MS, MAX_GROUPS, METRIC_BUCKETS, MetricsError, parseMetricGroup, parseMetricMeasure, type MetricBucket, type MetricGroup, type MetricsSpec } from "./metrics.ts";
 import { parseTime } from "../query/where.ts";
 import { getScoreConfigs, getScores, postScore, postScoreConfig, type ApiReply, type ScoresApiCtx } from "../scores/api.ts";
 import { paths } from "../core/paths.ts";
@@ -1905,14 +1905,20 @@ export function metricsParams(q: URLSearchParams, now = Date.now()): Pick<Metric
   if (!(since < until)) throw new HttpError(400, "since must be before until");
   const bucket = q.get("bucket") || "day";
   if (!(METRIC_BUCKETS as readonly string[]).includes(bucket)) throw new HttpError(400, `bucket must be ${METRIC_BUCKETS.join(" or ")}`);
-  const by = q.get("by") || undefined;
-  if (by !== undefined && !(METRIC_GROUPS as readonly string[]).includes(by)) throw new HttpError(400, `by must be one of ${METRIC_GROUPS.join(", ")}`);
+  const byRaw = q.get("by") || undefined;
+  let by: MetricGroup | undefined;
+  try {
+    by = byRaw === undefined ? undefined : parseMetricGroup(byRaw);
+  } catch (e) {
+    if (e instanceof MetricsError) throw new HttpError(400, e.message, { reason: e.reason });
+    throw e;
+  }
   const maxGroups = q.get("groups") ? intParam(q, "groups", MAX_GROUPS, 1, 50) : MAX_GROUPS;
   const out: Pick<MetricsSpec, "since" | "until" | "bucket" | "by" | "tzOffsetMin" | "maxGroups" | "measure"> = {
     since,
     until,
     bucket: bucket as MetricBucket,
-    ...(by ? { by: by as MetricGroup } : {}),
+    ...(by ? { by } : {}),
     tzOffsetMin: tz ?? 0,
     maxGroups,
   };

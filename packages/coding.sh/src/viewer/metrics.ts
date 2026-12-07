@@ -1,20 +1,23 @@
 // Time-bucketed metrics over sessions: sessions, failures, cost, tokens, tool
 // calls and errors, model calls and latency, per day or week, split by agent,
-// model, repo or flag. One engine behind GET /api/metrics, the viewer's
-// Metrics page and `coding.sh stats`.
+// model, repo, flag, prompt or a score's values. One engine behind
+// GET /api/metrics, the viewer's Metrics page and `coding.sh stats`.
 //
 // Both store paths reduce each session to a MetricRow first (SQLite reads only
 // those numbers with json_extract; other stores map listSessions rows), and the
 // sums happen here, so the two paths agree to the last digit.
 import { isFailureFlag } from "../core/failure-flags.ts";
 import type { IndexStore, MetricRow, SessionFilter } from "../core/types.ts";
-import { assertScoresKept, sessionMatcher } from "../query/run.ts";
-import { repoGroup, type Query } from "../query/where.ts";
+import { assertScoresKept, scoreValuesBySession, sessionMatcher } from "../query/run.ts";
+import { repoGroup, SCORE_NAME_RE, SCORE_SOURCE_LIST, type Query, type ScoreRef } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
 import { NAME_RE, ScoreError, scoreNumber } from "../scores/scores.ts";
 
 export const METRIC_GROUPS = ["agent", "model", "repo", "flag", "prompt"] as const;
-export type MetricGroup = (typeof METRIC_GROUPS)[number];
+export type BuiltinMetricGroup = (typeof METRIC_GROUPS)[number];
+/** `score:<name>` or `score:<name>@<source>`: one group per value of that score. */
+export type ScoreMetricGroup = `score:${string}`;
+export type MetricGroup = BuiltinMetricGroup | ScoreMetricGroup;
 export const METRIC_BUCKETS = ["day", "week"] as const;
 export type MetricBucket = (typeof METRIC_BUCKETS)[number];
 
@@ -45,12 +48,43 @@ export function parseMetricMeasure(raw: string): MetricMeasure {
 export const DAY_MS = 86_400_000;
 /** Most buckets one query returns (a bit over a year of days). */
 export const MAX_BUCKETS = 400;
-/** Most series a split returns; the rest add up in "other". */
+/** Most series a split returns; the rest add up in "other" ("(other)" for a score split). */
 export const MAX_GROUPS = 6;
 /** Most sessions the scan fallback reads. */
 export const METRICS_SCAN_CAP = 100_000;
 export const OTHER = "other";
+/** The rollup's key in a score split, where "other" is a common category. */
+export const SCORE_OTHER = "(other)";
 export const NONE = "(none)";
+
+/** The score a `score:<name>[@<source>]` group splits by, else undefined. */
+export function scoreGroupRef(by: string): ScoreRef | undefined {
+  if (!by.startsWith("score:")) return undefined;
+  const rest = by.slice("score:".length);
+  const at = rest.indexOf("@");
+  const name = at < 0 ? rest : rest.slice(0, at);
+  if (!SCORE_NAME_RE.test(name)) return undefined;
+  if (at < 0) return { name };
+  const source = SCORE_SOURCE_LIST.find((s) => s === rest.slice(at + 1).toLowerCase());
+  return source ? { name, source } : undefined;
+}
+
+/**
+ * Validates a group: one of METRIC_GROUPS, or score:<name> with an optional @<source> (the source
+ * in lower case). Throws MetricsError naming `label`, the caller's parameter or flag.
+ */
+export function parseMetricGroup(raw: string, label = "by"): MetricGroup {
+  const builtin = METRIC_GROUPS.find((g) => g === raw);
+  if (builtin) return builtin;
+  if (!raw.startsWith("score:")) throw new MetricsError(`${label} must be one of ${METRIC_GROUPS.join(", ")}, or score:<name>, got ${JSON.stringify(raw)}`);
+  const ref = scoreGroupRef(raw);
+  if (ref) return `score:${ref.name}${ref.source ? `@${ref.source}` : ""}`;
+  const rest = raw.slice("score:".length);
+  const at = rest.indexOf("@");
+  const name = at < 0 ? rest : rest.slice(0, at);
+  if (!SCORE_NAME_RE.test(name)) throw new MetricsError(`${label} ${raw}: a score name is 1 to 100 letters, digits and _ . : / -`);
+  throw new MetricsError(`${label} ${raw}: the source must be one of ${SCORE_SOURCE_LIST.join(", ")}`);
+}
 
 export class MetricsError extends Error {
   readonly reason = "invalid_params";
@@ -120,6 +154,8 @@ export interface MetricTotals {
 /** One series: a group's value in every bucket (arrays line up with MetricSeries.buckets). */
 export interface MetricLine {
   key: string;
+  /** Set on the rollup of the groups past the largest maxGroups (its key is "other", or "(other)" for a score split). */
+  other?: true;
   totals: MetricTotals;
   sessions: number[];
   failures: number[];
@@ -150,7 +186,7 @@ export interface MetricSeries {
   totals: MetricTotals;
   /** The whole range per bucket. */
   all: MetricLine;
-  /** With `by`: the largest groups by sessions, then "other". A session with several flags counts in each. */
+  /** With `by`: the largest groups by sessions, then "other". A session with several flags, or several values of a score, counts in each. */
   series: MetricLine[];
   /** The scan fallback stopped at METRICS_SCAN_CAP sessions. */
   truncated?: boolean;
@@ -409,14 +445,19 @@ function lineOf(key: string, rows: readonly MetricRow[], buckets: readonly numbe
   return line;
 }
 
-/** The values a row has for a split (several for flags). */
-export function groupKeys(r: MetricRow, by: MetricGroup): string[] {
+/**
+ * The values a row has for a split (several for flags, and for a score whose turns got several
+ * values). A score split reads the values from `values` (scoreValuesBySession), by session id.
+ */
+export function groupKeys(r: MetricRow, by: MetricGroup, values?: ReadonlyMap<string, readonly string[]>): string[] {
   if (by === "agent") return [r.agent];
   if (by === "model") return [r.model || NONE];
   // A worktree's dir is its main repo's root (RepoState.main), or a path repoGroup reads the repo from.
   if (by === "repo") return [repoGroup({ cwd: r.dir }).name || NONE];
   if (by === "prompt") return [r.promptName ? (r.promptVersion ? `${r.promptName}@${r.promptVersion}` : r.promptName) : NONE];
-  return r.flags.length ? [...new Set(r.flags)] : [NONE];
+  if (by === "flag") return r.flags.length ? [...new Set(r.flags)] : [NONE];
+  const vs = r.id !== undefined ? values?.get(r.id) : undefined;
+  return vs?.length ? [...vs] : [NONE];
 }
 
 /** A stable order, so sums run the same way whatever order the store listed the sessions in. */
@@ -431,6 +472,8 @@ export function metricsOf(
   spec: MetricsSpec,
   buckets = bucketTimes(spec.since, spec.until, spec.bucket, spec.tzOffsetMin ?? 0),
   scores?: ReadonlyMap<string, readonly number[]>,
+  /** For a score split: each session's values of that score (scoreValuesBySession). */
+  values?: ReadonlyMap<string, readonly string[]>,
 ): MetricSeries {
   const tz = spec.tzOffsetMin ?? 0;
   const inRange = rows.filter((r) => r.startedAt >= spec.since && r.startedAt < spec.until).sort(byStart);
@@ -438,7 +481,8 @@ export function metricsOf(
   let series: MetricLine[] = [];
   if (spec.by) {
     const groups = new Map<string, MetricRow[]>();
-    for (const r of inRange) for (const k of groupKeys(r, spec.by)) (groups.get(k) ?? groups.set(k, []).get(k)!).push(r);
+    const by = spec.by;
+    for (const r of inRange) for (const k of groupKeys(r, by, values)) (groups.get(k) ?? groups.set(k, []).get(k)!).push(r);
     const ranked = [...groups.entries()].sort((a, b) => b[1].length - a[1].length || cmp(a[0], b[0]));
     const max = spec.maxGroups ?? MAX_GROUPS;
     const top = ranked.slice(0, ranked.length > max ? max : ranked.length);
@@ -446,13 +490,21 @@ export function metricsOf(
     if (ranked.length > max) {
       // "other": each session once, even when several of its flags fell outside the top groups.
       const shown = new Set(top.map(([k]) => k));
-      const rest = inRange.filter((r) => groupKeys(r, spec.by!).some((k) => !shown.has(k)));
-      series.push(lineOf(OTHER, rest, buckets, spec, scores));
+      const rest = inRange.filter((r) => groupKeys(r, by, values).some((k) => !shown.has(k)));
+      const other = lineOf(scoreGroupRef(by) ? SCORE_OTHER : OTHER, rest, buckets, spec, scores);
+      other.other = true;
+      series.push(other);
     }
   }
   const result: MetricSeries = { bucket: spec.bucket, by: spec.by ?? null, since: spec.since, until: spec.until, tzOffsetMin: tz, buckets, totals: all.totals, all, series };
   if (spec.measure !== undefined) result.measure = spec.measure;
   return result;
+}
+
+/** For a score split, each session's values of that score; undefined for the other splits. */
+export async function groupValues(index: IndexStore, by: MetricGroup | undefined): Promise<Map<string, string[]> | undefined> {
+  const ref = by !== undefined ? scoreGroupRef(by) : undefined;
+  return ref ? scoreValuesBySession(index, ref) : undefined;
 }
 
 /** Metrics for the spec from the index (store path when it has one). */
@@ -464,9 +516,10 @@ export async function computeMetrics(index: IndexStore, spec: MetricsSpec, opts:
   const from = buckets[0]!;
   const { rows, truncated } = await loadMetricRows(index, { ...spec, since: from }, opts);
   const scores = scoreName !== undefined ? await loadSessionScores(index, scoreName, rows) : undefined;
+  const values = await groupValues(index, spec.by);
   const effective: MetricsSpec = { ...spec, since: from };
   if (measure !== undefined) effective.measure = measure;
-  const out = metricsOf(rows, effective, buckets, scores);
+  const out = metricsOf(rows, effective, buckets, scores, values);
   return truncated ? { ...out, truncated } : out;
 }
 

@@ -407,10 +407,15 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     }
 
     const abstained = counts.get(ABSTAINED) ?? 0;
-    const next = [cliCommand(env, ["sql", byModelSql(plan.name, plan.grain)]), cliCommand(env, ["score", "list", "--name", plan.name, "--source", "judge"])];
+    const steps = [
+      { label: "Count the labels by model:", command: cliCommand(env, ["sql", byModelSql(plan.name, plan.grain)]) },
+      { label: "Check labels by hand:", command: cliCommand(env, ["score", "list", "--name", plan.name, "--source", "judge"]) },
+    ];
     // The most common category as a --where clause: the sessions with it, or with a turn that has it.
     const top = [...counts].filter(([k, n]) => k !== ABSTAINED && n > 0).sort((a, b) => b[1] - a[1])[0]?.[0];
-    if (top !== undefined) next.push(cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")]));
+    if (top !== undefined) steps.push({ label: `List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`, command: cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")]) });
+    steps.push({ label: "Sessions, failures and cost per label over the last 30 days:", command: cliCommand(env, ["stats", "--by", `score:${plan.name}@judge`]) });
+    const next = steps.map((st) => st.command);
     if (out.json) {
       out.data({
         name: plan.name,
@@ -440,13 +445,9 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       if (abstained) out.note(`${plural(abstained, what)} got "${ABSTAINED}": the model's answer was not one of the categories (the score comment says what it said).`);
       if (labelled.length) {
         out.print("");
-        out.print("Count the labels by model:");
-        out.print(`  ${next[0]}`);
-        out.print("Check labels by hand:");
-        out.print(`  ${next[1]}`);
-        if (next[2]) {
-          out.print(`List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`);
-          out.print(`  ${next[2]}`);
+        for (const st of steps) {
+          out.print(st.label);
+          out.print(`  ${st.command}`);
         }
       }
     }

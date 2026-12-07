@@ -104,6 +104,7 @@ describe("tool evals against the coding.sh MCP server", () => {
     // sessions_list's where event keys file and file.read add 14 bytes; score.<name> and has:score.<name> add 26.
     // sql (the 28th: one read-only query on the index and its derived views, for the questions no
     // other tool answers, in place of a tool per question) adds about 1.1 KB, 0.37 KB of it descriptions.
+    // sessions_list's facets taking score.<name>[@source] (an anyOf with a pattern) adds 64 bytes, 28 of it description.
     assert.ok(s.surfaceBytes < 46_150, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);

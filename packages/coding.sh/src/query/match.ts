@@ -9,7 +9,7 @@ import type { Score } from "../core/types.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { isTrialSession, type TrialSets } from "../core/trials.ts";
 import { searchableText, searchTerms, termMatches } from "../store/common.ts";
-import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, pathPattern, QueryUnsupported, scoreBool, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
+import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, pathPattern, QueryUnsupported, scoreBool, type Cmp, type KeyDef, type Leaf, type Node, type Query, type ScoreRef, type Value } from "./where.ts";
 
 /** Scores applicable to a session, read only when a query names `invariant:` or `is:violating`. */
 export type ScoresOf = (s: Session) => readonly Score[];
@@ -105,14 +105,32 @@ function textValueMatches(def: KeyDef, v: Value, x: unknown): boolean {
 }
 
 /**
+ * Whether a score counts for score.<name>[@<source>], whatever its value: that name, that source
+ * when the reference names one, on a session or one of its events (a session id to count it under).
+ */
+export function scoreRefMatches(ref: ScoreRef, sc: Score): boolean {
+  if (sc.name !== ref.name || (ref.source !== undefined && sc.source !== ref.source)) return false;
+  return sc.sessionId !== undefined && (sc.target === "session" || sc.target === "event");
+}
+
+/**
+ * A score's value as a facet or group counts it: the category or text, true or false, or the
+ * number as text (0.5). Undefined for a value that does not fit its data type.
+ */
+export function scoreValueText(sc: Pick<Score, "dataType" | "value">): string | undefined {
+  const x = sc.value;
+  if (sc.dataType === "numeric") return typeof x === "number" && Number.isFinite(x) ? String(x) : undefined;
+  if (sc.dataType === "boolean") return typeof x === "boolean" ? String(x) : undefined;
+  return typeof x === "string" && x !== "" ? x : undefined;
+}
+
+/**
  * One score against a score.<name> clause, as compile.ts scoreCmp: the name, the source when the
  * clause names one, a session or event target, then any value. Text matches categorical and text
  * scores, a number numeric ones, true or false boolean ones.
  */
 export function scoreMatches(c: Cmp, sc: Score): boolean {
-  const ref = c.score!;
-  if (sc.name !== ref.name || (ref.source !== undefined && sc.source !== ref.source)) return false;
-  if (sc.sessionId === undefined || (sc.target !== "session" && sc.target !== "event")) return false;
+  if (!scoreRefMatches(c.score!, sc)) return false;
   if (!c.values.length) return true;
   const x = sc.value;
   return c.values.some((v) => {

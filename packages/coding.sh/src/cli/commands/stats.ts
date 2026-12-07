@@ -1,4 +1,4 @@
-// coding.sh stats [--measure M] [--by agent|model|repo|flag] [--per day|week] [--since 30d] [--until ...] [--where q] [--all] [--json]
+// coding.sh stats [--measure M] [--by agent|model|repo|flag|prompt|score:<name>] [--per day|week] [--since 30d] [--until ...] [--where q] [--all] [--json]
 // coding.sh stats --scorecard [--by model|agent] [--since 30d] [--until ...] [--where q] [--json]
 //
 // Time-bucketed metrics (src/viewer/metrics.ts, the same engine as GET
@@ -6,10 +6,10 @@
 // or week. With --by: one row per group with its totals and a trend of the
 // chosen measure. --json prints the MetricSeries document. --scorecard prints
 // the model scorecard instead (stats-scorecard.ts).
-import { bucketTimes, loadMetricRows, loadSessionScores, MAX_BUCKETS, metricsOf, METRIC_MEASURES, MetricsError, measureAt, measureOf, parseMetricMeasure, scoreMeasureName, type MetricBucket, type MetricGroup, type MetricLine, type MetricMeasure, type MetricsSpec, type MetricTotals } from "../../viewer/metrics.ts";
+import { bucketTimes, groupValues, loadMetricRows, loadSessionScores, MAX_BUCKETS, metricsOf, METRIC_GROUPS, METRIC_MEASURES, MetricsError, measureAt, measureOf, parseMetricGroup, parseMetricMeasure, scoreGroupRef, scoreMeasureName, type MetricBucket, type MetricGroup, type MetricLine, type MetricMeasure, type MetricsSpec, type MetricTotals } from "../../viewer/metrics.ts";
 import { cliError as scoreCliError } from "../../scores/cli.ts";
 import { ScoreError } from "../../scores/scores.ts";
-import { parseSinceWhen, UsageError } from "../args.ts";
+import { parseSinceWhen, suggest, UsageError } from "../args.ts";
 import { autoIngest, pendingField, queryCliError, readIngest, str, timeWindow, whereFlag, windowJson, windowNote, withContext } from "../common.ts";
 import { noSessionsNext } from "../first-session.ts";
 import { duration, plural, tokens, usd } from "../output.ts";
@@ -181,7 +181,17 @@ export async function run(c: CommandContext): Promise<number> {
     throw new UsageError(msg);
   }
   const scoreName = scoreMeasureName(measure);
-  const by = str(c.flags.by) as MetricGroup | undefined;
+  const byRaw = str(c.flags.by);
+  let by: MetricGroup | undefined;
+  if (byRaw !== undefined && !card) {
+    try {
+      by = parseMetricGroup(byRaw, "--by");
+    } catch (e) {
+      if (!(e instanceof MetricsError)) throw e;
+      const near = byRaw.startsWith("score") ? undefined : suggest(byRaw, METRIC_GROUPS);
+      throw new UsageError(e.message, near ? { suggestion: `--by ${near}` } : {});
+    }
+  }
   const per = (str(c.flags.per) ?? "day") as MetricBucket;
   const now = Date.now();
   const untilWhen = str(c.flags.until) !== undefined ? parseSinceWhen(str(c.flags.until)!, now, "until") : { ms: now, zoned: false };
@@ -211,7 +221,7 @@ export async function run(c: CommandContext): Promise<number> {
       const buckets = bucketTimes(since, until, per, spec.tzOffsetMin);
       const { rows, truncated } = await loadMetricRows(ctx.index, spec);
       const scores = scoreName !== undefined ? await loadSessionScores(ctx.index, scoreName, rows) : undefined;
-      m = metricsOf(rows, spec, buckets, scores);
+      m = metricsOf(rows, spec, buckets, scores, await groupValues(ctx.index, by));
       if (truncated) m = { ...m, truncated };
       if (out.json) waits = await windowWaits(ctx.index, since, until, where);
     } catch (e) {
@@ -252,7 +262,9 @@ export async function run(c: CommandContext): Promise<number> {
         return row;
       };
       out.table(cols, [...m.series.map((s) => makeRow(s.key, s.totals, s)), makeRow("total", m.totals, m.all)]);
+      const scored = scoreGroupRef(by);
       if (by === "flag") out.note("A session with several flags counts in each row; the total counts it once.");
+      else if (scored) out.note(`A session with several values of ${scored.name} counts in each row, and one with none in (none); the total counts it once.`);
     } else {
       // Newest first, like every list in the CLI; empty buckets stay so gaps show.
       const cols = [per.toUpperCase(), ...header];

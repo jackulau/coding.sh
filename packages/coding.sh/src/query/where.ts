@@ -954,7 +954,7 @@ export function scoreBool(v: Value): boolean | undefined {
 }
 
 /** score.<name>, with the name quoted when it holds ':', then @<source> when the clause names one. */
-function printScoreRef(ref: ScoreRef): string {
+export function printScoreRef(ref: ScoreRef): string {
   return `score.${/^[\w./-]+$/.test(ref.name) ? ref.name : quote(ref.name)}${ref.source ? `@${ref.source}` : ""}`;
 }
 
@@ -1093,6 +1093,27 @@ function scoreClause(text: string, at: number): Cmp | undefined {
   }
   const parts: Part[] = op === ":" ? splitValues(value, valueAt) : [{ text: value, quoted: false, at: valueAt }];
   return { t: "cmp", key: "score", op, values: parts.map((p) => resolveScoreValue(clause, op, p)), at, score: ref };
+}
+
+/**
+ * A facet key on a score, `score.<name>[@<source>]` (score."judge:x" for a name that holds ':'),
+ * as a where clause names it; undefined for a key that does not start with `score.`.
+ */
+export function parseScoreKey(key: string): ScoreRef | undefined {
+  if (!key.startsWith("score.")) return undefined;
+  const head = readScoreHead(key, 0);
+  const ref = checkScoreHead(head, 0);
+  if (head.rest !== "") {
+    const longer = `${ref.name}${head.rest}`;
+    const asName = !head.quotedName && !ref.source && SCORE_NAME_RE.test(longer) ? [`write ${printScoreRef({ name: longer })} for the score named ${longer}`] : [];
+    throw new QueryError(`${key}: takes a score's name and an optional @source, not a value`, head.restAt, { reason: "bad_value", next: asName });
+  }
+  return ref;
+}
+
+/** Whether two score references name the same score and source (no source: any source). */
+export function sameScoreRef(a: ScoreRef, b: ScoreRef): boolean {
+  return a.name === b.name && a.source === b.source;
 }
 
 /** `has:score.<name>[@<source>]`: a score with that name, whatever its value. */
@@ -1404,7 +1425,19 @@ export function scopesSubagents(n: Node | undefined, negated = false): boolean {
  * everything else that is selected, so picking one value never hides the others).
  */
 export function withoutKey(q: Query, key: string): Query {
-  const keep = (n: Node): boolean => !(n.t === "cmp" && n.key === key);
+  return withoutClauses(q, (c) => c.key === key);
+}
+
+/**
+ * The query without its top-level clauses on this score and source (score.<name>@<source>:…
+ * and has:score.<name>@<source>), as withoutKey for a score facet. Clauses on another source stay.
+ */
+export function withoutScore(q: Query, ref: ScoreRef): Query {
+  return withoutClauses(q, (c) => c.key === "score" && c.score !== undefined && sameScoreRef(c.score, ref));
+}
+
+function withoutClauses(q: Query, drop: (c: Cmp) => boolean): Query {
+  const keep = (n: Node): boolean => !(n.t === "cmp" && drop(n));
   const root = q.root;
   let next: Node | undefined;
   if (!root || !keep(root)) next = undefined;

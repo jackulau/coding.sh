@@ -62,7 +62,7 @@ Every command accepts these.
 | [`budget`](#codingsh-budget) | Explore | Spend budgets per day, week or month, for every session, one agent or repo, or the sessions a query matches |
 | [`usage`](#codingsh-usage) | Explore | Tokens, cost, turns and cache hits by agent, model or day; cost by MCP server, skill or subagent type |
 | [`cache`](#codingsh-cache) | Explore | Score prompt-cache health and name what breaks the cached prefix |
-| [`stats`](#codingsh-stats) | Explore | Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag or prompt, or a scorecard per model |
+| [`stats`](#codingsh-stats) | Explore | Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag, prompt or score, or a scorecard per model |
 | [`sql`](#codingsh-sql) | Explore | Run one read-only SQL query against the SQLite index |
 | [`export`](#codingsh-export) | Explore | Stream sessions, events, labels or scores as JSONL or CSV, sessions as training trajectories, or raw traces to a directory |
 | [`ui`](#codingsh-ui) | Explore | Open the local session viewer |
@@ -564,7 +564,7 @@ coding.sh sessions [options]
 | `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
 | `--view <NAME>` |  | Only sessions matching this saved view's query (coding.sh views list); with --where, both must hold. |
 | `--fields <PATHS>` |  | With --json: print only these fields, as a comma list of dotted paths (id,title,stats.usage.costUsd). A path through a list picks from each item. Repeatable. |
-| `--facets [<KEYS>]` |  | Count sessions per value instead of listing them: agent, model, provider, repo, launch, prompt, prompt.version, branch, flag, skill, hook, risk, risk.reason, proof.lang, kind, tool, mcp (default: agent, model, repo, flag, skill, tool) |
+| `--facets [<KEYS>]` |  | Count sessions per value instead of listing them: agent, model, provider, repo, launch, prompt, prompt.version, branch, flag, skill, hook, risk, risk.reason, proof.lang, kind, tool, mcp, or score.&lt;NAME&gt;[@&lt;SOURCE&gt;] (default: agent, model, repo, flag, skill, tool) |
 | `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
 ```sh
@@ -572,12 +572,14 @@ coding.sh sessions --where 'agent:codex cost>0.5 since:7d'
 coding.sh sessions --where 'tool:Bash ok:false -flag:compaction'
 coding.sh sessions --view codex-flagged --since 7d
 coding.sh sessions --facets model,tool --where 'repo:coding-sh'
+coding.sh sessions --facets score.failure --since 30d
 coding.sh sessions --agent codex --since 7d
 ```
 
 - --where: key:value clauses, AND by default; OR between clauses; ( ) to group; - to negate; a,b for either value; \* as a wildcard in text; &gt; &gt;= &lt; &lt;= and a..b on numbers. Bare words search prompts, replies, tool calls and errors (every word in one event).
 - Session keys: agent, model, provider, repo, launch, prompt, prompt.version, branch, dir, title, id, run, parent, flag, skill, hook, hook.tokens, weights.edits, weights.changed, weights.checkpoint, since, until, duration, turns, tools, tool.errors, llm.errors, files, events, tests.passed, tests.failed, risk, risk.reason, proof.lang, proof.escapes, proof.oscillating, unverified.edits, invariant, score.&lt;name&gt;, tokens, tokens.in, tokens.out, cost, cache.breaks, cache.lost, cache.cost, unapproved, has, is. Event keys (the session has a matching event; event keys in one group match the same event): kind, tool, ok, mcp, error, event.duration, user, env, release, file, file.read (user, env and release read the session's start event and match on their own). Also sort:-cost and limit:N. Full list with examples: https://coding.sh/docs/query.
 - --facets counts each key over the query without that key's own clauses, so every value of a picked key still shows. --limit sets the values per key (default 10).
+- --facets score.&lt;NAME&gt; counts sessions per value of that score, on the session or on one of its turns, over the query without its own score.&lt;NAME&gt; clauses (the same @&lt;SOURCE&gt;, or none). A session with several values counts once in each; numeric scores count per value. Postgres and ClickHouse stores keep no scores and refuse it.
 - With --json each session is a digest: no stats.phases, no turn times in stats.turnsByModel, and each derail without the event it started at (eventId, index). show &lt;id&gt; --json has them all; --fields stats.phases, stats.turnsByModel or stats.derails prints them here.
 - In --json, repo is the root of the checkout the session ran in. A session in a linked worktree also has repoMain, the main checkout's root.
 - Without --subagents the list ends with how many child (subagent) sessions the same filters match and it left out; --json has that count as hiddenChildren, absent when there are none.
@@ -1318,7 +1320,7 @@ coding.sh cache doctor --json
 
 ## `coding.sh stats`
 
-Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag or prompt, or a scorecard per model.
+Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag, prompt or score, or a scorecard per model.
 
 ```text
 coding.sh stats [options]
@@ -1327,7 +1329,7 @@ coding.sh stats [options]
 | Option | Default | Description |
 |---|---|---|
 | `-m, --measure <MEASURE>` | `sessions` | What the trend shows: sessions, failures, failure-rate, cost, tokens, tool-calls, tool-errors, tool-error-rate, llm-calls, llm-p95, ttft-p50, or score:&lt;NAME&gt; (mean of that numeric or boolean session score) |
-| `--by <GROUP>` |  | One row per group, with its trend (default: one row per day or week). With --scorecard: one column per model (the default) or agent. One of: `agent`, `model`, `repo`, `flag`, `prompt`. |
+| `--by <GROUP>` |  | One row per group, with its trend: agent, model, repo, flag, prompt, or score:&lt;NAME&gt;[@&lt;SOURCE&gt;] (default: one row per day or week). With --scorecard: one column per model (the default) or agent. |
 | `--scorecard` |  | Compare models side by side: turns, and counts with a 95% interval for pushback and its kinds, cancelled turns, the median turn, failed file edits and failed shell commands. |
 | `--per <BUCKET>` | `day` | Bucket size. One of: `day`, `week`. |
 | `--since <WHEN>` | `30d` | Only at or after this time: 7d, 12h, 30m, today, yesterday or a date. A date without a zone is local time: 2026-11-09 is local midnight. |
@@ -1342,6 +1344,7 @@ coding.sh stats --measure cost --by model --since 30d
 coding.sh stats --measure failure-rate --by agent --per week --since 90d
 coding.sh stats --measure score:helpfulness --by prompt --since 30d
 coding.sh stats --by flag --where 'agent:codex' --json
+coding.sh stats --measure cost --by score:failure --since 30d
 coding.sh stats --scorecard --since 90d
 coding.sh stats --scorecard --by agent --where 'repo:coding.sh' --json
 ```
@@ -1349,6 +1352,7 @@ coding.sh stats --scorecard --by agent --where 'repo:coding.sh' --json
 - Days and weeks start at local midnight (weeks on Monday). FAIL% = sessions with a failure flag: a flag with no colon, other than compaction, step-retried and resumed. TOOL ERR% = failed tool calls / tool calls. P95 LLM = the 95th percentile of the sessions' own p95 model-call latency; TTFT = the median of their median time to first token.
 - With --measure score:&lt;NAME&gt;, numeric and boolean (true as 1, false as 0) session scores of that name are averaged per bucket and per group; categorical and text scores are skipped.
 - With --by flag a session with several flags counts once in each; past the 6 largest groups the rest add up in "other". The same numbers: GET /api/metrics in coding.sh ui and coding.sh serve.
+- --by score:&lt;NAME&gt; gives one row per value of that score, on the session or on one of its turns (numeric scores per value); @&lt;SOURCE&gt; counts only that source's scores. A session with several values counts once in each, and one with none in "(none)". Past the 6 largest groups the rest add up in "(other)", so a category named other keeps its own row. Postgres and ClickHouse stores keep no scores and refuse it.
 - Without --all, a subagent's cost, tokens and tool calls count on its top-level session's day, agent, model and repo, so a subagent that ran under another agent or on a later day shows there; coding.sh usage books each subagent on its own.
 - --json also prints waits: how often and how long the window's sessions waited on you, by kind, subagents included. GET /api/metrics does not have it. A store other than SQLite stops reading them at 100,000 sessions and sets waits.truncated.
 - --scorecard prints one column per model, or per agent with --by agent. Turns, pushback, cancelled turns and the median turn count only top-level sessions launched interactively: a headless prompt is no person's reaction, and a subagent's prompt comes from its parent. A turn (a prompt and the work until the next one) counts under the model that made most of its model calls, or the session's model when it made none. Failed file edits and failed shell commands count the calls of every session, subagents and headless runs included, under that session's own model.

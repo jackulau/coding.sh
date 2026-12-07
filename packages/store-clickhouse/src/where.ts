@@ -193,6 +193,10 @@ const unknown = (what: string) =>
 const noScores = (what: string) =>
   new QueryUnsupported(`this coding.sh-store-clickhouse does not keep scores, so it can't filter on ${what}: drop that clause or use the SQLite store`);
 
+/** A score facet (`--facets score.<name>`) counts the scores table too. */
+const noScoreFacet = (key: string) =>
+  new QueryUnsupported(`this coding.sh-store-clickhouse does not keep scores, so it can't count sessions per ${key}: use the SQLite store`);
+
 /** Throws QueryUnsupported when the query names a key or has:/is: value this plugin has no SQL for. */
 export function assertSupported(n: Node): void {
   switch (n.t) {
@@ -347,6 +351,7 @@ export function orderBy(sort: { key: string; desc: boolean } | undefined): strin
  * for a facet key, over the sessions that `where` ("WHERE …" or "") selects.
  */
 export function facetRows(key: string, bind: Bind, sessions: string, events: string, where: string): string {
+  if (key.startsWith("score.")) throw noScoreFacet(key);
   const def = KEYS.get(key);
   if (!def || !KEY_SQL[key]) throw unknown(key);
   if (def.multi) {
