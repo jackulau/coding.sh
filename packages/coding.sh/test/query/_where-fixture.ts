@@ -42,6 +42,16 @@ export function fixture(): { sessions: Session[]; events: AgentEvent[] } {
     event("s2", 0, { kind: "session.start", payload: { user: "u2", environment: "staging" } }),
     // The SDKs' trace() records its user as userId.
     event("s3", 0, { kind: "session.start", payload: { userId: "u3" } }),
+    // file: reads file changes, a relative path after the event's cwd; file.read: reads read tools' inputs.
+    event("s1", 5, { agent: "codex", kind: "file.change", cwd: "/work/demo", payload: { path: "src/app.ts", op: "modify", tool: "Edit" } }),
+    event("s1", 6, { agent: "codex", kind: "file.change", cwd: "/work/demo", payload: { path: "/work/demo/README.md", op: "add" } }),
+    event("s2", 5, { kind: "file.change", cwd: "/work/other/sub", payload: { path: "docs/old.md", movedTo: "docs/guide.md", op: "modify" } }),
+    tool("s2", 6, "tool.start", { tool: "Read", toolUseId: "r1", input: { file_path: "/work/other/package.json" } }, { cwd: "/work/other/sub" }),
+    tool("s2", 7, "tool.start", { tool: "view", toolUseId: "r2", input: { path: "src/index.ts" } }, { cwd: "/work/other/sub" }),
+    tool("s2", 8, "tool.start", { tool: "Read", toolUseId: "r3", input: { file_path: "C:\\Users\\me\\proj\\notes.md" } }, { cwd: "/work/other/sub" }),
+    // Windows: backslashes and a lower-case drive letter, as C:/Users/me/proj/src/Main.ts.
+    event("s3", 5, { kind: "file.change", cwd: "c:\\Users\\me\\proj", payload: { path: "src\\Main.ts", op: "modify" } }),
+    event("s4", 5, { agent: "codex", kind: "file.change", cwd: "/work/demo", payload: { path: "./src/app.ts", op: "delete" } }),
   ];
   return { sessions, events };
 }
@@ -95,6 +105,53 @@ export const WORKTREE_QUERIES: [string, string[]][] = [
   ["-repo:demo", ["wt-other"]],
 ];
 export const WORKTREE_FACET: [string, number][] = [["demo", 6], ["other", 1]];
+
+/**
+ * One session per odd file path for file: and file.read:: LIKE's own characters, no cwd, a root
+ * cwd, an empty or numeric path, a UNC path, a cwd that ends in a separator, and reads by an
+ * upper-case tool, with a numeric first field, by Grep and by read_many_files. FILE_EDGE_QUERIES:
+ * the ids each query returns.
+ */
+export function fileEdges(): { sessions: Session[]; events: AgentEvent[] } {
+  const change = (sid: string, path: unknown, cwd: string | undefined) => {
+    const e = event(sid, 1, { kind: "file.change", payload: { path, op: "modify" } });
+    if (cwd) e.cwd = cwd;
+    return e;
+  };
+  const read = (sid: string, tool: string, input: unknown) => event(sid, 1, { kind: "tool.start", cwd: "/w", payload: { tool, toolUseId: "t", input } });
+  const events = [
+    change("pct", "data/50%_done.md", "/w"),
+    change("nocwd", "lib/x.ts", undefined),
+    change("rootcwd", "x.ts", "/"),
+    change("empty", "", "/w"),
+    change("num", 7, "/w"),
+    change("unc", "\\\\srv\\share\\a.txt", "c:\\w"),
+    change("trail", "y.ts", "c:\\w\\"),
+    read("upper", "READ_FILE", { absolute_path: "/w/r.ts" }),
+    read("later", "view", { file_path: 3, path: "v.ts" }),
+    read("grep", "Grep", { path: "g.ts" }),
+    read("many", "read_many_files", { paths: ["m.ts"] }),
+  ];
+  return { sessions: events.map((e, k) => session(e.sessionId, { startedAt: T0 + k * 1000 })), events };
+}
+export const FILE_EDGE_QUERIES: [string, string[]][] = [
+  ["file:50%_done.md", ["pct"]],
+  ["file:5_%*", []],
+  ["file:*%_d*", ["pct"]],
+  ["file:*0%*", ["pct"]],
+  ["file:lib/x.ts", ["nocwd"]],
+  // No cwd: the full path is the relative one, so an absolute value cannot match it.
+  ["file:/lib/x.ts", []],
+  ["file:/x.ts", ["rootcwd"]],
+  ["file://srv/share/a.txt", ["unc"]],
+  ["file:C:/w/y.ts", ["trail"]],
+  ["file:*", ["nocwd", "pct", "rootcwd", "trail", "unc"]],
+  ["-file:*", ["empty", "grep", "later", "many", "num", "upper"]],
+  ["file.read:/w/r.ts", ["upper"]],
+  ["file.read:v.ts", ["later"]],
+  ["file.read:*", ["later", "upper"]],
+  ["file.read:*.TS -file.read:r.ts", ["later"]],
+];
 
 export const QUERIES = [
   "agent:codex",
@@ -219,6 +276,28 @@ export const QUERIES = [
   "env:staging kind:error",
   "release:1.4.*",
   "-release:*",
+  "file:src/app.ts",
+  "file:app.ts",
+  "file:./src/app.ts",
+  "file:/work/demo/src/app.ts",
+  "file:/work/demo/*",
+  "file:*.md",
+  "file:*APP*",
+  "file:docs/guide.md",
+  "file:C:/Users/me/proj/src/Main.ts",
+  "file:c:\\Users\\me\\proj\\src\\Main.ts",
+  "file:src/*.TS",
+  "file:src/app.ts tool:Edit",
+  "file:*",
+  "-file:*",
+  "-file:app.ts",
+  "(file:app.ts OR file:Main.ts) -is:child",
+  "file:README.md OR file.read:package.json",
+  "file.read:package.json",
+  "file.read:/work/other/sub/src/index.ts",
+  "file.read:*.ts",
+  "file.read:C:/Users/me/proj/notes.md",
+  "-file.read:*",
   "migration",
   "migration flaky",
   "-migration",

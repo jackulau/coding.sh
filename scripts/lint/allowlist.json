@@ -410,12 +410,6 @@
     },
     {
       "rule": "chained-as",
-      "path": "packages/coding.sh/test/eval/atif.test.ts",
-      "max": 1,
-      "reason": "baseline 2026-11-09: existing code, do not add more"
-    },
-    {
-      "rule": "chained-as",
       "path": "packages/coding.sh/test/eval/trigger-draft.test.ts",
       "max": 1,
       "reason": "baseline 2026-11-09: existing code, do not add more"

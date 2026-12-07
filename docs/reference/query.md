@@ -117,6 +117,8 @@ test each hit.
 | `user` | event | User the app named (the SDKs' `trace()` user id, `langfuse.user.id`, `user.id` or `enduser.id`) | `user:alice` |
 | `env` | event | Deployment environment (`langfuse.environment` or `deployment.environment.name`) | `env:production` |
 | `release` | event | Release or app version (`langfuse.release` or `service.version`) | `release:v1.4.*` |
+| `file` | event | File the agent created, changed, moved or deleted ([file paths](#file-paths)) | `file:src/*.ts` |
+| `file.read` | event | File a read tool such as `Read` or `view` read, not a shell `cat` | `file.read:package.json` |
 
 `error` reads a failed tool call's output as well as its error. Claude Code, Codex, Cursor, OpenCode,
 pi and T3 Code keep a failed call's text in its output, so `error:TypeError` finds a Bash call that
@@ -132,6 +134,40 @@ conversation has one start event per `trace()` turn, and the session matches if 
 
 Beside other event keys they match on their own:
 `user:alice tool:Bash` is a session of alice's that ran Bash.
+
+### File paths
+
+Both keys first make each path a full path: a relative path is joined to its event's working
+directory, and every `\` becomes `/`.
+
+| Value | Matches | Example |
+|---|---|---|
+| A path that starts with `/`, `\` or a drive such as `C:\` | The whole path | `file:/work/demo/src/app.ts` |
+| Any other path | The end of the path, from a `/` | `file:app.ts` matches `/work/demo/src/app.ts`, not `/work/demo/myapp.ts` |
+| A path with `*` | As above, with `*` for any text, in any ASCII case | `file:src/*.ts` |
+
+- A path without `*` is case-sensitive. A leading `./` is dropped. `..` is kept as typed, not
+  resolved.
+- On Windows, type `\` or `/` and a drive letter in either case: `file:c:\w\a.ts` matches
+  `C:\w\a.ts`. Inside quotes `\` escapes the next character, so a quoted path takes `/`:
+  `file:"C:/My Docs/*.md"`.
+- A folder takes `/*`: `file:src/*`. `file:src` is a file named `src`.
+- An event with no working directory keeps its relative path, so only a relative value matches it.
+- `-file:a.ts` is a session where no change touched `a.ts`. `file:a.ts tool:Edit` is a change to
+  `a.ts` that the Edit tool made.
+- Two file keys in one group must match one event, so `file:a.ts file:b.ts` finds nothing. For a
+  session that changed both, write `-(-file:a.ts) -(-file:b.ts)`.
+
+`file.read` matches the call, not its result: a read that failed still counts. `ok:` and `error:`
+are on the call's end, so beside `file.read` in one group they match nothing.
+
+`file.read` counts a call to `Read`, `read_file`, `ReadFile`, `view`, `view_file` or `NotebookRead`,
+in any case. It reads the first of the input fields `file_path`, `filePath`, `path`,
+`absolute_path`, `absolutePath`, `AbsolutePath`, `target_file`, `targetFile` and `notebook_path`
+that holds text.
+
+`file.read` misses a shell read such as `cat` (how Codex reads files), Gemini CLI's
+`read_many_files`, a tool with another name, and an input too long to keep, which moves to a blob.
 
 ### has, is, sort and limit
 
@@ -197,6 +233,8 @@ answers 400 with `reason`, `offset` and `next`, and the viewer shows the error u
 On the SQLite index a query becomes one SQL statement, with every value bound as a parameter.
 `kind`, `tool`, `ok`, `mcp`, `event.duration` and `error` read indexes. Bare words read every
 candidate event, so pair them with an indexed key (`kind:tool.end timeout`) on a large store.
+
+`file` and `file.read` find events through the `kind` and `tool` indexes, then work out each path.
 
 The Postgres and ClickHouse store plugins run every session and event key, `has:`, `is:`, bare words,
 `sort:`, `limit:` and `--facets` in their own database, except `invariant:` and `is:violating` (which
@@ -402,6 +440,7 @@ Besides the [tables](#tables), every query can read the [derived views](#derived
 ## `coding.sh export`
 
 Streams sessions, events, labels or scores as JSONL (the default) or CSV to stdout or `--out <file>`.
+`export trajectories` writes sessions as training data (see [Training trajectories](#training-trajectories)).
 
 ```sh
 coding.sh export sessions --since 30d --format csv > sessions.csv
@@ -429,6 +468,110 @@ with `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet shows it instead 
 | `events` | id, session_id, ts, kind, agent, model, tool, ok, duration_ms, turn_id, subagent_id, input_tokens, output_tokens, cost_usd, payload (JSON) |
 | `labels` | id, session_id, case_id, criterion, value, note, by, ts |
 | `scores` | id, target, target_id, session_id, name, data_type, value, source, config_id, judge_version, calibrated, comment, by, ts |
+
+### Training trajectories
+
+`export trajectories` writes one trajectory per selected session, one JSON object per line:
+
+```sh
+coding.sh export trajectories --where 'tests.failed=0 tool.errors=0' > trajectories.jsonl
+coding.sh export trajectories --format openai --sample 200 --seed 1 --out train/
+```
+
+The session filters pick the sessions as above. Subagent sessions are not rows of their own unless
+`--subagents` or `--where is:child` selects them.
+
+Each trajectory holds the whole text: prompts, replies, tool inputs and tool outputs are read back
+from the store's blobs, not the cut previews kept on the events, and tool outputs are not cut. Every
+string goes through your `[capture]` redaction rules first, with the secret rules always on. The
+rules are the ones in your config when you export, so a rule added after capture still applies.
+
+A text whose blob is gone stays the preview the event kept. `coding.sh gc` removes tool output blobs
+older than `retention.toolOutputDays` (see [Configuration](config.md#retention)). The line marks
+each such text: ATIF sets `extra.coding_sh.cut: true` on its step, tool call or result, and
+`extra.coding_sh.cut_fields` on each trajectory counts its own. The openai format counts the ones
+in its messages in `metadata.cut_fields`. The manifest gives the totals.
+
+`--format atif` (the default) writes an ATIF-v1.8 trajectory, the one `coding.sh eval export
+--format atif` writes (see [Evals](../guides/evals.md)). Subagent sessions are embedded under
+`subagent_trajectories`, with a ref on the tool call that started each one.
+
+`--format openai` writes an example in OpenAI's chat fine-tuning shape:
+
+```json
+{"messages": [
+  {"role": "system", "content": "You are Claude Code..."},
+  {"role": "user", "content": "Add a sum function in sum.js and run the tests"},
+  {"role": "assistant", "content": "I'll create sum.js.", "tool_calls": [{"id": "toolu_01", "type": "function", "function": {"name": "Write", "arguments": "{\"file_path\":\"sum.js\"}"}}]},
+  {"role": "tool", "tool_call_id": "toolu_01", "content": "File created"},
+  {"role": "assistant", "content": "Done."}],
+ "tools": [{"type": "function", "function": {"name": "Write", "parameters": {"type": "object"}}}],
+ "metadata": {"session_id": "...", "agent": "claude-code", "model": "claude-opus-4-5", "started_at": "...", "tests_passed": 3, "tests_failed": 0, "tool_errors": 0, "flags": [], "cost_usd": 0.03}}
+```
+
+- Each tool call gets a `tool` message after its assistant message, in call order. A call with no
+  recorded result gets `[no result recorded]`, counted in `metadata.tool_calls_without_result`.
+- A call that started a subagent gets the tool's result, or the subagent's last reply when no
+  result was recorded. To train on what the subagent did, select it as its own row.
+- `arguments` is a JSON string. A tool name with characters OpenAI does not accept has them
+  replaced with `_`.
+- A tool name over 64 characters keeps its first 55 and ends in `_` and 8 hex characters of its
+  SHA-256. Two names that would still come out the same each get that hash too.
+- A tool call and its entry in `tools` always have the same name.
+- The `system` message and `tools` are there only when the session ran through coding.sh proxy,
+  which records the system prompt and tools list. Other sessions have neither key.
+- A prompt at the end with no reply after it is left out.
+- An example opens with the user's turn. What the agent said or ran before the first prompt is left
+  out and counted in `metadata.replies_before_prompt`; the rest of the session is kept.
+- `metadata` has session_id, agent, model, started_at, ended_at, parent_session_id, turns,
+  tool_calls, tool_errors, tests_passed, tests_failed, files_changed, flags and cost_usd, each
+  only when known, and these counts only when above 0: `tool_calls_without_result`,
+  `replies_before_prompt`, `copied_context_messages` and `cut_fields`.
+
+`metadata` is not an OpenAI field. For a trainer that accepts only OpenAI's keys, drop it with
+`jq -c 'del(.metadata)' trajectories.jsonl > train.jsonl`.
+
+A compaction is not a turn. In ATIF it is a `system` step. In the openai format it has no message:
+`metadata.compactions` lists each one with `message_index`, the index of the message after it, and
+its trigger and token counts.
+
+Claude Code's compaction summary is not stored as a prompt. A prompt that opens with Claude Code's
+or Codex's summary words is context carried over from before the compaction. ATIF marks its step `is_copied_context: true`, and the openai format leaves it out and
+counts it in `metadata.copied_context_messages`.
+
+A session is skipped, never written half-empty, when:
+
+- `capture.mode` is `metadata`: no session is written.
+- No prompt text is stored: it was captured in metadata mode, or its source records none.
+- No reply is stored.
+
+Without `--out`, trajectories go to stdout and one line on stderr says how many were exported, how
+many texts are still cut when any are, and why any were skipped. `--out <file>` writes the lines to a file.
+`--out <dir>` (a path ending in a slash or backslash, or a directory that exists) writes `trajectories.jsonl`
+and `manifest.json`:
+
+| Manifest key | Value |
+|---|---|
+| `format` | `atif` or `openai` |
+| `coding_sh_version` | The coding.sh version that wrote it |
+| `created_at` | When it was written (ISO 8601) |
+| `where` | The `--where` query, or `null` |
+| `filters` | The other session filters given, as typed |
+| `time_range` | `{since, until}`: the times `--since` and `--until` resolved to (ISO 8601), with either only |
+| `sample` | `{n, seed, matched}`, with `--sample` only |
+| `counts` | `{selected, exported, skipped, cut_fields}` |
+| `file` | `trajectories.jsonl` |
+| `exported` | `{session_id, agent}` per line of the file, in the same order, with `cut_fields` when the line has texts still cut |
+| `skipped` | `{session_id, agent, reason}` per skipped session |
+
+A directory that already holds either file stops with `target_exists` unless you pass `--force`.
+Both files are written under temporary names and renamed into place at the end, so a run that fails
+leaves an earlier export as it was. `--json` prints the outcome, `cut_fields` included, and needs
+`--out`.
+
+`--sample <n>` picks n of the matching sessions at random, kept in the order they were listed.
+`--seed <s>` makes the pick repeatable: the same seed over the same sessions picks the same ones.
+Without `--seed`, a seed is made and printed, so the pick can be made again.
 
 ### Evidence folders
 
