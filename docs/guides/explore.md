@@ -149,8 +149,8 @@ viewer needs.
   deletes one.
 - **The list's header.** The index's age, as a warning when it is stale. The repo column names a
   worktree session by its main checkout.
-- **The sidebar.** Counts per agent, model, repo, flag and tool. Click a value to add it to the
-  query, Alt-click to exclude it.
+- **The sidebar.** Counts per agent, model, repo, flag, tool and the top non-numeric scores.
+  Click a value to filter by it; Alt-click excludes it.
 - **A session.** The timeline shows every event, with a ⚑ where the run went off the rails.
   [Comment](https://coding.sh/docs/api/read/search#post-apiscores) adds a note to it or one step. A running
   session gets new events every 4 seconds.
@@ -159,7 +159,8 @@ viewer needs.
   a run's agents by phase and a superseded failure's replacement. Ack and Snooze write
   `work.json`.
 - **Explore** (<kbd>g</kbd> <kbd>x</kbd>). Six charts per day or week: sessions, failure rate,
-  cost, tokens, tool error rate and p95 model-call time, split by agent, model, repo or flag.
+  cost, tokens, tool error rate and p95 model-call time, split by agent, model, repo, flag or
+  non-numeric score.
 - **Events** (<kbd>e</kbd>). The same query as event rows, newest first. Enter opens the event's
   step in its session.
 - **Review** (<kbd>g</kbd> <kbd>r</kbd>). Score [review queues](https://coding.sh/docs/cli/review)
