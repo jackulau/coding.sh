@@ -15,6 +15,7 @@ import { acquireLock, LockBusyError } from "../core/lock.ts";
 import { createRedactor, type Redactor } from "../core/redact.ts";
 import { readTextFileSync } from "../core/text-file.ts";
 import { sleepUnless } from "../jobs/retry.ts";
+import { KEY_ENV, metered, providerKind } from "../judge/meter.ts";
 import type { ChatProvider } from "../judge/providers.ts";
 import { findSessions } from "../query/run.ts";
 import { parseWhere, scopesSubagents, type Query } from "../query/where.ts";
@@ -34,8 +35,6 @@ const UNREACHABLE_IN_A_ROW = 2;
 const LOOKBACK_MS = 7 * DAY;
 const SCAN_LIMIT = 5000;
 const MAX_STDOUT = 1024 * 1024;
-/** Rates for a judge reply whose model has no price entry, USD per token (input, output). */
-const FALLBACK_RATES = { input: 3 / 1e6, output: 15 / 1e6 };
 
 export const NO_PROVIDER = "no judge provider";
 
@@ -497,13 +496,11 @@ function parseAnswer(text: string, where: string, redactor: Redactor): { value: 
 // ---------------------------------------------------------------- --judge
 
 /** The API key each provider reads, in the order a monitor without --provider tries them. */
-export const KEY_ENV: Readonly<Record<string, string>> = { anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY", gateway: "AI_GATEWAY_API_KEY", gemini: "GEMINI_API_KEY" };
+export { KEY_ENV };
 
 /** The provider kind a judge monitor uses: its own, else the first whose API key is set. */
 export function judgeProviderKind(def: Pick<MonitorDef, "provider">, env: NodeJS.ProcessEnv): string | undefined {
-  if (def.provider === "mock") return "mock";
-  if (def.provider) return env[KEY_ENV[def.provider]!] ? def.provider : undefined;
-  return Object.keys(KEY_ENV).find((k) => env[KEY_ENV[k]!]);
+  return providerKind(def.provider, env);
 }
 
 async function judgeScorer(deps: MonitorDeps, def: MonitorDef, state: MonitorState, o: RunMonitorsOptions): Promise<Scorer | undefined> {
@@ -516,7 +513,7 @@ async function judgeScorer(deps: MonitorDeps, def: MonitorDef, state: MonitorSta
     base = providerFromSpec({ provider: kind as "anthropic", model: def.model || undefined }, { env: deps.env });
   }
   const rubric = readRubric(def);
-  const [{ createJudge }, { FileJudgeCache }, { caseFromSession, DatasetError }, { estimateCost, pricesFor }] = await Promise.all([
+  const [{ createJudge }, { FileJudgeCache }, { caseFromSession, DatasetError }, { pricesFor }] = await Promise.all([
     import("../judge/judge.ts"),
     import("../judge/cache.ts"),
     import("../datasets/dataset.ts"),
@@ -528,21 +525,7 @@ async function judgeScorer(deps: MonitorDeps, def: MonitorDef, state: MonitorSta
     state.spend = { day, usd: spentToday({ spend: state.spend } as MonitorDef, now()) + usd };
   };
   const p = base;
-  const metered: ChatProvider = {
-    name: p.name,
-    model: p.model,
-    params: p.params,
-    async complete(req) {
-      const res = await p.complete(req);
-      if (p.name !== "mock") {
-        const inTok = res.usage?.inputTokens ?? Math.ceil((req.system.length + req.user.length) / 4);
-        const outTok = res.usage?.outputTokens ?? Math.ceil(res.text.length / 4);
-        charge(estimateCost({ inputTokens: inTok, outputTokens: outTok }, res.model || p.model, prices) ?? inTok * FALLBACK_RATES.input + outTok * FALLBACK_RATES.output);
-      }
-      return res;
-    },
-  };
-  const judge = createJudge({ name: def.name, rubric, provider: metered, cache: p.name !== "mock" ? new FileJudgeCache(deps.paths.judgeCache) : undefined });
+  const judge = createJudge({ name: def.name, rubric, provider: metered(p, prices, charge), cache: p.name !== "mock" ? new FileJudgeCache(deps.paths.judgeCache) : undefined });
   const redactor = createRedactor({ redact: deps.config.capture.redact, patterns: deps.config.capture.redactPatterns, env: deps.env });
   const score = async (s: Session) => {
     if (spentToday({ spend: state.spend } as MonitorDef, now()) >= def.maxUsdDay) {

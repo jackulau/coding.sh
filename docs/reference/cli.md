@@ -76,7 +76,7 @@ Every command accepts these.
 | [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
 | [`monitor`](#codingsh-monitor) | Evaluate | Score new sessions automatically with an LLM judge rubric, a command or an HTTP evaluator |
 | [`invariants`](#codingsh-invariants) | Evaluate | Check, test, list, validate and prune compiled runtime invariants from invariants.toml |
-| [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, or check an LLM judge or a test verifier against human labels |
+| [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, label sessions with a model, or check an LLM judge or a test verifier against human labels |
 | [`toolevals`](#codingsh-toolevals) | Evaluate | Measure how well agents use a CLI, MCP server or API |
 | [`workflows`](#codingsh-workflows) | Evaluate | Capture, measure and A/B-test multi-agent workflow runs |
 | [`bench`](#codingsh-bench) | Evaluate | Dynamic benchmarks: fresh cases every run, same set for every contender |
@@ -1385,7 +1385,7 @@ coding.sh sql --schema
 ```
 
 - Read-only: the index is opened read-only with query_only on, and only one SELECT or WITH statement is accepted. INSERT, UPDATE, DELETE, ATTACH, PRAGMA statements and a second statement exit 2.
-- Derived views, built from sessions and events for each query: session_state, turns, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn). coding.sh sql --schema lists their columns and keys.
+- Derived views, built from sessions and events for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn), and a step is one model call and the tool calls it asked for. coding.sh sql --schema lists their columns and keys.
 - Postgres and ClickHouse stores are not supported here: use coding.sh export, or the database's own client.
 - Tables, views and worked queries: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').
 
@@ -3207,7 +3207,7 @@ coding.sh invariants prune --json
 
 ## `coding.sh judge`
 
-Grade one output or the slop in captured diffs, or check an LLM judge or a test verifier against human labels.
+Grade one output or the slop in captured diffs, label sessions with a model, or check an LLM judge or a test verifier against human labels.
 
 ```text
 coding.sh judge <action>
@@ -3219,8 +3219,11 @@ coding.sh judge <action>
 | [`slop`](#codingsh-judge-slop) | Flag agent-slop patterns (placeholder code, type escapes, swallowed errors, debug prints, focused tests) in the lines captured work added |
 | [`calibrate`](#codingsh-judge-calibrate) | Measure judge-human agreement (Cohen's kappa) on a held-out split, or a verifier's precision |
 | [`sample`](#codingsh-judge-sample) | Plan which cases to label next: a seeded random sample stratified by judge verdict and confidence |
+| [`label`](#codingsh-judge-label) | Label each session a query matches, or each of its turns, with one of your categories, picked by a model and stored as a categorical score |
 
 - judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost.
+- judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.
+- judge label caches verdicts by label name, categories, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.
 
 ### `coding.sh judge grade`
 
@@ -3338,6 +3341,38 @@ coding.sh judge sample <EXPERIMENT> [options]
 ```sh
 coding.sh judge sample my-exp --budget 60 --out plan.json
 coding.sh judge sample my-exp --budget 60 --json
+```
+
+### `coding.sh judge label`
+
+Label each session a query matches, or each of its turns, with one of your categories, picked by a model and stored as a categorical score.
+
+```text
+coding.sh judge label <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | The score name the labels are stored under, e.g. task-type. |
+
+| Option | Default | Description |
+|---|---|---|
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--categories <A,B,...>` |  | The categories, at least two (required); an answer off the list is stored as abstained. Repeatable. Takes a comma list too (a,b). |
+| `--grain <GRAIN>` | `session` | Label whole sessions, or each turn (the score targets the turn's opening prompt event) One of: `session`, `turn`. |
+| `--sample <N>` |  | Label a seeded random N of the items instead of all. |
+| `--seed <N>` | `0` | With --sample: sample seed. |
+| `--prompt <TEXT>` |  | What to decide, e.g. 'What kind of task did the user ask for?'. |
+| `--max-usd <USD>` |  | The most the model calls may cost (required unless --dry-run); the run stops before a call that would pass it. |
+| `--dry-run` |  | Print the item count and the estimated cost, and call no model. |
+| `--provider <PROVIDER>` |  | The model provider (default: the first of ANTHROPIC_API_KEY, OPENAI_API_KEY, AI_GATEWAY_API_KEY, GEMINI_API_KEY that is set); mock answers the first category, offline. One of: `anthropic`, `openai`, `gateway`, `gemini`, `mock`. |
+| `--model <MODEL>` |  | The model (default: the provider's default) |
+| `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
+
+```sh
+coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --dry-run
+coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --max-usd 2
+coding.sh judge label outcome --where 'agent:codex' --grain turn --categories done,partial,stuck --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1
 ```
 
 ## `coding.sh toolevals`

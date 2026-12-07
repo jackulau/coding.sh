@@ -933,7 +933,7 @@ export const COMMANDS: CommandSpec[] = [
     ],
     notes: [
       "Read-only: the index is opened read-only with query_only on, and only one SELECT or WITH statement is accepted. INSERT, UPDATE, DELETE, ATTACH, PRAGMA statements and a second statement exit 2.",
-      "Derived views, built from sessions and events for each query: session_state, turns, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn). coding.sh sql --schema lists their columns and keys.",
+      "Derived views, built from sessions and events for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn), and a step is one model call and the tool calls it asked for. coding.sh sql --schema lists their columns and keys.",
       "Postgres and ClickHouse stores are not supported here: use coding.sh export, or the database's own client.",
       "Tables, views and worked queries: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').",
     ],
@@ -1989,7 +1989,7 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "judge",
     group: "Evaluate",
-    summary: "Grade one output or the slop in captured diffs, or check an LLM judge or a test verifier against human labels",
+    summary: "Grade one output or the slop in captured diffs, label sessions with a model, or check an LLM judge or a test verifier against human labels",
     actions: [
       {
         name: "grade",
@@ -2073,8 +2073,35 @@ export const COMMANDS: CommandSpec[] = [
         ],
         examples: ["coding.sh judge sample my-exp --budget 60 --out plan.json", "coding.sh judge sample my-exp --budget 60 --json"],
       },
+      {
+        name: "label",
+        summary: "Label each session a query matches, or each of its turns, with one of your categories, picked by a model and stored as a categorical score",
+        args: [{ name: "name", desc: "The score name the labels are stored under, e.g. task-type", required: true }],
+        flags: [
+          WHERE("sessions"),
+          { name: "categories", type: "list", commas: true, value: "<A,B,...>", desc: "The categories, at least two (required); an answer off the list is stored as abstained" },
+          { name: "grain", type: "string", value: "<GRAIN>", choices: ["session", "turn"], desc: "Label whole sessions, or each turn (the score targets the turn's opening prompt event)", default: "session" },
+          { name: "sample", type: "number", value: "<N>", desc: "Label a seeded random N of the items instead of all" },
+          { name: "seed", type: "number", value: "<N>", desc: "With --sample: sample seed", default: "0" },
+          { name: "prompt", type: "string", value: "<TEXT>", desc: "What to decide, e.g. 'What kind of task did the user ask for?'" },
+          { name: "max-usd", type: "number", value: "<USD>", desc: "The most the model calls may cost (required unless --dry-run); the run stops before a call that would pass it" },
+          { name: "dry-run", type: "boolean", desc: "Print the item count and the estimated cost, and call no model" },
+          { name: "provider", type: "string", value: "<PROVIDER>", choices: ["anthropic", "openai", "gateway", "gemini", "mock"], desc: "The model provider (default: the first of ANTHROPIC_API_KEY, OPENAI_API_KEY, AI_GATEWAY_API_KEY, GEMINI_API_KEY that is set); mock answers the first category, offline" },
+          { name: "model", type: "string", value: "<MODEL>", desc: "The model (default: the provider's default)" },
+          FRESH,
+        ],
+        examples: [
+          "coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --dry-run",
+          "coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --max-usd 2",
+          `coding.sh judge label outcome --where 'agent:codex' --grain turn --categories done,partial,stuck --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1`,
+        ],
+      },
     ],
-    notes: ["judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost."],
+    notes: [
+      "judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost.",
+      "judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.",
+      "judge label caches verdicts by label name, categories, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.",
+    ],
     load: () => import("./commands/judge.ts"),
   },
   {
