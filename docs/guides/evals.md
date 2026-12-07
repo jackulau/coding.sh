@@ -1845,6 +1845,86 @@ Agreement on a seeded 4 sessions: mock-strong gave the same label to 1 of 1 conf
 ```
 
 The mock answers the first category every time, so the two always agree here.
+
+### Extracting a field with a model
+
+`judge extract` asks a model one question about each session a [query](../reference/query.md)
+matches, and stores the answer as a typed field. With `--grain turn` it asks about each turn of
+those sessions instead. `--type` sets what the field holds:
+
+- `yes-no`: a boolean score.
+- `number`: a numeric score. `--min` and `--max` bound it.
+- `text`: a text score, cut to `--max-chars` (default 500, at most 4,000).
+
+Each answer is a score named after the field, with source `judge` and the field's judge version.
+So `score.<name>@judge` in `--where`, `stats --by score:<name>@judge` and `coding.sh sql` read it,
+and a yes/no field filters sessions by what the model saw in them.
+
+```sh
+coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests?" --dry-run
+coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests?" --max-usd 2
+coding.sh judge extract files-touched --where 'agent:codex' --type number --min 0 \
+  --prompt "How many files did the agent change?" --max-usd 2
+coding.sh judge extract ask --where 'since:7d' --grain turn --type text --max-chars 80 \
+  --prompt "What did the user ask for?" --sample 200 --max-usd 1
+```
+
+The second command prints how many answers were yes and no, then the commands to run next. Here
+it is run with `--provider mock` on two sessions; the mock answers yes:
+
+```text
+Extracted ran-tests from 2 sessions: 2 answered, 0 abstained; 2 model calls, 0 cached, $0.0000 of $2.00
+  yes  2
+  no   0
+
+List the sessions where ran-tests is yes:
+  coding.sh sessions --where score.ran-tests@judge:true
+Sessions, failures and cost per value over the last 30 days:
+  coding.sh stats --by score:ran-tests@judge
+```
+
+A number field prints its lowest, mean and highest answer. A text field prints its five most
+common answers.
+
+The model reads the same material as for `judge label`: the first prompt, the last reply and a
+trace, all through your [redact patterns](privacy.md#redaction) first. A session field targets the
+session. A turn field targets the turn's opening `user.message` event.
+
+The model may abstain when the material does not answer the question. An answer also counts as
+abstained when the reply can't be read, when a number is outside `--min` and `--max`, or when the
+text is empty. An abstained answer stores no score. If the item had an answer from an earlier run,
+that score is removed. `--json` lists each item with its value, or with `abstained` and the reason.
+
+The value and the model's reason go through your redact patterns again before they are stored.
+The reason is the score comment.
+
+When a score config with the field's name exists, it must be of the field's type (`boolean`,
+`numeric` or `text`); otherwise the command exits 2 and prints the `score config` command that
+fixes it. A numeric config's `min` and `max` bound the field when you don't pass `--min` or
+`--max`. A `--min` or `--max` outside the config's bounds also exits 2. So do judge scores already
+stored under the name with another type, such as a `judge label` label; store the field under
+another name.
+
+`--max-usd`, `--dry-run`, `--sample`, `--seed`, `--provider` and `--model` work as for
+[`judge label`](#labelling-sessions-with-a-model). The run stops before a call whose estimate would
+pass the cap, and exits 1. A text field's estimate adds `--max-chars` at four characters a token to
+the 200 reply tokens.
+
+Answers go in the judge cache. The key is the field's judge version (its name, type, question,
+bounds or `--max-chars`, the provider, model and params) and a hash of the exact text the model
+reads. A rerun on unchanged text costs nothing. A cached reply is read again, so the redact
+patterns you have now apply to it. The `mock` provider answers yes, the low end of the range (with
+no lower bound, 1 or the upper bound, whichever is lower), or the text `mock value`. It is not
+cached.
+
+```sh
+coding.sh sessions --where 'score.ran-tests@judge:false since:7d'
+coding.sh sql "SELECT target_id, string_value FROM scores WHERE name = 'ask' AND source = 'judge'"
+```
+
+Only this command calls the model; the hook never does. All flags are in the
+[CLI reference](../reference/cli.md#codingsh-judge-extract).
+
 ### Checking a label against your own
 
 Counts by a model's label are only as good as the labels. Before you trust them, label a sample by
