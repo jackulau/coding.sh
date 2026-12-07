@@ -45,8 +45,9 @@ The views hold short text: `turns.prompt` keeps the first 100 characters. The wh
 blob store, and `export` reads it back.
 
 What the agent changed matters as much as what it said. coding.sh keeps each file change, each
-test run, the full tool output in blobs, and snapshots of the working tree before and after a
-session. [Privacy and redaction](../guides/privacy.md#what-is-stored-and-where) lists what is kept
+test run, the full tool output in blobs, and the commit each session started from. A session it
+records live gets a snapshot of the working tree when it ends; `coding.sh run` also takes one
+before the agent starts. [Privacy and redaction](../guides/privacy.md#what-is-stored-and-where) lists what is kept
 and where.
 
 No single tool covers all five workloads out of the box, coding.sh included. Each section below
