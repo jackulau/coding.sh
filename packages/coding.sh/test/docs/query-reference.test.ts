@@ -11,7 +11,9 @@ test("every table column in query.md exists in the index", async () => {
   const store = await SqliteIndexStore.open(":memory:");
   const db = (store as unknown as { db: import("node:sqlite").DatabaseSync }).db;
   let checked = 0;
-  for (const section of DOC.split(/^### /m).slice(1)) {
+  // Only the stored tables: test/query/relations.test.ts checks the derived views' sections.
+  const tables = DOC.split(/^## Tables$/m)[1]?.split(/^## /m)[0] ?? "";
+  for (const section of tables.split(/^### /m).slice(1)) {
     const table = /^`([a-z_]+)`/.exec(section)?.[1];
     if (!table) continue;
     const have = new Set((db.prepare("SELECT name FROM pragma_table_xinfo(?)").all(table) as { name: string }[]).map((r) => r.name));
