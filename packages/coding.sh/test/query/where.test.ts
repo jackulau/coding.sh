@@ -9,7 +9,7 @@ import type { IndexStore, Score } from "../../src/core/types.ts";
 import { compileWhere } from "../../src/query/compile.ts";
 import { leafMatches, matchesEvent, matchesSession } from "../../src/query/match.ts";
 import { facetCounts, findEvents, findSessions, searchWhere, sessionMatcher } from "../../src/query/run.ts";
-import { FACET_KEYS, fullFilePath, keyDocs, needsScores, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, withoutKey, type Node } from "../../src/query/where.ts";
+import { FACET_KEYS, fullFilePath, keyDocs, needsScores, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, splitTurnTerms, withoutKey, type Node } from "../../src/query/where.ts";
 import { searchTerms } from "../../src/store/common.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { loadSqlite, SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -133,6 +133,23 @@ describe("parseWhere", () => {
     const no = ["agent:codex", "-id:x", "-parent:s1", "is:flagged", "title:id", '"id:x"', "sort:-cost"];
     for (const q of yes) assert.equal(scopesSubagents(p(q).root), true, q);
     for (const q of no) assert.equal(scopesSubagents(p(q).root), false, q);
+  });
+
+  test("splitTurnTerms: score terms go to the turns, and narrow the sessions unless negated", () => {
+    const split = (q: string) => {
+      const r = splitTurnTerms(p(q).root);
+      return { session: r.session && printWhere({ root: r.session }), turn: r.turn && printWhere({ root: r.turn }) };
+    };
+    assert.deepEqual(split("agent:codex"), { session: "agent:codex", turn: undefined });
+    assert.deepEqual(split("score.outcome:stuck"), { session: "score.outcome:stuck", turn: "score.outcome:stuck" });
+    assert.deepEqual(split("agent:codex -score.outcome:stuck"), { session: "agent:codex", turn: "-score.outcome:stuck" });
+    assert.deepEqual(split("score.a:x OR score.b@human:y"), { session: "score.a:x OR score.b@human:y", turn: "score.a:x OR score.b@human:y" });
+    assert.deepEqual(split("has:score.outcome is:flagged -score.outcome:done"), { session: "has:score.outcome is:flagged", turn: "has:score.outcome -score.outcome:done" });
+    assert.deepEqual(splitTurnTerms(undefined), {});
+    // A score clause and another key in one OR or - group: the error points at the group.
+    for (const [q, at] of [["agent:codex (score.a:x OR agent:claude-code)", 13], ["score.a:x OR agent:codex", 0], ["-(score.a:x agent:codex)", 2]] as const) {
+      assert.throws(() => splitTurnTerms(p(q).root), (e: unknown) => e instanceof QueryError && e.offset === at && /cannot share an `OR` or `-` group/.test(e.message), q);
+    }
   });
 
   test("every key has a doc and an example that parses", () => {

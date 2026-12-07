@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Score } from "../../src/core/types.ts";
+import { turnCaseId } from "../../src/datasets/dataset.ts";
 import { FileEvalStore } from "../../src/datasets/store.ts";
 import type { Dataset } from "../../src/datasets/types.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -173,6 +174,151 @@ describe("dataset add --where", () => {
     const nothing = cli(["dataset", "add", "x"]);
     assert.equal(nothing.status, 2);
     assert.match(nothing.stderr, /--where <QUERY>/);
+  });
+});
+
+describe("dataset add --where --grain turn", () => {
+  let env: TmpEnv;
+  interface TurnDoc extends WhereDoc {
+    where: WhereDoc["where"] & { grain?: string; turns?: number; labelMismatch?: number };
+  }
+  const json = (args: string[]): TurnDoc => JSON.parse(ok(["dataset", "add", ...args, "--json"]).stdout) as TurnDoc;
+  const dataset = async (id: string): Promise<Dataset | undefined> => {
+    const index = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
+    try {
+      return await new FileEvalStore({ env: process.env, index }).getDataset(id);
+    } finally {
+      await index.close();
+    }
+  };
+  const byInput = (ds: Dataset | undefined) => new Map((ds?.cases ?? []).map((c) => [c.input as string, c]));
+  const turnLabel = (over: Partial<Score> & Pick<Score, "id" | "targetId" | "sessionId" | "value">): Score => score({ target: "event", name: "outcome", ...over });
+
+  before(async () => {
+    env = tmpEnv();
+    const turns = { events: 6, turns: 2, toolCalls: 0, toolErrors: 0, filesChanged: 0 };
+    await seed(env.dataHome, {
+      sessions: [session("two", { agent: "turny", title: `ship it with ${TOKEN}`, stats: turns }), session("one", { agent: "turny" })],
+      events: [
+        // Turn 1 has two replies; its case keeps the last one before the next prompt.
+        event("two", 1, { agent: "turny", payload: { text: "first prompt" } }),
+        event("two", 2, { agent: "turny", kind: "assistant.message", payload: { text: "thinking" } }),
+        event("two", 3, { agent: "turny", kind: "assistant.message", payload: { text: "first reply" } }),
+        event("two", 4, { agent: "turny", payload: { text: `second prompt with ${TOKEN}` } }),
+        event("two", 5, { agent: "turny", kind: "assistant.message", payload: { text: `second reply with ${TOKEN}` } }),
+        event("one", 1, { agent: "turny", payload: { text: "only prompt" } }),
+        event("one", 2, { agent: "turny", kind: "assistant.message", payload: { text: "only reply" } }),
+      ],
+      scores: [
+        // The second turn of "two" is labelled stuck. A session score on "one" says stuck too: a
+        // turn-grain query checks a turn's own labels, so it does not make the turn of "one" match.
+        turnLabel({ id: "o-two-2", targetId: "two-e4", sessionId: "two", value: "stuck" }),
+        turnLabel({ id: "o-two-1", targetId: "two-e1", sessionId: "two", value: "done", source: "human" }),
+        score({ id: "o-one", targetId: "one", name: "outcome", value: "stuck" }),
+      ],
+    });
+  });
+  after(() => env.restore());
+
+  test("a case per turn: its prompt, its last reply, its turn labels and an id from the session and the prompt", async () => {
+    const doc = json(["all-turns", "--where", "agent:turny", "--grain", "turn"]);
+    assert.equal(doc.outcome, "created");
+    assert.deepEqual(doc.where, {
+      matched: 2,
+      empty: 0,
+      alreadyIn: 0,
+      noPrompt: 0,
+      cases: 3,
+      labels: { "outcome@judge": { stuck: 1 }, "outcome@human": { done: 1 } },
+      grain: "turn",
+      turns: 3,
+      labelMismatch: 0,
+    });
+    const cases = byInput(await dataset("all-turns"));
+    assert.deepEqual([...cases.keys()].sort(), ["first prompt", "only prompt", "second prompt with [redacted:github-token]"]);
+    const first = cases.get("first prompt")!;
+    assert.equal(first.id, turnCaseId("two", "two-e1"));
+    assert.equal(first.sourceSessionId, "two");
+    assert.equal(first.metadata!.turn, 1);
+    assert.equal(first.metadata!.inputEventId, "two-e1");
+    assert.equal(first.metadata!.outputEventId, "two-e3");
+    assert.equal(first.metadata!.output, "first reply");
+    assert.deepEqual(first.metadata!.labels, [{ name: "outcome", source: "human", value: "done" }]);
+    const second = cases.get("second prompt with [redacted:github-token]")!;
+    assert.equal(second.id, turnCaseId("two", "two-e4"));
+    assert.equal(second.metadata!.turn, 2);
+    assert.deepEqual(second.metadata!.labels, [{ name: "outcome", source: "judge", value: "stuck" }]);
+    // A session score is not a turn label.
+    const only = cases.get("only prompt")!;
+    assert.equal(only.id, turnCaseId("one", "one-e1"));
+    assert.equal(only.metadata!.labels, undefined);
+  });
+
+  test("a turn's prompt, reply and session title are stored redacted", async () => {
+    const ds = await dataset("all-turns");
+    assert.doesNotMatch(JSON.stringify(ds), new RegExp(TOKEN));
+    const second = byInput(ds).get("second prompt with [redacted:github-token]")!;
+    assert.equal(second.metadata!.output, "second reply with [redacted:github-token]");
+    assert.equal(second.metadata!.title, "ship it with [redacted:github-token]");
+  });
+
+  test("a label term keeps only the turns whose own labels match it", async () => {
+    const doc = json(["stuck", "--where", "score.outcome:stuck", "--grain", "turn"]);
+    assert.equal(doc.where.matched, 2, "both sessions carry a stuck score");
+    assert.equal(doc.where.turns, 3);
+    assert.equal(doc.where.labelMismatch, 2);
+    assert.equal(doc.where.cases, 1);
+    const ds = await dataset("stuck");
+    assert.deepEqual(ds!.cases.map((c) => c.id), [turnCaseId("two", "two-e4")]);
+    // Negated, it keeps the other turns, in every session the rest of the query matches.
+    const not = json(["not-stuck", "--where", "agent:turny -score.outcome@judge:stuck", "--grain", "turn", "--dry-run"]);
+    assert.deepEqual([not.where.matched, not.where.labelMismatch, not.where.cases], [2, 1, 2]);
+    const text = ok(["dataset", "add", "stuck-text", "--where", "score.outcome:stuck", "--grain", "turn", "--dry-run"]);
+    assert.match(text.stdout, /^Matched 2 sessions, 3 turns: 2 whose labels do not match; 1 new case$/m);
+    assert.match(text.stdout, /^ {2}outcome@judge \(1 of 1 case\): stuck 1$/m);
+  });
+
+  test("a rerun skips the turns already in the dataset and writes nothing", async () => {
+    const before = (await dataset("stuck"))!.version;
+    const doc = json(["stuck", "--where", "score.outcome:stuck", "--grain", "turn"]);
+    assert.equal(doc.outcome, "unchanged");
+    assert.equal(doc.where.alreadyIn, 1);
+    assert.equal(doc.where.cases, 0);
+    assert.equal((await dataset("stuck"))!.version, before);
+    // The other turns go into the same dataset beside it, and the stuck turn is not added twice.
+    const more = json(["stuck", "--where", "agent:turny", "--grain", "turn"]);
+    assert.deepEqual([more.where.alreadyIn, more.where.cases], [1, 2]);
+    assert.equal((await dataset("stuck"))!.cases.length, 3);
+  });
+
+  test("--sample draws turns", async () => {
+    const doc = json(["sampled", "--where", "agent:turny", "--grain", "turn", "--sample", "2", "--seed", "3", "--dry-run"]);
+    assert.deepEqual([doc.where.turns, doc.where.unsampled, doc.where.cases], [3, 1, 2]);
+  });
+
+  test("session grain is unchanged: no turn keys, the same line", async () => {
+    const doc = json(["sessions", "--where", "agent:turny", "--grain", "session"]);
+    assert.deepEqual(doc.where, { matched: 2, empty: 0, alreadyIn: 0, noPrompt: 0, cases: 2, labels: { "outcome@judge": { stuck: 1 } } });
+    assert.deepEqual(json(["sessions-default", "--where", "agent:turny", "--dry-run"]).where, { ...doc.where });
+    const text = ok(["dataset", "add", "sessions-text", "--where", "agent:turny", "--dry-run"]);
+    assert.match(text.stdout, /^Matched 2 sessions; 2 new cases$/m);
+  });
+
+  test("usage and store errors", () => {
+    const noWhere = cli(["dataset", "add", "x", "--grain", "turn", "--case", '{"input":"a"}']);
+    assert.equal(noWhere.status, 2);
+    assert.match(noWhere.stderr, /--grain requires --where <QUERY>/);
+    const mixed = cli(["dataset", "add", "x", "--where", "score.outcome:stuck OR agent:turny", "--grain", "turn"]);
+    assert.equal(mixed.status, 2);
+    assert.match(mixed.stderr, /cannot share an `OR` or `-` group with other keys/);
+    // The same query is fine at session grain.
+    ok(["dataset", "add", "x", "--where", "score.outcome:stuck OR agent:turny", "--dry-run"]);
+    const memory = cli(["dataset", "add", "x", "--where", "agent:turny", "--grain", "turn", "--json"], { CODING_SH_STORE_URL: "sqlite://:memory:" });
+    // The same refusal as judge label --grain turn.
+    assert.equal(memory.status, 1);
+    const err = JSON.parse(memory.stderr) as { reason: string; message: string };
+    assert.equal(err.reason, "unsupported_store");
+    assert.match(err.message, /--grain turn reads the turns view of the SQLite index/);
   });
 });
 

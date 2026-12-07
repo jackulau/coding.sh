@@ -391,6 +391,50 @@ export interface CaseFromSessionOpts {
   id?: string;
 }
 
+/** Events by timestamp; ties keep capture order. */
+function inOrder(events: readonly AgentEvent[]): AgentEvent[] {
+  return events
+    .map((e, i) => [e, i] as const)
+    .sort((a, b) => a[0].ts - b[0].ts || a[1] - b[1])
+    .map(([e]) => e);
+}
+
+/** The last assistant message with text, in time order. */
+function lastReply(sorted: readonly AgentEvent[]): AgentEvent | undefined {
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const e = sorted[i] as AgentEvent;
+    if (e.kind === "assistant.message" && eventText(e) !== undefined) return e;
+  }
+  return undefined;
+}
+
+/**
+ * The case for a prompt and its reply in a session: the prompt's text is the input, the reply's
+ * `metadata.output` (or `expected` with asExpected), and the session's agent, start, model and
+ * title the metadata, with `extra` after them. `what` names the source in errors.
+ */
+function harvest(session: Session, prompt: AgentEvent, reply: AgentEvent | undefined, o: { opts: CaseFromSessionOpts; extra?: Record<string, unknown>; id: string; what: string }): Case {
+  const output = reply ? eventText(reply) : undefined;
+  const metadata: Record<string, unknown> = { agent: session.agent, startedAt: session.startedAt, ...o.extra, inputEventId: prompt.id };
+  if (session.model) metadata.model = session.model;
+  if (session.title) metadata.title = session.title;
+  if (reply) metadata.outputEventId = reply.id;
+  if (output !== undefined && !o.opts.asExpected) metadata.output = output;
+  const raw: Record<string, unknown> = {
+    input: eventText(prompt),
+    metadata,
+    sourceSessionId: session.id,
+    tags: [...new Set([...(o.opts.tags ?? []), `agent:${session.agent}`])],
+  };
+  if (o.opts.asExpected) {
+    if (output === undefined) throw new DatasetError(`${o.what} has no assistant message to use as expected output`);
+    raw.expected = output;
+  }
+  if (o.opts.split) raw.split = o.opts.split;
+  raw.id = o.opts.id ?? o.id;
+  return normalizeCase(raw, o.what);
+}
+
 /**
  * Harvest a case from a captured session: the first user message is the input
  * and the last assistant message the output. By default the output is kept as
@@ -398,35 +442,41 @@ export interface CaseFromSessionOpts {
  * human promotes it with `asExpected`.
  */
 export function caseFromSession(session: Session, events: readonly AgentEvent[], opts: CaseFromSessionOpts = {}): Case {
-  // Stable order: by timestamp, ties keep capture order.
-  const sorted = events.map((e, i) => [e, i] as const).sort((a, b) => a[0].ts - b[0].ts || a[1] - b[1]).map(([e]) => e);
+  const sorted = inOrder(events);
   const firstUser = sorted.find((e) => e.kind === "user.message" && eventText(e) !== undefined);
   if (!firstUser) throw new DatasetError(`session ${session.id} has no user message to use as input`);
-  let lastAssistant: AgentEvent | undefined;
-  for (let i = sorted.length - 1; i >= 0; i--) {
-    const e = sorted[i] as AgentEvent;
-    if (e.kind === "assistant.message" && eventText(e) !== undefined) {
-      lastAssistant = e;
-      break;
-    }
-  }
-  const output = lastAssistant ? eventText(lastAssistant) : undefined;
-  const metadata: Record<string, unknown> = { agent: session.agent, startedAt: session.startedAt, inputEventId: firstUser.id };
-  if (session.model) metadata.model = session.model;
-  if (session.title) metadata.title = session.title;
-  if (lastAssistant) metadata.outputEventId = lastAssistant.id;
-  if (output !== undefined && !opts.asExpected) metadata.output = output;
-  const raw: Record<string, unknown> = {
-    input: eventText(firstUser),
-    metadata,
-    sourceSessionId: session.id,
-    tags: [...new Set([...(opts.tags ?? []), `agent:${session.agent}`])],
-  };
-  if (opts.asExpected) {
-    if (output === undefined) throw new DatasetError(`session ${session.id} has no assistant message to use as expected output`);
-    raw.expected = output;
-  }
-  if (opts.split) raw.split = opts.split;
-  raw.id = opts.id ?? `s_${shortHash({ session: session.id, input: raw.input })}`;
-  return normalizeCase(raw, `session ${session.id}`);
+  return harvest(session, firstUser, lastReply(sorted), { opts, id: `s_${shortHash({ session: session.id, input: eventText(firstUser) })}`, what: `session ${session.id}` });
+}
+
+/** A turn of a session: its number, its opening prompt event, and the next turn's prompt event (the turn ends before it). */
+export interface TurnRef {
+  turn: number;
+  promptId: string;
+  nextPromptId?: string;
+}
+
+/** A turn's events in time order: from its prompt up to the next turn's prompt, or to the end. Empty when the prompt is missing. */
+export function turnEvents(events: readonly AgentEvent[], promptId: string, nextPromptId?: string): AgentEvent[] {
+  const sorted = inOrder(events);
+  const from = sorted.findIndex((e) => e.id === promptId);
+  const end = nextPromptId === undefined ? -1 : sorted.findIndex((e) => e.id === nextPromptId);
+  return from < 0 ? [] : sorted.slice(from, end > from ? end : sorted.length);
+}
+
+/** The id caseFromTurn gives a turn: from the session and the prompt event, so the same turn always gets the same id. */
+export function turnCaseId(sessionId: string, promptId: string): string {
+  return `t_${shortHash({ session: sessionId, prompt: promptId })}`;
+}
+
+/**
+ * Harvest a case from one turn of a session, as caseFromSession does for the whole session: the
+ * turn's prompt is the input and its last assistant message, before the next prompt, the output.
+ * `metadata.turn` holds the turn number.
+ */
+export function caseFromTurn(session: Session, events: readonly AgentEvent[], turn: TurnRef, opts: CaseFromSessionOpts = {}): Case {
+  const what = `turn ${turn.turn} of session ${session.id}`;
+  const slice = turnEvents(events, turn.promptId, turn.nextPromptId);
+  const prompt = slice[0];
+  if (!prompt || eventText(prompt) === undefined) throw new DatasetError(`${what} has no prompt text to use as input`);
+  return harvest(session, prompt, lastReply(slice), { opts, extra: { turn: turn.turn }, id: turnCaseId(session.id, turn.promptId), what });
 }

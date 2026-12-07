@@ -1408,6 +1408,40 @@ export function scoreNames(n: Node | undefined): string[] {
 }
 
 /**
+ * A query split for a command that keeps single turns (`dataset add --grain turn`). `turn` holds
+ * the top-level terms made only of score.<name> clauses (alone, or joined by `OR` and `-`), which
+ * the command checks against each turn's own labels. `session` holds the other terms, and the turn
+ * terms with no `-` in them too: a session has every label its turns have, so those narrow the
+ * sessions to scan without dropping a turn that matches. A term that joins a score.<name> clause
+ * to another key under `OR` or `-` is a QueryError: it has no meaning for one turn.
+ */
+export function splitTurnTerms(root: Node | undefined): { session?: Node; turn?: Node } {
+  if (!root) return {};
+  const isScore = (n: Node): boolean => n.t === "cmp" && n.key === "score";
+  const some = (n: Node, f: (x: Node) => boolean): boolean => f(n) || (n.t === "not" ? some(n.item, f) : n.t === "and" || n.t === "or" ? n.items.some((x) => some(x, f)) : false);
+  const only = (n: Node): boolean => (n.t === "not" ? only(n.item) : n.t === "and" || n.t === "or" ? n.items.every(only) : isScore(n));
+  const session: Node[] = [];
+  const turn: Node[] = [];
+  for (const term of root.t === "and" ? root.items : [root]) {
+    if (!some(term, isScore)) session.push(term);
+    else if (!only(term)) {
+      const at = (n: Node): number => (n.t === "not" ? at(n.item) : n.t === "and" || n.t === "or" ? at(n.items[0]!) : n.at);
+      throw new QueryError("with --grain turn a score.<name> clause is checked against each turn's labels, so it cannot share an `OR` or `-` group with other keys", at(term));
+    } else {
+      turn.push(term);
+      if (!some(term, (n) => n.t === "not")) session.push(term);
+    }
+  }
+  const all = (xs: Node[]): Node | undefined => (xs.length > 1 ? { t: "and", items: xs } : xs[0]);
+  const out: { session?: Node; turn?: Node } = {};
+  const s = all(session);
+  const t = all(turn);
+  if (s) out.session = s;
+  if (t) out.turn = t;
+  return out;
+}
+
+/**
  * The query itself says whether subagent sessions are in: it names sessions by `id:` or
  * `parent:` (not negated), or says `is:root` / `is:child`. A list that shows top-level
  * sessions by default drops that default then, so `id:<a subagent's id>` finds it.
