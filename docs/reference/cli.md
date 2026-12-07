@@ -73,7 +73,7 @@ Every command accepts these.
 | [`prompt`](#codingsh-prompt) | Evaluate | Store, version, label, render, diff and measure local prompt templates |
 | [`exp`](#codingsh-exp) | Evaluate | Run a task over a dataset, compare experiments and sweep configs |
 | [`score`](#codingsh-score) | Evaluate | Add and list typed scores on sessions, events, cases and runs |
-| [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
+| [`review`](#codingsh-review) | Evaluate | Queues of sessions or turns to score by hand, one at a time, with one or more score configs |
 | [`monitor`](#codingsh-monitor) | Evaluate | Score new sessions automatically with an LLM judge rubric, a command or an HTTP evaluator |
 | [`invariants`](#codingsh-invariants) | Evaluate | Check, test, list, validate and prune compiled runtime invariants from invariants.toml |
 | [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, find and apply labels or fill a typed field on sessions with a model and check labels against yours, or check an LLM judge or a test verifier against human labels |
@@ -2870,7 +2870,7 @@ coding.sh score configs
 
 ## `coding.sh review`
 
-Queues of sessions to score by hand, one at a time, with one or more score configs.
+Queues of sessions or turns to score by hand, one at a time, with one or more score configs.
 
 ```text
 coding.sh review <action>
@@ -2878,10 +2878,10 @@ coding.sh review <action>
 
 | Action | What it does |
 |---|---|
-| [`create`](#codingsh-review-create) | Make a queue of the sessions a query matches |
+| [`create`](#codingsh-review-create) | Make a queue of the sessions a query matches, or of their turns |
 | [`list`](#codingsh-review-list) | List the queues with their done, skipped and total counts |
 | [`status`](#codingsh-review-status) | A queue's counts: done, skipped and total |
-| [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags, and the command that scores it |
+| [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags (a turn's number and prompt too), and the command that scores it |
 | [`done`](#codingsh-review-done) | Score an item with the queue's config(s) and mark it done (doing it again replaces the score) |
 | [`skip`](#codingsh-review-skip) | Skip an item; it is counted as skipped and never comes up again |
 
@@ -2892,12 +2892,13 @@ coding.sh review done codex-flagged 1 true
 ```
 
 - The items are the sessions the query matched when the queue was made, as sessions --where lists them: root sessions unless the query names subagents, empty sessions left out, at most 5000.
-- done writes a human score with the queue's config name on the item's session, as score add does: a value the config does not allow is refused (exit 2), and judge calibrate reads the boolean ones as labels.
+- With --grain turn the items are those sessions' turns that open with a prompt (the turns view of the SQLite index). A score.&lt;name&gt; term of --where is checked against each turn's own labels, as dataset add --grain turn does.
+- done writes a human score with the queue's config name on the item's session, or on a turn's prompt event, as score add does: a value the config does not allow is refused (exit 2), and judge calibrate reads the boolean ones as labels.
 - Queues live in the local index (SQLite or memory); a store plugin without them (postgres, clickhouse) exits 1. The viewer and serve take the same queues at /api/review.
 
 ### `coding.sh review create`
 
-Make a queue of the sessions a query matches.
+Make a queue of the sessions a query matches, or of their turns.
 
 ```text
 coding.sh review create <QUEUE> [options]
@@ -2911,13 +2912,15 @@ coding.sh review create <QUEUE> [options]
 |---|---|---|
 | `--where <QUERY>` |  | The sessions to review, in the --where language (keys: coding.sh sessions --help). A query that does not parse is refused (exit 2) |
 | `--config <NAMES>` |  | Score config(s) every item is scored with (repeatable or comma list, e.g. correct,stars; coding.sh score configs); each must exist. |
-| `--sample <N>` |  | Pick N of the matching sessions at random (default: all of them) |
-| `--stratify <LABEL>` |  | With --sample: split the N evenly across the categories of this judge label (judge label), so rare ones get sessions too; sessions without it, or that the judge abstained on, are left out. |
+| `--grain <GRAIN>` | `session` | Review whole sessions, or each turn that opens with a prompt. A turn's score goes on its prompt event, where judge label --grain turn puts its label; needs the SQLite store. One of: `session`, `turn`. |
+| `--sample <N>` |  | Pick N of the matching sessions (or turns) at random (default: all of them) |
+| `--stratify <LABEL>` |  | With --sample: split the N evenly across the categories of this judge label (judge label), so rare ones get items too; items without it, or that the judge abstained on, are left out. |
 | `--assign <NAME>` |  | Every item is for this person or serve read key name: on serve, only the key with that name sees it, while the CLI sees every item. |
 
 ```sh
 coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20
 coding.sh review create task-type-check --where 'has:score.task-type@judge' --config task-type --sample 30 --stratify task-type
+coding.sh review create intent-check --grain turn --where 'has:score.intent@judge' --config intent --sample 30 --stratify intent
 coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice
 ```
 
@@ -2952,7 +2955,7 @@ coding.sh review status codex-flagged --json
 
 ### `coding.sh review next`
 
-The next pending item: its session, title, agent and flags, and the command that scores it.
+The next pending item: its session, title, agent and flags (a turn's number and prompt too), and the command that scores it.
 
 ```text
 coding.sh review next <QUEUE>
@@ -2977,7 +2980,7 @@ coding.sh review done <QUEUE> <ITEM> <VALUE>... [options]
 | Argument | Required | Description |
 |---|---|---|
 | `queue` | yes | The queue's name. |
-| `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. |
+| `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. In a queue of turns: the number, or the prompt's event id. |
 | `value` | yes | The score value for a single-config queue, or &lt;config&gt;=&lt;value&gt; pairs for a multi-config queue. Takes the rest of the arguments. |
 
 | Option | Default | Description |
@@ -3000,7 +3003,7 @@ coding.sh review skip <QUEUE> <ITEM>
 | Argument | Required | Description |
 |---|---|---|
 | `queue` | yes | The queue's name. |
-| `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. |
+| `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. In a queue of turns: the number, or the prompt's event id. |
 
 ```sh
 coding.sh review skip codex-flagged 2

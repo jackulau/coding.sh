@@ -14,6 +14,7 @@ import { startViewer } from "../../viewer/server.ts";
 import { port as portFlag, str, withContext } from "../common.ts";
 import { startBackgroundIngest, type BackgroundIngest } from "../ingest-worker.ts";
 import { captureSetUp } from "../first-session.ts";
+import { turnOfPrompt } from "./review.ts";
 import { CliError } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -42,7 +43,7 @@ export async function run(c: CommandContext): Promise<number> {
       const playground = viewerPlayground({ env: c.env, datasets: experiments, prices: pricesFor(ctx.config.pricing) });
       // The index's age (Work page, session list) comes from this home's last ingest. A --store is read as is: no age, and
       // copied commands name a session by its whole id, since a shorter one is found by reading every stored id.
-      viewer = await startViewer({ index: ctx.index, blobs: ctx.blobs, port, host, open, env: c.env, experiments, ingestStatus, star: { env: c.env }, replayBaseline, fork, playground, indexHome: ctx.storeOverridden ? undefined : ctx.paths.root, shortIds: !ctx.storeOverridden });
+      viewer = await startViewer({ index: ctx.index, blobs: ctx.blobs, port, host, open, env: c.env, experiments, ingestStatus, star: { env: c.env }, replayBaseline, fork, playground, indexHome: ctx.storeOverridden ? undefined : ctx.paths.root, shortIds: !ctx.storeOverridden, reviewTurnOf: turnOfPrompt(ctx) });
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code;
       if (code === "EADDRINUSE") throw new CliError(`Can't start the viewer: port ${port} is in use`, { reason: "port_in_use", next: ["Pick another port:", "coding.sh ui --port 0"] });

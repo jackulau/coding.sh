@@ -10,7 +10,9 @@ import { after, before, describe, test } from "node:test";
 import type { IndexStore, ReviewItem } from "../../src/core/types.ts";
 import { reviewCliError } from "../../src/cli/commands/review.ts";
 import { CliError } from "../../src/cli/output.ts";
-import { allocate, completeItem, completeItemMulti, createQueue, listQueues, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
+import { agreement, readLabels } from "../../src/judge/agreement.ts";
+import type { Session } from "../../src/schema/index.ts";
+import { allocate, completeItem, completeItemMulti, createQueue, getItem, listQueues, NO_REVIEW, nextItem, PROMPT_CHARS, type QueueTurn, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
 import { addScore, addScoreConfig, listScores } from "../../src/scores/scores.ts";
 import { mulberry32 } from "../../src/stats/prng.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
@@ -18,7 +20,7 @@ import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { createViewerHandler, startViewer, type Viewer } from "../../src/viewer/server.ts";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
-import { cli, ok, seed, session, T0 } from "../query/_seed.ts";
+import { cli, event, ok, seed, session, T0 } from "../query/_seed.ts";
 
 /** Three codex sessions (one flagged), one gemini session, and one codex subagent. */
 const SESSIONS = [
@@ -605,7 +607,111 @@ describe("review create --stratify: the sample split across the judge's categori
     await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", stratify: "kind" }), is("bad_value", /stratify needs sample/));
     await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 5, stratify: "kind" }), is("no_match", /None of the 1 sessions "agent:claude-code" matches has a judge label "kind" other than "abstained"/));
     await addScore(index, { target: "event", targetId: "s1-e1", name: "kind", dataType: "categorical", value: "bug", source: "judge" }, { by: "judge", source: "judge", now: T0 });
-    await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 5, stratify: "kind" }), is("no_match", /"kind" labels turns, and a review queue holds sessions/));
+    await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 5, stratify: "kind" }), is("no_match", /"kind" labels turns, and this queue holds sessions: make a queue of turns with --grain turn/));
     assert.deepEqual(await reviewStore(index).listReviewQueues(), [], "a refused queue is not made");
+  });
+});
+
+describe("review create --grain turn: a queue of single turns, each scored on its prompt", () => {
+  // u1..u6, newest last, each with two turns: u<i>-e1 and u<i>-e3 are prompts, e2 and e4 replies.
+  // The judge says the first turn of each is a bug, the second a feature in u1-u3 and a question in u4-u6.
+  const ids = ["u1", "u2", "u3", "u4", "u5", "u6"];
+  const LONG = "why does it ".repeat(60);
+  const judgeOf = (prompt: string) => (prompt.endsWith("-e1") ? "bug" : ["u1", "u2", "u3"].includes(prompt.split("-")[0]!) ? "feature" : "question");
+  /** The turns view, as review create reads it on a SQLite file: here, each user.message opens the next turn. */
+  const turnsOf = (index: IndexStore) => async (sessions: readonly Session[]): Promise<QueueTurn[]> => {
+    const out: QueueTurn[] = [];
+    for (const s of sessions) {
+      let n = 0;
+      for (const e of await index.listEvents(s.id, {})) if (e.kind === "user.message") out.push({ sessionId: s.id, turn: ++n, promptId: e.id });
+    }
+    return out;
+  };
+  async function seedTurns(index: IndexStore): Promise<IndexStore> {
+    for (const [i, id] of ids.entries()) {
+      await index.upsertSession(session(id, { startedAt: T0 + i * 1000 }));
+      await index.putEvents([1, 2, 3, 4].map((n) => event(id, n, n % 2 ? { payload: { text: id === "u6" && n === 1 ? LONG : `${id} asks ${n}` } } : { kind: "assistant.message", payload: { text: "done" } })));
+    }
+    await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "feature", "question", "abstained"] }, T0);
+    for (const id of ids) {
+      for (const n of [1, 3]) {
+        const prompt = `${id}-e${n}`;
+        await addScore(index, { target: "event", targetId: prompt, name: "kind", dataType: "categorical", value: judgeOf(prompt), source: "judge" }, { by: "judge", source: "judge", now: T0 });
+      }
+    }
+    return index;
+  }
+  const is = (reason: string, re: RegExp) => (e: unknown) => e instanceof ReviewError && e.reason === reason && re.test(e.message);
+
+  for (const [kind, open] of [["sqlite", () => SqliteIndexStore.open(":memory:")], ["memory", async () => new MemoryIndexStore()]] as const) {
+    test(`${kind}: the items are the turns' prompt events; a score term checks each turn's own label; a session names no item`, async () => {
+      const index = await seedTurns(await open());
+      try {
+        const turns = turnsOf(index);
+        const all = await createQueue(index, { name: "all", where: "agent:claude-code", config: "kind", grain: "turn", turns });
+        assert.equal(all.matched, 12);
+        const newestFirst = [...ids].reverse();
+        assert.deepEqual(all.items.map((i) => [i.id, i.target, i.targetId, i.sessionId]), newestFirst.flatMap((id, k) => [[2 * k + 1, "event", `${id}-e1`, id], [2 * k + 2, "event", `${id}-e3`, id]]));
+
+        // score.kind:feature keeps the second turn of u1-u3, not the whole session.
+        const feat = await createQueue(index, { name: "feat", where: "agent:claude-code score.kind:feature", config: "kind", grain: "turn", turns });
+        assert.deepEqual(feat.items.map((i) => i.targetId), ["u3-e3", "u2-e3", "u1-e3"]);
+        assert.equal(feat.matched, 3);
+        await assert.rejects(createQueue(index, { name: "none", where: "score.kind:nope", config: "kind", grain: "turn", turns }), is("no_match", /nothing to review/));
+        await assert.rejects(createQueue(index, { name: "bare", where: "agent:claude-code", config: "kind", grain: "turn" }), is("bad_value", /a queue of turns reads the turns view/));
+
+        // An item by its number or its prompt's event id; a session holds two turns, so it names neither.
+        assert.equal((await getItem(index, all.queue, 3)).targetId, "u5-e1");
+        assert.equal((await getItem(index, all.queue, "u5-e3")).id, 4);
+        await assert.rejects(getItem(index, all.queue, "u5"), is("bad_value", /Review queue all holds turns, and a session can have several: name the item by its number or by its prompt's event id; this session's turns are items 3, 4$/));
+        assert.equal((await getItem(index, (await createQueue(index, { name: "ses", where: "agent:claude-code", config: "kind" })).queue, "u5")).targetId, "u5", "a queue of sessions still takes one");
+
+        // next: the turn's number (from the turns view), its prompt clipped, and where its event is.
+        const first = await nextItem(index, "all", { turnOf: async (sid, pid) => (await turns([(await index.getSession(sid))!])).find((t) => t.promptId === pid)?.turn });
+        assert.equal(first?.sessionId, "u6");
+        assert.equal(first?.turn, 1);
+        assert.equal(first?.prompt, `${LONG.slice(0, PROMPT_CHARS - 1)}…`);
+        assert.equal(first?.eventOffset, 0);
+        await skipItem(index, "all", 1);
+        const second = await nextItem(index, "all");
+        assert.deepEqual([second?.turn, second?.prompt, second?.eventOffset], [undefined, "u6 asks 3", 2], "without turnOf there is no number");
+      } finally {
+        await index.close();
+      }
+    });
+  }
+
+  test("--stratify spreads the sample over the turns' labels; done writes a score on the prompt that judge agreement pairs", async () => {
+    const index = await seedTurns(await SqliteIndexStore.open(":memory:"));
+    try {
+      const turns = turnsOf(index);
+      const r = await createQueue(index, { name: "check", where: "has:score.kind@judge", config: "kind", grain: "turn", turns, sample: 6, stratify: "kind", random: mulberry32(3) });
+      assert.equal(r.matched, 12);
+      assert.deepEqual(r.strata, { label: "kind", categories: { bug: { matched: 6, picked: 2 }, feature: { matched: 3, picked: 2 }, question: { matched: 3, picked: 2 } } });
+      const counts: Record<string, number> = {};
+      for (const it of r.items) counts[judgeOf(it.targetId)] = (counts[judgeOf(it.targetId)] ?? 0) + 1;
+      assert.deepEqual(counts, { bug: 2, feature: 2, question: 2 });
+
+      // A person agrees on every turn but the questions, which they call features.
+      for (let it = await nextItem(index, "check"); it; it = await nextItem(index, "check")) {
+        const prompt = r.items.find((x) => x.id === it!.item)!.targetId;
+        const judge = judgeOf(prompt);
+        const { score } = await completeItem(index, "check", it.item, judge === "question" ? "feature" : judge, humanWrite(index));
+        assert.deepEqual([score.target, score.targetId, score.sessionId, score.source], ["event", prompt, prompt.split("-")[0], "human"]);
+      }
+      const { judge, human } = await readLabels(index, { name: "kind", grain: "turn" });
+      const rep = agreement(judge, human, { name: "kind", grain: "turn", minN: 1 });
+      assert.deepEqual([rep.judged, rep.n, rep.people], [12, 6, 1]);
+      assert.deepEqual(rep.confusions.map((c) => [c.judge, c.human, c.count]), [["question", "feature", 2]]);
+      assert.deepEqual((await readLabels(index, { name: "kind", grain: "session" })).human, [], "the labels are on the turns, not their sessions");
+
+      // A label on sessions stratifies a queue of sessions, not of turns.
+      await addScoreConfig(index, { name: "topic", dataType: "categorical", categories: ["ui", "db"] }, T0);
+      await addScore(index, { target: "session", targetId: "u1", name: "topic", dataType: "categorical", value: "ui", source: "judge" }, { by: "judge", source: "judge", now: T0 });
+      await assert.rejects(createQueue(index, { name: "topic", where: "agent:claude-code", config: "kind", grain: "turn", turns, sample: 2, stratify: "topic" }), is("no_match", /"topic" labels sessions, and this queue holds turns: leave out --grain turn/));
+      await assert.rejects(createQueue(index, { name: "topic", where: "agent:claude-code", config: "kind", grain: "turn", turns, stratify: "topic" }), is("bad_value", /how many turns to pick/));
+    } finally {
+      await index.close();
+    }
   });
 });

@@ -618,6 +618,40 @@ describe("judge discover --notes", () => {
     assert.match(sessions.error.message, /1 note named note is on events in these sessions: --grain turn groups/);
   });
 
+  test("--grain turn with no notes names a review queue of turns, and its review done notes a turn's prompt", async () => {
+    await sb.seed(
+      [mkSession("s1", T0, { model: "model-a" })],
+      [
+        ev("s1", 1, "user.message", { text: "first" }),
+        ev("s1", 2, "assistant.message", { text: "ok" }),
+        ev("s1", 3, "user.message", { text: "second" }),
+        ev("s1", 4, "assistant.message", { text: "ok" }),
+      ],
+    );
+    const model = fake();
+    const r = await run(sb, model, { notes: "note", grain: "turn", "max-usd": 1 });
+    assert.equal(r.error?.reason, "not_found");
+    assert.match(r.error.message, /No notes named note are on the 2 turns "agent:claude-code" matches/);
+    assert.match(r.error.next[0], /score config note --type text$/);
+    assert.match(r.error.next[1], /review create note-notes --grain turn --where .?agent:claude-code.? --config note --sample 30$/);
+    assert.match(r.error.message, /review done note-notes <ITEM> '<what went wrong>'/);
+    assert.doesNotMatch(r.error.next.join("\n"), /event:<EVENT>/);
+
+    // The queue it names holds the two turns; a note on the second lands on its prompt event.
+    await scoreConfig(sb, "note", "text");
+    const made = await runCmd(reviewCmd, sb, { action: "create", positionals: ["note-notes"], flags: { where: "agent:claude-code", config: "note", grain: "turn" }, json: true });
+    assert.equal(made.error, undefined, String(made.error));
+    assert.equal(made.json.total, 2);
+    const done = await runCmd(reviewCmd, sb, { action: "done", positionals: ["note-notes", "s1-e3", "ignored the second ask"], json: true });
+    assert.equal(done.error, undefined, String(done.error));
+    const again = await run(sb, model, { notes: "note", grain: "turn", "max-usd": 1 });
+    assert.equal(again.error, undefined, String(again.error));
+    assert.deepEqual(
+      again.json.notes.map((n: { targetId: string; turn: number }) => [n.targetId, n.turn]),
+      [["s1-e3", 2]],
+    );
+  });
+
   test("--notes takes a score name", async () => {
     const r = await runCmd({ run: (c) => discover(c) }, sb, { action: "discover", positionals: ["failure"], flags: { where: "x", "dry-run": true, notes: "not a name" } });
     assert.equal(r.error?.reason, "invalid_argument");

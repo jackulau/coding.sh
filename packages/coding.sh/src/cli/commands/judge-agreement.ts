@@ -25,7 +25,7 @@ import { QUEUE_NAME_RE, queueConfigs } from "../../scores/review.ts";
 import { hasScores, listScoreConfigs, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { num, queryCliError, str, withContext } from "../common.ts";
-import { cliCommand, quoteArg } from "../next-steps.ts";
+import { cliCommand } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -45,32 +45,23 @@ export interface CheckPlan {
   open?: string;
 }
 
-/** The SQL that picks a sample of the judge's labelled turns, the same number from each category, without showing the label. */
-export function turnSampleSql(name: string, perCategory: number): string {
-  return `SELECT t.session_id, t.turn, t.prompt, j.target_id AS event FROM (SELECT target_id, row_number() OVER (PARTITION BY string_value ORDER BY random()) AS r FROM scores WHERE target = 'event' AND name = '${name}' AND source = 'judge' AND string_value <> '${ABSTAINED}') j JOIN turns t ON t.prompt_event_id = j.target_id WHERE j.r <= ${perCategory} ORDER BY random()`;
-}
-
 /**
  * The commands that get a person's labels on a sample of the judged items, the same number from
  * each of the judge's categories, and then compare: the score config (when there is none), then
- * a stratified review queue of sessions, or for turns a SQL sample and score add, then judge agreement.
+ * a stratified review queue of sessions, or of turns (--grain turn), then judge agreement.
  */
 export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
   const out: string[] = [];
   if (!p.config) out.push(cliCommand(env, ["score", "config", p.name, "--type", "categorical", "--categories", [...p.categories, ABSTAINED].join(",")]));
   const n = checkSampleSize(p.categories.length);
-  if (p.grain === "session" && p.open !== undefined) {
+  const turn = p.grain === "turn" ? ["--grain", "turn"] : [];
+  if (p.open !== undefined) {
     out.push(cliCommand(env, ["review", "next", p.open]));
-    out.push(cliCommand(env, ["judge", "agreement", p.name]));
-  } else if (p.grain === "session") {
-    out.push(cliCommand(env, ["review", "create", p.queue, "--where", `has:${printScoreRef({ name: p.name, source: "judge" })}`, "--config", p.name, "--sample", String(n), "--stratify", p.name]));
-    out.push(cliCommand(env, ["review", "next", p.queue]));
-    out.push(cliCommand(env, ["judge", "agreement", p.name]));
   } else {
-    out.push(cliCommand(env, ["sql", turnSampleSql(p.name, Math.ceil(n / Math.max(1, p.categories.length)))]));
-    out.push(`${cliCommand(env, ["score", "add"])} event:<EVENT> ${quoteArg(p.name, env)} <VALUE>`);
-    out.push(cliCommand(env, ["judge", "agreement", p.name, "--grain", "turn"]));
+    out.push(cliCommand(env, ["review", "create", p.queue, ...turn, "--where", `has:${printScoreRef({ name: p.name, source: "judge" })}`, "--config", p.name, "--sample", String(n), "--stratify", p.name]));
+    out.push(cliCommand(env, ["review", "next", p.queue]));
   }
+  out.push(cliCommand(env, ["judge", "agreement", p.name, ...turn]));
   return out;
 }
 
@@ -83,11 +74,12 @@ export async function checkQueue(index: IndexStore, name: string): Promise<strin
   return QUEUE_NAME_RE.test(queue) ? queue : base;
 }
 
-/** The newest review queue that scores this label and still has pending items, if any. */
-export async function openQueue(index: IndexStore, name: string): Promise<string | undefined> {
+/** The newest review queue that scores this label at this grain (a queue of turns holds their prompt events) and still has pending items, if any. */
+export async function openQueue(index: IndexStore, name: string, grain: Grain = "session"): Promise<string | undefined> {
   if (!index.listReviewQueues || !index.listReviewItems) return undefined;
+  const target = grain === "turn" ? "event" : "session";
   const queues = (await index.listReviewQueues()).filter((q) => queueConfigs(q).includes(name)).sort((a, b) => b.createdAt - a.createdAt);
-  for (const q of queues) if ((await index.listReviewItems(q.name)).some((it) => it.status === "pending")) return q.name;
+  for (const q of queues) if ((await index.listReviewItems(q.name)).some((it) => it.status === "pending" && it.target === target)) return q.name;
   return undefined;
 }
 
@@ -147,7 +139,7 @@ export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv,
   const report = agreement(read.judge, read.human, opts);
   const judgeCategories = report.categories.filter((x) => x.judged > 0).map((x) => x.category);
   const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
-  const open = grain === "session" ? await openQueue(index, name) : undefined;
+  const open = await openQueue(index, name, grain);
   if (open !== undefined) plan.open = open;
   const next = nextSteps(env, report, plan);
   // Labels from more than one run: the report on each version shows which one drifted.
