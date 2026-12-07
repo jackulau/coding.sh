@@ -76,6 +76,7 @@ const BASE_INSTRUCTIONS = [
   "To improve the user's setup, start with improve: what goes wrong most in this repo's sessions and the AGENTS.md or CLAUDE.md line that fixes it. For \"did my AGENTS.md change help?\" call harness_changes, not git.",
   "To audit the setup and trim what goes unused (memory files, skills, AGENTS.md, CLAUDE.md, rules), call harness_audit; ask the user before deleting anything, then call it with check: true. Its next is the refine run command: give it to the user, it runs for minutes.",
   "For trends use failures (raw tool errors and flags), latency, usage (tokens/cost) and subagents. experiments_list and experiment_compare read eval results.",
+  "For a question no tool answers (per turn, per edit, a join), sql runs one read-only query; schema: true lists its tables and views.",
   "In an experiment session, call exp_session_note with the hypothesis before each run and the reading after it; exp_session_summary returns the timeline.",
   "To build evals for the user, call eval_init (a suite in evals/<name>/ from failed sessions, a skill's trigger prompts, or cases you write), then tell them its run command.",
   "eval_from_session, eval_init, score_add and exp_session_note write; ask the user before calling eval_from_session or eval_init with confirm: true.",
