@@ -11,7 +11,7 @@ import { searchStops } from "../core/config.ts";
 import { paths } from "../core/paths.ts";
 import { parseToml, TomlError, type TomlTable, type TomlValue } from "../core/toml.ts";
 import { BUILTIN_PREDICATES, compilePredicate } from "../judge/predicates.ts";
-import { parseNumber, parseWhere, QueryError } from "../query/where.ts";
+import { parseNumber, parseWhere, QueryError, scoreNames } from "../query/where.ts";
 import type { InvariantScopeMode } from "./paths.ts";
 
 export type InvariantSeverity = "error" | "warn";
@@ -288,6 +288,7 @@ export function parseInvariantsToml(text: string, source: string, origin: Invari
           if (parsed.sort || parsed.limit !== undefined) {
             throw new InvariantConfigError(`${ctx}: applies cannot use sort: or limit: directives`, source);
           }
+          if (scoreNames(parsed.root).length) throw new InvariantConfigError(`${ctx}: applies cannot use score.<name> clauses: invariants do not read labels`, source);
         } catch (err) {
           if (err instanceof InvariantConfigError) throw err;
           if (err instanceof QueryError) {
@@ -381,6 +382,7 @@ export function parseInvariantsToml(text: string, source: string, origin: Invari
           if (!parsed.root) {
             throw new InvariantConfigError(`${ctx}: expect must not be empty`, source);
           }
+          if (scoreNames(parsed.root).length) throw new InvariantConfigError(`${ctx}: expect cannot use score.<name> clauses: invariants do not read labels`, source);
         } catch (err) {
           if (err instanceof InvariantConfigError) throw err;
           if (err instanceof QueryError) {

@@ -8,7 +8,7 @@ import type { EventPage, EventQueryOpts, FacetCount, IndexStore, QueryOpts, Scor
 import { loadTrialSets } from "../core/trials.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { matchesEvent, matchesSession, sortSessions, type MatchContext, type ScoresOf } from "./match.ts";
-import { assertTextHasTerms, FACET_KEYS, KEYS, needsEvents, needsScores, QueryUnsupported, usesTrial, withoutKey, type Node, type Query } from "./where.ts";
+import { assertTextHasTerms, FACET_KEYS, KEYS, needsEvents, needsScores, QueryUnsupported, scoreNames, usesTrial, withoutKey, type Node, type Query } from "./where.ts";
 
 /** Most sessions the scan fallback reads per query. */
 export const QUERY_SCAN_CAP = 20_000;
@@ -32,8 +32,34 @@ function unsupported(index: IndexStore, what: string): QueryUnsupported {
 
 function unsupportedScores(index: IndexStore): QueryUnsupported {
   return new QueryUnsupported(
-    `Invariant filters (invariant:, is:violating) need scores: this ${index.kind} store does not keep scores. Drop those clauses or use the SQLite store.`,
+    `Score filters (score.<name>, has:score.<name>, invariant:, is:violating) need scores: this ${index.kind} store does not keep scores. Drop those clauses or use the SQLite store.`,
   );
+}
+
+/** Throws when the query reads scores and the store keeps none, so a score filter never answers "no sessions". */
+export function assertScoresKept(index: IndexStore, root: Node | undefined): void {
+  if (needsScores(root) && !index.listScores) throw unsupportedScores(index);
+}
+
+/** True when a clause reads invariant violations (`invariant:`, `is:violating`), not just any score. */
+function readsInvariants(n: Node | undefined): boolean {
+  if (!n) return false;
+  if (n.t === "and" || n.t === "or") return n.items.some(readsInvariants);
+  if (n.t === "not") return readsInvariants(n.item);
+  return (n.t === "cmp" && n.key === "invariant") || (n.t === "is" && n.name === "violating");
+}
+
+/** Loads the scores named by the query's score.<name> clauses, once per name, by session id. scoreMatches decides which targets count. */
+async function buildSessionScores(index: IndexStore, names: readonly string[]): Promise<ScoresOf> {
+  const lists = await Promise.all(names.map((name) => index.listScores!({ name })));
+  const bySession = new Map<string, Score[]>();
+  for (const sc of lists.flat()) {
+    if (sc.sessionId === undefined) continue;
+    const arr = bySession.get(sc.sessionId);
+    if (arr) arr.push(sc);
+    else bySession.set(sc.sessionId, [sc]);
+  }
+  return (s: Session): readonly Score[] => bySession.get(s.id) ?? [];
 }
 
 /** Loads violated invariant scores once and indexes them by session id and run id. */
@@ -62,20 +88,25 @@ async function buildScoresLookup(index: IndexStore): Promise<ScoresOf> {
   };
 }
 
-/** Loads the auxiliary lookup context (`is:trial`, `invariant:`, `is:violating`) only when needed. */
-async function loadMatchContext(index: IndexStore, wantTrial: boolean, wantScores: boolean): Promise<MatchContext | undefined> {
-  if (!wantTrial && !wantScores) return undefined;
+/** Loads the auxiliary lookup context (`is:trial`, `invariant:`, `is:violating`, `score.<name>`) only when the query needs it. */
+async function loadMatchContext(index: IndexStore, root: Node | undefined): Promise<MatchContext | undefined> {
+  const wantTrial = usesTrial(root);
+  const wantInvariants = readsInvariants(root);
+  const names = scoreNames(root);
+  if (!wantTrial && !wantInvariants && !names.length) return undefined;
   const ctx: MatchContext = {};
-  const [trial, scoresOf] = await Promise.all([
+  const [trial, scoresOf, sessionScores] = await Promise.all([
     wantTrial ? loadTrialSets(index) : undefined,
-    wantScores ? buildScoresLookup(index) : undefined,
+    wantInvariants ? buildScoresLookup(index) : undefined,
+    names.length ? buildSessionScores(index, names) : undefined,
   ]);
   if (trial) ctx.trial = trial;
   if (scoresOf) ctx.scoresOf = scoresOf;
+  if (sessionScores) ctx.sessionScores = sessionScores;
   return ctx;
 }
 
-/** A predicate for one session; loads events, trial sets, and invariant scores only when a clause needs them. */
+/** A predicate for one session; loads events, trial sets, and scores only when a clause needs them. */
 export function sessionMatcher(index: IndexStore, root: Node | undefined): (s: Session) => Promise<boolean> {
   if (!root) return async () => true;
   assertTextHasTerms(root);
@@ -83,10 +114,10 @@ export function sessionMatcher(index: IndexStore, root: Node | undefined): (s: S
   const wantScores = needsScores(root);
   const wantTrial = usesTrial(root);
   if (wantEvents && !SCAN_EVENTS.has(index.kind)) throw unsupported(index, "Event keys and free text");
-  if (wantScores && !index.listScores) throw unsupportedScores(index);
+  assertScoresKept(index, root);
   if (!wantEvents && !wantScores && !wantTrial) return async (s) => matchesSession(root, s, () => []);
   let ctxPromise: Promise<MatchContext | undefined> | undefined;
-  const getCtx = wantTrial || wantScores ? () => (ctxPromise ??= loadMatchContext(index, wantTrial, wantScores)) : undefined;
+  const getCtx = wantTrial || wantScores ? () => (ctxPromise ??= loadMatchContext(index, root)) : undefined;
   return async (s) => {
     const [events, ctx] = await Promise.all([
       wantEvents ? index.listEvents(s.id) : Promise.resolve<AgentEvent[]>([]),
@@ -98,6 +129,7 @@ export function sessionMatcher(index: IndexStore, root: Node | undefined): (s: S
 
 /** Sessions newest first (or by q.sort) matching the filter and the query. */
 export async function findSessions(index: IndexStore, q: Query, o: QueryOpts = {}): Promise<FindResult> {
+  assertScoresKept(index, q.root);
   if (index.querySessions) return { sessions: await index.querySessions(q, o) };
   const match = sessionMatcher(index, q.root);
   const sorted = q.sort !== undefined;
@@ -141,6 +173,7 @@ function facetValues(key: string, s: Session, events: () => AgentEvent[]): strin
  * query without that key's own top-level clauses, like a facet sidebar.
  */
 export async function facetCounts(index: IndexStore, q: Query, keys: readonly string[], o: QueryOpts = {}): Promise<Record<string, FacetCount[]>> {
+  assertScoresKept(index, q.root);
   const out: Record<string, FacetCount[]> = {};
   const limit = o.limit ?? 20;
   for (const key of keys) {
@@ -182,15 +215,13 @@ const asciiLower = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCa
  * the newest QUERY_SCAN_CAP sessions' events; only the in-memory store can.
  */
 export async function findEvents(index: IndexStore, q: Query, o: EventQueryOpts = {}): Promise<EventPage> {
+  assertScoresKept(index, q.root);
   if (index.queryEvents) return index.queryEvents(q, o);
   if (!SCAN_EVENTS.has(index.kind)) {
     throw new QueryUnsupported(`Event results need the event index: the ${index.kind} store has no event query path. Use the Sessions results, or query the SQLite store.`);
   }
   if (q.root) assertTextHasTerms(q.root);
-  const wantTrial = usesTrial(q.root);
-  const wantScores = needsScores(q.root);
-  if (wantScores && !index.listScores) throw unsupportedScores(index);
-  const ctx = await loadMatchContext(index, wantTrial, wantScores);
+  const ctx = await loadMatchContext(index, q.root);
   const hits: AgentEvent[] = [];
   for (let offset = 0; offset < QUERY_SCAN_CAP; offset += 500) {
     const rows = await index.listSessions({ ...o.filter, limit: 500, offset });
@@ -226,14 +257,12 @@ export async function findEvents(index: IndexStore, q: Query, o: EventQueryOpts 
  */
 export async function searchWhere(index: IndexStore, text: string, q: Query, opts: SearchOpts = {}): Promise<SearchHit[]> {
   if (!q.root) return index.search(text, opts);
+  assertScoresKept(index, q.root);
   if (index.searchWhere) return index.searchWhere(text, q, opts);
   assertTextHasTerms(q.root);
-  const wantTrial = usesTrial(q.root);
-  const wantScores = needsScores(q.root);
-  if (wantScores && !index.listScores) throw unsupportedScores(index);
   const limit = opts.limit ?? 50;
   const hits = await index.search(text, { ...opts, limit: Math.min(2000, limit * 10) });
-  const ctx = await loadMatchContext(index, wantTrial, wantScores);
+  const ctx = await loadMatchContext(index, q.root);
   const sessions = new Map<string, Session | undefined>();
   const out: SearchHit[] = [];
   for (const h of hits) {

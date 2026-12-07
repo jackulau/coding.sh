@@ -8,7 +8,7 @@
 // sums happen here, so the two paths agree to the last digit.
 import { isFailureFlag } from "../core/failure-flags.ts";
 import type { IndexStore, MetricRow, SessionFilter } from "../core/types.ts";
-import { sessionMatcher } from "../query/run.ts";
+import { assertScoresKept, sessionMatcher } from "../query/run.ts";
 import { repoGroup, type Query } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
 import { NAME_RE, ScoreError, scoreNumber } from "../scores/scores.ts";
@@ -229,6 +229,7 @@ export async function loadMetricRows(index: IndexStore, spec: Pick<MetricsSpec, 
 }
 
 async function loadRows(index: IndexStore, q: Query, filter: Omit<SessionFilter, "limit" | "offset">, opts: { scan?: boolean }): Promise<{ rows: MetricRow[]; truncated?: boolean }> {
+  assertScoresKept(index, q.root);
   if (index.metricRows && !opts.scan) return { rows: await index.metricRows({ root: q.root }, { filter }) };
   const rows: MetricRow[] = [];
   const page = 1000;

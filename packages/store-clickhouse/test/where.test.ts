@@ -26,13 +26,14 @@ function compile(q: string): { sql: string; params: Record<string, string> } {
 describe("clickhouse --where compiler", () => {
   it("has SQL for every key, has: and is: value in coding.sh", () => {
     // Score-backed filters need the scores table, which this plugin does not store yet.
-    const scoreKeys = new Set(["invariant"]);
+    const scoreKeys = new Set(["invariant", "score"]);
     const scoreIs = new Set(["violating"]);
     for (const k of KEYS.keys()) if (!scoreKeys.has(k)) assert.ok(KEY_SQL[k], `no SQL for ${k}`);
     for (const k of Object.keys(HAS)) assert.ok(HAS_SQL[k], `no SQL for has:${k}`);
     for (const k of Object.keys(IS)) if (!scoreIs.has(k)) assert.ok(IS_SQL[k], `no SQL for is:${k}`);
-    assert.throws(() => compile("invariant:foo"), QueryUnsupported);
-    assert.throws(() => compile("is:violating"), QueryUnsupported);
+    for (const q of ["invariant:foo", "is:violating", "score.helpful:true", "-score.rubric@judge>=0.5", "has:score.helpful"]) {
+      assert.throws(() => compile(q), (e: Error) => e instanceof QueryUnsupported && /does not keep scores/.test(e.message), q);
+    }
   });
 
   it("compiles to one condition with typed placeholders", () => {

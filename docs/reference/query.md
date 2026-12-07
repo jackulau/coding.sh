@@ -16,6 +16,7 @@ coding.sh sessions --where '(model:claude-* OR provider:openai) has:tests sort:-
 coding.sh search migration --where 'agent:codex kind:tool.end'
 coding.sh usage --by model --where 'repo:coding-sh tool:Bash'
 coding.sh export events --where 'agent:codex tool.errors>0' > events.jsonl
+coding.sh stats --where 'score.helpful@human:false since:7d'
 ```
 
 ### Operators
@@ -90,6 +91,7 @@ test each hit.
 | `proof.oscillating` | session | Consecutive repeated failing proof checks in proof sessions | `proof.oscillating>=2` |
 | `unverified.edits` | session | Longest streak of file edits with no mechanical check in between | `unverified.edits>=5` |
 | `invariant` | session | Violated invariant name (on the session or its run; boolean `monitor` scores with `by: "invariant"` and value `false`) | `invariant:tests-before-done` |
+| `score.<name>` | session | Value of a score or label with that name, on the session or one of its events ([scores and labels](#scores-and-labels)) | `score.helpful:true` |
 
 ### Cost and token keys
 
@@ -169,11 +171,64 @@ that holds text.
 `file.read` misses a shell read such as `cat` (how Codex reads files), Gemini CLI's
 `read_many_files`, a tool with another name, and an input too long to keep, which moves to a blob.
 
+### Scores and labels
+
+`score.<name>` matches sessions by the value of a score with that name. Labels are scores, so this
+covers labels from the viewer, `coding.sh score add`, `judge label`, monitors, the SDKs and the MCP
+tools ([Scores](../guides/evals.md#scores)).
+
+```sh
+coding.sh judge label task-type --where 'since:7d' --categories bug,feature,question
+coding.sh sessions --where 'score.task-type:bug'
+coding.sh usage --by model --where 'score.quality>=0.8'
+coding.sh export sessions --where 'has:score.task-type -score.task-type:question'
+```
+
+| Form | Matches | Example |
+|---|---|---|
+| `score.<name>:<value>` | A categorical or text score with exactly that value, case-sensitive | `score.task-type:bug` |
+| `score.<name>:true` | A boolean score: `true` or `false`, in any case | `score.helpful:false` |
+| `score.<name>:<number>` | A numeric score equal to the number, or a categorical or text score with that text | `score.stars:5` |
+| `score.<name>>0.5` | A numeric score; also `>=`, `<` and `<=` | `score.quality>=0.8` |
+| `score.<name>:a..b` | A numeric score in the range, both ends included | `score.quality:0.5..0.8` |
+| `score.<name>:a*` | A categorical or text score, with `*` for any text, in any ASCII case | `score.task-type:feat*` |
+| `score.<name>:a,b` | A score with any of the values | `score.task-type:bug,feature` |
+| `score.<name>@<source>` | Only scores from that source: `human`, `judge`, `code`, `api` or `monitor` | `score.helpful@human:false` |
+| `has:score.<name>` | A score with that name, of any value | `has:score.helpful` |
+| `-score.<name>:<value>` | No score with that name has the value, so a session with no such score matches | `-score.helpful:true` |
+
+Scores on the session and on its events count. A label `judge label --grain turn` puts on a turn
+counts for the turn's session. Scores on dataset cases and eval runs do not count.
+
+Every source counts unless `@<source>` names one. When several scores share a name, such as a
+judge's and a person's, or one per turn, the session matches when any of them does. So one session
+can match both `score.helpful:true` and `score.helpful:false`. Name the source to pick one:
+`score.helpful@human:false`.
+
+A value matches only scores of its own type:
+
+- `true` and `false` match a boolean score, or that text in a categorical or text score. `1` and
+  `0` do not match a boolean.
+- A quoted value is text: `score.stars:"5"` matches the text `5`, not the number 5.
+- `>`, `>=`, `<`, `<=` and `a..b` match numeric scores only.
+
+A score name is letters, digits and `_ . : / -`, up to 100 characters, as `score add` takes it.
+Put a name with `:` in quotes: `score."rubric:tone">=4`. Unquoted, `score.rubric:tone>=4` fails
+with `bad_value`, and the message shows both ways to read it.
+
+`score.helpful` alone, with no operator, is a search word: write `has:score.helpful` for any value.
+`score.helpful=true` fails with `bad_operator`.
+
+Scores are kept in the SQLite and memory stores. On a store that does not keep them, such as the
+Postgres and ClickHouse plugins, a query with `score.<name>` fails with `unsupported_store` instead
+of matching nothing. An invariant's `applies` and `expect` can't use `score.<name>`: invariants do
+not read labels.
+
 ### has, is, sort and limit
 
 | Key | Level | Matches | Example |
 |---|---|---|---|
-| `has` | session | Has `tests` (test results seen), `cost`, `repo` (a git repo), `error` (a failed tool or model call) or `title` | `has:tests` |
+| `has` | session | Has `tests` (test results seen), `cost`, `repo` (a git repo), `error` (a failed tool or model call), `title`, or `score.<name>` (a score with that name) | `has:tests` |
 | `is` | session | Is `root` (top level), `child` (a subagent), `flagged` (a failure flag: no colon, and not `compaction`, `step-retried` or `resumed`), `run` (has a `CODING_SH_RUN_ID`, fan-out or trial), `trial` (from an eval, compare, exp or bench trial), `ended` or `violating` (has a violated invariant on the session or its run) | `is:root` |
 | `sort` | query | Order by `started` or any number key above; `-` for descending | `sort:-cost` |
 | `limit` | query | Maximum rows | `limit:50` |
@@ -221,6 +276,7 @@ $ coding.sh sessions --where 'agent:codex modle:x'
 |---|---|
 | `unknown_key` | No such key. To search for the word itself, quote it. |
 | `bad_value` | The key does not take this value. The message gives one it takes. |
+| `bad_operator` | `=`, `==` or `!=` where `:` goes. Write `key:value`, or `-key:value` for not equal. |
 | `unterminated_quote`, `unbalanced_parens` | A quote or parenthesis is not closed. |
 | `dangling_or`, `dangling_not`, `empty_group` | `OR`, `-` or `( )` has nothing to work on. |
 | `bad_directive` | `sort:` or `limit:` is inside a group, an `OR` or a `-`. |
@@ -237,10 +293,11 @@ candidate event, so pair them with an indexed key (`kind:tool.end timeout`) on a
 `file` and `file.read` find events through the `kind` and `tool` indexes, then work out each path.
 
 The Postgres and ClickHouse store plugins run every session and event key, `has:`, `is:`, bare words,
-`sort:`, `limit:` and `--facets` in their own database, except `invariant:` and `is:violating` (which
-read `scores` and need the SQLite or memory store). A plugin older than coding.sh fails on a key it
-does not know, with reason `unsupported_store`. Event rows (`GET /api/events`) need the SQLite
-store.
+`sort:`, `limit:` and `--facets` in their own database. They keep no scores, so `invariant:`,
+`is:violating` and `score.<name>` fail there with reason `unsupported_store`.
+
+A plugin older than coding.sh fails on a key it does not know, with reason `unsupported_store`.
+Event rows (`GET /api/events`) need the SQLite store.
 
 Any other store plugin answers session keys by reading at most the newest 20,000 sessions; event
 keys and bare words fail there with `unsupported_store`.

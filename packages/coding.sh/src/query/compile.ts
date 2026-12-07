@@ -10,7 +10,7 @@
 // `sessions s`): every clause applies to the event or its session. Semantics
 // match src/query/match.ts, the scan fallback.
 import { ftsQuery } from "../store/common.ts";
-import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, pathPattern, QueryError, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
+import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, pathPattern, QueryError, scoreBool, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
 
 export type Param = string | number;
 export interface Sql {
@@ -83,9 +83,38 @@ class Compiler {
     return `(${sessionHit} OR ${runHit})`;
   }
 
+  /**
+   * `score.<name>`: sessions with a score of that name on the session or one of its events, from
+   * the one source when the clause names it, whose value matches any of the values (none for
+   * has:score.<name>). The same rules as match.ts scoreMatches. The subquery reads no `s`, so
+   * SQLite runs it once.
+   */
+  private scoreCmp(c: Cmp): string {
+    const ref = c.score!;
+    const where = ["sc.session_id IS NOT NULL", "sc.target IN ('session', 'event')", `sc.name = ${this.bind(ref.name)}`];
+    if (ref.source) where.push(`sc.source = ${this.bind(ref.source)}`);
+    if (c.values.length) where.push(or(c.values.flatMap((v) => this.scoreValueSql(c, v))));
+    return `s.id IN (SELECT sc.session_id FROM scores sc WHERE ${where.join(" AND ")})`;
+  }
+
+  /** One score.<name> value, one condition per data type it can match. */
+  private scoreValueSql(c: Cmp, v: Value): string[] {
+    const numeric = "sc.data_type = 'numeric' AND sc.value";
+    if (c.op !== ":") return [`(${numeric} ${OPS[c.op]} ${this.bind(v.n!)})`];
+    if (v.kind === "range") return [`(${numeric} BETWEEN ${this.bind(v.lo!)} AND ${this.bind(v.hi!)})`];
+    const text = "sc.data_type IN ('categorical', 'text') AND sc.string_value";
+    if (v.kind === "glob") return [`(${text} LIKE ${this.bind(likePattern(v))} ESCAPE '\\')`];
+    const out = [`(${text} = ${this.bind(v.raw)})`];
+    if (v.n !== undefined) out.push(`(${numeric} = ${this.bind(v.n)})`);
+    const b = scoreBool(v);
+    if (b !== undefined) out.push(`(sc.data_type = 'boolean' AND sc.value = ${this.bind(b ? 1 : 0)})`);
+    return out;
+  }
+
   /** A key clause; `negated` wraps nullable columns so NOT(NULL) reads as true, as in the scan. */
   cmp(c: Cmp, negated: boolean): string {
     if (c.key === "invariant") return this.invariantCmp(c);
+    if (c.key === "score") return this.scoreCmp(c);
     const def = KEYS.get(c.key)!;
     if (def.multi) {
       const any = c.values.map((v) => this.valueSql(def, c, v, "j.value")).join(" OR ");

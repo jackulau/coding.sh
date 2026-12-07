@@ -1345,6 +1345,8 @@ runs (`run:<id>`) or cases instead.
 tools. They take a session as the CLI does: its id, a unique prefix of 4 or more characters, or
 `latest`, the session `coding.sh score add latest` scores. The `scores` table is in [Query](../reference/query.md#scores). Scores are kept in the
 SQLite store; the Postgres and ClickHouse stores answer 501 for now.
+To filter sessions by a score, `--where` takes `score.<name>`: `score.helpfulness>=4`,
+`score.correct@human:false` or `has:score.correct` ([scores and labels](../reference/query.md#scores-and-labels)).
 
 ### Monitors
 
@@ -1530,7 +1532,8 @@ coding.sh judge label outcome --where 'agent:codex' --grain turn --categories do
   --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1
 ```
 
-The second command prints counts per category, then two commands to run next:
+The second command prints counts per category, then three commands to run next. The third lists
+the sessions with the most common label:
 
 ```text
 Labelled 12 sessions as task-type: 12 model calls, 0 cached, $0.0381 of $2.00
@@ -1544,6 +1547,8 @@ Count the labels by model:
   coding.sh sql "SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = 'session' AND s.name = 'task-type' AND s.source = 'judge' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2"
 Check labels by hand:
   coding.sh score list --name task-type --source judge
+List the sessions labelled bug:
+  coding.sh sessions --where score.task-type@judge:bug
 ```
 
 The model reads the item's first prompt, its last reply, and a trace of prompts, replies, failed
@@ -1597,8 +1602,20 @@ costs nothing; changed text is labelled again.
 it. `--model` picks the model. The `mock` provider answers the first category offline. It costs
 nothing and is not cached.
 
-Only this command calls the model; the hook never does. `--where` has no keys for score values, so
-filter and count labels with [`coding.sh sql`](../reference/query.md#scores):
+Only this command calls the model; the hook never does.
+
+Slice by a label with [`score.<name>`](../reference/query.md#scores-and-labels) in `--where`, on
+`sessions`, `search`, `stats`, `usage`, `export`, the viewer and the MCP tools. A session matches
+through its own label or any of its turns' labels. For turn labels, `sessions` lists each session
+with at least one turn so labelled:
+
+```sh
+coding.sh sessions --where 'score.task-type@judge:bug since:7d'
+coding.sh usage --where 'score.outcome:stuck' --by agent
+coding.sh export sessions --where '-has:score.task-type' > unlabelled.jsonl
+```
+
+For counts per label, or each turn's own label, use [`coding.sh sql`](../reference/query.md#scores):
 
 ```sh
 coding.sh sql "SELECT target_id, comment FROM scores WHERE name = 'task-type' AND string_value = 'bug'"

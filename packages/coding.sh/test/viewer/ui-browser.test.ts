@@ -635,6 +635,16 @@ describe("viewer UI: sessions list state", { skip: chrome ? false : "no Chrome/C
         await page.waitFor(`${titles}.length === 1`, "the picked value runs");
         await key("Escape");
         assert.equal(await page.eval("!!document.querySelector('.qbar-pop')"), false, "Escape closes the suggestions");
+        // score.<name> inserts its start and waits for the name; has: offers score. the same way.
+        await page.eval(typeQ("sco"));
+        await page.waitFor(`${opts}[0] === 'score.<name>'`, "score key suggestion");
+        await key("Tab");
+        assert.equal(await page.eval("document.getElementById('q').value"), "score.");
+        await page.waitFor("!document.querySelector('.qbar-pop')", "no key offered once score. is typed");
+        await page.eval(typeQ("has:sc"));
+        await page.waitFor(`${opts}[0] === 'score.'`, "has: offers score.");
+        await key("Tab");
+        assert.equal(await page.eval("document.getElementById('q').value"), "has:score.", "the name follows with no space");
       },
     );
   });
