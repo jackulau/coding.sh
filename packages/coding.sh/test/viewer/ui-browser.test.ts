@@ -1044,15 +1044,16 @@ describe("viewer UI: timeline, inspector and compare", { skip: chrome ? false : 
     }
   });
 
-  test("compare: at 390px the kind and label tables fit without scrolling sideways", async () => {
-    await open("#/experiments/exp-l-base/vs/exp-l-cand", 390, true);
+  // Linux's fallback monospace is about 10% wider than Windows' Consolas, so a table that fits on one can overflow on the other.
+  for (const width of [360, 390]) test(`compare: at ${width}px the kind and label tables fit without scrolling sideways`, async () => {
+    await open("#/experiments/exp-l-base/vs/exp-l-cand", width, true);
     try {
       await page.waitFor("document.querySelectorAll('.cmp-split').length === 3 && document.querySelector('.cmp-table')", "kind and label tables");
       const [sw, wraps] = await page.eval("[document.documentElement.scrollWidth, [...document.querySelectorAll('.cmp-split')].map((t) => { const w = t.parentElement; return [w.scrollWidth, w.clientWidth, w.getBoundingClientRect().right]; })]");
-      assert.ok(sw <= 390, `page is ${sw}px wide on a 390px screen`);
+      assert.ok(sw <= width, `page is ${sw}px wide on a ${width}px screen`);
       for (const [scroll, client, right] of wraps) {
         assert.ok(scroll <= client + 1, `a split table needs ${scroll}px in ${client}px`);
-        assert.ok(right <= 391, `a split table ends at ${right}px`);
+        assert.ok(right <= width + 1, `a split table ends at ${right}px`);
       }
       // The long value is cut to fit, and its title keeps the whole text.
       const cut = `[...document.querySelectorAll('.cmp-split tbody th .truncate')].find((e) => e.title === ${JSON.stringify(XSS)})`;

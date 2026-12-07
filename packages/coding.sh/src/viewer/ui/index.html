@@ -1292,10 +1292,13 @@ a.wfg-bar:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .cmp-split .cmp-ci > span { white-space: nowrap; }
 .cmp-split-h { min-width: 0; overflow-wrap: anywhere; }
 .cmp-notes { display: grid; gap: 0.5rem; margin-top: 0.6rem; }
-/* A phone fits all five columns: a long value ends in an ellipsis (its title has the whole text) and the interval may take two lines. */
+/* A phone fits all five columns: a long value ends in an ellipsis (its title has the whole text) and the interval may take two lines.
+   Sized for a wide fallback monospace (Linux's is about 10% wider than Consolas), so it fits down to 360px. */
 @media (max-width: 640px) {
-  .cmp-split th, .cmp-split td { padding: 0.45rem 0.4rem; }
-  .cmp-split .mx-key { max-width: 6rem; }
+  .cmp-split { font-size: 11.5px; }
+  .cmp-split th, .cmp-split td { padding: 0.45rem 0.25rem; }
+  .cmp-split thead th { font-size: 10.5px; }
+  .cmp-split .mx-key { max-width: 4.5rem; }
   .cmp-split .cmp-ci { white-space: normal; }
 }
 /* ---------- playground ---------- */
