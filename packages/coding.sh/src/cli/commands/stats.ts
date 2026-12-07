@@ -10,7 +10,7 @@ import { bucketTimes, groupValues, loadMetricRows, loadSessionScores, MAX_BUCKET
 import { cliError as scoreCliError } from "../../scores/cli.ts";
 import { ScoreError } from "../../scores/scores.ts";
 import { parseSinceWhen, suggest, UsageError } from "../args.ts";
-import { autoIngest, pendingField, queryCliError, readIngest, str, timeWindow, whereFlag, windowJson, windowNote, withContext } from "../common.ts";
+import { autoIngest, pendingField, queryCliError, readIngest, resolveWhere, str, timeWindow, whereFlag, windowJson, windowNote, withContext } from "../common.ts";
 import { noSessionsNext } from "../first-session.ts";
 import { duration, plural, tokens, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
@@ -199,9 +199,10 @@ export async function run(c: CommandContext): Promise<number> {
   const until = untilWhen.ms;
   const since = sinceWhen.ms;
   if (!(since < until)) throw emptyWindow(str(c.flags.since) ?? "30d", since, str(c.flags.until), until);
-  const where = whereFlag(c);
-  const window = timeWindow({ since: sinceWhen, until: untilWhen }, where);
+  const typed = whereFlag(c);
   return withContext(c, async (ctx) => {
+    const where = await resolveWhere(ctx, typed, str(c.flags.where));
+    const window = timeWindow({ since: sinceWhen, until: untilWhen }, where);
     const backlog = await autoIngest(ctx, readIngest(c));
     if (card) return runScorecard(c, ctx, { by: card, since, until, where, window, backlog });
     let m;

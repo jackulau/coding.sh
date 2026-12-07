@@ -7,7 +7,7 @@ import { scanSessions, TOTALS_SCAN_CAP } from "../../mcp/data.ts";
 import type { Session } from "../../schema/index.ts";
 import { parseSince, positiveInt, UsageError } from "../args.ts";
 import { BREAK_EVENT_KINDS, breakTotals, cacheHealth, type CacheHealth, type ClassifiedBreak, hasStoredRequest, sessionBreaks } from "../cache-health.ts";
-import { agentScope, agentsFlag, autoIngest, emptyStateNext, pendingField, queryCliError, readIngest, scanCap, stoppedAfter, str, whereFlag, withContext } from "../common.ts";
+import { agentScope, agentsFlag, autoIngest, emptyStateNext, pendingField, queryCliError, readIngest, resolveWhere, scanCap, stoppedAfter, str, whereFlag, withContext } from "../common.ts";
 import { plural, tokens, usd, type Output } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -82,8 +82,10 @@ export async function run(c: CommandContext): Promise<number> {
   const sinceText = str(c.flags.since) ?? "30d";
   const since = parseSince(sinceText);
   const limit = positiveInt(c.flags.limit, "limit") ?? DEFAULT_LIMIT;
-  const { agent, where } = agentScope(agentsFlag(c), whereFlag(c));
+  const agents = agentsFlag(c);
+  const typedWhere = whereFlag(c);
   return withContext(c, async (ctx) => {
+    const { agent, where } = agentScope(agents, await resolveWhere(ctx, typedWhere, str(c.flags.where)));
     const backlog = await autoIngest(ctx, readIngest(c));
     // Every session in the window counts, as in `usage`; only the ones with breaks are kept.
     const cap = scanCap(c.env) ?? TOTALS_SCAN_CAP;

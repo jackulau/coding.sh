@@ -3,9 +3,9 @@
 // view argument and /api/views all go through here, so they check names and queries the
 // same way and say the same thing when a view is missing.
 import type { IndexStore, SavedView } from "../core/types.ts";
-import { andQuery, parseWhere, type ParseOptions, type Query } from "./where.ts";
+import { andQuery, parseWhere, VIEW_NAME_RE, type ParseOptions, type Query } from "./where.ts";
 
-export const VIEW_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+export { VIEW_NAME_RE };
 export const NO_VIEWS = "saved views need the local index (this store has no views)";
 
 /** Why a view could not be saved, read or removed. `status` is the HTTP status the viewer answers with. */

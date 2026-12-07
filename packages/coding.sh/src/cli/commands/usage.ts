@@ -17,7 +17,7 @@ import { wakeIngest } from "../../core/context.ts";
 import { CACHE_BASELINE_NOTE } from "../../core/cache-baselines.ts";
 import { rejectFlagTypos } from "../../query/flag-typos.ts";
 import { parseSinceWhen, positiveInt, UsageError } from "../args.ts";
-import { agentScope, agentsFlag, agentsWithoutSessions, autoIngest, rejectAgentTypos, emptyStateNext, queryCliError, scanCap, stoppedAfter, str, timeWindow, whereFlag, windowJson, windowNote, withContext, pendingField, readIngest } from "../common.ts";
+import { agentScope, agentsFlag, agentsWithoutSessions, autoIngest, rejectAgentTypos, emptyStateNext, queryCliError, resolveWhere, scanCap, stoppedAfter, str, timeWindow, whereFlag, windowJson, windowNote, withContext, pendingField, readIngest } from "../common.ts";
 import { Output, bytes, duration, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import type { IndexStore } from "../../core/types.ts";
@@ -139,23 +139,24 @@ export async function run(c: CommandContext): Promise<number> {
   const since = sinceWhen.ms;
   const limit = positiveInt(c.flags.limit, "limit") ?? 20;
   const agents = agentsFlag(c);
-  const userWhere = whereFlag(c);
-  const { agent, where } = agentScope(agents, userWhere);
+  const typedWhere = whereFlag(c);
   // --repo reads a path or a repo name as sessions --repo and a repo budget do.
   const repo = str(c.flags.repo);
   if (repo !== undefined && !repo.trim()) throw new UsageError("--repo needs a path or a repo name", { reason: "invalid_argument" });
   const place = repo !== undefined ? parsePlace(repo, c.cwd, userHome(c.env)) : undefined;
-  // Nothing matched: an --agent or flag: value typed wrong is named, as `sessions` does.
-  const rejectTypos = async (index: Parameters<typeof rejectAgentTypos>[0]) => {
-    await rejectAgentTypos(index, agents);
-    await rejectFlagTypos(index, undefined, userWhere);
-  };
-  const window = timeWindow({ since: sinceWhen }, where);
   const baseline = c.flags.baseline === true;
   if (baseline && by !== "agent" && by !== "agent-model") throw new UsageError("--baseline compares agents: use it with --by agent or --by agent-model", { reason: "invalid_argument" });
   if (baseline && c.flags.cache === true) throw new UsageError("--baseline adds a column to the main table; drop --cache", { reason: "invalid_argument" });
   if (attributed && c.flags.cache === true) throw new UsageError(`--cache reads each session's prompt-cache tokens and does not split them by ${ATTRIBUTED_NOUN[by as AttributedGroup]}: use --cache with --by agent, model, agent-model, day or repo`, { reason: "invalid_argument" });
   return withContext(c, async (ctx) => {
+    const userWhere = await resolveWhere(ctx, typedWhere, str(c.flags.where));
+    const { agent, where } = agentScope(agents, userWhere);
+    // Nothing matched: an --agent or flag: value typed wrong is named, as `sessions` does.
+    const rejectTypos = async (index: Parameters<typeof rejectAgentTypos>[0]) => {
+      await rejectAgentTypos(index, agents);
+      await rejectFlagTypos(index, undefined, userWhere);
+    };
+    const window = timeWindow({ since: sinceWhen }, where);
     const backlog = await autoIngest(ctx, readIngest(c));
     // Between its stretches the pass ingests what hooks and reads leave waiting, as the read above would (not into a store named by --store).
     const repriced = c.flags.reprice === true ? await repriceStored(ctx.index, ctx.config.pricing, { force: true, onWake: ctx.storeOverridden ? undefined : wakeIngest(ctx) }) : undefined;

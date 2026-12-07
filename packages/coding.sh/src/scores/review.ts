@@ -6,6 +6,7 @@
 import { findSessionRef } from "../core/session-ref.ts";
 import { isEmptySession } from "../core/sessions.ts";
 import type { IndexStore, ReviewItem, ReviewQueue, Score, ScoreConfig, SessionFilter } from "../core/types.ts";
+import { resolveWhereRefs } from "../query/refs.ts";
 import { findSessions } from "../query/run.ts";
 import { parseWhere, scopesSubagents } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
@@ -97,7 +98,7 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
   const where = o.where.trim();
   if (!where) throw new ReviewError("bad_value", "a review queue needs a query, e.g. --where 'is:flagged agent:codex'");
   if (o.stratify !== undefined && o.sample === undefined) throw new ReviewError("bad_value", "stratify needs sample: how many sessions to pick across the label's categories");
-  const q = parseWhere(where, { now });
+  const q = await resolveWhereRefs(index, parseWhere(where, { now }), { now });
   const rawNames = o.configs !== undefined ? [...o.configs] : o.config !== undefined ? [o.config] : [];
   const requested: string[] = [];
   for (const raw of rawNames) {

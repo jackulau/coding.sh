@@ -34,7 +34,7 @@ import { scopesSubagents, scoreNames, splitTurnTerms, type Node, type Query } fr
 import type { AgentEvent } from "../../schema/index.ts";
 import { DatasetConflict } from "../../store/common.ts";
 import { parseSinceWhen, positiveInt, UsageError, type FlagValue } from "../args.ts";
-import { agentScope, agentsFlag, autoIngest, jsonArg, list, num, queryCliError, readIngest, resolveSession, str, whereFlag, withContext } from "../common.ts";
+import { agentScope, agentsFlag, autoIngest, jsonArg, list, num, queryCliError, readIngest, resolveSession, resolveWhere, str, whereFlag, withContext } from "../common.ts";
 import { CliError, plural, type Output } from "../output.ts";
 import type { Context } from "../../core/context.ts";
 import type { CommandContext } from "../types.ts";
@@ -515,7 +515,7 @@ export async function run(c: CommandContext): Promise<number> {
         // Registry `choices` validates the value.
         const split = str(c.flags.split) as Split | undefined;
         const kind = str(c.flags.kind) as CaseKind | undefined;
-        const typed = whereFlag(c);
+        const typed = await resolveWhere(ctx, whereFlag(c), str(c.flags.where));
         const dryRun = c.flags["dry-run"] === true;
         const raw: unknown[] = [];
         for (const j of list(c.flags.case)) {
@@ -625,7 +625,7 @@ export async function run(c: CommandContext): Promise<number> {
       case "mine": {
         const name = c.positionals[0]!;
         const id = safeSlug(name);
-        const typed = whereFlag(c);
+        const typed = await resolveWhere(ctx, whereFlag(c), str(c.flags.where));
         const sinceWhen = str(c.flags.since) !== undefined ? parseSinceWhen(str(c.flags.since)!) : undefined;
         const agents = agentsFlag(c);
         const repo = str(c.flags.repo);
@@ -819,7 +819,7 @@ export async function run(c: CommandContext): Promise<number> {
       case "pairs": {
         const name = c.positionals[0]!;
         const id = safeSlug(name);
-        const typed = whereFlag(c);
+        const typed = await resolveWhere(ctx, whereFlag(c), str(c.flags.where));
         const sinceWhen = str(c.flags.since) !== undefined ? parseSinceWhen(str(c.flags.since)!) : undefined;
         const agents = agentsFlag(c);
         const repo = str(c.flags.repo);

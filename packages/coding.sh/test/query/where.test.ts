@@ -9,7 +9,7 @@ import type { IndexStore, Score } from "../../src/core/types.ts";
 import { compileWhere } from "../../src/query/compile.ts";
 import { leafMatches, matchesEvent, matchesSession } from "../../src/query/match.ts";
 import { facetCounts, findEvents, findSessions, searchWhere, sessionMatcher } from "../../src/query/run.ts";
-import { FACET_KEYS, fullFilePath, keyDocs, needsScores, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, splitTurnTerms, withoutKey, type Node } from "../../src/query/where.ts";
+import { FACET_KEYS, fullFilePath, hasRefs, keyDocs, needsScores, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, splitTurnTerms, withoutKey, type Node } from "../../src/query/where.ts";
 import { searchTerms } from "../../src/store/common.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { loadSqlite, SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -157,6 +157,40 @@ describe("parseWhere", () => {
       assert.ok(k.doc.length > 3, k.name);
       p(k.example);
     }
+  });
+
+  test("view:<name> is a ref to a saved view, alone or beside other terms", () => {
+    assert.deepEqual(p("view:red-tests"), { root: { t: "ref", kind: "view", name: "red-tests", at: 0 } });
+    const joined = p("view:red-tests since:7d tool:Bash");
+    assert.equal(joined.root?.t, "and");
+    assert.deepEqual((joined.root as Extract<Node, { t: "and" }>).items.map((n) => n.t), ["ref", "cmp", "cmp"]);
+    for (const q of ["view:red-tests since:7d tool:Bash", "-(view:a OR agent:codex)", "agent:codex view:v1.2_x sort:-cost"]) assert.equal(printWhere(p(q)), q);
+    assert.equal(hasRefs(joined.root), true);
+    assert.equal(hasRefs(p("-(agent:codex OR view:a)").root), true);
+    assert.equal(hasRefs(p("agent:codex -tool:Bash").root), false);
+  });
+
+  test("view: takes ':' and one view name; a config file's query refuses it", () => {
+    for (const [q, reason, at] of [["view:a/b", "bad_value", 5], ["view:", "bad_value", 5], ["view:a,b", "bad_value", 5], ["view:a*", "bad_value", 5], ["view>a", "bad_operator", 0], [`view:${"x".repeat(65)}`, "bad_value", 5]] as const) {
+      assert.throws(() => p(q), (e: unknown) => e instanceof QueryError && e.reason === reason && e.offset === at, q);
+    }
+    assert.throws(() => p("view:a/b"), (e: unknown) => e instanceof QueryError && e.next.includes("coding.sh views list shows the saved views"));
+    assert.throws(() => parseWhere("agent:codex view:red", { refs: false }), (e: unknown) => e instanceof QueryError && e.reason === "ref_not_allowed" && e.offset === 12 && /a saved view can't be used here/.test(e.message));
+    assert.equal(printWhere(parseWhere("agent:codex", { refs: false })), "agent:codex");
+  });
+
+  test("the compiler and the matcher refuse a view: that was not resolved", () => {
+    const unresolved = (e: unknown) => e instanceof QueryUnsupported && /^view:red was not resolved to its query/.test(e.message);
+    for (const q of ["view:red", "agent:codex view:red", "-(tool:Bash OR view:red)"]) {
+      assert.throws(() => compileWhere(p(q).root!, "session"), unresolved, q);
+      assert.throws(() => compileWhere(p(q).root!, "event"), unresolved, q);
+    }
+    const s = session("s1", { agent: "codex" });
+    const e = event("s1", 1);
+    assert.throws(() => matchesSession(p("view:red").root, s, () => [e]), unresolved);
+    assert.throws(() => matchesSession(p("agent:codex view:red").root, s, () => [e]), unresolved);
+    assert.throws(() => matchesEvent(p("view:red").root, e, s), unresolved);
+    assert.throws(() => leafMatches({ t: "ref", kind: "view", name: "red", at: 0 }, s), unresolved);
   });
 });
 

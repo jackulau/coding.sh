@@ -57,7 +57,7 @@ async function add(c: CommandContext): Promise<number> {
   const where = str(c.flags.where);
   if (where !== undefined) {
     try {
-      parseWhere(where);
+      parseWhere(where, { refs: false });
     } catch (e) {
       throw new UsageError(`--where: ${(e as Error).message}`, { reason: "bad_query" });
     }

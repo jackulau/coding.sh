@@ -4,7 +4,7 @@ import { rejectFlagTypos } from "../../query/flag-typos.ts";
 import { searchWhere } from "../../query/run.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { printedRefs } from "../../core/session-ref.ts";
-import { agentQuery, agentsFlag, autoIngest, emptyStateNext, pendingField, queryCliError, readIngest, oneLine, rejectAgentTypos, str, whereFlag, withContext } from "../common.ts";
+import { agentQuery, agentsFlag, autoIngest, emptyStateNext, pendingField, queryCliError, readIngest, oneLine, rejectAgentTypos, resolveWhere, str, whereFlag, withContext } from "../common.ts";
 import { ago, clean } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -13,13 +13,15 @@ export async function run(c: CommandContext): Promise<number> {
   const text = c.positionals.join(" ").trim();
   // `search ""` or `search "  "` is the missing argument it looks like, not a search that matches nothing.
   if (!text) throw new UsageError("Missing argument <TEXT>: the search text is blank. Usage: coding.sh search <TEXT>...", { reason: "missing_argument" });
-  const userWhere = whereFlag(c);
-  const limit = positiveInt(c.flags.limit, "limit") ?? userWhere?.limit ?? 20;
-  // --agent picks sessions by the session's agent, as `sessions --agent` does: a Claude Code session hosted
-  // by T3 Code is t3code, though its events carry claude-code.
+  const typedWhere = whereFlag(c);
+  const limitFlag = positiveInt(c.flags.limit, "limit");
   const agents = agentsFlag(c);
-  const where = agents.length ? agentQuery(agents, userWhere) : userWhere;
   return withContext(c, async (ctx) => {
+    const userWhere = await resolveWhere(ctx, typedWhere, str(c.flags.where));
+    const limit = limitFlag ?? userWhere?.limit ?? 20;
+    // --agent picks sessions by the session's agent, as `sessions --agent` does: a Claude Code session hosted
+    // by T3 Code is t3code, though its events carry claude-code.
+    const where = agents.length ? agentQuery(agents, userWhere) : userWhere;
     const backlog = await autoIngest(ctx, readIngest(c));
     const project = str(c.flags.project);
     const opts = { limit, ...(project ? { project } : {}) };

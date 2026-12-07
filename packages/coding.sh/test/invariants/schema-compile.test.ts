@@ -132,6 +132,8 @@ expect = "cost<=$2.50 tokens<=500k tool.errors<10 sessions<=8 files.shared:0 fai
       ['[[invariant]]\nname = "score-applies"\napplies = "has:score.helpful"\nexpect = "is:ended"', /applies cannot use score\.<name>/i],
       ['[[invariant]]\nname = "score-expect"\nexpect = "-score.kind@judge:bug"', /expect cannot use score\.<name>/i],
       ['[[invariant]]\nname = "bad-expect"\nexpect = "boguskey:1"', /invalid expect query/i],
+      ['[[invariant]]\nname = "view-applies"\napplies = "view:red"\nexpect = "is:ended"', /invalid applies query: view:red: a saved view can't be used here/],
+      ['[[invariant]]\nname = "view-expect"\nexpect = "agent:codex view:red"', /invalid expect query: view:red: a saved view can't be used here/],
       ['[[invariant]]\nname = "unk-pred"\nexpect = "does-not-exist"', /unknown predicate "does-not-exist"/i],
       ['[[invariant]]\nname = "bad-args"\nexpect = "ran-command"\nargs = {}', /invalid args for predicate "ran-command"/i],
       ['[[invariant]]\nname = "bad-proof-args"\nexpect = "proof-verified"\nargs = { langs = ["fortran"] }', /invalid args for predicate "proof-verified"/i],

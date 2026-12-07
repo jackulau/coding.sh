@@ -27,7 +27,7 @@ import {
   type MetricTotals,
 } from "../../viewer/metrics.ts";
 import { parseSinceWhen, UsageError } from "../args.ts";
-import { autoIngest, jsonArg, list, pendingField, queryCliError, readIngest, str, timeWindow, whereFlag, windowJson, windowNote, withContext } from "../common.ts";
+import { autoIngest, jsonArg, list, pendingField, queryCliError, readIngest, resolveWhere, str, timeWindow, whereFlag, windowJson, windowNote, withContext } from "../common.ts";
 import { ago, CliError, duration, plural, tokens, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { emptyWindow } from "./stats.ts";
@@ -461,12 +461,13 @@ async function handleMetrics(c: CommandContext, store: FilePromptStore): Promise
   const until = untilWhen.ms;
   const since = sinceWhen.ms;
   if (!(since < until)) throw emptyWindow(str(c.flags.since) ?? "30d", since, str(c.flags.until), until);
-  const where = whereFlag(c);
-  const window = timeWindow({ since: sinceWhen, until: untilWhen }, where);
+  const typedWhere = whereFlag(c);
 
   return withContext(
     c,
     async (ctx) => {
+      const where = await resolveWhere(ctx, typedWhere, str(c.flags.where));
+      const window = timeWindow({ since: sinceWhen, until: untilWhen }, where);
       const backlog = await autoIngest(ctx, readIngest(c));
       let report;
       try {

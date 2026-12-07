@@ -19,7 +19,7 @@ import { scopesSubagents } from "../../query/where.ts";
 import { cliError as scoreCliError } from "../../scores/cli.ts";
 import { NAME_RE, SCORE_SOURCES, ScoreError } from "../../scores/scores.ts";
 import { parseSince, parseSinceWhen, positiveInt, suggest, UsageError } from "../args.ts";
-import { agentScope, agentsFlag, autoIngest, queryCliError, readIngest, rejectAgentTypos, shellQuote, str, whereFlag, withContext } from "../common.ts";
+import { agentScope, agentsFlag, autoIngest, queryCliError, readIngest, rejectAgentTypos, resolveWhere, shellQuote, str, whereFlag, withContext } from "../common.ts";
 import { version } from "../meta.ts";
 import { CliError, forTerminal, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
@@ -183,17 +183,8 @@ export async function run(c: CommandContext): Promise<number> {
   const until = str(c.flags.until) !== undefined ? parseSinceWhen(str(c.flags.until)!, now, "until").ms : undefined;
   if (since !== undefined && until !== undefined && !(since < until)) throw new UsageError("--since must be before --until", { reason: "invalid_argument" });
   const repo = str(c.flags.repo);
-  const userWhere = whereFlag(c);
+  const typedWhere = whereFlag(c);
   const agents = agentsFlag(c);
-  const scope = agentScope(agents, userWhere);
-  const agent = scope.agent;
-  // Nothing matched: an --agent, --flag or flag: value typed wrong is named, as `sessions` does.
-  const rejectTypos = async (index: Parameters<typeof rejectAgentTypos>[0]) => {
-    await rejectAgentTypos(index, agents);
-    await rejectFlagTypos(index, str(c.flags.flag), userWhere);
-  };
-  // --repo as `sessions` reads it: a path or a repo name, worktrees included.
-  const where = withRepo(scope.where, repo, c);
   const dir = evidence ? resolve(c.cwd, evidence) : undefined;
   const outPath = outFile ? resolve(c.cwd, outFile) : undefined;
   if (dir && nonEmpty(dir) && c.flags.force !== true) {
@@ -206,6 +197,16 @@ export async function run(c: CommandContext): Promise<number> {
     if (there.length) throw new CliError(`${outDir} already holds ${there.join(" and ")}`, { reason: "target_exists", askUser: true, next: ["Replace them:", forceCommand(c, ["trajectories", "--out", outFile!])] });
   }
   return withContext(c, async (ctx) => {
+    const userWhere = await resolveWhere(ctx, typedWhere, str(c.flags.where));
+    const scope = agentScope(agents, userWhere);
+    const agent = scope.agent;
+    // Nothing matched: an --agent, --flag or flag: value typed wrong is named, as `sessions` does.
+    const rejectTypos = async (index: Parameters<typeof rejectAgentTypos>[0]) => {
+      await rejectAgentTypos(index, agents);
+      await rejectFlagTypos(index, str(c.flags.flag), userWhere);
+    };
+    // --repo as `sessions` reads it: a path or a repo name, worktrees included.
+    const where = withRepo(scope.where, repo, c);
     await autoIngest(ctx, readIngest(c));
     const filter: ExportOptions["filter"] = {
       ...(agent ? { agent } : {}),

@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "../core/context.ts";
-import type { Session } from "../core/types.ts";
+import type { IndexStore, Session } from "../core/types.ts";
 import { failureFlags } from "../core/sessions.ts";
 import { createRedactor } from "../core/redact.ts";
 import { loadReplay, snapshotBaseline, type Replay } from "../core/replay.ts";
@@ -46,6 +46,7 @@ import { sessionDigest } from "./digest.ts";
 import { facetCounts, scoreFacetRef, searchWhere } from "../query/run.ts";
 import { andQuery, FACET_KEYS, parseWhere, QueryError, QueryUnsupported, scopesSubagents, timeBounds, type Node, type Query } from "../query/where.ts";
 import { viewQuery, ViewError } from "../query/views.ts";
+import { resolveWhereRefs } from "../query/refs.ts";
 import { fitAnswer, pageIndex, pageRange, pageStep } from "./replay-page.ts";
 import { toolText, ToolError, type ToolDef } from "./protocol.ts";
 import { judgeTools } from "../judge/mcp.ts";
@@ -262,12 +263,12 @@ function cursorArg(a: Obj): number {
   return Number(c);
 }
 
-/** The `where` argument, parsed; a bad query is a tool error naming where it broke. */
-function whereArg(a: Obj, now: number): Query | undefined {
+/** The `where` argument, parsed, with each view:<name> in it resolved; a bad query is a tool error naming where it broke. */
+async function whereArg(a: Obj, now: number, index: IndexStore): Promise<Query | undefined> {
   const raw = strArg(a, "where");
   if (raw === undefined) return undefined;
   try {
-    return parseWhere(raw, { now });
+    return await resolveWhereRefs(index, parseWhere(raw, { now }), { now });
   } catch (e) {
     throw queryToolError(e);
   }
@@ -833,9 +834,9 @@ function toolDefs(): PagedTool[] {
       annotations: READ,
       async run(a, c) {
         const ctx = await c.store();
-        const typed = whereArg(a, c.now());
+        const typed = await whereArg(a, c.now(), ctx.index);
         const viewName = strArg(a, "view");
-        const where = viewName === undefined ? typed : await viewQuery(ctx.index, viewName, typed, { now: c.now() }).then((r) => r.query, (e) => Promise.reject(viewToolError(e)));
+        const where = viewName === undefined ? typed : await viewQuery(ctx.index, viewName, typed, { now: c.now() }).then((r) => resolveWhereRefs(ctx.index, r.query, { now: c.now() })).catch((e) => Promise.reject(viewToolError(e)));
         // A where that names id:, parent:, is:root or is:child picks subagents itself, as the CLI's --where does.
         const q = query(a, c, { topLevel: a.includeSubagents !== true && !scopesSubagents(where?.root) });
         const flag = strArg(a, "flag");
@@ -1015,7 +1016,7 @@ function toolDefs(): PagedTool[] {
         const project = strArg(a, "project");
         // agent picks sessions by the session's agent or host, as sessions_list and `coding.sh search --agent` do:
         // a Claude Code session hosted by T3 Code matches claude-code and t3code.
-        const userWhere = whereArg(a, c.now());
+        const userWhere = await whereArg(a, c.now(), ctx.index);
         const where = agent ? agentWhere(agent, userWhere) : userWhere;
         const opts = { limit: offset + limit + 1, ...(project ? { project } : {}) };
         const text = strArg(a, "query") ?? "";
@@ -1204,7 +1205,7 @@ function toolDefs(): PagedTool[] {
       async run(a, c) {
         const ctx = await c.store();
         const q = query(a, c, { sinceDefault: "7d", topLevel: false });
-        const where = whereArg(a, c.now());
+        const where = await whereArg(a, c.now(), ctx.index);
         if (where) q.query = where;
         const r = await usage(ctx.index, q, (strArg(a, "groupBy") ?? "day") as UsageGroup, numArg(a, "limit", 31), { baseline: a.baseline === true }).catch((e) => Promise.reject(queryToolError(e)));
         const ignored = ignoredDirectives(where, "usage orders its groups and topSessions itself, and the limit argument sets the groups");
