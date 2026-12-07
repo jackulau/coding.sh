@@ -128,6 +128,13 @@ function clearEvidence(dir: string): void {
 }
 
 /** The command as the user ran it with --force added, each word quoted for the shell. `fallback`: the words when the argv is not known. */
+/** A file another program holds open (Windows refuses to replace it) as an error that says so. */
+function inUse(e: unknown, dir: string, again: string): unknown {
+  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") return e;
+  return new CliError(`Can't replace the export in ${dir}: another program has one of its files open`, { reason: "file_in_use", next: ["Close it, then run again:", again] });
+}
+
 function forceCommand(c: CommandContext, fallback: string[]): string {
   const words = (c.argv ?? ["export", ...fallback]).filter((w) => w !== "--force");
   return ["coding.sh", ...words.map(shellQuote), "--force"].join(" ");
@@ -275,16 +282,36 @@ export async function run(c: CommandContext): Promise<number> {
           exported: r.exported,
           skipped: r.skipped,
         };
+        // The old manifest moves aside first and comes back if the lines can't be replaced (on Windows,
+        // a program holding trajectories.jsonl open stops the rename): there is never a manifest that
+        // describes other lines, and a failed run leaves the earlier export as it was.
+        const aside = temp(`${MANIFEST_FILE}.old`);
+        let moved = false;
+        let replaced = false;
         try {
           writeFileSync(manifestAt!, `${JSON.stringify(body, null, 2)}\n`);
-          // The old manifest goes first: between the renames there is no manifest, never a wrong one.
-          rmSync(manifest!, { force: true });
-          renameSync(linesAt!, file!);
+          if (existsSync(manifest!)) {
+            renameSync(manifest!, aside);
+            moved = true;
+          }
+          try {
+            renameSync(linesAt!, file!);
+            replaced = true;
+          } catch (e) {
+            if (moved) {
+              renameSync(aside, manifest!);
+              moved = false;
+            }
+            throw e;
+          }
           renameSync(manifestAt!, manifest!);
         } catch (e) {
           dropTemps();
-          throw e;
+          // Once the lines are new, the old manifest would describe other lines.
+          if (moved && replaced) rmSync(aside, { force: true });
+          throw inUse(e, outDir, forceCommand(c, ["trajectories", "--out", outFile!]));
         }
+        rmSync(aside, { force: true });
       }
       // JSON.stringify drops the undefined fields: no manifest without a directory, no seed without --sample.
       if (c.out.json) c.out.data({ outcome: "written", path: file, manifest, format, exported: r.exported.length, cut_fields: r.cut_fields, skipped: r.skipped, seed, matched: seed !== undefined ? matched : undefined });

@@ -276,6 +276,20 @@ describe("--out DIR over an earlier export", () => {
     assert.deepEqual(["manifest.json", "trajectories.jsonl"].map((f) => readFileSync(join(dir, f))), before);
     assert.deepEqual(readdirSync(dir).sort(), [`.trajectories.jsonl.${process.pid}.tmp`, "manifest.json", "trajectories.jsonl"]);
   });
+
+  test("a forced run that can't put its lines in place keeps the earlier manifest and leaves no temporary file", async () => {
+    const dir = fresh("rename-fails");
+    await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out: `${dir}/` } });
+    const manifest = readFileSync(join(dir, "manifest.json"));
+    // A non-empty directory where the lines go: the rename fails on every OS, as an open file does on Windows.
+    rmSync(join(dir, "trajectories.jsonl"));
+    mkdirSync(join(dir, "trajectories.jsonl"));
+    writeFileSync(join(dir, "trajectories.jsonl", "keep"), "x");
+    const forced = await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out: `${dir}/`, where: "agent:codex", force: true } });
+    assert.ok(forced.error, "the run fails");
+    assert.deepEqual(readFileSync(join(dir, "manifest.json")), manifest);
+    assert.deepEqual(readdirSync(dir).sort(), ["manifest.json", "trajectories.jsonl"]);
+  });
 });
 
 describe("the manifest's time range", () => {
