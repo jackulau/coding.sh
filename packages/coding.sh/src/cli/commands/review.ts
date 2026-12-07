@@ -1,13 +1,17 @@
-// coding.sh review create <queue> --where <q> --config <name>[,<name>...] [--sample n [--stratify <label>]] [--assign <name>]
+// coding.sh review create <queue> --where <q> --config <name>[,<name>...] [--grain session|turn] [--sample n [--stratify <label>]] [--assign <name>]
 //                  | list | status <queue> | next <queue> | done <queue> <item> <value>|<name>=<value>... | skip <queue> <item>
 //
-// A review queue (src/scores/review.ts): the sessions a query matched, scored by hand one at
-// a time with one or more score configs. done writes human scores through addScore, the path
-// `coding.sh score add` takes, so a value that does not fit its config is refused (exit 2).
+// A review queue (src/scores/review.ts): the sessions a query matched, or with --grain turn their
+// turns, scored by hand one at a time with one or more score configs. done writes human scores
+// through addScore, the path `coding.sh score add` takes, so a value that does not fit its config
+// is refused (exit 2). A turn's score is on its opening prompt event, as judge label --grain turn's.
+import type { Context } from "../../core/context.ts";
+import type { ReviewItem } from "../../core/types.ts";
 import { QueryError } from "../../query/where.ts";
 import { shortener } from "../../core/session-ref.ts";
+import type { Session } from "../../schema/index.ts";
 import { cliError as scoreCliError, readValue } from "../../scores/cli.ts";
-import { completeItem, completeItemMulti, configValues, createQueue, getQueue, listQueues, nextItem, queueConfigs, queueStatus, ReviewError, skipItem, type NextItem } from "../../scores/review.ts";
+import { completeItem, completeItemMulti, configValues, createQueue, getQueue, listQueues, nextItem, queueConfigs, queueStatus, ReviewError, skipItem, type NextItem, type NextOptions, type QueueTurn } from "../../scores/review.ts";
 import { addScore, listScoreConfigs, ScoreError, whoami } from "../../scores/scores.ts";
 import { positiveInt, shellQuote, UsageError } from "../args.ts";
 import { list as listFlag, queryCliError, str, withContext } from "../common.ts";
@@ -50,6 +54,27 @@ const fail = (raw?: string, config?: string, env?: NodeJS.ProcessEnv) => (e: unk
 /** A queue's next item, its command named for the user's shell, as --json prints it. */
 const shown = (c: CommandContext, it: NextItem | undefined) => (it ? { ...it, command: c.out.command(it.command) } : null);
 
+// Loaded when called, not at the top: judge-label.ts brings the model clients with it.
+
+/** Each turn of the sessions that opens with a prompt, from the turns view (judge-label.ts turnRefs). */
+const queueTurns = (ctx: Context) => async (sessions: readonly Session[]): Promise<QueueTurn[]> => {
+  const { turnRefs } = await import("./judge-label.ts");
+  return (await turnRefs(ctx, sessions, "review create")).map((r) => ({ sessionId: r.session.id, turn: r.turn ?? 0, promptId: r.targetId }));
+};
+
+/** The number of the turn a prompt event opens, from the turns view (NextOptions.turnOf); a store without one throws. */
+export function turnOfPrompt(ctx: Context): NonNullable<NextOptions["turnOf"]> {
+  return async (sessionId, promptId) => {
+    const s = await ctx.index.getSession(sessionId);
+    if (!s) return undefined;
+    const { turnPrompts } = await import("./judge-label.ts");
+    return (await turnPrompts(ctx, [s], "review next")).get(sessionId)?.find((t) => t.promptId === promptId)?.turn;
+  };
+}
+
+/** The next item of a queue, with a turn's number when the store has a turns view. */
+const nextOf = (ctx: Context, name: string): Promise<NextItem | undefined> => nextItem(ctx.index, name, { turnOf: turnOfPrompt(ctx) });
+
 export async function run(c: CommandContext): Promise<number> {
   switch (c.action) {
     case "create":
@@ -78,25 +103,28 @@ async function create(c: CommandContext): Promise<number> {
   const configs: string[] = [];
   for (const cfg of rawConfigs) if (!configs.includes(cfg)) configs.push(cfg);
   if (!configs.length) throw new UsageError("--config is required: one or more score configs every item is scored with (coding.sh score configs)", { reason: "missing_value" });
+  const grain = str(c.flags.grain) === "turn" ? "turn" : "session";
+  const unit = grain === "turn" ? "turn" : "session";
   const sample = positiveInt(c.flags.sample, "sample");
   const stratify = str(c.flags.stratify)?.trim();
   if (c.flags.stratify !== undefined && !stratify) throw new UsageError("--stratify needs the name of a judge label, e.g. --stratify task-type", { reason: "missing_value" });
-  if (stratify !== undefined && sample === undefined) throw new UsageError("--stratify needs --sample <n>: how many sessions to pick across the label's categories", { reason: "missing_value" });
+  if (stratify !== undefined && sample === undefined) throw new UsageError(`--stratify needs --sample <n>: how many ${unit}s to pick across the label's categories`, { reason: "missing_value" });
   const assign = str(c.flags.assign);
   if (assign !== undefined && !assign.trim()) throw new UsageError("--assign needs a name", { reason: "missing_value" });
   return withContext(c, async (ctx) => {
-    const r = await createQueue(ctx.index, { name, where, configs, sample, stratify, assign: assign?.trim() }).catch(fail(where.trim(), configs[0], c.env));
+    const turns = grain === "turn" ? queueTurns(ctx) : undefined;
+    const r = await createQueue(ctx.index, { name, where, configs, grain, turns, sample, stratify, assign: assign?.trim() }).catch(fail(where.trim(), configs[0], c.env));
     if (out.json) {
       out.data(r.strata ? { queue: r.queue, total: r.items.length, matched: r.matched, strata: r.strata } : { queue: r.queue, total: r.items.length, matched: r.matched });
       return 0;
     }
     const of = r.items.length < r.matched ? ` (of ${r.matched} matching)` : "";
     const cfgLabel = r.queue.configs ? r.queue.configs.join(", ") : r.queue.config;
-    out.ok(`Made review queue ${r.queue.name}: ${plural(r.items.length, "session")}${of}, scored with ${cfgLabel}${assign ? `, for ${assign.trim()}` : ""}`);
+    out.ok(`Made review queue ${r.queue.name}: ${plural(r.items.length, unit)}${of}, scored with ${cfgLabel}${assign ? `, for ${assign.trim()}` : ""}`);
     if (r.strata) {
       const st = r.strata;
       out.print(`  By the judge's ${st.label}: ${Object.entries(st.categories).map(([k, v]) => `${k} ${v.picked} of ${v.matched}`).join(", ")}`);
-      const left = [st.abstained ? `${st.abstained} the judge abstained on` : "", st.unlabelled ? `${plural(st.unlabelled, "session")} without the label` : ""].filter(Boolean);
+      const left = [st.abstained ? `${st.abstained} the judge abstained on` : "", st.unlabelled ? `${plural(st.unlabelled, unit)} without the label` : ""].filter(Boolean);
       if (left.length) out.note(`Left out: ${left.join(", ")}`);
     }
     out.next("Review the first one", `coding.sh review next ${r.queue.name}`);
@@ -146,7 +174,7 @@ async function next(c: CommandContext): Promise<number> {
   const { out } = c;
   const name = c.positionals[0]!;
   return withContext(c, async (ctx) => {
-    const it = await nextItem(ctx.index, name).catch(fail());
+    const it = await nextOf(ctx, name).catch(fail());
     if (out.json) {
       out.data({ next: shown(c, it) });
       return 0;
@@ -157,14 +185,16 @@ async function next(c: CommandContext): Promise<number> {
       return 0;
     }
     // The session by a reference that opens it when pasted (core/session-ref.ts): a full id can need quoting, or be `latest`.
-    const session = (await shortener(ctx.index))(it.targetId);
+    const session = (await shortener(ctx.index))(it.sessionId ?? it.targetId);
     out.print(`Item ${it.item} of ${name} (${plural(it.pending, "pending item")})`);
     out.print(`  session  ${session}`);
+    if (it.target === "event") out.print(`  turn     ${it.turn !== undefined ? `${it.turn}, ` : ""}event ${it.targetId}`);
+    if (it.prompt !== undefined) out.print(`  prompt   ${it.prompt.replace(/\s+/g, " ").trim().slice(0, 200)}`);
     if (it.agent) out.print(`  agent    ${it.agent}`);
     if (it.title) out.print(`  title    ${it.title.replace(/[\r\n\t]+/g, " ").slice(0, 120)}`);
     if (it.flags.length) out.print(`  flags    ${it.flags.join(", ")}`);
     if (it.assignee) out.print(`  for      ${it.assignee}`);
-    out.next("Read it", `coding.sh show ${shellQuote(session)}`);
+    out.next(it.target === "event" ? "Read its session" : "Read it", `coding.sh show ${shellQuote(session)}`);
     const scoreHint = it.configs ? it.configs.map((cfg) => `${cfg.name}: ${cfg.values}`).join("; ") : `${it.config}: ${it.values}`;
     out.next(`Score it (${scoreHint})`, it.command);
     return 0;
@@ -189,13 +219,12 @@ async function done(c: CommandContext): Promise<number> {
         return (await addScore(ctx.index, { ...body, value }, { by, source: "human", now })).score;
       };
       const r = await completeItem(ctx.index, name, item, raw, write, { comment, now }).catch(fail());
-      const after = await nextItem(ctx.index, name).catch(fail());
+      const after = await nextOf(ctx, name).catch(fail());
       if (out.json) {
         out.data({ item: r.item, score: r.score, next: shown(c, after) });
         return 0;
       }
-      const session = (await shortener(ctx.index))(r.item.targetId);
-      out.ok(`Scored item ${r.item.id} of ${name}: ${r.score.name} = ${String(r.score.value)} on session ${session}`);
+      out.ok(`Scored item ${r.item.id} of ${name}: ${r.score.name} = ${String(r.score.value)} on ${await itemText(ctx, r.item)}`);
       if (after) out.next(`Next: item ${after.item} (${after.config}: ${configValues(configs.find((x) => x.name === after.config))})`, `coding.sh review next ${name}`);
       else out.note(`Review queue ${name} is done`);
       return 0;
@@ -218,14 +247,13 @@ async function done(c: CommandContext): Promise<number> {
     }
     const write = async (body: Record<string, unknown>) => (await addScore(ctx.index, body, { by, source: "human", now })).score;
     const r = await completeItemMulti(ctx.index, name, item, parsed, write, { comment, now }).catch(fail());
-    const after = await nextItem(ctx.index, name).catch(fail());
+    const after = await nextOf(ctx, name).catch(fail());
     if (out.json) {
       out.data({ item: r.item, score: r.score, scores: r.scores, next: shown(c, after) });
       return 0;
     }
-    const session = (await shortener(ctx.index))(r.item.targetId);
     const summary = r.scores.map((s) => `${s.name} = ${String(s.value)}`).join(", ");
-    out.ok(`Scored item ${r.item.id} of ${name}: ${summary} on session ${session}`);
+    out.ok(`Scored item ${r.item.id} of ${name}: ${summary} on ${await itemText(ctx, r.item)}`);
     if (after) {
       const afterHint = after.configs ? after.configs.map((cfg) => `${cfg.name}: ${cfg.values}`).join("; ") : `${after.config}: ${after.values}`;
       out.next(`Next: item ${after.item} (${afterHint})`, `coding.sh review next ${name}`);
@@ -239,7 +267,7 @@ async function skip(c: CommandContext): Promise<number> {
   const [name, item] = c.positionals as [string, string];
   return withContext(c, async (ctx) => {
     const it = await skipItem(ctx.index, name, item).catch(fail());
-    const after = await nextItem(ctx.index, name).catch(fail());
+    const after = await nextOf(ctx, name).catch(fail());
     if (out.json) {
       out.data({ item: it, next: shown(c, after) });
       return 0;
@@ -249,4 +277,10 @@ async function skip(c: CommandContext): Promise<number> {
     else out.note(`Review queue ${name} is done`);
     return 0;
   });
+}
+
+/** "session <ref>", or for a turn "the prompt event <id> of session <ref>": the session by a reference that opens it when pasted. */
+async function itemText(ctx: Context, it: ReviewItem): Promise<string> {
+  const session = (await shortener(ctx.index))(it.sessionId ?? it.targetId);
+  return it.target === "event" ? `the prompt event ${it.targetId} of session ${session}` : `session ${session}`;
 }

@@ -1842,22 +1842,24 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "review",
     group: "Evaluate",
-    summary: "Queues of sessions to score by hand, one at a time, with one or more score configs",
+    summary: "Queues of sessions or turns to score by hand, one at a time, with one or more score configs",
     actions: [
       {
         name: "create",
-        summary: "Make a queue of the sessions a query matches",
+        summary: "Make a queue of the sessions a query matches, or of their turns",
         args: [{ name: "queue", desc: "The queue's name: 1 to 64 letters, digits, '-', '_' and '.'", required: true }],
         flags: [
           { name: "where", type: "string", dashValue: true, value: "<QUERY>", desc: "The sessions to review, in the --where language (keys: coding.sh sessions --help). A query that does not parse is refused (exit 2)" },
           { name: "config", type: "list", commas: true, value: "<NAMES>", desc: "Score config(s) every item is scored with (repeatable or comma list, e.g. correct,stars; coding.sh score configs); each must exist" },
-          { name: "sample", type: "number", value: "<N>", desc: "Pick N of the matching sessions at random (default: all of them)" },
-          { name: "stratify", type: "string", value: "<LABEL>", desc: "With --sample: split the N evenly across the categories of this judge label (judge label), so rare ones get sessions too; sessions without it, or that the judge abstained on, are left out" },
+          { name: "grain", type: "string", value: "<GRAIN>", choices: ["session", "turn"], desc: "Review whole sessions, or each turn that opens with a prompt. A turn's score goes on its prompt event, where judge label --grain turn puts its label; needs the SQLite store", default: "session" },
+          { name: "sample", type: "number", value: "<N>", desc: "Pick N of the matching sessions (or turns) at random (default: all of them)" },
+          { name: "stratify", type: "string", value: "<LABEL>", desc: "With --sample: split the N evenly across the categories of this judge label (judge label), so rare ones get items too; items without it, or that the judge abstained on, are left out" },
           { name: "assign", type: "string", value: "<NAME>", desc: "Every item is for this person or serve read key name: on serve, only the key with that name sees it, while the CLI sees every item" },
         ],
         examples: [
           "coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20",
           "coding.sh review create task-type-check --where 'has:score.task-type@judge' --config task-type --sample 30 --stratify task-type",
+          "coding.sh review create intent-check --grain turn --where 'has:score.intent@judge' --config intent --sample 30 --stratify intent",
           "coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice",
         ],
       },
@@ -1870,7 +1872,7 @@ export const COMMANDS: CommandSpec[] = [
       },
       {
         name: "next",
-        summary: "The next pending item: its session, title, agent and flags, and the command that scores it",
+        summary: "The next pending item: its session, title, agent and flags (a turn's number and prompt too), and the command that scores it",
         args: [{ name: "queue", desc: "The queue's name (review list)", required: true }],
         examples: ["coding.sh review next codex-flagged"],
       },
@@ -1879,7 +1881,7 @@ export const COMMANDS: CommandSpec[] = [
         summary: "Score an item with the queue's config(s) and mark it done (doing it again replaces the score)",
         args: [
           { name: "queue", desc: "The queue's name", required: true },
-          { name: "item", desc: "The item's number (review next), or its session: its id or the reference review next prints", required: true },
+          { name: "item", desc: "The item's number (review next), or its session: its id or the reference review next prints. In a queue of turns: the number, or the prompt's event id", required: true },
           { name: "value", desc: "The score value for a single-config queue, or <config>=<value> pairs for a multi-config queue", required: true, variadic: true },
         ],
         flags: [{ name: "comment", type: "string", value: "<TEXT>", desc: "Why this score" }],
@@ -1893,7 +1895,7 @@ export const COMMANDS: CommandSpec[] = [
         summary: "Skip an item; it is counted as skipped and never comes up again",
         args: [
           { name: "queue", desc: "The queue's name", required: true },
-          { name: "item", desc: "The item's number (review next), or its session: its id or the reference review next prints", required: true },
+          { name: "item", desc: "The item's number (review next), or its session: its id or the reference review next prints. In a queue of turns: the number, or the prompt's event id", required: true },
         ],
         examples: ["coding.sh review skip codex-flagged 2"],
       },
@@ -1901,7 +1903,8 @@ export const COMMANDS: CommandSpec[] = [
     examples: ["coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20", "coding.sh review next codex-flagged", "coding.sh review done codex-flagged 1 true"],
     notes: [
       "The items are the sessions the query matched when the queue was made, as sessions --where lists them: root sessions unless the query names subagents, empty sessions left out, at most 5000.",
-      "done writes a human score with the queue's config name on the item's session, as score add does: a value the config does not allow is refused (exit 2), and judge calibrate reads the boolean ones as labels.",
+      "With --grain turn the items are those sessions' turns that open with a prompt (the turns view of the SQLite index). A score.<name> term of --where is checked against each turn's own labels, as dataset add --grain turn does.",
+      "done writes a human score with the queue's config name on the item's session, or on a turn's prompt event, as score add does: a value the config does not allow is refused (exit 2), and judge calibrate reads the boolean ones as labels.",
       "Queues live in the local index (SQLite or memory); a store plugin without them (postgres, clickhouse) exits 1. The viewer and serve take the same queues at /api/review.",
     ],
     load: () => import("./commands/review.ts"),

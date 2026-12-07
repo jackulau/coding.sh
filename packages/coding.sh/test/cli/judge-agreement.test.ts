@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import type { FlagValue } from "../../src/cli/args.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
+import { openQueue } from "../../src/cli/commands/judge-agreement.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
 import * as review from "../../src/cli/commands/review.ts";
 import type { AgentEvent, IndexStore, Session } from "../../src/core/types.ts";
@@ -197,6 +198,77 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.equal(one.json.verdict, "undefined");
     assert.equal(one.json.kappa, undefined);
     assert.equal(one.json.agreement, 1);
+  });
+
+  test("turn labels: the check is a stratified review queue of turns, labelled on each turn's prompt", async () => {
+    // 8 sessions of two turns: each opens with a crash (bug), then asks for a widget (feature) or about the cache (question).
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    const ev = (id: string, n: number, kind: AgentEvent["kind"], text: string): AgentEvent => ({ id: `${id}-e${n}`, v: 0, sessionId: id, ts: T0 + n * 1000, agent: "claude-code", kind, payload: { text } });
+    for (let i = 1; i <= 8; i++) {
+      const id = `t${i}`;
+      sessions.push(mkSession(id, T0 + i * 60_000));
+      events.push(ev(id, 1, "user.message", `fix the crash in module ${i}`), ev(id, 2, "assistant.message", "done"));
+      events.push(ev(id, 3, "user.message", i <= 4 ? `build a widget for page ${i}` : `how does the cache work in module ${i}`), ev(id, 4, "assistant.message", "done"));
+    }
+    await sb.seed(sessions, events);
+    const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: ["bug", "feature", "question"], grain: "turn", "max-usd": 1 }, json: true });
+    assert.equal(judged.error, undefined, String(judged.error));
+    assert.deepEqual(judged.json.counts, { bug: 8, feature: 4, question: 4, abstained: 0 });
+
+    // The plan is a review queue of turns, stratified by the label, not a SQL sample and score add.
+    const none = await agreement(sb, ["kind"], { grain: "turn" });
+    assert.equal(none.error, undefined, String(none.error));
+    assert.deepEqual([none.json.grain, none.json.judged, none.json.n, none.json.verdict], ["turn", 16, 0, "too-few"]);
+    assert.equal(none.json.next.length, 4, none.json.next.join("\n"));
+    assert.match(none.json.next[0], /score config kind --type categorical --categories .?bug,feature,question,abstained.?$/);
+    assert.match(none.json.next[1], /review create kind-check --grain turn --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/);
+    assert.match(none.json.next[2], /review next kind-check$/);
+    assert.match(none.json.next[3], /judge agreement kind --grain turn$/);
+    assert.doesNotMatch(none.json.next.join("\n"), /event:<EVENT>| sql /);
+    assert.ok(judged.json.next.some((x: string) => /review create kind-check --grain turn .*--stratify kind$/.test(x)), judged.json.next.join("\n"));
+
+    const cfg = await runCmd(score, sb, { action: "config", positionals: ["kind"], flags: { type: "categorical", categories: ["bug,feature,question,abstained"] } });
+    assert.equal(cfg.error, undefined, String(cfg.error));
+    const made = await runCmd(review, sb, { action: "create", positionals: ["kind-check"], flags: { where: "has:score.kind@judge", config: "kind", grain: "turn", sample: 9, stratify: "kind" } });
+    assert.equal(made.error, undefined, String(made.error));
+    assert.match(made.stderr + made.stdout, /Made review queue kind-check: 9 turns \(of 16 matching\)/);
+    assert.match(made.stderr + made.stdout, /bug 3 of 8, feature 3 of 4, question 3 of 4/);
+    // With the queue made, the turn plan goes on with it; a session plan for the label would not.
+    const started = await agreement(sb, ["kind"], { grain: "turn" });
+    assert.match(started.json.next[0], /review next kind-check$/);
+    assert.match(started.json.next[1], /judge agreement kind --grain turn$/);
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      assert.equal(await openQueue(index, "kind", "session"), undefined);
+      assert.equal(await openQueue(index, "kind", "turn"), "kind-check");
+    } finally {
+      await index.close();
+    }
+
+    // A person labels each turn from the prompt review next shows; to them a cache question is a feature.
+    let done = 0;
+    for (;;) {
+      const r = await runCmd(review, sb, { action: "next", positionals: ["kind-check"], json: true });
+      assert.equal(r.error, undefined, String(r.error));
+      const it = r.json.next;
+      if (!it) break;
+      assert.equal(it.target, "event");
+      assert.equal(it.turn, it.targetId.endsWith("-e1") ? 1 : 2, it.targetId);
+      const value = /crash/.test(it.prompt) ? "bug" : "feature";
+      const d = await runCmd(review, sb, { action: "done", positionals: ["kind-check", String(it.item), value], json: true });
+      assert.equal(d.error, undefined, String(d.error));
+      assert.deepEqual([d.json.score.target, d.json.score.targetId], ["event", it.targetId]);
+      done++;
+    }
+    assert.equal(done, 9);
+    const after = await agreement(sb, ["kind"], { grain: "turn", "min-n": 5 });
+    assert.equal(after.error, undefined, String(after.error));
+    assert.deepEqual([after.json.judged, after.json.n, after.json.people], [16, 9, 1]);
+    assert.deepEqual(
+      after.json.confusions.map((x: { judge: string; human: string; count: number }) => [x.judge, x.human, x.count]),
+      [["question", "feature", 3]],
+    );
   });
 
   test("labels on the other grain, an unknown name and bad flags", async () => {

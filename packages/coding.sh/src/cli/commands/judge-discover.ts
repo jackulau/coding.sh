@@ -50,7 +50,7 @@ import type { ChatRequest, ChatResponse } from "../../judge/providers.ts";
 import { hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, readIngest, str, withContext } from "../common.ts";
-import { cliCommand, quoteArg } from "../next-steps.ts";
+import { cliCommand } from "../next-steps.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { findItems, itemOf, pickProvider, readItemsPlan, type ItemRef, type ItemsPlan, type LabelDeps } from "./judge-label.ts";
@@ -161,17 +161,15 @@ async function noNotes(c: CommandContext, index: IndexStore, plan: ItemsPlan, no
       : ` ${plural(elsewhere, "note")} named ${notes} ${elsewhere === 1 ? "is" : "are"} on these sessions as a whole: leave out --grain turn to group them.`;
   let message = `No notes named ${notes} are on the ${plural(matched, what)} ${JSON.stringify(plan.where)} matches, so there is nothing to group.${other} A note is a text score, or a score's comment, that a person writes while reviewing.`;
   let next: string[];
-  if (plan.grain === "turn") {
-    next = ["Note a turn by scoring its opening prompt event:", `${cliCommand(c.env, ["score", "add"])} event:<EVENT> ${quoteArg(notes, c.env)} ${write}${config ? "" : " --type text"}`];
-  } else {
-    const queue = await notesQueue(index, notes);
-    const create = cliCommand(c.env, ["review", "create", queue, "--where", plan.where, "--config", notes, "--sample", String(REVIEW_SAMPLE)]);
-    const done = `${cliCommand(c.env, ["review", "done", queue])} <ITEM> ${write}`;
-    if (config) next = [create, done];
-    else {
-      next = [cliCommand(c.env, ["score", "config", notes, "--type", "text"]), create];
-      message += ` Then write a note on each item with ${done}`;
-    }
+  // A queue of turns (--grain turn) puts each note on the turn's opening prompt event.
+  const queue = await notesQueue(index, notes);
+  const turn = plan.grain === "turn" ? ["--grain", "turn"] : [];
+  const create = cliCommand(c.env, ["review", "create", queue, ...turn, "--where", plan.where, "--config", notes, "--sample", String(REVIEW_SAMPLE)]);
+  const done = `${cliCommand(c.env, ["review", "done", queue])} <ITEM> ${write}`;
+  if (config) next = [create, done];
+  else {
+    next = [cliCommand(c.env, ["score", "config", notes, "--type", "text"]), create];
+    message += ` Then write a note on each item with ${done}`;
   }
   return new CliError(message, { reason: "not_found", next });
 }

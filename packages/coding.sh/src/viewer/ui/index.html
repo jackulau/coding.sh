@@ -1751,6 +1751,8 @@ a.wfg-bar:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .review-chat .chat-turn { max-width: none; }
 .review-chat .chat-work { box-shadow: none; padding-left: 0; }
 .review-chat > .note { padding: 0 0 1rem; }
+.review-chat > .note:first-child { padding: 0.85rem 0 0; }
+.review-chat .chat-turn.is-item { box-shadow: inset 2px 0 0 var(--text-2); padding-left: 0.75rem; }
 .review-score.is-keyed { box-shadow: inset 2px 0 0 var(--text-2); padding-left: 0.6rem; margin-left: -0.6rem; }
 @media (min-width: 1024px) {
   .review-item.has-session { grid-template-columns: minmax(0, 1fr) minmax(19rem, 24rem); }
@@ -9654,9 +9656,11 @@ function reviewControl(cfg, values, idx, nameFallback) {
 }
 /**
  * The item's conversation, drawn as the session page's Chat view draws it: each prompt, one line for
- * the steps that followed, then the replies. From the first page of events (`events`, expanded rows).
+ * the steps that followed, then the replies. From one page of events (`events`, expanded rows): the
+ * first, or for a turn's item (`turn`: {id, number, offset}) the page that holds its prompt, which is
+ * marked. A later page can't count the prompts before it, so its prompts go unnumbered.
  */
-function reviewChat(events, s) {
+function reviewChat(events, s, turn) {
   const items = buildTimeline(events);
   const info = items.map((it) => ({ tool: it.type === "tool" ? String(((it.start || it.end).payload || {}).tool || "") : "", v: itemView(it) }));
   const t0 = s && dateMs(s.startedAt) !== undefined ? s.startedAt : items.length ? items[0].ts : 0;
@@ -9664,10 +9668,12 @@ function reviewChat(events, s) {
   items.forEach((it, i) => { if (i === 0 || it.type === "user.message") starts.push(i); });
   const turns = [];
   let prompts = 0;
+  const numbered = !turn || !turn.offset;
   starts.forEach((from, k) => {
     const to = k + 1 < starts.length ? starts[k + 1] : items.length;
     const prompt = items[from].type === "user.message";
     if (prompt) prompts++;
+    const mine = !!turn && prompt && items[from].id === turn.id;
     const replies = [];
     let work = 0, lifecycle = 0, fails = 0;
     for (let i = from; i < to; i++) {
@@ -9678,8 +9684,9 @@ function reviewChat(events, s) {
     }
     // Before the first prompt, a session that only started has nothing to read.
     if (!prompt && !replies.length && work === lifecycle) return;
-    turns.push(h("section", { class: "chat-turn", "aria-label": prompt ? "Prompt " + prompts : "Before the first prompt" },
-      prompt ? chatMessage(items[from], "Prompt " + prompts, t0) : null,
+    const who = mine ? (turn.number !== undefined ? "Turn " + turn.number : "This turn") : numbered ? "Prompt " + prompts : "Prompt";
+    turns.push(h("section", { class: "chat-turn" + (mine ? " is-item" : ""), "aria-label": !prompt ? "Before the first prompt" : mine ? who + ", the one to label" : who, "data-event": mine ? turn.id : null },
+      prompt ? chatMessage(items[from], who, t0) : null,
       work ? chatWorkLine(work, stepWords(items, from, to, (j) => info[j]), fails) : null,
       replies));
   });
@@ -9695,17 +9702,20 @@ function reviewScoreValue(v) {
  * one of the queue's configs (a judge's, another person's) stay hidden, so they do not sway the
  * answer; the page says how many it hides. `extra.events` and `extra.scores` are null when they did not load.
  */
-function reviewSessionPane(s, extra, names, href) {
+function reviewSessionPane(s, extra, names, href, turn) {
   const scores = extra.scores || [];
   const hidden = scores.filter((x) => names.includes(x.name));
   const shown = scores.filter((x) => !names.includes(x.name) && x.name !== "comment");
   const hiddenNames = [...new Set(hidden.map((x) => x.name))];
-  const chat = extra.events ? reviewChat(extra.events.items || [], s) : null;
+  const chat = extra.events ? reviewChat(extra.events.items || [], s, turn) : null;
   const MAX_SHOWN = 20;
+  // A later page of events: where it sits in the session, above its first turn.
+  const off = (extra.events && extra.events.offset) || 0;
+  const span = chat && off ? "events " + fmtNum(off + 1) + " to " + fmtNum(off + (extra.events.items || []).length) : "";
   return h("div", { class: "panel review-session" },
     h("div", { class: "review-session-head" },
       h("h3", { id: "rv-chat-h" }, "Conversation"),
-      chat ? h("span", { class: "meta" }, plural(chat.prompts, "prompt") + " · " + plural(chat.steps, "step")) : null),
+      chat ? h("span", { class: "meta" }, (span ? span + " · " : "") + plural(chat.prompts, "prompt") + " · " + plural(chat.steps, "step")) : null),
     hidden.length ? h("p", { class: "meta review-blind" }, plural(hidden.length, "score") + " named " + hiddenNames.join(", ") + (hidden.length === 1 ? " is hidden while you label, so it does not sway your answer." : " are hidden while you label, so they do not sway your answer.")) : null,
     shown.length ? h("div", { class: "review-other" }, h("h3", null, "Other scores"),
       h("ul", null, shown.slice(0, MAX_SHOWN).map((x) => h("li", { "data-score-name": x.name },
@@ -9714,8 +9724,10 @@ function reviewSessionPane(s, extra, names, href) {
       shown.length > MAX_SHOWN ? h("p", { class: "meta" }, fmtNum(shown.length - MAX_SHOWN) + " more on the session page") : null) : null,
     !chat ? h("p", { class: "note" }, "The conversation did not load. Open the session to read it.")
       : !chat.turns.length ? h("p", { class: "note" }, "This session has no prompts or replies to show.")
-      : h("div", { class: "review-chat", tabindex: "0", role: "region", "aria-labelledby": "rv-chat-h" }, chat.turns,
-          extra.events.hasMore ? h("p", { class: "note" }, "This is the first " + fmtNum(EVENTS_PAGE) + " events. ", href ? h("a", { href }, "Open the session") : null, href ? " for the rest." : null) : null));
+      : h("div", { class: "review-chat", tabindex: "0", role: "region", "aria-labelledby": "rv-chat-h" },
+          off ? h("p", { class: "note" }, "These are " + span + ", the page that holds this turn. ", href ? h("a", { href }, "Open the session") : null, href ? " for the rest." : null) : null,
+          chat.turns,
+          !off && extra.events.hasMore ? h("p", { class: "note" }, "This is the first " + fmtNum(EVENTS_PAGE) + " events. ", href ? h("a", { href }, "Open the session") : null, href ? " for the rest." : null) : null));
 }
 async function showReviewQueue(seq, name) {
   const keys = { scope: "review", actions: {} };
@@ -9814,13 +9826,15 @@ async function showReviewQueue(seq, name) {
     form.addEventListener("focusin", mark);
     form.addEventListener("focusout", () => setTimeout(mark));
     mark();
-    const pane = it.sessionId ? reviewSessionPane(s, extra, specs.map((x) => x.name), href) : null;
+    const turn = it.target === "event" ? { id: it.targetId, number: it.turn, offset: (extra.events && extra.events.offset) || 0 } : null;
+    const pane = it.sessionId ? reviewSessionPane(s, extra, specs.map((x) => x.name), href, turn) : null;
     return h("article", { class: "review-item" + (pane ? " has-session" : ""), "aria-labelledby": "rv-title", "data-item": String(it.item) },
       h("div", { class: "review-item-top" },
         h("div", { class: "review-item-head" },
           h("h2", { id: "rv-title" }, href ? h("a", { href }, oneLine(it.title || (s && s.title)) || "Untitled session") : it.targetId),
           h("span", { class: "meta" }, "Item " + it.item + " · " + plural(it.pending, "item") + " to go")),
         h("p", { class: "meta review-facts" },
+          turn ? h("span", { class: "review-turn" }, it.turn !== undefined ? "turn " + it.turn : "one turn") : null,
           agent ? h("span", null, agent) : null,
           repo ? h("span", { class: "truncate", title: repoDir(s) }, repo) : null,
           s && dateMs(s.startedAt) !== undefined ? h("span", { title: fmtLocale(s.startedAt) }, "started " + fmtDate(s.startedAt)) : null,
@@ -9837,10 +9851,12 @@ async function showReviewQueue(seq, name) {
       [st, it, configs] = await Promise.all([api(path), api(path + "/next"), configs || api("/api/score-configs").then((b) => b.items || [])]);
       if (it && it.sessionId) {
         const base = "/api/sessions/" + encodeURIComponent(it.sessionId);
-        // The record, the first page of events and the session's scores; the item shows without any of them.
+        // A turn's item: the page of events that holds its prompt (the server says where it is).
+        const offset = it.target === "event" && typeof it.eventOffset === "number" ? Math.floor(it.eventOffset / EVENTS_PAGE) * EVENTS_PAGE : 0;
+        // The record, that page of events and the session's scores; the item shows without any of them.
         [s, extra.events, extra.scores] = await Promise.all([
           api(sessionRecordPath(it.sessionId), null, true).catch(() => null),
-          api(base + "/events" + qs({ limit: EVENTS_PAGE, rows: 1, missing: "null" }), null, true).then((b) => (b ? expandRows(b) : null), () => null),
+          api(base + "/events" + qs({ limit: EVENTS_PAGE, offset: offset || undefined, rows: 1, missing: "null" }), null, true).then((b) => (b ? expandRows(b) : null), () => null),
           api("/api/scores" + qs({ sessionId: it.sessionId, limit: 500 }), null, true).then((b) => (b && b.items) || [], () => null),
         ]);
       }
@@ -9872,7 +9888,10 @@ async function showReviewQueue(seq, name) {
       return;
     }
     swap(slot, ...noted(item(it, s, configs, extra)));
-    announce((note ? note + " " : "") + "Item " + it.item + ", " + plural(it.pending, "item") + " to go");
+    // A turn's item: its prompt at the top of the conversation, without moving the page.
+    const mark = slot.querySelector(".review-chat .chat-turn.is-item");
+    if (mark) { const box = mark.closest(".review-chat"); box.scrollTop += mark.getBoundingClientRect().top - box.getBoundingClientRect().top; }
+    announce((note ? note + " " : "") + "Item " + it.item + (it.turn !== undefined ? ", turn " + it.turn : "") + ", " + plural(it.pending, "item") + " to go");
   }
   await load();
 }

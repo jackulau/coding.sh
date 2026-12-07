@@ -335,6 +335,23 @@ export interface ItemRef {
 }
 
 /**
+ * Each turn of `sessions` that opens with a prompt, in session order, as items on its prompt
+ * event (turnPrompts). `judge label --grain turn` and `review create --grain turn` both read it.
+ */
+export async function turnRefs(ctx: Context, sessions: readonly Session[], cmd: string): Promise<ItemRef[]> {
+  const prompts = await turnPrompts(ctx, sessions, cmd);
+  return sessions.flatMap((s) => {
+    const turns = prompts.get(s.id) ?? [];
+    return turns.map((t, i) => {
+      const r: ItemRef = { target: "event", targetId: t.promptId, session: s, turn: t.turn };
+      const next = turns[i + 1];
+      if (next) r.nextPromptId = next.promptId;
+      return r;
+    });
+  });
+}
+
+/**
  * The items a query names: each top-level session it matches (subagents too when the query
  * asks for them), or with --grain turn each turn of those that opens with a prompt. Throws
  * not_found when there are none. `all` is every one and `matched` counts them; `refs` is the
@@ -359,16 +376,7 @@ export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan
   let refs: ItemRef[];
   if (plan.grain === "session") refs = found.map((s) => ({ target: "session", targetId: s.id, session: s }));
   else {
-    const prompts = await turnPrompts(ctx, found, cmd);
-    refs = found.flatMap((s) => {
-      const turns = prompts.get(s.id) ?? [];
-      return turns.map((t, i) => {
-        const r: ItemRef = { target: "event", targetId: t.promptId, session: s, turn: t.turn };
-        const next = turns[i + 1];
-        if (next) r.nextPromptId = next.promptId;
-        return r;
-      });
-    });
+    refs = await turnRefs(ctx, found, cmd);
     if (!refs.length) throw new CliError(`The ${plural(found.length, "session")} ${JSON.stringify(plan.where)} matches have no turn that opens with a prompt`, { reason: "not_found", next: ["Use whole sessions instead (leave out --grain turn)"] });
   }
   const all = refs;
@@ -674,7 +682,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
 
     const abstained = counts.get(ABSTAINED) ?? 0;
     // A check already under way (a review queue for this label with items left) goes on; otherwise a new one.
-    const open = plan.grain === "session" ? await openQueue(ctx.index, plan.name) : undefined;
+    const open = await openQueue(ctx.index, plan.name, plan.grain);
     const checkPlan: CheckPlan = { name: plan.name, grain: plan.grain, categories: plan.categories, config: config !== undefined, queue: await checkQueue(ctx.index, plan.name) };
     if (open !== undefined) checkPlan.open = open;
     const steps: { label: string; commands: string[] }[] = [

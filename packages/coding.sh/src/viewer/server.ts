@@ -53,7 +53,7 @@ import { indexAge } from "../core/ingest-health.ts";
 import { ScoreError, whoami } from "../scores/scores.ts";
 import { checkViewName, removeView, saveView, viewStore, ViewError } from "../query/views.ts";
 import { resolveWhereRefs } from "../query/refs.ts";
-import { completeItem, completeItemMulti, getItem, getQueue, listQueues, nextItem, queueStatus, ReviewError, skipItem } from "../scores/review.ts";
+import { completeItem, completeItemMulti, getItem, getQueue, listQueues, nextItem, queueStatus, ReviewError, skipItem, type NextOptions } from "../scores/review.ts";
 
 /** Where /api/star keeps its state: this machine's coding.sh home. `now` is for tests. */
 export interface StarSource {
@@ -106,6 +106,8 @@ export interface ViewerOptions {
    * whole id, and it does not read every id of a team store.
    */
   shortIds?: boolean;
+  /** The number of the turn a prompt event opens, for a review queue of turns (ViewerHandlerOptions.reviewTurnOf). */
+  reviewTurnOf?: NextOptions["turnOf"];
 }
 
 /** Forks behind /api/sessions/<id>/fork: what a fork at step N starts from, and the fork itself. */
@@ -289,6 +291,8 @@ export interface ViewerHandlerOptions {
    * For a viewer of the CLI's own store (startViewer). Default: none; the commands use the id.
    */
   shortIds?: boolean;
+  /** The number of the turn a prompt event opens (the turns view of a SQLite index), which the next item of a queue of turns shows. Default: none. */
+  reviewTurnOf?: NextOptions["turnOf"];
   /** Environment for default scorer identity (CODING_SH_USER, `[user] name`). Default: process.env. */
   env?: NodeJS.ProcessEnv;
   /** Explicit user config file for `[user] name` (default: paths(env).config). */
@@ -324,6 +328,7 @@ export async function createViewerHandler(opts: ViewerHandlerOptions): Promise<V
     fork: opts.fork,
     playground: opts.playground,
     shortIds,
+    reviewTurnOf: opts.reviewTurnOf,
   });
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -457,6 +462,7 @@ export async function startViewer(opts: ViewerOptions): Promise<Viewer> {
     ...(opts.serverRender !== undefined ? { serverRender: opts.serverRender } : {}),
     // By default this viewer reads the CLI's own store, so the shortest reference that opens a session here opens it from the CLI.
     shortIds: opts.shortIds ?? true,
+    reviewTurnOf: opts.reviewTurnOf,
     env: opts.env ?? opts.star?.env,
   });
 
@@ -569,6 +575,7 @@ interface ApiCtx {
   playground?: PlaygroundSource;
   /** The shortest reference to each stored session, when a session record carries one (ViewerHandlerOptions.shortIds). */
   shortIds?: () => Promise<(id: string) => string>;
+  reviewTurnOf?: NextOptions["turnOf"];
 }
 
 /** The index's own experiment methods (sqlite, memory, postgres), or undefined when it has none. */
@@ -1368,7 +1375,7 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       const assignee = ctx.reader;
       const visible = (sid: string) => scoresCtx(ctx).sessionVisible(sid);
       const scope = ctx.project !== undefined ? { visible } : {};
-      const nextFor = (queue: string) => nextItem(ctx.index, queue, { assignee, visible });
+      const nextFor = (queue: string) => nextItem(ctx.index, queue, { assignee, visible, turnOf: ctx.reviewTurnOf });
       try {
         if (id === undefined || id === "") {
           get();

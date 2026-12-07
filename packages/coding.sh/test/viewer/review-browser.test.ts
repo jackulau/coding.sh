@@ -3,16 +3,20 @@
 // the request bodies Done and Skip post, the keys (and none while a box has focus), the finished
 // state on a 204, an API error that keeps what the person typed, and a nav entry that a server
 // without review queues hides. Then the Work page's stage and kind chips and its stage filter,
-// with and without the new fields.
+// with and without the new fields. Last, a queue of turns against a real store: a turn past the
+// first page of events loads that page, is marked and scrolled to, and is labelled on its prompt.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
+import type { AgentEvent } from "../../src/schema/index.ts";
+import { createQueue, type QueueTurn } from "../../src/scores/review.ts";
+import { addScore, addScoreConfig, listScores } from "../../src/scores/scores.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { startViewer, type Viewer } from "../../src/viewer/server.ts";
 import { findChrome, launchBrowser, type Browser, type Page } from "./browser.ts";
-import { FakeBlobs } from "./fakes.ts";
+import { FakeBlobs, session } from "./fakes.ts";
 
 const chrome = findChrome();
 // The browser is this machine's Chrome, and the page names the CLI for its platform (forShell in
@@ -352,6 +356,78 @@ describe("Work page stage chips and filter in a browser", { skip: chrome ? false
     assert.equal(await p.eval("document.querySelector('.work-stages').hidden"), true);
     assert.equal(await p.eval("document.querySelector('.work-stage-seg').hidden"), true);
     assert.equal(await p.eval("getComputedStyle(document.querySelector('.work-stage-seg')).display"), "none");
+    assert.deepEqual(p.errors, []);
+  });
+});
+
+describe("a queue of turns in a browser", { skip: chrome ? false : "no Chrome/Chromium found (set CODING_SH_TEST_CHROME)" }, () => {
+  // One session of 5,144 events: a prompt, 4,998 steps, 102 replies, then a second prompt and 41
+  // replies, past the first page of events (EVENTS_PAGE in index.html) the review panel would load.
+  const ID = "rt-long";
+  const t0 = Date.UTC(2026, 10, 30, 9);
+  const events: AgentEvent[] = [];
+  const ev = (kind: AgentEvent["kind"], payload: Record<string, unknown>) => events.push({ v: 0, sessionId: ID, agent: "codex", cwd: "/work/demo", id: `${ID}-${events.length}`, ts: t0 + events.length * 10, kind, payload });
+  ev("session.start", {});
+  ev("user.message", { text: "Set up the project" });
+  while (events.length < 5000) {
+    const k = events.length;
+    ev("tool.start", { tool: "Bash", toolUseId: `b${k}`, input: { command: `echo ${k}` } });
+    ev("tool.end", { tool: "Bash", toolUseId: `b${k}`, ok: true });
+  }
+  while (events.length < 5102) ev("assistant.message", { text: `Step ${events.length} is done.` });
+  ev("user.message", { text: "Now write the release notes" });
+  while (events.length < 5143) ev("assistant.message", { text: `Note ${events.length} is written.` });
+  ev("assistant.message", { text: "The release notes are written." });
+  const PROMPT = `${ID}-5102`;
+  const turns: QueueTurn[] = [{ sessionId: ID, turn: 1, promptId: `${ID}-1` }, { sessionId: ID, turn: 2, promptId: PROMPT }];
+  let index: MemoryIndexStore;
+  let v: Viewer;
+  let browser: Browser;
+  let page: Page | undefined;
+
+  before(async () => {
+    index = new MemoryIndexStore();
+    await index.upsertSession(session(ID, { agent: "codex", startedAt: t0, endedAt: t0 + 60_000, title: "Set up the project" }));
+    await index.putEvents(events);
+    await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["feature", "docs"] }, t0);
+    for (const [id, value] of [[`${ID}-1`, "feature"], [PROMPT, "docs"]]) await addScore(index, { target: "event", targetId: id, name: "kind", value }, { by: "judge:kind", source: "judge", now: t0 });
+    // The judge's docs turn only: the second.
+    await createQueue(index, { name: "turns", where: "agent:codex score.kind:docs", config: "kind", grain: "turn", turns: async () => turns, now: t0 });
+    v = await startViewer({ index, blobs: new FakeBlobs(), port: 0, updateStatus: async () => ({ disabled: "test" }) as any, reviewTurnOf: async (sid, pid) => turns.find((t) => t.sessionId === sid && t.promptId === pid)?.turn });
+    browser = await launchBrowser(chrome!);
+  });
+  after(async () => {
+    await page?.close();
+    await browser?.close();
+    await v?.close();
+  });
+
+  test("a turn past the first page of events: that page loads, the turn's prompt is marked and scrolled to, and a key labels its prompt event", async () => {
+    page = await browser.newPage();
+    const p = page;
+    await p.viewport(1280, 900);
+    await p.goto(v.url + "#/review/turns");
+    await p.waitFor("document.querySelector('.review-chat .chat-turn.is-item')", "the turn");
+    assert.deepEqual(await p.eval("performance.getEntriesByType('resource').map((e) => new URL(e.name)).filter((u) => u.pathname.endsWith('/events')).map((u) => [u.searchParams.get('offset'), u.searchParams.get('limit')])"), [["5000", "5000"]]);
+    const mark = "document.querySelector('.review-chat .chat-turn.is-item')";
+    assert.equal(await p.eval(`${mark}.dataset.event`), PROMPT);
+    assert.equal(await p.eval(`${mark}.getAttribute('aria-label')`), "Turn 2, the one to label");
+    const parts: string[] = await p.eval(`[...${mark}.children].map((c) => c.textContent.replace(/\\s+/g, ' ').trim())`);
+    assert.match(parts[0]!, /^Turn 2.*Now write the release notes$/);
+    assert.match(parts.at(-1)!, /The release notes are written\.$/);
+    // The page says which events it shows; the replies above the turn are unnumbered, and the first prompt is not on it.
+    assert.match(await p.eval("document.querySelector('.review-chat > .note:first-child').textContent"), /^These are events 5.001 to 5.144, the page that holds this turn\. Open the session for the rest\.$/);
+    assert.match(await p.eval("document.querySelector('.review-session-head .meta').textContent"), /^events 5.001 to 5.144 · 1 prompt · 144 steps$/);
+    assert.ok(!(await p.eval("document.querySelector('.review-chat').textContent")).includes("Set up the project"));
+    assert.equal(await p.eval("document.querySelector('.review-facts .review-turn').textContent"), "turn 2");
+    // Scrolled inside the conversation so the turn is at its top; the page itself stays put.
+    assert.deepEqual(await p.eval(`(() => { const box = document.querySelector('.review-chat'), m = ${mark}; return [box.scrollTop > 0, Math.abs(m.getBoundingClientRect().top - box.getBoundingClientRect().top) < 2, window.scrollY]; })()`), [true, true, 0]);
+
+    await p.press("2");
+    await p.press("Enter");
+    await p.waitFor("document.querySelector('.review-body .empty')", "the finished state");
+    const human = (await listScores(index, { name: "kind", source: "human" })).map((s) => [s.target, s.targetId, s.sessionId, s.value]);
+    assert.deepEqual(human, [["event", PROMPT, ID, "docs"]]);
     assert.deepEqual(p.errors, []);
   });
 });
