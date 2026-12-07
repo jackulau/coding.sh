@@ -319,6 +319,13 @@ describe("judge extract", () => {
     assert.deepEqual(t.json.summary, { distinct: 1, top: [{ value: "mock value", n: 1 }] });
   });
 
+  test("a query that matches no sessions exits not_found and says there is nothing to extract from", async () => {
+    await seedTurns(oneTurn("s1", "run the tests"));
+    const r = await run(fake(), { where: "agent:codex", "max-usd": 1 });
+    assert.equal(r.error?.reason, "not_found");
+    assert.equal(r.error.message, 'No sessions match "agent:codex": there is nothing to extract from');
+  });
+
   test("checks its flags before it opens the store", async () => {
     const flags = (f: Record<string, string | number | boolean>) => runCmd({ run: (c) => extract(c) }, sb, { action: "extract", positionals: ["f"], flags: { where: "x", "dry-run": true, ...f } });
     assert.equal((await flags({ prompt: "q" })).error?.reason, "missing_argument");
