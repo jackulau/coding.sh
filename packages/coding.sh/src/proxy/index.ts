@@ -34,7 +34,6 @@ export function recorderFor(o: {
   onEvent?: (e: AgentEvent) => void;
 }): Recorder {
   const cap = o.config.capture;
-  const blobDeletes = blobDeletesOf(o.index);
   return createRecorder({
     blobs: o.blobs,
     redactor: createRedactor({ redact: cap.redact, patterns: cap.redactPatterns, env: o.env ?? process.env }),
@@ -42,7 +41,7 @@ export function recorderFor(o: {
     prices: pricesFor(o.config.pricing),
     write: o.write ?? storeWriter(o.index),
     env: o.env ?? process.env,
-    ...(blobDeletes ? { blobDeletes } : {}),
+    blobDeletes: blobDeletesOf(o.index),
     ...(o.project ? { project: o.project } : {}),
     ...(o.onError ? { onError: o.onError } : {}),
     ...(o.onEvent ? { onEvent: o.onEvent } : {}),

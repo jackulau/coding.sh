@@ -243,7 +243,7 @@ describe("proxy request blocks", () => {
     const run = async (index: MemoryIndexStore, marked: boolean) => {
       const blobs = new HasCounting();
       const blobDeletes = marked ? blobDeletesOf(index) : undefined;
-      const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index), ...(blobDeletes ? { blobDeletes } : {}) });
+      const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index), blobDeletes });
       for (let n = 0; n < CALLS; n++) {
         rec.record(captured(n));
         await rec.flush();
@@ -293,7 +293,7 @@ describe("proxy request blocks", () => {
     try {
       // One recorder throughout, as in a running proxy: it remembers the blobs it put (RecentBlobs).
       const blobDeletes = marked ? blobDeletesOf(index) : undefined;
-      const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index), ...(blobDeletes ? { blobDeletes } : {}) });
+      const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index), blobDeletes });
       const run = async (from: number, to: number) => {
         for (let n = from; n < to; n++) {
           rec.record(captured(n));

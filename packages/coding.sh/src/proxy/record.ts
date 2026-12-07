@@ -71,7 +71,7 @@ export interface RecorderOptions {
    * Reads the index's blob delete mark (proxy/blocks.ts blobDeletesOf), so the recorder checks
    * the blobs it skipped putting only after a gc or purge. Without it each call checks them.
    */
-  blobDeletes?: () => Promise<string | undefined>;
+  blobDeletes?: (() => Promise<string | undefined>) | undefined;
   onError?: (err: Error) => void;
   /** Called with each event after it is written. */
   onEvent?: (e: AgentEvent) => void;
