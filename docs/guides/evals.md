@@ -283,7 +283,9 @@ go into the step's metrics. An advisor call is not a step: its tokens and cost g
 of the step that asked for it. Subagent sessions are embedded under the `Agent` call that started
 them. Text is redacted as capture is (`capture.redact`), and `capture.mode = "metadata"` leaves it
 out. Fields with no ATIF equivalent go under `extra.coding_sh`. Both outputs pass Harbor 0.25's
-own loaders (`TaskConfig` and `Trajectory`).
+own loaders (`TaskConfig` and `Trajectory`). To write many sessions as trajectories at once, as
+ATIF or as OpenAI chat examples, use
+[`coding.sh export trajectories`](../reference/query.md#training-trajectories).
 
 ### Hand-written tasks
 

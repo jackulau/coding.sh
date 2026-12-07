@@ -15,6 +15,7 @@ import { SKILL_EVENT_KINDS, SKILL_TAG_PREFIX, skillUse, type SkillUseReport } fr
 import { isAgentPromptMark } from "../../core/waiting.ts";
 import { pageTree, subagentsOf, type TreeNode } from "../../core/tree.ts";
 import { checkpointRunsText, weightsEventText, weightsSummaryText } from "../../core/weights.ts";
+import { keptOf, mapWhole, wholeText, withWholePayload } from "../../core/whole-payload.ts";
 import type { AgentEvent, Session } from "../../core/types.ts";
 import type { CheckpointRun } from "../../experiments/checkpoints.ts";
 import type { DurableStats, Usage, WaitKind } from "../../schema/index.ts";
@@ -101,20 +102,6 @@ export function failedTail(output: unknown): string {
 }
 
 /**
- * The whole text behind a cut preview: the first of `refs` whose blob starts
- * with the preview (without its "…") and is longer. A blob that does not start
- * with it, such as a raw hook payload, is never taken for the text.
- */
-async function wholeText(cut: string, refs: readonly string[], blobs: BlobStore): Promise<string | undefined> {
-  const preview = cut.endsWith("…") ? cut.slice(0, -1) : cut;
-  for (const ref of refs) {
-    const full = await blobs.getText(ref).catch(() => undefined);
-    if (full !== undefined && full.length > preview.length && full.startsWith(preview)) return full;
-  }
-  return undefined;
-}
-
-/**
  * Failed tool calls whose stored output was cut, with the full output read back
  * from its blob: the tail shown under the line is then the real end of the
  * output, not the end of the stored preview. A blob counts only when it starts
@@ -126,7 +113,7 @@ export async function withFullFailedOutputs(events: AgentEvent[], blobs: BlobSto
       const p = e.payload;
       if (e.kind !== "tool.end" || p.ok !== false || typeof p.output !== "string") return e;
       const own = str(p.outputBlob);
-      if (!own && !p.truncated && !p.output.endsWith("…")) return e;
+      if (!own && !p.truncated && keptOf(p.output) === undefined) return e;
       const refs = [...(e.blobs ?? [])].reverse();
       if (own) refs.unshift(own);
       const full = await wholeText(p.output, refs, blobs);
@@ -135,55 +122,8 @@ export async function withFullFailedOutputs(events: AgentEvent[], blobs: BlobSto
   );
 }
 
-/** How many events read their blobs at once for `show --json`. */
-const BLOB_READS = 8;
-
-/**
- * One event for --json with every cut text read back whole: a `<key>Blob` ref
- * back into `<key>` (serve and the OTLP mapper offload that way), and a cut
- * string of a `truncated` event from the event's blobs (an adapter's clip).
- * The same check as withFullFailedOutputs: a blob counts only when it starts
- * with the preview. `truncated` goes when nothing stays cut. The text view
- * keeps its clip.
- */
-export async function withWholePayload(e: AgentEvent, blobs: BlobStore): Promise<AgentEvent> {
-  const p = e.payload;
-  const own = Object.keys(p).filter((k) => k.endsWith("Blob") && k.length > 4 && typeof p[k] === "string" && typeof p[k.slice(0, -4)] === "string").map((k) => k.slice(0, -4));
-  const clipped = p.truncated === true ? Object.keys(p).filter((k) => !own.includes(k) && typeof p[k] === "string" && (p[k] as string).endsWith("…")) : [];
-  if (!own.length && !clipped.length) return e;
-  const shared = [...(e.blobs ?? [])].reverse();
-  const next: Record<string, unknown> = { ...p };
-  let cut = 0;
-  for (const k of own) {
-    const full = await wholeText(p[k] as string, [p[`${k}Blob`] as string, ...shared], blobs);
-    if (full === undefined) cut++;
-    else {
-      next[k] = full;
-      delete next[`${k}Blob`];
-    }
-  }
-  for (const k of clipped) {
-    const full = await wholeText(p[k] as string, shared, blobs);
-    if (full === undefined) cut++;
-    else next[k] = full;
-  }
-  if (cut === own.length + clipped.length) return e;
-  if (!cut) delete next.truncated;
-  return { ...e, payload: next };
-}
-
-async function withWholePayloads(events: AgentEvent[], blobs: BlobStore): Promise<AgentEvent[]> {
-  const out: AgentEvent[] = new Array(events.length);
-  let i = 0;
-  const worker = async () => {
-    while (i < events.length) {
-      const n = i++;
-      out[n] = await withWholePayload(events[n]!, blobs);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(BLOB_READS, events.length) }, worker));
-  return out;
-}
+/** Events for --json with every cut text read back whole (withWholePayload). The text view keeps its clip. */
+const withWholePayloads = (events: AgentEvent[], blobs: BlobStore): Promise<AgentEvent[]> => mapWhole(events, blobs, withWholePayload);
 
 /** "3 tool calls (1 failed)", or what the source cannot see: an SDK call outside trace() and the proxy record model calls only. */
 function toolsText(s: Session): string {
