@@ -1,11 +1,16 @@
 // resolveWhereRefs: view:<name> in a --where becomes the saved view's query, on the memory store.
 // Views inside views, loops, a missing view, directives, and a query with no ref left alone.
+// sql:<name> becomes the ids its saved query returns, on a SQLite store in a temp folder.
 import assert from "node:assert/strict";
-import { describe, test } from "node:test";
-import { MAX_REF_DEPTH, resolveWhereRefs, type RefSource } from "../../src/query/refs.ts";
-import { parseWhere, printWhere, QueryError, QueryUnsupported, timeBounds, type Query } from "../../src/query/where.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+import { MAX_REF_DEPTH, MAX_SQL_REF_ROWS, resolveWhereRefs, type RefSource } from "../../src/query/refs.ts";
+import { parseWhere, printWhere, QueryError, QueryUnsupported, timeBounds, type Node, type Query } from "../../src/query/where.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
-import { T0 } from "./_seed.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
+import { session, T0 } from "./_seed.ts";
 
 const NOW = T0 + 3 * 86_400_000;
 
@@ -118,5 +123,118 @@ describe("resolveWhereRefs", () => {
     // A plugin store: no listViews.
     const plugin: RefSource = {};
     await assert.rejects(resolve(plugin, "view:x"), (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store" && /saved views need the local index/.test(e.message));
+  });
+});
+
+describe("resolveWhereRefs: sql:<name>", () => {
+  let dir: string;
+  let s: SqliteIndexStore;
+  /** The store, counting the times a loader read the saved queries. */
+  let reads = 0;
+  let counted: RefSource;
+
+  before(async () => {
+    dir = mkdtempSync(join(tmpdir(), "refs-sql-"));
+    s = await SqliteIndexStore.open(join(dir, "index.db"));
+    for (const id of ["a", "b", "c"]) await s.upsertSession(session(id, { agent: id === "c" ? "codex" : "claude-code" }));
+    const queries: Record<string, string> = {
+      codex: "SELECT id AS session_id FROM sessions WHERE agent = 'codex'",
+      // Duplicates, a NULL and an empty string; the column name in another case.
+      dupes: "SELECT 'a' AS Session_ID UNION ALL SELECT NULL UNION ALL SELECT 'a' UNION ALL SELECT '' UNION ALL SELECT 'b' UNION ALL SELECT 'gone'",
+      none: "SELECT id AS session_id FROM sessions WHERE agent = 'nobody'",
+      "by-agent": "SELECT id AS session_id FROM sessions WHERE agent = :agent",
+      "no-id": "SELECT id, agent FROM sessions",
+      many: `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ${MAX_SQL_REF_ROWS + 1}) SELECT x AS session_id FROM n`,
+      broken: "SELECT session_id FROM no_such_table",
+      // Not something sql --save keeps, but a store written another way may hold it.
+      writes: "DELETE FROM sessions",
+    };
+    for (const [name, sql] of Object.entries(queries)) await s.putSavedQuery({ name, sql, createdAt: 1, updatedAt: 1 });
+    const views: Record<string, string> = { "codex-or-b": "sql:codex OR id:b", "holds-nope": "sql:nope", la: "sql:codex view:lb", lb: "agent:codex view:la" };
+    for (const [name, where] of Object.entries(views)) await s.putView({ name, where, createdAt: 1, updatedAt: 1 });
+    counted = {
+      kind: s.kind,
+      path: s.path,
+      listViews: () => s.listViews(),
+      listSavedQueries: () => {
+        reads++;
+        return s.listSavedQueries();
+      },
+    };
+  });
+  after(async () => {
+    await s.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const ids = (n: Node | undefined): Node & { t: "ids" } => {
+    assert.equal(n?.t, "ids", JSON.stringify(n));
+    return n as Node & { t: "ids" };
+  };
+
+  test("sql:<name> becomes the ids of the sessions its query returns, each once and no NULL", async () => {
+    assert.deepEqual((await resolve(s, "sql:codex")).root, { t: "ids", ids: ["c"], from: "sql:codex", at: 0 });
+    const q = await resolve(s, "agent:x sql:dupes");
+    assert.equal(q.root?.t, "and");
+    const dupes = ids(q.root?.t === "and" ? q.root.items[1] : undefined);
+    assert.deepEqual([...dupes.ids].sort(), ["a", "b", "gone"]);
+    assert.equal(dupes.at, 8);
+    // It prints as the ref it came from, inside OR and a negation too.
+    assert.equal(printWhere(q), "agent:x sql:dupes");
+    assert.equal(await printed(s, "-sql:codex OR tool:Bash"), "-sql:codex OR tool:Bash");
+    // A query that returns no rows matches no session.
+    assert.deepEqual(ids((await resolve(s, "sql:none")).root).ids, []);
+  });
+
+  test("a view may hold sql:, the same sql: twice runs once, and a loop through it is still refused", async () => {
+    reads = 0;
+    const q = await resolve(counted, "tool:Bash view:codex-or-b");
+    assert.equal(printWhere(q), "tool:Bash (sql:codex OR id:b)");
+    // The ids point at the view the query names.
+    const inner = q.root?.t === "and" && q.root.items[1]?.t === "or" ? q.root.items[1].items[0] : undefined;
+    assert.equal(ids(inner).at, 10);
+    reads = 0;
+    assert.equal(await printed(counted, "sql:codex OR view:codex-or-b"), "sql:codex OR (sql:codex OR id:b)");
+    assert.equal(reads, 1);
+    await assert.rejects(resolve(s, "view:la"), (e: unknown) => e instanceof QueryError && e.reason === "ref_cycle" && e.message === "views form a loop: view:la -> view:lb -> view:la");
+  });
+
+  test("a view with no sql: reads no saved query", async () => {
+    const views = await store({ plain: "agent:codex" });
+    const viewsOnly: RefSource = { listViews: () => views.listViews(), listSavedQueries: async () => assert.fail("read the saved queries") };
+    assert.equal(await printed(viewsOnly, "view:plain"), "agent:codex");
+  });
+
+  test("a sql: query that gives no session ids is refused with the next step", async () => {
+    const refused = async (q: string, reason: string, at: number, message: RegExp, next: RegExp) =>
+      assert.rejects(resolve(s, q), (e: unknown) => {
+        assert.ok(e instanceof QueryError, String(e));
+        assert.equal(e.reason, reason, q);
+        assert.equal(e.offset, at, q);
+        assert.match(e.message, message, q);
+        assert.ok(e.next.some((n) => next.test(n)), `${q}: ${e.next.join("; ")}`);
+        return true;
+      });
+    await refused("agent:x sql:nope", "unknown_query", 8, /^no saved query named "nope"\. Saved queries: broken, by-agent, codex, dupes, many, no-id, none, writes\.$/, /^coding\.sh sql --saved/);
+    // Inside a view, the error points at the view.
+    await refused("tool:Bash view:holds-nope", "unknown_query", 10, /"nope"/, /^coding\.sh sql --saved/);
+    await refused("sql:by-agent", "query_params", 0, /^sql:by-agent takes parameters \(:agent\), and a --where can't give them values$/, /coding\.sh sql --save/);
+    await refused("sql:no-id", "no_session_id", 0, /^sql:no-id returns no session_id column; its columns are id, agent$/, /AS session_id/);
+    await refused("sql:many", "too_many_rows", 0, /^sql:many returns more than 50,000 rows/, /narrow the query/);
+    await refused("sql:broken", "sql_error", 0, /^sql:broken: SQLite: .*no_such_table/, /coding\.sh sql --run broken/);
+    await refused("sql:writes", "read_only", 0, /^sql:writes is not one read-only query/, /coding\.sh sql --save writes/);
+  });
+
+  test("a store with no SQLite index file refuses sql: as unsupported_store", async () => {
+    const unsupported = (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store";
+    // A plugin store keeps no saved queries; the memory store and an in-memory SQLite store have no file to run them on.
+    await assert.rejects(resolve({}, "sql:codex"), (e: unknown) => unsupported(e) && /saved queries need the local index/.test((e as Error).message));
+    await assert.rejects(resolve(new MemoryIndexStore(), "sql:codex"), (e: unknown) => unsupported(e) && /needs the SQLite index file; this store is memory/.test((e as Error).message));
+    const mem = await SqliteIndexStore.open(":memory:");
+    try {
+      await assert.rejects(resolve(mem, "sql:codex"), unsupported);
+    } finally {
+      await mem.close();
+    }
   });
 });

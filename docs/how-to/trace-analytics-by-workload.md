@@ -167,18 +167,21 @@ session_id                            runner  passed  failed
 11111111-2222-4333-8444-555555555555  vitest  3       1
 ```
 
-Pass the IDs to `dataset add`. `--session` takes a comma list:
+Save the query, then pass it to `dataset add` as
+[`sql:<name>`](../reference/query.md#sqlname-in-a-query), which works in any `--where`. It
+matches the sessions in the query's `session_id` column:
 
 ```sh
-ids=$(coding.sh sql "SELECT t.session_id FROM tests t
-  WHERE t.ts = (SELECT max(x.ts) FROM tests x WHERE x.session_id = t.session_id) AND t.failed > 0" \
-  --csv | tail -n +2 | paste -sd, -)
-coding.sh dataset add red-tests --session "$ids" --split test
+coding.sh sql --save last-test-red "SELECT t.session_id FROM tests t
+  WHERE t.ts = (SELECT max(x.ts) FROM tests x WHERE x.session_id = t.session_id) AND t.failed > 0"
+coding.sh dataset add red-tests --where 'sql:last-test-red' --split test
 ```
 
 ```text title=output
+  Matched 2 sessions; 2 new cases
+  No new case has a label: a session's categorical and boolean scores become its case's labels
 ✓ red-tests: 2 cases
-red-tests@623b92d118b739bb
+red-tests@c388991b14d98ee7
 ```
 
 To pick by query keys instead of SQL, `dataset mine` takes the same `--where` and adds quality and
