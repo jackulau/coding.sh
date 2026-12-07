@@ -601,7 +601,7 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
 | View | One row per | Keys |
 |---|---|---|
 | `turns` | Turn: a person's prompt and everything until the next one | `session_id`, `turn` |
-| `llm_calls` | Model call: an `llm.call` event, without replays and repeated response ids | `event_id` |
+| `llm_calls` | Model call: an `llm.call` event, each call once | `event_id` |
 | `tool_calls` | Tool call: its `tool.start` and `tool.end` paired on the tool use id | `session_id`, `tool_use_id` |
 | `file_changes` | `file.change` event: one file one edit touched | `event_id` |
 | `tests` | `test.result` event: one test run a tool call made | `event_id` |
@@ -626,8 +626,13 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
   Their `tool_use_id` is NULL, so `start_event_id` or `end_event_id` names such a call.
 - A Codex code-mode cell is not a row: the calls it ran are, with `parent_id` set to the cell's
   `tool.start`.
-- `llm_calls` leaves out replays and a second call with a response id the session already had.
-  `stats.usage` also folds gateway bills, nested calls and usage snapshots, so its totals can
+- `llm_calls` counts each call once, as `stats.usage` does. It leaves out the proxy's copy when
+  the session also has calls from a capture path other than the proxy or a gateway.
+- It leaves out the `otel-log` copy when the session also has calls from a transcript, backfill
+  or store, and it leaves out replays.
+- Of the calls that share a response id, `llm_calls` keeps the first that carries tokens or a
+  cost.
+- `stats.usage` also folds gateway bills, nested calls and usage snapshots, so its totals can
   differ from a sum over `llm_calls`.
 - `file_changes.path` is the path as the capture recorded it. The view does not resolve it
   against the working directory.
@@ -661,7 +666,7 @@ One row per turn: a person's prompt and everything until the next one. Keys: `se
 
 ### `llm_calls`
 
-One row per model call (an llm.call event; a replay or a repeated response id is left out). Keys: `event_id`.
+One row per model call (an llm.call event; a replay, a repeated response id or a second capture path's copy is left out). Keys: `event_id`.
 
 | Column | Type | Meaning |
 |---|---|---|

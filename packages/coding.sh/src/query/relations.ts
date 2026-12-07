@@ -148,23 +148,41 @@ WHERE kind = 'call'`;
 /** A response id; an empty one is no id. */
 const RESPONSE_ID = "nullif(json_extract(e.payload, '$.responseId'), '')";
 
-// A replay, and a second call with a response id already seen in the session, are left out, as
-// the session's usage leaves them out. A call with no response id is a partition of its own.
+/** Capture paths that replay a recorded history (sessions.ts BACKFILL_SOURCES). */
+const HISTORY_SOURCES = "'transcript', 'backfill', 'store'";
+
+/** A call with a token count or a cost above 0 (sessions.ts carriesUsage). */
+const CARRIES_USAGE = "(input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR cost_usd > 0)";
+
+// A call is counted once, as the session's usage counts it (sessions.ts foldSession, sansProxy and
+// sansOtel). The proxy's copy is left out when the session has a model call from another capture
+// path (a gateway's record is not one). The copy an agent's OTLP logs carry (otel-log) is left out
+// when the session has a call from a recorded history (a transcript, backfill or store). Then a
+// replay is left out, and of the calls that share a response id, the first that carries usage is
+// kept (the first, when none does). A call with no response id is a partition of its own. The
+// paths a session has are window aggregates over session_id, so a filter on it still reaches the
+// events index.
 const LLM_CALLS = `SELECT session_id, turn, id, ts, model, provider, duration_ms, ttft_ms,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, ok, error, subagent_id, source
-FROM (SELECT *, row_number() OVER (PARTITION BY session_id, response ORDER BY ts, id) AS copy
-FROM (SELECT e.id, e.session_id, e.ts, e.kind, e.model, e.duration_ms, e.ok, e.error, e.subagent_id, e.source,
-    json_extract(e.payload, '$.provider') AS provider,
-    json_extract(e.payload, '$.ttftMs') AS ttft_ms,
-    json_extract(e.usage, '$.inputTokens') AS input_tokens,
-    json_extract(e.usage, '$.outputTokens') AS output_tokens,
-    json_extract(e.usage, '$.cacheReadTokens') AS cache_read_tokens,
-    json_extract(e.usage, '$.cacheWriteTokens') AS cache_write_tokens,
-    json_extract(e.usage, '$.costUsd') AS cost_usd,
-    coalesce(${RESPONSE_ID}, e.id) AS response, ${E_TURN} AS turn
-  FROM events e
-  WHERE e.kind = 'user.message' OR (e.kind = 'llm.call' AND (instr(e.payload, '"replay"') = 0 OR json_extract(e.payload, '$.replay') IS NOT 1)))
-WHERE kind = 'llm.call')
+FROM (SELECT *, row_number() OVER (PARTITION BY session_id, response ORDER BY ${CARRIES_USAGE} IS NOT 1, ts, id) AS copy
+  FROM (SELECT *,
+      max(kind = 'llm.call' AND source IS NOT 'proxy' AND source IS NOT 'gateway') OVER s AS other_calls,
+      max(kind = 'llm.call' AND source IN (${HISTORY_SOURCES})) OVER s AS history_calls
+    FROM (SELECT e.id, e.session_id, e.ts, e.kind, e.model, e.duration_ms, e.ok, e.error, e.subagent_id, e.source,
+        json_extract(e.payload, '$.provider') AS provider,
+        json_extract(e.payload, '$.ttftMs') AS ttft_ms,
+        json_extract(e.usage, '$.inputTokens') AS input_tokens,
+        json_extract(e.usage, '$.outputTokens') AS output_tokens,
+        json_extract(e.usage, '$.cacheReadTokens') AS cache_read_tokens,
+        json_extract(e.usage, '$.cacheWriteTokens') AS cache_write_tokens,
+        json_extract(e.usage, '$.costUsd') AS cost_usd,
+        e.kind = 'llm.call' AND instr(e.payload, '"replay"') > 0 AND json_extract(e.payload, '$.replay') IS 1 AS replay,
+        coalesce(${RESPONSE_ID}, e.id) AS response, ${E_TURN} AS turn
+      FROM events e
+      WHERE e.kind IN ('user.message', 'llm.call'))
+    WINDOW s AS (PARTITION BY session_id))
+  WHERE kind = 'llm.call' AND NOT replay AND NOT (source IS 'proxy' AND other_calls IS 1)
+    AND NOT (source IS 'otel-log' AND history_calls IS 1))
 WHERE copy = 1`;
 
 /** Kinds stamped at the end of what they describe (sessions.ts END_KINDS): their ts is the end. */
@@ -291,7 +309,7 @@ export const DERIVED: readonly DerivedRelation[] = [
   },
   {
     name: "llm_calls",
-    grain: "One row per model call (an llm.call event; a replay or a repeated response id is left out)",
+    grain: "One row per model call (an llm.call event; a replay, a repeated response id or a second capture path's copy is left out)",
     keys: ["event_id"],
     joins: ["turns on (session_id, turn)", "events on llm_calls.event_id = events.id"],
     columns: [

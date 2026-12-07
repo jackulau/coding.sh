@@ -6,10 +6,10 @@ import { cpSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:f
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { INTERRUPT_PROMPT } from "../../src/adapters/_shared/claude-transcript.ts";
-import { DELEGATED_NOTICE, isSyntheticPrompt } from "../../src/core/sessions.ts";
+import { buildSession, DELEGATED_NOTICE, isSyntheticPrompt } from "../../src/core/sessions.ts";
 import { BASE_RELATIONS, DERIVED, NOT_PERSON_GLOBS } from "../../src/query/relations.ts";
 import { runSql, runUnchecked, SqlFailed } from "../../src/query/sql.ts";
-import type { AgentEvent } from "../../src/schema/index.ts";
+import type { AgentEvent, Session } from "../../src/schema/index.ts";
 import { FIXTURES, local, PKG_ROOT, tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
 import { cli, event, ok, seed, session, T0 } from "./_seed.ts";
 
@@ -378,18 +378,62 @@ describe("derived views: one session per counting rule", () => {
   // `<session>-<name>`, so the order of events in one millisecond is set by their names.
   let env: TmpEnv;
   let db = "";
+  const PROXIED = "4a09172e-bc9c-4f31-8277-dea1b1dc4ea0";
+  const OTEL = "otel-and-transcript";
+  const PROXY = "proxy-and-transcript";
+  const ONLY = "proxy-and-gateway";
+  const USAGE = "usage-copy";
   const MS = "same-ms";
   const IDLESS = "idless";
   const ENDS = "end-kinds";
   const BOUNDS = "start-end";
   const BARE = "bare";
+  const built: Session[] = [];
   const at = (ms: number) => T0 + ms;
   const ev = (sid: string, name: string, ms: number, kind: AgentEvent["kind"], payload: Record<string, unknown> = {}, over: Partial<AgentEvent> = {}): AgentEvent =>
     event(sid, 0, { id: `${sid}-${name}`, ts: at(ms), kind, payload, ...over });
+  const use = (inputTokens: number, outputTokens: number, costUsd: number) => ({ inputTokens, outputTokens, costUsd });
 
   before(async () => {
     env = tmpEnv();
+    const proxied = readFileSync(new URL("../fixtures/proxy/claude-code-proxied.jsonl", import.meta.url), "utf8")
+      .trim().split("\n").map((l) => JSON.parse(l) as AgentEvent);
+    const counted = {
+      [PROXIED]: proxied,
+      // An agent's OTLP logs repeat the calls its transcript records.
+      [OTEL]: [
+        ev(OTEL, "p", 0, "user.message", { text: "go" }, { source: "transcript" }),
+        ev(OTEL, "t1", 100, "llm.call", { messageId: "m1" }, { source: "transcript", model: "m", usage: use(100, 10, 0.01), durationMs: 40 }),
+        ev(OTEL, "o1", 120, "llm.call", {}, { source: "otel-log", model: "m", usage: use(100, 10, 0.01), durationMs: 40 }),
+        ev(OTEL, "t2", 200, "llm.call", { messageId: "m2" }, { source: "transcript", model: "m", usage: use(200, 20, 0.02) }),
+        ev(OTEL, "o2", 220, "llm.call", {}, { source: "otel-log", model: "m", usage: use(200, 20, 0.02) }),
+      ],
+      // The proxy records the calls the transcript records.
+      [PROXY]: [
+        ev(PROXY, "p", 0, "user.message", { text: "go" }, { source: "transcript" }),
+        ev(PROXY, "t1", 100, "llm.call", { messageId: "m1" }, { source: "transcript", model: "m", usage: use(100, 10, 0.01) }),
+        ev(PROXY, "x1", 110, "llm.call", { messageId: "m1" }, { source: "proxy", model: "m", usage: use(100, 10, 0.01) }),
+        ev(PROXY, "t2", 200, "llm.call", { messageId: "m2" }, { source: "transcript", model: "m", usage: use(200, 20, 0.02) }),
+        ev(PROXY, "x2", 210, "llm.call", { messageId: "m2" }, { source: "proxy", model: "m", usage: use(200, 20, 0.02) }),
+      ],
+      // A gateway's record is not another capture of the call: the proxy's call counts.
+      [ONLY]: [
+        ev(ONLY, "p", 0, "user.message", { text: "go" }),
+        ev(ONLY, "x1", 100, "llm.call", {}, { source: "proxy", model: "m", usage: use(50, 5, 0.005) }),
+        ev(ONLY, "g1", 150, "llm.call", {}, { source: "gateway", model: "m", usage: use(0, 0, 0.001) }),
+      ],
+      // Of the calls that share a response id, the first with usage counts.
+      [USAGE]: [
+        ev(USAGE, "p", 0, "user.message", { text: "go" }),
+        ev(USAGE, "a", 100, "llm.call", { responseId: "r1" }, { model: "m" }),
+        ev(USAGE, "b", 200, "llm.call", { responseId: "r1" }, { model: "m", usage: use(70, 7, 0.007) }),
+        ev(USAGE, "c", 300, "llm.call", { responseId: "r2" }, { model: "m", usage: { inputTokens: 0 } }),
+        ev(USAGE, "d", 400, "llm.call", { responseId: "r2" }, { model: "m" }),
+      ],
+    };
+    for (const events of Object.values(counted)) built.push(buildSession(events));
     const events: AgentEvent[] = [
+      ...Object.values(counted).flat(),
       // A file change and a tool call in the millisecond of a prompt, stored before it.
       ev(MS, "a", 0, "user.message", { text: "one" }),
       ev(MS, "b1", 1000, "file.change", { path: "x.ts", op: "add" }),
@@ -424,9 +468,48 @@ describe("derived views: one session per counting rule", () => {
       ev(BARE, "z", 1000, "session.end"),
     ];
     const plain = [MS, IDLESS, ENDS, BOUNDS, BARE].map((id) => session(id));
-    db = await seed(env.dataHome, { sessions: plain, events });
+    db = await seed(env.dataHome, { sessions: [...built, ...plain], events });
   });
   after(() => env.restore());
+
+  test("llm_calls and turns count each call once, with the session's call count, tokens and cost", async () => {
+    const [proxy] = await rows(db, `SELECT count(*) AS n FROM events WHERE session_id = '${PROXIED}' AND kind = 'llm.call' AND source = 'proxy'`);
+    assert.equal(proxy!.n, 2, "the fixture's proxy recorded both calls the hook recorded");
+    for (const s of built) {
+      const sums = `sum(input_tokens) AS input, sum(output_tokens) AS output, sum(cache_read_tokens) AS cache_read,
+        sum(cache_write_tokens) AS cache_write, sum(cost_usd) AS cost`;
+      const [calls] = await rows(db, `SELECT count(*) AS n, ${sums} FROM llm_calls WHERE session_id = '${s.id}'`);
+      const [turns] = await rows(db, `SELECT sum(llm_calls) AS n, ${sums} FROM turns WHERE session_id = '${s.id}'`);
+      const u = s.stats.usage ?? {};
+      for (const [what, r] of [["llm_calls", calls!], ["turns", turns!]] as const) {
+        // The stats count each call of a repeated response id; the view keeps one.
+        if (s.id !== USAGE) assert.equal(r.n, s.stats.latency?.llmCalls, `${s.id} ${what} calls`);
+        assert.equal(r.input ?? 0, u.inputTokens ?? 0, `${s.id} ${what} input`);
+        assert.equal(r.output ?? 0, u.outputTokens ?? 0, `${s.id} ${what} output`);
+        assert.equal(r.cache_read ?? 0, u.cacheReadTokens ?? 0, `${s.id} ${what} cache read`);
+        assert.equal(r.cache_write ?? 0, u.cacheWriteTokens ?? 0, `${s.id} ${what} cache write`);
+        near(r.cost ?? 0, u.costUsd ?? 0, `${s.id} ${what} cost`);
+      }
+    }
+  });
+
+  test("llm_calls drops the proxy's and the OTLP logs' copies, and keeps the copy that carries usage", async () => {
+    const got = await rows(db, `SELECT session_id, event_id, source, input_tokens FROM llm_calls
+      WHERE session_id IN ('${PROXIED}', '${OTEL}', '${PROXY}', '${ONLY}', '${USAGE}') ORDER BY session_id, ts`);
+    assert.deepEqual(got.map((r) => [r.session_id === PROXIED ? "proxied" : r.session_id, r.source, r.input_tokens]), [
+      ["proxied", "hook", 120],
+      ["proxied", "hook", 120],
+      [OTEL, "transcript", 100],
+      [OTEL, "transcript", 200],
+      [ONLY, "proxy", 50],
+      [ONLY, "gateway", 0],
+      [PROXY, "transcript", 100],
+      [PROXY, "transcript", 200],
+      [USAGE, null, 70],
+      [USAGE, null, 0],
+    ]);
+    assert.deepEqual(got.filter((r) => r.session_id === USAGE).map((r) => r.event_id), [`${USAGE}-b`, `${USAGE}-c`]);
+  });
 
   test("an event in the millisecond of a prompt belongs to the prompt's turn, even when stored before it", async () => {
     assert.deepEqual(await rows(db, `SELECT turn, event_id FROM file_changes WHERE session_id = '${MS}'`), [{ turn: 2, event_id: `${MS}-b1` }]);
