@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 import { createRedactor } from "../../src/core/redact.ts";
 import type { AgentEvent } from "../../src/core/types.ts";
 import { mockProvider } from "../../src/graders/mock.ts";
-import { discoverVersion, GROUP_SCHEMA, groupPrompt, MAX_NOTE, NOTE_SCHEMA, notePrompt, parseGroups, parseNote } from "../../src/judge/discover.ts";
+import { discoverVersion, GROUP_SCHEMA, groupPrompt, MAX_NOTE, NOTE_SCHEMA, notePrompt, parseGroups, parseNote, scoreNote } from "../../src/judge/discover.ts";
 import type { LabelItem } from "../../src/judge/label.ts";
 
 const provider = { name: "fake", model: "m", params: {} };
@@ -111,6 +111,40 @@ describe("prompts", () => {
     assert.match(user, /<notes>\n\[1\] ran no tests\n\[2\] leaked \[redacted:pattern\]\n<\/notes>$/);
     assert.doesNotMatch(user, /SECRET-/);
   });
+
+  test("with --notes the grouping prompt says a person wrote each note, under which score, and is redacted the same", () => {
+    const q = { name: "failure", maxCategories: 5, notes: "review-note" };
+    const user = groupPrompt(q, ["ran no tests", "ran no tests", "pasted SECRET-abc123"], redactor);
+    assert.match(user, /^Label: failure\nQuestion: what went wrong, if anything\?\n/);
+    assert.match(user, /Each note is what a person wrote while reviewing one session or turn \(the score review-note\); a session or turn can have more than one\. Make at most 5 categories\./);
+    assert.doesNotMatch(user, /Each note answers the question/);
+    assert.match(user, /<notes>\n\[1\] ran no tests\n\[2\] ran no tests\n\[3\] pasted \[redacted:pattern\]\n<\/notes>$/);
+    assert.doesNotMatch(user, /SECRET-/);
+    // Without --notes the prompt is the one a model's notes get.
+    assert.equal(groupPrompt({ name: "failure", maxCategories: 5 }, ["x"], redactor), groupPrompt({ ...q, notes: undefined }, ["x"], redactor));
+  });
+});
+
+describe("scoreNote", () => {
+  test("a text score's value, then its comment, on one line; another type gives its comment only", () => {
+    assert.equal(scoreNote({ dataType: "text", value: " ran no\n tests " }, redactor), "ran no tests");
+    assert.equal(scoreNote({ dataType: "text", value: "stopped early", comment: "it said\tdone" }, redactor), "stopped early; it said done");
+    assert.equal(scoreNote({ dataType: "text", value: "same", comment: "same" }, redactor), "same");
+    assert.equal(scoreNote({ dataType: "boolean", value: false, comment: "claimed tests passed" }, redactor), "claimed tests passed");
+    assert.equal(scoreNote({ dataType: "categorical", value: "bug", comment: "wrong file" }, redactor), "wrong file");
+    assert.equal(scoreNote({ dataType: "categorical", value: "bug" }, redactor), undefined);
+    assert.equal(scoreNote({ dataType: "numeric", value: 3, comment: "  " }, redactor), undefined);
+    assert.equal(scoreNote({ dataType: "text", value: "" }, redactor), undefined);
+  });
+
+  test("is redacted before it is cut, so a cut never leaves part of a secret", () => {
+    // The pattern needs all eight characters: a secret cut short would no longer match it.
+    const strict = createRedactor({ patterns: ["SECRET-\\w{8}"] });
+    const note = scoreNote({ dataType: "text", value: `${"x".repeat(MAX_NOTE - 10)} SECRET-abcdefgh` }, strict)!;
+    assert.equal(note.length, MAX_NOTE);
+    assert.doesNotMatch(note, /SECRET/);
+    assert.match(scoreNote({ dataType: "text", value: "a", comment: "key SECRET-abcdefgh" }, strict)!, /^a; key \[redacted:pattern\]$/);
+  });
 });
 
 describe("discoverVersion", () => {
@@ -125,6 +159,15 @@ describe("discoverVersion", () => {
     assert.notEqual(discoverVersion("note", { ...q, prompt: "Why?" }, provider), note);
     assert.notEqual(discoverVersion("group", { ...q, prompt: "Why?" }, provider), group);
     assert.notEqual(discoverVersion("note", q, { ...provider, model: "n" }), note);
+  });
+
+  test("--notes changes the grouping's version only, and leaves the versions without it as they were", () => {
+    const q = { name: "failure", maxCategories: 8 };
+    const group = discoverVersion("group", q, provider);
+    assert.notEqual(discoverVersion("group", { ...q, notes: "note" }, provider), group);
+    assert.notEqual(discoverVersion("group", { ...q, notes: "note" }, provider), discoverVersion("group", { ...q, notes: "other-note" }, provider));
+    assert.equal(discoverVersion("note", { ...q, notes: "note" }, provider), discoverVersion("note", q, provider));
+    assert.equal(discoverVersion("group", { ...q, notes: undefined }, provider), group);
   });
 });
 

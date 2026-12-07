@@ -6,10 +6,15 @@
 // meters spend and prints the categories with their counts and examples. A note
 // reads the same redacted material judge label sends (itemPrompt).
 //
+// With --notes, people's own notes take the model's place in the first step: the
+// text scores and score comments a person wrote while reviewing (scoreNote). Only
+// the grouping call is made.
+//
 // The reply schemas carry no array or string bounds (Anthropic's structured
 // outputs reject them), so the cap on categories, the note and name lengths, and
 // each note's single category are enforced here, on the parsed reply.
 import type { Redactor } from "../core/redact.ts";
+import type { Score } from "../core/types.ts";
 import { shortHash } from "../datasets/hash.ts";
 import { extractJson } from "./extract.ts";
 import { ABSTAINED, itemPrompt, itemWhat, type LabelItem } from "./label.ts";
@@ -46,6 +51,8 @@ export interface DiscoverQuestion {
   prompt?: string;
   /** Most categories to propose. */
   maxCategories: number;
+  /** --notes: the score name the people's notes are under. Absent when a model writes the notes. */
+  notes?: string;
 }
 
 /** The JSON schema of a note reply. */
@@ -93,9 +100,23 @@ export function parseNote(raw: string): string | undefined {
   return line ? line.slice(0, MAX_NOTE) : undefined;
 }
 
+/**
+ * The note a person's score carries, for --notes: a text score's value, then the score's comment,
+ * each redacted, on one line and cut to MAX_NOTE characters (redacted first, so a cut never leaves
+ * half a secret the patterns no longer match). Undefined when it has neither.
+ */
+export function scoreNote(s: Pick<Score, "dataType" | "value" | "comment">, redactor: Redactor): string | undefined {
+  const parts = [s.dataType === "text" && typeof s.value === "string" ? s.value : "", s.comment ?? ""].map((x) => oneLine(redactor.string(x))).filter((x) => x !== "");
+  const line = [...new Set(parts)].join("; ");
+  return line ? line.slice(0, MAX_NOTE) : undefined;
+}
+
 /** The user message that asks to group `notes`, numbered from 1, redacted as a whole. */
 export function groupPrompt(q: DiscoverQuestion, notes: readonly string[], redactor: Redactor): string {
-  const head = [`Label: ${q.name}`, q.prompt ? `Question: ${q.prompt}` : "Question: what went wrong, if anything?", `Each note answers the question for one session or turn. Make at most ${q.maxCategories} categories.`].join("\n");
+  const each = q.notes
+    ? `Each note is what a person wrote while reviewing one session or turn (the score ${q.notes}); a session or turn can have more than one.`
+    : "Each note answers the question for one session or turn.";
+  const head = [`Label: ${q.name}`, q.prompt ? `Question: ${q.prompt}` : "Question: what went wrong, if anything?", `${each} Make at most ${q.maxCategories} categories.`].join("\n");
   const lines = notes.map((n, i) => `[${i + 1}] ${oneLine(n)}`);
   return redactor.string(`${head}\n\n<notes>\n${lines.join("\n")}\n</notes>`);
 }
@@ -171,7 +192,7 @@ export function parseGroups(raw: string, count: number, max: number): ParsedGrou
 
 /**
  * The judge version of a discover step: its name and a hash of what changes the answer
- * (the step's system text, the prompt, the cap, the provider, model and params). The cache
+ * (the step's system text, the prompt, the cap and --notes, the provider, model and params). The cache
  * keys on it with the input hash, so a rerun on the same sample costs nothing.
  */
 export function discoverVersion(step: "note" | "group", q: DiscoverQuestion, provider: { name: string; model: string; params: Readonly<Record<string, unknown>> }): string {
@@ -182,6 +203,7 @@ export function discoverVersion(step: "note" | "group", q: DiscoverQuestion, pro
       prompt: q.prompt ?? "",
       system: step === "note" ? NOTE_SYSTEM : GROUP_SYSTEM,
       maxCategories: step === "group" ? q.maxCategories : undefined,
+      notes: step === "group" ? q.notes : undefined,
       provider: provider.name,
       model: provider.model,
       params: provider.params,

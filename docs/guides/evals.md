@@ -1621,6 +1621,15 @@ The note model reads what `judge label` sends, through the same
 sets the question; the default asks what went wrong. The notes are redacted again before the
 grouping call.
 
+`--notes <SCORE>` groups the notes people wrote while reviewing, so no model writes notes. A note is
+a human text score named `<SCORE>`, or the comment on a human score with that name, written with
+`review done` on a [review queue](#review-queues) or with `score add`. Only notes on the items the
+query matches count. With `--grain turn`, a turn's note is a score on its opening prompt event. Each
+note is redacted and cut to 300 characters, and the grouping is the one model call. `--sample N`
+groups a seeded N of the notes; the default is all of them, at most 200. A category's examples are
+the noted sessions or turns. When the matched items have no notes, the command exits 1 and prints
+the commands that write them: `review create` and `review done`, or `score add` for a turn.
+
 The grouping call makes at most `--max-categories` categories (default 8, at most 8). Names become
 lowercase words joined by dashes, and two categories with the same name merge. When the model makes
 more categories than the cap, the largest are kept and the rest count as `other`, as do the notes it

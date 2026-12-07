@@ -3244,7 +3244,7 @@ coding.sh judge <action>
 | [`label`](#codingsh-judge-label) | Label each session a query matches, or each of its turns, with one of your categories, picked by a model and stored as a categorical score |
 | [`extract`](#codingsh-judge-extract) | Fill one typed field (text, number or yes/no) on each session a query matches, or each of its turns, with a model, stored as a judge score that --where, stats --by and sql can read |
 | [`agreement`](#codingsh-judge-agreement) | Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted) |
-| [`discover`](#codingsh-judge-discover) | Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns, then groups the notes into categories with definitions, counts and examples |
+| [`discover`](#codingsh-judge-discover) | Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns (or --notes takes the notes people wrote while reviewing), then groups the notes into categories with definitions, counts and examples |
 
 - judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost.
 - judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.
@@ -3253,6 +3253,7 @@ coding.sh judge <action>
 - judge agreement reads the labels people gave under the same name (score add, or review done on a queue scored with that name). With several people on one item it takes each one's latest label, then the most common value; a tie, or an item every person marked abstained, is left out, and so is an item the judge abstained on. When the sample is stratified by the judge's label (review create --stratify), each item counts for the judge's sessions in its category.
 - judge extract sends the same redacted text as judge label and stores each answer as a judge score on the session or the turn's opening prompt event. An answer the model abstains on, a number outside --min and --max, or a reply that can't be read stores no score and removes that item's earlier answer. A score config of another type, a config whose bounds the field's --min or --max passes, or judge scores of another type already stored under the name (such as judge label's) exit 2. Answers are cached by field name, type, prompt, bounds, model and input text; the value and the comment are redacted before they are stored. It exits 1 when --max-usd stopped the run.
 - judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.
+- judge discover --notes reads the notes people wrote while reviewing (review done on a queue scored with that name, or score add): a text score's value, and any human score's comment, on the sessions (or with --grain turn, the turns' opening prompt events) the query matches. Each note is redacted and cut to 300 characters, and only the grouping call is made. It exits 1 when the matched items have no notes.
 
 ### `coding.sh judge grade`
 
@@ -3473,7 +3474,7 @@ coding.sh judge agreement task-type --where 'agent:codex' --threshold 0.7
 
 ### `coding.sh judge discover`
 
-Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns, then groups the notes into categories with definitions, counts and examples.
+Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns (or --notes takes the notes people wrote while reviewing), then groups the notes into categories with definitions, counts and examples.
 
 ```text
 coding.sh judge discover <NAME> [options]
@@ -3487,10 +3488,11 @@ coding.sh judge discover <NAME> [options]
 |---|---|---|
 | `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
 | `--grain <GRAIN>` | `session` | Note whole sessions, or each turn. One of: `session`, `turn`. |
-| `--sample <N>` | `50` | Items to note, a seeded random sample of the matches (at most 200) |
+| `--sample <N>` | `50` | Items to note, a seeded random sample of the matches (at most 200); with --notes, the notes to group (default: all, at most 200) |
 | `--seed <N>` | `0` | Sample seed: the same seed picks the same items. |
 | `--max-categories <N>` | `8` | Most categories to propose, besides other (1 to 8) |
 | `--prompt <TEXT>` |  | What the notes answer, e.g. 'Why did the agent stop before the task was done?' (default: what went wrong, if anything) |
+| `--notes <SCORE>` |  | Group the notes people wrote while reviewing instead of writing notes with a model: the human text scores named &lt;SCORE&gt;, and the comments on human scores named &lt;SCORE&gt;, on the matched items. Makes one model call. |
 | `--max-usd <USD>` |  | The most the model calls may cost (required unless --dry-run); the grouping call's estimate is held back while the notes are written. |
 | `--dry-run` |  | Print the item count and the estimated cost, and call no model. |
 | `--provider <PROVIDER>` |  | The model provider (default: the first of ANTHROPIC_API_KEY, OPENAI_API_KEY, AI_GATEWAY_API_KEY, GEMINI_API_KEY that is set); mock notes how each item ended, offline. One of: `anthropic`, `openai`, `gateway`, `gemini`, `mock`. |
@@ -3502,6 +3504,7 @@ coding.sh judge discover failure --where 'since:7d' --dry-run
 coding.sh judge discover failure --where 'since:7d' --max-usd 1
 coding.sh judge discover stuck --where 'agent:codex' --grain turn --prompt "Why did the agent stop before the task was done?" --sample 100 --max-usd 1
 coding.sh judge discover failure --where 'since:7d' --max-usd 1 --json > categories.json
+coding.sh judge discover failure --where 'since:7d' --notes note --max-usd 1
 ```
 
 ## `coding.sh toolevals`

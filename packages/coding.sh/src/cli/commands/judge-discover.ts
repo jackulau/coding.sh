@@ -12,12 +12,18 @@
 // so a rerun on the same sample costs nothing, and --json prints the categories
 // with their definitions in the shape judge label --categories-file reads.
 //
+// With --notes <SCORE>, the notes are the ones people wrote while reviewing: the
+// human text scores named <SCORE>, and the comments on human scores named <SCORE>,
+// on the items the query matches. They are redacted and go straight to the
+// grouping call, so the run makes one model call and none per item. The examples
+// are the noted items.
+//
 // Spend: as judge label (judge-label.ts), whose flags, provider choice and items
 // this command shares. While the notes are written, the grouping call's estimate
 // is held back from --max-usd, so the run does not write notes it can't group.
-import { createRedactor } from "../../core/redact.ts";
+import { createRedactor, type Redactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
-import type { AgentEvent } from "../../core/types.ts";
+import type { AgentEvent, IndexStore } from "../../core/types.ts";
 import { FileJudgeCache, type CachedVerdict } from "../../judge/cache.ts";
 import {
   discoverVersion,
@@ -34,23 +40,27 @@ import {
   OTHER,
   parseGroups,
   parseNote,
+  scoreNote,
   type DiscoverQuestion,
   type ParsedGroups,
 } from "../../judge/discover.ts";
-import { ABSTAINED, inputHash, LABEL_SYSTEM, labelPrompt, REPLY_TOKENS, type LabelItem, type LabelQuestion } from "../../judge/label.ts";
+import { ABSTAINED, inputHash, LABEL_SYSTEM, labelPrompt, REPLY_TOKENS, sampleItems, type LabelItem, type LabelQuestion } from "../../judge/label.ts";
 import { estimator, metered } from "../../judge/meter.ts";
 import type { ChatRequest, ChatResponse } from "../../judge/providers.ts";
+import { hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, readIngest, str, withContext } from "../common.ts";
-import { cliCommand } from "../next-steps.ts";
+import { cliCommand, quoteArg } from "../next-steps.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
-import { findItems, itemOf, pickProvider, readItemsPlan, type LabelDeps } from "./judge-label.ts";
+import { findItems, itemOf, pickProvider, readItemsPlan, type ItemRef, type ItemsPlan, type LabelDeps } from "./judge-label.ts";
 
 /** Items noted when --sample is not given. */
 export const DEFAULT_SAMPLE = 50;
-/** Most items --sample takes: every note goes into the one grouping call. */
+/** Most items --sample takes (with --notes, most notes): every note goes into the one grouping call. */
 export const MAX_SAMPLE = 200;
+/** The --sample of the review queue the no-notes error suggests. */
+const REVIEW_SAMPLE = 30;
 /** Example items kept per category. */
 const EXAMPLES = 3;
 const OTHER_DEFINITION = "Fits none of the other categories.";
@@ -91,10 +101,86 @@ function shownExample(e: DiscoverExample): string {
   return e.turn !== undefined ? `${e.sessionId} turn ${e.turn}` : e.sessionId;
 }
 
+/** --notes: the score name the people's notes are under, or undefined without the flag. */
+function readNotesFlag(c: CommandContext): string | undefined {
+  const raw = c.flags.notes;
+  if (raw === undefined) return undefined;
+  const name = typeof raw === "string" ? raw.trim() : "";
+  if (!NAME_RE.test(name)) throw new UsageError(`--notes takes the score name the notes are under: 1-100 letters, digits, or . _ : / - characters, got ${JSON.stringify(raw)}`, { reason: "invalid_argument" });
+  return name;
+}
+
+/** A person's note on an item, with its score's id (the seeded sample ranks notes by it). */
+interface NoteRow {
+  ref: ItemRef;
+  note: string;
+  targetId: string;
+}
+
+/**
+ * The notes people wrote under `name` on `refs`: each human score on one of them that carries a
+ * note (scoreNote), in the items' order, then oldest first. `elsewhere` counts the notes on the
+ * same sessions at the other grain (on events with session grain, on whole sessions with turn grain).
+ */
+async function readNotes(index: IndexStore, name: string, refs: readonly ItemRef[], grain: "session" | "turn", redactor: Redactor): Promise<{ rows: NoteRow[]; elsewhere: number }> {
+  const target = grain === "session" ? "session" : "event";
+  const at = new Map(refs.map((r, i) => [r.targetId, i]));
+  const sessions = new Set(refs.map((r) => r.session.id));
+  const found: { i: number; ts: number; id: string; note: string }[] = [];
+  let elsewhere = 0;
+  for (const s of await listScores(index, { name, source: "human" })) {
+    const note = scoreNote(s, redactor);
+    if (note === undefined) continue;
+    const i = s.target === target ? at.get(s.targetId) : undefined;
+    if (i !== undefined) found.push({ i, ts: s.ts, id: s.id, note });
+    else if (s.target === (grain === "session" ? "event" : "session") && sessions.has(s.sessionId ?? s.targetId)) elsewhere++;
+  }
+  found.sort((a, b) => a.i - b.i || a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return { rows: found.map((f) => ({ ref: refs[f.i]!, note: f.note, targetId: f.id })), elsewhere };
+}
+
+/** A name for the review queue the no-notes error suggests that no queue has yet: <name>-notes, then <name>-notes-2 and on. */
+async function notesQueue(index: IndexStore, name: string): Promise<string> {
+  const base = `${name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+/, "").slice(0, 54) || "review"}-notes`;
+  const taken = new Set((await index.listReviewQueues?.())?.map((x) => x.name) ?? []);
+  let queue = base;
+  for (let i = 2; taken.has(queue); i++) queue = `${base}-${i}`;
+  return queue;
+}
+
+/** The error when the matched items carry no notes: it names the step that writes them. */
+async function noNotes(c: CommandContext, index: IndexStore, plan: ItemsPlan, notes: string, matched: number, elsewhere: number): Promise<CliError> {
+  const what = plan.grain === "session" ? "session" : "turn";
+  const config = (await listScoreConfigs(index)).find((x) => x.name === notes);
+  // A text score's value is the note; any other score carries it as its comment.
+  const write = config === undefined || config.dataType === "text" ? "'<what went wrong>'" : "<VALUE> --comment '<what went wrong>'";
+  const other = !elsewhere
+    ? ""
+    : plan.grain === "session"
+      ? ` ${plural(elsewhere, "note")} named ${notes} ${elsewhere === 1 ? "is" : "are"} on events in these sessions: --grain turn groups the ones on a turn's opening prompt.`
+      : ` ${plural(elsewhere, "note")} named ${notes} ${elsewhere === 1 ? "is" : "are"} on these sessions as a whole: leave out --grain turn to group them.`;
+  let message = `No notes named ${notes} are on the ${plural(matched, what)} ${JSON.stringify(plan.where)} matches, so there is nothing to group.${other} A note is a text score, or a score's comment, that a person writes while reviewing.`;
+  let next: string[];
+  if (plan.grain === "turn") {
+    next = ["Note a turn by scoring its opening prompt event:", `${cliCommand(c.env, ["score", "add"])} event:<EVENT> ${quoteArg(notes, c.env)} ${write}${config ? "" : " --type text"}`];
+  } else {
+    const queue = await notesQueue(index, notes);
+    const create = cliCommand(c.env, ["review", "create", queue, "--where", plan.where, "--config", notes, "--sample", String(REVIEW_SAMPLE)]);
+    const done = `${cliCommand(c.env, ["review", "done", queue])} <ITEM> ${write}`;
+    if (config) next = [create, done];
+    else {
+      next = [cliCommand(c.env, ["score", "config", notes, "--type", "text"]), create];
+      message += ` Then write a note on each item with ${done}`;
+    }
+  }
+  return new CliError(message, { reason: "not_found", next });
+}
+
 export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise<number> {
   const { out, env } = c;
   const plan = readItemsPlan(c);
-  const sample = plan.sample ?? DEFAULT_SAMPLE;
+  const notesFrom = readNotesFlag(c);
+  const sample = plan.sample ?? (notesFrom !== undefined ? MAX_SAMPLE : DEFAULT_SAMPLE);
   if (sample > MAX_SAMPLE) throw new UsageError(`--sample is at most ${MAX_SAMPLE} (every note goes into one grouping call), got ${sample}`, { reason: "invalid_argument" });
   const maxCategories = positiveInt(c.flags["max-categories"], "max-categories") ?? MAX_PROPOSED;
   if (maxCategories > MAX_PROPOSED) throw new UsageError(`--max-categories is at most ${MAX_PROPOSED}, got ${maxCategories}`, { reason: "invalid_argument" });
@@ -103,10 +189,15 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
   return withContext(c, async (ctx) => {
     await autoIngest(ctx, readIngest(c));
     const what = plan.grain === "session" ? "session" : "turn";
-    const { refs, matched } = await findItems(c, ctx, plan, now, sample);
+    if (notesFrom !== undefined && !hasScores(ctx.index)) throw new CliError(`the ${ctx.index.kind} store does not keep scores, so it has no notes to group`, { reason: "unsupported_store", next: ["Use the default SQLite store"] });
+    // With --notes every match is read, and --sample caps the notes instead.
+    const every: ItemsPlan = { ...plan };
+    delete every.sample;
+    const { refs, matched } = notesFrom !== undefined ? await findItems(c, ctx, every, now) : await findItems(c, ctx, plan, now, sample);
 
     const q: DiscoverQuestion = { name: plan.name, maxCategories };
     if (plan.prompt) q.prompt = plan.prompt;
+    if (notesFrom !== undefined) q.notes = notesFrom;
     const noteVersion = discoverVersion("note", q, base);
     const groupVersion = discoverVersion("group", q, base);
     const redactor = createRedactor({ redact: ctx.config.capture.redact, patterns: ctx.config.capture.redactPatterns, env });
@@ -122,12 +213,14 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     const reserve = () => est.cost(groupChars, groupReplyTokens(refs.length));
 
     const entries: { item: LabelItem; note?: string }[] = [];
+    // With --notes nothing is cached before the grouping call, so the steps don't promise it.
+    const cachedNotes = notesFrom === undefined ? " (notes already written are cached and cost nothing)" : "";
     // Ctrl-C, between calls or during one. main() prints an interrupted command's error only when it names a next step.
     const canceled = () =>
-      new CliError(`Canceled after ${plural(entries.length, "note")}; notes already written are cached`, {
+      new CliError(notesFrom !== undefined ? "Canceled during the grouping call" : `Canceled after ${plural(entries.length, "note")}; notes already written are cached`, {
         reason: "canceled",
         exitCode: 130,
-        next: ["Run the same command again to finish (notes already written are cached and cost nothing)"],
+        next: [`Run the same command again to finish${cachedNotes}`],
       });
     const call = async (req: ChatRequest, failed: string): Promise<ChatResponse> => {
       if (c.signal) req.signal = c.signal;
@@ -135,7 +228,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         if (c.signal?.aborted) throw canceled();
         throw new CliError(`${failed}: ${e instanceof Error ? e.message : String(e)}`, {
           reason: "judge_error",
-          next: ["Check --provider, --model and the API key, then run again (notes already written are cached and cost nothing):", "coding.sh judge discover --help"],
+          next: [`Check --provider, --model and the API key, then run again${cachedNotes}:`, "coding.sh judge discover --help"],
         });
       });
     };
@@ -145,39 +238,55 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     let estimated = 0;
     let left = 0;
     let stopped = false;
+    /** With --notes: every note found on the matched items, before --sample. */
+    let notesFound = 0;
     // One session's events are read once, for all its turns.
     let eventsOf: { id: string; events: AgentEvent[] } | undefined;
-    for (const ref of refs) {
-      if (c.signal?.aborted) break;
-      if (eventsOf?.id !== ref.session.id) eventsOf = { id: ref.session.id, events: await ctx.index.listEvents(ref.session.id) };
-      const item = itemOf(ref, eventsOf.events);
-      const user = notePrompt(q, item, redactor);
-      const hash = inputHash(NOTE_SYSTEM, user);
-      const hit = cache ? await cache.get(noteVersion, hash) : undefined;
-      let note: string | undefined;
-      if (hit) {
-        note = parseNote(hit.raw);
-        cached++;
-      } else if (plan.dryRun) {
-        estimated += noteCost(user);
-        called++;
-        continue;
-      } else if (stopped || spent + noteCost(user) + reserve() > plan.maxUsd!) {
-        stopped = true;
-        left++;
-        continue;
-      } else {
-        const res = await call({ system: NOTE_SYSTEM, user, jsonSchema: NOTE_SCHEMA }, `the note model failed after ${plural(entries.length, "note")}`);
-        called++;
-        est.seen(NOTE_SYSTEM.length + user.length, res);
-        note = parseNote(res.text);
-        if (cache) {
-          const v: CachedVerdict = { score: note ? 1 : 0, pass: note !== undefined, confidence: 0, reason: note ?? "the reply had no note", model: res.model || base.model, raw: res.text, ts: now() };
-          if (note === undefined) v.abstained = true;
-          await cache.set(noteVersion, hash, v);
-        }
+    if (notesFrom !== undefined) {
+      const { rows, elsewhere } = await readNotes(ctx.index, notesFrom, refs, plan.grain, redactor);
+      if (!rows.length) throw await noNotes(c, ctx.index, plan, notesFrom, matched, elsewhere);
+      notesFound = rows.length;
+      // An item with several notes is read once.
+      const read = new Map<string, LabelItem>();
+      for (const row of sampleItems(rows, sample, plan.seed)) {
+        if (eventsOf?.id !== row.ref.session.id) eventsOf = { id: row.ref.session.id, events: await ctx.index.listEvents(row.ref.session.id) };
+        let item = read.get(row.ref.targetId);
+        if (!item) read.set(row.ref.targetId, (item = itemOf(row.ref, eventsOf.events)));
+        entries.push({ item, note: row.note });
       }
-      entries.push(note !== undefined ? { item, note } : { item });
+    } else {
+      for (const ref of refs) {
+        if (c.signal?.aborted) break;
+        if (eventsOf?.id !== ref.session.id) eventsOf = { id: ref.session.id, events: await ctx.index.listEvents(ref.session.id) };
+        const item = itemOf(ref, eventsOf.events);
+        const user = notePrompt(q, item, redactor);
+        const hash = inputHash(NOTE_SYSTEM, user);
+        const hit = cache ? await cache.get(noteVersion, hash) : undefined;
+        let note: string | undefined;
+        if (hit) {
+          note = parseNote(hit.raw);
+          cached++;
+        } else if (plan.dryRun) {
+          estimated += noteCost(user);
+          called++;
+          continue;
+        } else if (stopped || spent + noteCost(user) + reserve() > plan.maxUsd!) {
+          stopped = true;
+          left++;
+          continue;
+        } else {
+          const res = await call({ system: NOTE_SYSTEM, user, jsonSchema: NOTE_SCHEMA }, `the note model failed after ${plural(entries.length, "note")}`);
+          called++;
+          est.seen(NOTE_SYSTEM.length + user.length, res);
+          note = parseNote(res.text);
+          if (cache) {
+            const v: CachedVerdict = { score: note ? 1 : 0, pass: note !== undefined, confidence: 0, reason: note ?? "the reply had no note", model: res.model || base.model, raw: res.text, ts: now() };
+            if (note === undefined) v.abstained = true;
+            await cache.set(noteVersion, hash, v);
+          }
+        }
+        entries.push(note !== undefined ? { item, note } : { item });
+      }
     }
     if (c.signal?.aborted) throw canceled();
 
@@ -185,8 +294,12 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     const abstained = entries.length - written.length;
     const groupUser = written.length ? groupPrompt(q, written.map((e) => e.note), redactor) : undefined;
     const groupHash = groupUser !== undefined ? inputHash(GROUP_SYSTEM, groupUser) : undefined;
-    const items = refs.length;
-    const sampleNote = items < matched ? ` (a seeded sample of ${matched}, seed ${plan.seed})` : "";
+    // The items noted, once each (with --notes an item can carry several notes).
+    const noted = notesFrom !== undefined ? [...new Map(entries.map((e) => [e.item.targetId, e])).values()] : entries;
+    const items = notesFrom !== undefined ? noted.length : refs.length;
+    const sampleNote =
+      notesFrom !== undefined ? (written.length < notesFound ? ` (a seeded sample of ${notesFound} notes, seed ${plan.seed})` : "") : items < matched ? ` (a seeded sample of ${matched}, seed ${plan.seed})` : "";
+    const notedBy = notesFrom !== undefined ? ` people wrote as ${notesFrom} on ${plural(items, what)}, for` : " on";
 
     if (plan.dryRun) {
       // With every note cached, the grouping prompt is known and may be cached too; otherwise it is priced at its longest.
@@ -194,8 +307,27 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
       const groupUsd = groupCached ? 0 : called === 0 && groupUser !== undefined ? est.cost(GROUP_SYSTEM.length + groupUser.length, groupReplyTokens(written.length)) : reserve();
       estimated += groupUsd;
       const groupCalls = groupCached ? 0 : 1;
-      if (out.json) out.data({ dryRun: true, name: plan.name, grain: plan.grain, noteVersion, groupVersion, provider: base.name, model: base.model, keyless, matched, items, seed: plan.seed, cached, calls: called + groupCalls, estimatedUsd: estimated });
-      else {
+      if (out.json) {
+        out.data({
+          dryRun: true,
+          name: plan.name,
+          grain: plan.grain,
+          ...(notesFrom !== undefined ? { notesFrom, notesFound, notesGrouped: written.length } : { noteVersion }),
+          groupVersion,
+          provider: base.name,
+          model: base.model,
+          keyless,
+          matched,
+          items,
+          seed: plan.seed,
+          cached,
+          calls: called + groupCalls,
+          estimatedUsd: estimated,
+        });
+      } else if (notesFrom !== undefined) {
+        out.print(`${plural(written.length, "note")}${notedBy} ${plan.name}${sampleNote}, to group: ${groupCalls ? `1 grouping call to ${base.model}` : "the grouping is cached"}, estimated ${usd(estimated)}`);
+        out.note(`The estimate counts four characters a token and ${groupReplyTokens(written.length)} reply tokens for the grouping${keyless ? `; no API key is set, so it prices ${base.model}` : ""}.`);
+      } else {
         out.print(`${plural(items, what)} to note for ${plan.name}${sampleNote}: ${cached} cached, ${plural(called, "note call")} and ${plural(groupCalls, "grouping call")} to ${base.model}, estimated ${usd(estimated)}`);
         out.note(`The estimate counts four characters a token, ${NOTE_REPLY_TOKENS} reply tokens a note and ${groupReplyTokens(items)} for the grouping${keyless ? `; no API key is set, so it prices ${base.model}` : ""}.`);
       }
@@ -216,7 +348,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         if (!groups) {
           throw new CliError("the grouping reply had no list of categories", {
             reason: "judge_error",
-            next: ["Run again: the notes are cached, so only the grouping call is made again", "coding.sh judge discover --help"],
+            next: [notesFrom !== undefined ? "Run again, or try another --model:" : "Run again: the notes are cached, so only the grouping call is made again", "coding.sh judge discover --help"],
           });
         }
         if (cache) await cache.set(groupVersion, groupHash, { score: 1, pass: true, confidence: 0, model: res.model || base.model, raw: res.text, ts: now() });
@@ -225,7 +357,16 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
 
     const categories: DiscoveredCategory[] = [];
     if (groups) {
-      const category = (name: string, definition: string, notes: readonly number[]): DiscoveredCategory => ({ name, definition: redactor.string(definition), count: notes.length, examples: notes.slice(0, EXAMPLES).map((i) => exampleOf(written[i]!.item)) });
+      const category = (name: string, definition: string, notes: readonly number[]): DiscoveredCategory => {
+        // An item named once, though it may carry more than one of the notes (--notes).
+        const examples = new Map<string, DiscoverExample>();
+        for (const i of notes) {
+          if (examples.size === EXAMPLES) break;
+          const item = written[i]!.item;
+          if (!examples.has(item.targetId)) examples.set(item.targetId, exampleOf(item));
+        }
+        return { name, definition: redactor.string(definition), count: notes.length, examples: [...examples.values()] };
+      };
       for (const g of groups.categories) categories.push(category(g.name, g.definition, g.notes));
       // other is always offered: the label run covers every match, not only this sample.
       categories.push(category(OTHER, OTHER_DEFINITION, groups.other));
@@ -241,7 +382,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     if (names.length) {
       const lq: LabelQuestion = { name: plan.name, categories: names };
       if (plan.prompt) lq.prompt = plan.prompt;
-      const priced = entries.map((e) => est.cost(LABEL_SYSTEM.length + labelPrompt(lq, e.item, redactor).length, REPLY_TOKENS));
+      const priced = noted.map((e) => est.cost(LABEL_SYSTEM.length + labelPrompt(lq, e.item, redactor).length, REPLY_TOKENS));
       labelUsd = (priced.reduce((a, b) => a + b, 0) / priced.length) * matched;
     }
     if (labelUsd !== undefined) {
@@ -271,7 +412,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         name: plan.name,
         grain: plan.grain,
         where: plan.where,
-        noteVersion,
+        ...(notesFrom !== undefined ? { notesFrom, notesFound } : { noteVersion }),
         groupVersion,
         provider: base.name,
         model: base.model,
@@ -295,7 +436,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
       return stopped ? 1 : 0;
     }
 
-    out.print(`${plural(Math.max(0, categories.length - 1), "category", "categories")} from ${plural(written.length, "note")} on ${plan.name}${sampleNote}: ${plural(called, "model call")}, ${cached} cached, ${usd(spent)} of ${usd(plan.maxUsd)}`);
+    out.print(`${plural(Math.max(0, categories.length - 1), "category", "categories")} from ${plural(written.length, "note")}${notedBy} ${plan.name}${sampleNote}: ${plural(called, "model call")}, ${cached} cached, ${usd(spent)} of ${usd(plan.maxUsd)}`);
     if (categories.length) {
       const width = Math.max(...categories.map((x) => x.name.length));
       const countWidth = Math.max(...categories.map((x) => String(x.count).length));
@@ -308,13 +449,13 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     if (stopped) {
       out.warn(
         groupStopped
-          ? `Stopped at --max-usd ${usd(plan.maxUsd)}: the grouping call would pass it. The notes are cached; raise --max-usd and run again.`
+          ? `Stopped at --max-usd ${usd(plan.maxUsd)}: the grouping call would pass it. ${notesFrom !== undefined ? "Raise" : "The notes are cached; raise"} --max-usd and run again.`
           : `Stopped at --max-usd ${usd(plan.maxUsd)}: the next note and the grouping call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left out. Raise --max-usd and run again; notes already written are cached.`,
       );
     }
     if (abstained) out.note(`${plural(abstained, what)} got no note: the model's reply had none, so ${abstained === 1 ? "it is" : "they are"} left out of the grouping.`);
-    if (groups?.overCap) out.note(`The model proposed ${plural(groups.overCap, "category", "categories")} past --max-categories ${maxCategories}; their ${what}s count as ${OTHER}.`);
-    if (groups && !names.length) out.warn(`The grouping found no category, so every note counts as ${OTHER}. Try a larger --sample or a narrower --where.`);
+    if (groups?.overCap) out.note(`The model proposed ${plural(groups.overCap, "category", "categories")} past --max-categories ${maxCategories}; their ${notesFrom !== undefined ? "note" : what}s count as ${OTHER}.`);
+    if (groups && !names.length) out.warn(`The grouping found no category, so every note counts as ${OTHER}. ${notesFrom !== undefined ? "Write more notes" : "Try a larger --sample"} or a narrower --where.`);
     else if (!groups && !groupStopped && !stopped) out.warn(`No ${what} got a note, so there was nothing to group.`);
     if (labelUsd !== undefined) {
       out.print("");
