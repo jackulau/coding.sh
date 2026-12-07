@@ -1,4 +1,5 @@
-// Judge spend for the commands that cap it (monitor --judge, judge label): which
+// Judge spend for the commands that cap it (monitor --judge, judge label, judge
+// discover): which
 // API-key provider to call, and what each call costs. A reply's reported token
 // usage is priced from the price table; text with no usage counts four characters
 // a token; a model with no price row uses FALLBACK_RATES. The mock provider is free.
@@ -33,6 +34,31 @@ export function replyCost(req: ChatRequest, res: ChatResponse, model: string, pr
   const inTok = res.usage?.inputTokens ?? textTokens(req.system.length + req.user.length);
   const outTok = res.usage?.outputTokens ?? textTokens(res.text.length);
   return callCost(inTok, outTok, res.model || model, prices);
+}
+
+/** A call's cost before it is made (see estimator). */
+export interface CallEstimator {
+  /** USD for a call that sends `chars` characters of text, with a reply of `replyTokens` (default: the longest seen). */
+  cost(chars: number, replyTokens?: number): number;
+  /** Learns from a reply to a call of `chars` characters: its reported input tokens and its length. */
+  seen(chars: number, res: ChatResponse): void;
+}
+
+/**
+ * Estimates a call before it is made: its text at four characters a token, scaled by the
+ * most the reported input tokens have run over that so far, and `replyTokens` or the
+ * longest reply seen. The mock is never charged (metered), so it is estimated at nothing.
+ */
+export function estimator(provider: { name: string; model: string }, prices: Prices, replyTokens: number): CallEstimator {
+  let inputRatio = 1;
+  let reply = replyTokens;
+  return {
+    cost: (chars, out = reply) => (provider.name === "mock" ? 0 : callCost(Math.ceil(textTokens(chars) * inputRatio), out, provider.model, prices)),
+    seen(chars, res) {
+      if (res.usage?.inputTokens !== undefined) inputRatio = Math.max(inputRatio, res.usage.inputTokens / Math.max(1, textTokens(chars)));
+      reply = Math.max(reply, res.usage?.outputTokens ?? textTokens(res.text.length));
+    },
+  };
 }
 
 /** Wraps a provider so each reply's cost goes to `charge`. Replies from the mock provider are not charged. */

@@ -11,6 +11,8 @@
 //  - judge panel member       → {"score": 10 or 1, "reason"} (a 1-10 score)
 //  - verifier cross-check     → {"valid", "reason"} (eval crosscheck)
 //  - label                    → {"category", "reason"}: the first category offered (judge label)
+//  - discover note            → {"note"}: the prompt's End state line, each count as "no" or "some" (judge discover)
+//  - discover grouping        → {"categories"}: mock-1, mock-2, … one per distinct note, largest first, up to the cap the prompt states
 //
 // Its name and model are "mock", so its judge versions never collide with (or
 // inherit calibration from) a real model's.
@@ -45,6 +47,23 @@ function batchIds(user: string): string[] {
   return ids;
 }
 
+/** A judge discover note: how the item ended, each count as "no" or "some", so items that ended alike get the same note. */
+function mockNote(user: string): string {
+  const end = [...user.matchAll(/^End state: (.*)$/gm)].at(-1)?.[1];
+  return end ? `mock note: ${end.replace(/\b\d+\b/g, (d) => (d === "0" ? "no" : "some"))}` : "mock note";
+}
+
+/** A judge discover grouping of the prompt's `[n] note` lines: one category per distinct note, largest first, up to the stated cap. */
+function mockGroups(user: string): { name: string; definition: string; notes: number[] }[] {
+  const groups = new Map<string, number[]>();
+  for (const m of user.matchAll(/^\[(\d+)\] (.*)$/gm)) groups.set(m[2] as string, [...(groups.get(m[2] as string) ?? []), Number(m[1])]);
+  const max = Number(/at most (\d+) categories/.exec(user)?.[1] ?? 8);
+  return [...groups]
+    .sort((a, b) => b[1].length - a[1].length)
+    .slice(0, max)
+    .map(([note, notes], i) => ({ name: `mock-${i + 1}`, definition: `The items whose mock note reads: ${note.replace(/^mock note: /, "")}`, notes }));
+}
+
 export function mockProvider(opts: MockProviderOpts = {}): ChatProvider {
   const answer: MockAnswer = opts.answer ?? "yes";
   if (answer !== "yes" && answer !== "no") throw new TypeError(`mock provider: answer must be "yes" or "no"`);
@@ -60,6 +79,8 @@ export function mockProvider(opts: MockProviderOpts = {}): ChatProvider {
       else if (wants(req.jsonSchema, "answer")) body = { answer, explanation: REASON, citations: [] };
       else if (wants(req.jsonSchema, "valid")) body = { valid: yes, reason: REASON };
       else if (wants(req.jsonSchema, "category")) body = { category: firstCategory(req.jsonSchema), reason: REASON };
+      else if (wants(req.jsonSchema, "note")) body = { note: mockNote(req.user) };
+      else if (wants(req.jsonSchema, "categories")) body = { categories: mockGroups(req.user) };
       else if (wants(req.jsonSchema, "score") && !wants(req.jsonSchema, "pass")) body = { score: yes ? 10 : 1, reason: REASON };
       else body = { score: yes ? 1 : 0, pass: yes, reason: REASON, citations: [] };
       return { text: JSON.stringify(body), model: "mock", stopReason: "end_turn" };

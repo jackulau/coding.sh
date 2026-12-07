@@ -25,7 +25,7 @@ something here is out of date, open an issue.
 | Replay a coding session step by step, with files | Yes, `coding.sh replay` | No |
 | Online evals on live traffic | Yes, `coding.sh monitor` scores new sessions after they end | Yes |
 | Human annotation queues, including pairwise | Queues via `coding.sh review` and `#/review`; no pairwise | Yes |
-| Failure clustering across traces | No | Yes (Insights, on paid plans) |
+| Failure clustering across traces | Partly: `coding.sh judge discover` has a model propose categories from a sample, then `judge label` labels each session; no embeddings | Yes (Insights, on paid plans) |
 | Alerts | Yes: `coding.sh alert` (webhooks and commands) | Yes: Slack, PagerDuty, webhooks |
 | SSO, SCIM, RBAC, audit logs | No | Enterprise |
 | Test runner integration | `exp compare --gate` exit code in CI | pytest, Vitest and Jest |
@@ -36,7 +36,7 @@ something here is out of date, open an issue.
 - **A hosted team workspace.** Nothing to run, traces from production and from every developer in
   one place, and enterprise controls when you need them.
 - **Production monitoring.** Hosted online evaluators, built-in Slack and PagerDuty alerts, and
-  clustering that groups similar failures across many traces.
+  clustering in the app that groups similar failures across many traces.
 - **Human review.** Annotation queues, including pairwise comparison of two outputs.
 - **LangChain and LangGraph.** Tracing for those frameworks needs almost no setup.
 - **Test frameworks.** Evals can run inside pytest, Vitest or Jest.
@@ -64,8 +64,9 @@ than coding.sh.
 ### Is there an open-source LangSmith alternative I can self-host?
 
 coding.sh is one, for agents and coding agents: MIT licensed, local by default, and one container
-for a team. It does not have LangSmith's pairwise review, failure clustering, Slack and PagerDuty
-integrations or SSO.
+for a team. It does not have LangSmith's pairwise review, hosted failure clustering, Slack and
+PagerDuty integrations or SSO. For failures it has `coding.sh judge discover`, which proposes
+categories from a sample, and `judge label`, which puts each session in one.
 
 ### Does LangSmith work with Claude Code?
 

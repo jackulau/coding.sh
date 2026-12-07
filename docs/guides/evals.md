@@ -1451,6 +1451,71 @@ boolean config, and 1 to 9 pick a category. No key acts while a box has focus. A
 refuses shows its message next to the control and keeps what you typed. The tab is hidden when the
 server has no review queues.
 
+### Finding categories with a model
+
+`judge label` needs its categories up front. `judge discover` proposes them from a sample of what a
+[query](../reference/query.md) matches, the way error analysis does by hand. A model writes a short
+note on each sampled session, then one more call groups the notes into categories. Each category
+has a one-line definition, a count and up to three example sessions that `coding.sh show` opens.
+
+```sh
+coding.sh judge discover failure --where 'is:flagged' --dry-run
+coding.sh judge discover failure --where 'is:flagged' --max-usd 1
+coding.sh judge discover failure --where 'is:flagged' --max-usd 1 --json > categories.json
+coding.sh judge label failure --where 'is:flagged' --categories-file categories.json --max-usd 2
+```
+
+Here is the second command run with `--provider mock --max-categories 4` on six flagged sessions.
+The mock's note only says how a session ended, so its categories group sessions that ended alike.
+A real model's notes say what went wrong.
+
+```text
+4 categories from 6 notes on failure: 7 model calls, 0 cached, $0.0000 of $1.00
+  mock-1  2  The items whose mock note reads: ended; some tool calls; no tool errors; flags api-stall
+             e.g. a02db658-05c8-4147-9d3b-1bceaf81e223, f3205161-efab-4b61-bb5e-4f1195467e35
+  mock-2  1  The items whose mock note reads: ended; some tool calls; some tool errors; flags unapproved-action
+             e.g. 0e2d914e-f383-4ebe-9296-48220ed3ed73
+  mock-3  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags llm-error, refusal
+             e.g. 61d9dae2-ad59-4cd4-9234-6ddfc6d1f1a7
+  mock-4  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags no-verification, compaction
+             e.g. cd0185b0-305a-4df2-92fa-6fc6caffdb55
+  other   1  Fits none of the other categories.
+             e.g. 11111111-2222-4333-8444-555555555555
+
+Label every session the query matches with these categories (add --dry-run to see the cost first):
+  coding.sh judge label failure --where is:flagged --categories mock-1,mock-2,mock-3,mock-4,other --provider mock --max-usd 1
+  To give the label model each category's definition too, save this run with --json (a rerun is cached) and pass the file as --categories-file in place of --categories.
+```
+
+`--sample N` notes a seeded random N of the matches: 50 by default, at most 200, since every note
+goes into the one grouping call. It picks items the way `judge label` does, so the same `--seed`
+notes the same items. `--grain turn` notes turns instead. A turn's example is its session id and
+turn number; with `--json` it also has the turn's prompt event id as `targetId`.
+
+The note model reads what `judge label` sends, through the same
+[redact patterns](privacy.md#redaction), and writes one note of at most 300 characters. `--prompt`
+sets the question; the default asks what went wrong. The notes are redacted again before the
+grouping call.
+
+The grouping call makes at most `--max-categories` categories (default 8, at most 8). Names become
+lowercase words joined by dashes, and two categories with the same name merge. When the model makes
+more categories than the cap, the largest are kept and the rest count as `other`, as do the notes it
+leaves out. `other` always comes last, so `judge label` has an answer for a session that fits none.
+A reply with no note is counted and left out of the grouping.
+
+`--max-usd` is required unless you pass `--dry-run`, and calls are estimated and metered as in
+`judge label`. While it writes notes, the command keeps back the grouping call's estimate at its
+largest, so the notes don't spend what the grouping needs. A run that stops at the cap says how many
+items it left out and exits 1. Notes and the grouping go in the judge cache, so a rerun on the same
+sample costs nothing. The mock provider is not cached.
+
+`judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
+lasts. `--json` prints the categories with their definitions, counts and examples, each note with
+its category, and the `judge label` command. `judge label --categories-file` reads that file and
+gives the label model each category's definition. A file of your own works too: a JSON list of
+names, or of `{"name": ..., "definition": ...}` objects. All flags are in the
+[CLI reference](../reference/cli.md#codingsh-judge-discover).
+
 ### Labelling sessions with a model
 
 `judge label` asks a model to put each session a [query](../reference/query.md) matches into one of
@@ -1514,8 +1579,14 @@ picks up the rest.
 `--dry-run` prints the item count, how many are cached and the estimated cost, and calls no model.
 With no API key set, it prices the provider you name, or else Anthropic's default model.
 
-Verdicts go in the judge cache. The key is the label name, the sorted categories, the prompt, the
-provider, model and params, and a hash of the exact text the model reads. A rerun on unchanged text
+To give the model a one-line definition of each category, pass `--categories-file` in place of
+`--categories`: the `--json` output of [`judge discover`](#finding-categories-with-a-model), or a JSON
+list of names or of `{"name": ..., "definition": ...}` objects. A definition is at most 500
+characters.
+
+Verdicts go in the judge cache. The key is the label name, the sorted categories and their
+definitions, the prompt, the provider, model and params, and a hash of the exact text the model
+reads. A rerun on unchanged text
 costs nothing; changed text is labelled again.
 
 `--sample N` labels a seeded random N, not the first N. Each item is ranked by a hash of `--seed`
