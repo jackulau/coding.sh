@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 import { after, before, describe, test } from "node:test";
 import { checkReadOnlySql, runSql, SqlFailed, SqlRejected, SqlTimeout } from "../../src/query/sql.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
 import { cli, event, ok, seed, session } from "./_seed.ts";
 
@@ -81,6 +82,17 @@ describe("runSql", () => {
   test("a runaway query stops at the timeout", async () => {
     const q = "with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) from c";
     await assert.rejects(runSql(db, q, { limit: 10, timeoutMs: 300 }), SqlTimeout);
+  });
+
+  test("a timeout settles once the query process is gone, so the index opens right after it", async () => {
+    // On Windows, opening the index while the killed process still maps its WAL index fails with
+    // "disk I/O error". Each round is a timeout, then the read-write open the next command makes.
+    const q = "with recursive c(x) as (select 1 union all select x + 1 from c) select (select count(*) from sessions), count(*) from c";
+    for (let i = 0; i < 8; i++) {
+      await assert.rejects(runSql(db, q, { limit: 10, timeoutMs: 300 }), SqlTimeout);
+      const store = await SqliteIndexStore.open(db);
+      await store.close();
+    }
   });
 
   test("SQLite errors come back as SqlFailed", async () => {
