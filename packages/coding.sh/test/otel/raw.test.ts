@@ -16,13 +16,14 @@ import type { BlobMeta, BlobStore } from "../../src/core/types.ts";
 import { decodeLogsJson, decodeTraceJson } from "../../src/otel/json.ts";
 import { type MapContext, mapLogs, mapTraces, mergeCallCopies, TraceSessionMap } from "../../src/otel/map.ts";
 import { isPagedRaw, pageRaw, rawBlobRefs, readableBlobs, restoreRaw, splitJsonArray, storedBlobs } from "../../src/otel/raw.ts";
-import { createOtlpPipeline } from "../../src/otel/receiver.ts";
+import { createOtlpPipeline, defaultEnricher } from "../../src/otel/receiver.ts";
 import { BIG_BYTES, RecentBlobs } from "../../src/proxy/blocks.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
 import { openBlobStore } from "../../src/store/factory.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import { purgeLiterals } from "../../src/store/purge.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
+import { drainExport } from "../integrations/gateway/_fixtures.ts";
 import { ageBlob, closeBlobs, fsBlobs } from "../store/_blobs.ts";
 import { fixture, otlpLogs, sAttr } from "./_encode.ts";
 
@@ -181,6 +182,14 @@ class CountingBatch extends CountingBlobs {
     for (const ref of await listed(this)) await this.store.put((await this.get(ref))!);
   }
 }
+
+/** The attributes of a gen_ai.client.inference.operation.details log record whose input is `history(n)`. */
+const detailsAttrs = (n: number) => [
+  sAttr("event.name", "gen_ai.client.inference.operation.details"),
+  sAttr("gen_ai.request.model", "gpt-4o"),
+  sAttr("gen_ai.input.messages", JSON.stringify(history(n))),
+  sAttr("gen_ai.output.messages", JSON.stringify([{ role: "assistant", parts: [{ type: "text", content: "Done." }] }])),
+];
 
 const doc = (attributes: Record<string, unknown>, more: Record<string, unknown> = {}) =>
   JSON.stringify({ format: "otlp.span", v: 0, resource: { "service.name": "agent" }, scope: { name: "test" }, span: { traceId: "t1", spanId: "s1", name: "chat gpt-4o", attributes, ...more } });
@@ -416,8 +425,7 @@ describe("OTel model-call spans with their history in blocks", () => {
   });
 
   it("a details log record's history is paged too, marked on its assistant.message", async () => {
-    const out = JSON.stringify([{ role: "assistant", parts: [{ type: "text", content: "Done." }] }]);
-    const attrs = [sAttr("event.name", "gen_ai.client.inference.operation.details"), sAttr("gen_ai.request.model", "gpt-4o"), sAttr("gen_ai.input.messages", JSON.stringify(history(25))), sAttr("gen_ai.output.messages", out)];
+    const attrs = detailsAttrs(25);
     const run = async (opts: Partial<MapContext>) => {
       const blobs = new MemoryBlobStore();
       const ctx: MapContext = { maxInlineBytes: 4096, blob: (d) => blobs.put(d), traceSessions: new TraceSessionMap(), ...opts };
@@ -499,6 +507,54 @@ describe("OTel model-call spans with their history in blocks", () => {
     } finally {
       await index.close();
     }
+  });
+
+  it("a model call an enricher maps to no llm.call (a gateway drain's attempt span) keeps its whole document", async () => {
+    const req = drainExport();
+    // The request (the root span) and its final attempt (a child chat span) both carry the history.
+    for (const s of req.resourceSpans[0]!.scopeSpans[0]!.spans) {
+      if (s.spanId === "1000000000000001" || s.spanId === "1000000000000004") s.attributes.push(sAttr("gen_ai.input.messages", JSON.stringify(history(25))));
+    }
+    const { blobs, events } = await mapRaw(req, { enrichSpan: defaultEnricher });
+    const request = events.find((e) => e.spanId === "1000000000000001" && e.kind === "llm.call");
+    assert.equal(request?.payload.rawPaged, true, "the request's llm.call marks its paged document");
+    const attempt = events.find((e) => e.spanId === "1000000000000004");
+    assert.equal(attempt?.kind, "span", "the drain enricher maps an attempt to a span");
+    assert.equal(attempt.payload.rawPaged, undefined);
+    const text = (await blobs.getText(attempt.blobs![0]!))!;
+    assert.ok(text.startsWith('{"format":"otlp.span","v":0,'), "the attempt's source span is stored whole");
+    assert.ok(text.includes("line 49"), "with its history");
+    // gc reads blocks only through a marked event: no other event may point at a paged document.
+    for (const e of events) {
+      if (e.payload.rawPaged === true) continue;
+      for (const ref of e.blobs ?? []) assert.ok(!isPagedRaw((await blobs.getText(ref)) ?? ""), `${e.kind} ${e.spanId} points at no paged document`);
+    }
+  });
+
+  it("gc without a tool output cutoff still reads a details log record's history through its assistant.message", async () => {
+    const root = tmp();
+    const env = { CODING_SH_HOME: join(root, "home"), HOME: root };
+    const blobs = fsBlobs(join(root, "blobs"));
+    // The memory store answers no gcEventBlobs: gc lists the events itself.
+    const index = new MemoryIndexStore();
+    const ctx: MapContext = { maxInlineBytes: 4096, blob: (d) => blobs.put(d), traceSessions: new TraceSessionMap() };
+    const { events } = await mapLogs(decodeLogsJson(otlpLogs("weather_bot", "", detailsAttrs(29))), ctx);
+    const anchor = events.find((e) => e.payload.rawPaged === true);
+    assert.equal(anchor?.kind, "assistant.message");
+    await index.putEvents(events);
+    await index.upsertSession(buildSession(events));
+    const wanted = await listed(blobs);
+    assert.ok(wanted.length >= 4, `${wanted.length} blobs: the document and its blocks`);
+    for (const ref of wanted) await ageBlob(blobs, ref, 3);
+    const view = readableBlobs(blobs);
+    const before = await view.getText(anchor.blobs![0]!);
+    // No cutoff: gc lists only the kinds of event that can mark a paged document.
+    const config = defaultConfig(env);
+    config.retention.toolOutputDays = 0;
+    await gc({ index, blobs: view, config, env, judgeCacheDir: false, lock: false });
+    assert.deepEqual(await listed(blobs), wanted, "every block is kept");
+    assert.equal(await view.getText(anchor.blobs![0]!), before);
+    assert.equal(JSON.parse(before!).v, 0);
   });
 
   it("gc keeps every block of a stored conversation, drops an orphaned one's, and sweeps them with the session", async () => {
