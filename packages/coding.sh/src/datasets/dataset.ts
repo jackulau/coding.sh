@@ -3,6 +3,7 @@
 // Dataset with a recomputed version, so a version id always names exactly one
 // set of cases.
 import { basename, extname } from "node:path";
+import type { Redactor } from "../core/redact.ts";
 import { readTextFile } from "../core/text-file.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { parseCsvObjects, stringifyCsv } from "./csv.ts";
@@ -381,6 +382,16 @@ function eventText(e: Pick<AgentEvent, "payload">): string | undefined {
   if (typeof p.text === "string") return p.text;
   if (typeof p.content === "string") return p.content;
   return undefined;
+}
+
+/**
+ * The text a case from a session holds, redacted: the session with its title redacted, and its
+ * user and assistant messages redacted (other events are dropped). Make the case from these, so
+ * its id and content hash are of the text it stores.
+ */
+export function redactSessionText(session: Session, events: readonly AgentEvent[], redact: Redactor): { session: Session; events: AgentEvent[] } {
+  const messages = events.filter((e) => e.kind === "user.message" || e.kind === "assistant.message").map((e) => redact.event(e));
+  return { session: session.title ? { ...session, title: redact.string(session.title) } : session, events: messages };
 }
 
 export interface CaseFromSessionOpts {
