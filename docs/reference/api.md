@@ -2108,7 +2108,7 @@ curl -sS -X POST "$CSH/api/views" \
 
 ### `GET /api/review`, `GET /api/review/{queue}`, `GET /api/review/{queue}/next`, `POST /api/review/{queue}/{item}`
 
-Review queues: the sessions a query matched, scored by hand one at a time with one score config.
+Review queues: the sessions a query matched, or their turns, scored by hand one at a time with one score config.
 `coding.sh review create` makes a queue; these routes read it and work through it
 ([evals guide](../guides/evals.md#review-queues)). The viewer's Review page (`#/review`) is built on
 them.
@@ -2121,13 +2121,20 @@ them.
   `{queue, item, target, targetId, sessionId, assignee, title, agent, flags, config, configs?, values, command, pending}`.
 - In an item, `values` describes what the config takes and `command` is the `coding.sh review done`
   line that scores it.
+- In a queue of turns (`review create --grain turn`), `target` is `event` and `targetId` is the
+  turn's prompt event.
+- A turn's item adds `prompt`, the prompt's text cut to 500 characters, and `eventOffset`, the
+  prompt's place among the session's events from 0. On `coding.sh ui` it also adds `turn`, the
+  turn's number.
 - `POST /api/review/{queue}/{item}` takes `{"value": …, "comment": "…"}` (single-config) or
   `{"scores": {"<config>": …}, "comment": "…"}` (multi-config or single). All values are checked
   through `POST /api/scores` before writing, then the item is marked done (`scoreId`, plus `scoreIds`
   for multi-config queues).
 - A value that does not fit its config is a 400. `{"skip": true}` skips the item instead.
 - Both answer `{item, score, scores?, next}`, where `next` is the next pending item or `null`
-  (`scores` is set for multi-config completions; a skip has no `score`). `{item}` is the item's number or its session id.
+  (`scores` is set for multi-config completions; a skip has no `score`).
+- `{item}` is the item's number or its session id. In a queue of turns it is the item's number or
+  its prompt event id.
 - On `coding.sh serve` with auth, the caller is the basic-auth user or read key (`name` or
   `reader:<hash>`): it is the score's `by`, `next` returns only items assigned to it or no one, and
   others answer 403.

@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { turnSampleSql } from "../../src/cli/commands/judge-agreement.ts";
 import { byModelSql, label } from "../../src/cli/commands/judge-label.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { LABEL_CONFIDENCE_SYSTEM, LABEL_SYSTEM } from "../../src/judge/label.ts";
@@ -179,15 +178,11 @@ describe("judge label", () => {
     assert.deepEqual(await matching(sb, "-score.kind:feature"), ["s2"]);
     assert.deepEqual(await matching(sb, "has:score.kind -score.kind@human:bug"), ["s1", "s2"]);
 
-    // The check for turns: a SQL sample of the judged turns (the same number from each category,
-    // label hidden), score add on each, then judge agreement --grain turn.
-    assert.ok(r.json.next.some((x: string) => / sql .*PARTITION BY string_value/.test(x)), r.json.next.join("\n"));
-    assert.ok(r.json.next.some((x: string) => /score add event:<EVENT> kind <VALUE>$/.test(x)));
+    // The check for turns: a review queue of the judged turns, the same number from each category,
+    // then judge agreement --grain turn.
+    assert.ok(r.json.next.some((x: string) => /review create kind-check --grain turn --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/.test(x)), r.json.next.join("\n"));
     assert.ok(r.json.next.some((x: string) => /judge agreement kind --grain turn$/.test(x)));
-    const sample = await sql(sb, turnSampleSql("kind", 1));
-    assert.equal(sample.length, 2, "one turn from each of bug and feature");
-    assert.deepEqual(new Set(sample.map((x) => x[3])).size, 2);
-    assert.ok(sample.every((x) => ["s1-e1", "s1-e4", "s2-e1"].includes(String(x[3]))));
+    assert.ok(!r.json.next.some((x: string) => /event:<EVENT>/.test(x)));
 
     // The text output names the third step, which for turns lists the sessions with such a turn.
     const text = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), grain: "turn", "max-usd": 1 } });
