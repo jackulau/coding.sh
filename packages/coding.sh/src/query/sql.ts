@@ -24,12 +24,17 @@ export class SqlRejected extends Error {
   }
 }
 
+/** A parameter where the lexer stands: ?, ?NNN, :name, @name or $name. */
+const PARAM = /\?[0-9]*|[:@$][A-Za-z0-9_]+/y;
+
 /**
  * The words of `sql` outside string literals, quoted identifiers and comments, upper case, each
- * with the character after it. Throws SqlRejected on an unterminated string or a second statement.
+ * with the character after it, and its parameters (:name, @name, $name, ?, ?NNN) as written.
+ * Throws SqlRejected on an unterminated string or a second statement.
  */
-function sqlWords(sql: string): { word: string; next: string }[] {
+function lexSql(sql: string): { words: { word: string; next: string }[]; params: string[] } {
   const words: { word: string; next: string }[] = [];
+  const params: string[] = [];
   let ended = false;
   let i = 0;
   const n = sql.length;
@@ -75,6 +80,14 @@ function sqlWords(sql: string): { word: string; next: string }[] {
       }
       continue;
     }
+    // A parameter is a value bound at run time, so its name is never a keyword (:update is fine).
+    PARAM.lastIndex = i;
+    const param = PARAM.exec(sql);
+    if (param) {
+      params.push(param[0]);
+      i += param[0].length;
+      continue;
+    }
     if (/[A-Za-z_]/.test(ch)) {
       let j = i + 1;
       while (j < n && /[A-Za-z0-9_$]/.test(sql[j]!)) j++;
@@ -84,7 +97,17 @@ function sqlWords(sql: string): { word: string; next: string }[] {
     }
     i++;
   }
-  return words;
+  return { words, params };
+}
+
+const sqlWords = (sql: string): { word: string; next: string }[] => lexSql(sql).words;
+
+/**
+ * The parameters of `sql` outside strings, quoted identifiers and comments, each once, in the
+ * order they first appear (`:session`, `?`, `@x`). Throws SqlRejected as checkReadOnlySql does.
+ */
+export function sqlParams(sql: string): string[] {
+  return [...new Set(lexSql(sql).params)];
 }
 
 /**
@@ -116,6 +139,8 @@ export interface SqlOptions {
   timeoutMs: number;
   /** Fill and read the stored rows of the costly derived views (default true); false reads the live views only. */
   cache?: boolean;
+  /** Values for the query's named parameters, keyed as written (`:session`), bound by SQLite: never spliced into the text. */
+  params?: Record<string, string | number>;
 }
 
 export class SqlTimeout extends Error {
@@ -165,7 +190,7 @@ process.stdin.on("end", () => {
     let columns = typeof st.columns === "function" ? st.columns().map((c) => c.name) : undefined;
     const rows = [];
     let truncated = false;
-    for (const r of st.iterate()) {
+    for (const r of job.params ? st.iterate(job.params) : st.iterate()) {
       if (rows.length >= job.limit) { truncated = true; break; }
       if (!columns) columns = Object.keys(r);
       rows.push((arrays ? r : Object.values(r)).map(cell));
@@ -242,6 +267,6 @@ export function runUnchecked(path: string, sql: string, o: SqlOptions): Promise<
       }),
     );
     child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify({ path, sql, limit: o.limit, views: VIEWS, cache }));
+    child.stdin.end(JSON.stringify({ path, sql, limit: o.limit, views: VIEWS, cache, params: o.params }));
   });
 }

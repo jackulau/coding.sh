@@ -63,7 +63,7 @@ Every command accepts these.
 | [`usage`](#codingsh-usage) | Explore | Tokens, cost, turns and cache hits by agent, model or day; cost by MCP server, skill or subagent type |
 | [`cache`](#codingsh-cache) | Explore | Score prompt-cache health and name what breaks the cached prefix |
 | [`stats`](#codingsh-stats) | Explore | Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag, prompt or score, or a scorecard per model |
-| [`sql`](#codingsh-sql) | Explore | Run one read-only SQL query against the SQLite index |
+| [`sql`](#codingsh-sql) | Explore | Run one read-only SQL query against the SQLite index, or a query saved under a name |
 | [`export`](#codingsh-export) | Explore | Stream sessions, events, labels or scores as JSONL or CSV, sessions as training trajectories, or raw traces to a directory |
 | [`ui`](#codingsh-ui) | Explore | Open the local session viewer |
 | [`mcp`](#codingsh-mcp) | Explore | Serve captured sessions to agents over MCP (stdio) |
@@ -1363,7 +1363,7 @@ coding.sh stats --scorecard --by agent --where 'repo:coding.sh' --json
 
 ## `coding.sh sql`
 
-Run one read-only SQL query against the SQLite index.
+Run one read-only SQL query against the SQLite index, or a query saved under a name.
 
 ```text
 coding.sh sql [query]... [options]
@@ -1371,7 +1371,7 @@ coding.sh sql [query]... [options]
 
 | Argument | Required | Description |
 |---|---|---|
-| `query` | no | One SELECT or WITH statement; none with --schema. Takes the rest of the arguments. |
+| `query` | no | One SELECT or WITH statement; none with --schema, --run, --saved or --rm. Takes the rest of the arguments. |
 
 | Option | Default | Description |
 |---|---|---|
@@ -1379,6 +1379,11 @@ coding.sh sql [query]... [options]
 | `-n, --limit <N>` | `1000` | Most rows to return. |
 | `--timeout <SECONDS>` | `10` | Stop the query after this long. |
 | `--schema` |  | List every table and view with its columns, what one row is and its keys, instead of running a query. |
+| `--save <NAME>` |  | Save the query under this name instead of running it; saving a name that exists replaces its query. |
+| `--run <NAME>` |  | Run the query saved under this name (coding.sh sql --saved) |
+| `--param <KEY=VALUE>` |  | With --run: the value of the query's :KEY placeholder (repeatable) |
+| `--saved` |  | List the saved queries, by name. |
+| `--rm <NAME>` |  | Remove the query saved under this name. |
 | `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
 ```sh
@@ -1386,9 +1391,12 @@ coding.sh sql "select agent, count(*) as n from sessions group by agent"
 coding.sh sql "select tool, count(*) from events where kind = 'tool.end' and ok = 0 group by tool order by 2 desc" --csv
 coding.sh sql "select tool, count(*) as calls, sum(ok = 0) as errors from tool_calls group by tool order by errors desc"
 coding.sh sql --schema
+coding.sh sql --save failing-tools "select tool, sum(ok = 0) as errors from tool_calls group by tool having errors >= :min order by errors desc"
+coding.sh sql --run failing-tools --param min=5
 ```
 
 - Read-only: the index is opened read-only with query_only on, and only one SELECT or WITH statement is accepted. INSERT, UPDATE, DELETE, ATTACH, PRAGMA statements and a second statement exit 2.
+- Saved queries live in the index, in the saved_queries table. --save refuses a query the read-only check refuses (exit 2), and --run checks it again. A placeholder is :NAME; each needs a --param, and a --param the query has no placeholder for exits 2. SQLite binds the values: a plain decimal number as a number, anything else as text. An unknown name exits 1 and lists the saved names.
 - Derived views, built from sessions and events for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn), and a step is one model call and the tool calls it asked for. coding.sh sql --schema lists their columns and keys.
 - Postgres and ClickHouse stores are not supported here: use coding.sh export, or the database's own client.
 - Tables, views and worked queries: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').

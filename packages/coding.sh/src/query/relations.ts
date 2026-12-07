@@ -682,6 +682,7 @@ export const BASE_RELATIONS: Readonly<Record<string, { grain: string; keys: stri
   review_queues: { grain: "One row per review queue", keys: ["name"] },
   review_items: { grain: "One row per item in a review queue", keys: ["queue", "item_id"] },
   views: { grain: "One row per saved view (a --where query kept under a name)", keys: ["name"] },
+  saved_queries: { grain: "One row per saved SQL query (sql --save)", keys: ["name"] },
   session_facets: { grain: "One row per distinct kind, tool or mcp value in a session", keys: ["key", "value", "session_id"] },
   cwds: { grain: "One row per working directory events point at (events.cwd_id)", keys: ["id"] },
   events_fts: { grain: "The full-text index behind coding.sh search (rowid = events.rowid)", keys: ["rowid"] },
