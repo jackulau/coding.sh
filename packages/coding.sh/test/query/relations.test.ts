@@ -446,7 +446,7 @@ describe("derived views on hand-written edge cases", () => {
     ]) {
       const r = cli(["sql", q]);
       assert.equal(r.status, 2, `${q}: ${r.stderr}`);
-      assert.match(r.stderr, /only SELECT and WITH|not allowed: coding\.sh sql is read-only/, q);
+      assert.match(r.stderr, /only SELECT and WITH|not allowed: sql is read-only/, q);
     }
     assert.equal(statSync(db).mtimeMs, mtime);
     assert.ok(readFileSync(db).equals(before));

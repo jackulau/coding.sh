@@ -94,6 +94,14 @@ describe("sql tool", () => {
     assert.ok((left.rows[0]![0] as number) >= 3);
   });
 
+  it("refuses a write inside a WITH query without naming the CLI", async () => {
+    const r = await sql({ query: "with x as (select 1) delete from sessions" });
+    assert.equal(r.isError, true);
+    assert.equal(r.error?.reason, "read_only", r.text);
+    assert.match(r.text, /DELETE is not allowed: sql is read-only/);
+    assert.doesNotMatch(r.text, /coding\.sh/);
+  });
+
   it("names a SQLite error with reason sql_error and points at schema: true", async () => {
     const r = await sql({ query: "select nope from sessions" });
     assert.equal(r.isError, true);
