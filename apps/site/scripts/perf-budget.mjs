@@ -55,8 +55,10 @@ const BUDGET = {
     // build, so 35KB, about 10% over. Without the views, the 2026-12-06 build adds the File paths
     // section (file and file.read keys) and the export trajectories section (formats, skip reasons,
     // manifest): 31,623 bytes, from 28,658 without them. With the views and both sections, the
-    // 2026-12-06 build is 35,502 bytes, so 38KB, about 10% over.
-    "/docs/query/": 38 * KB,
+    // 2026-12-06 build is 35,502 bytes, so 38KB, about 10% over. The score keys (score.<name>,
+    // has:score.<name>) and the Count by a score section (sessions --facets score.<name>, stats
+    // --by score:<name>) make it 38,916 bytes in the 2026-12-07 build, so 42KB, about 10% over.
+    "/docs/query/": 42 * KB,
     // The SDK reference is generated from both TypeScript and Python SDK sources and gains rows
     // with each trace/client option. Adding promptName/promptVersion (TS) and prompt_name/
     // prompt_version (Python) moves it just over the 26KB default with the GitHub star pill.
