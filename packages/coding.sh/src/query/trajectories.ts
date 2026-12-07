@@ -3,16 +3,17 @@
 // (src/eval/openai.ts), one JSON object per line.
 //
 // Events are read with their whole text (src/core/whole-payload.ts), not the
-// previews stored on them, and every string goes through the redactor. The
-// system prompt and the tools come from the session's first model call that
-// coding.sh proxy logged with its tools (or, with none, its system prompt);
-// sessions captured without the proxy have neither. A session with no prompt
-// text or no reply stored is skipped with a reason, never written half-empty.
+// previews stored on them, and every string goes through the redactor. A text
+// whose blob gc removed stays a preview: the line marks it and counts it in
+// cut_fields. The system prompt and the tools come from the session's first
+// model call that coding.sh proxy logged with its tools (or, with none, its
+// system prompt); sessions captured without the proxy have neither. A session
+// with no prompt text or no reply stored is skipped with a reason.
 import { createHash, randomBytes } from "node:crypto";
 import { isAdvisorCall } from "../core/models.ts";
 import type { Redactor } from "../core/redact.ts";
 import type { AgentEvent, BlobStore, IndexStore, Session } from "../core/types.ts";
-import { mapWhole } from "../core/whole-payload.ts";
+import { mapWhole, wholeEventRead } from "../core/whole-payload.ts";
 import { atifFromStore, compact, type AtifTrajectory } from "../eval/atif.ts";
 import { openAITool, toOpenAI, type OpenAIExample } from "../eval/openai.ts";
 
@@ -24,12 +25,16 @@ export const SKIP = {
   metadata: "capture.mode is metadata: text is not exported",
   noPrompt: "no prompt text stored (captured in metadata mode, or the source records none)",
   noReply: "no reply stored",
-  replyFirst: "a reply comes before the first prompt (the session opens with context copied from another)",
 } as const;
 
 export interface TrajectoryEntry {
   session_id: string;
   agent: string;
+}
+
+export interface TrajectoryExported extends TrajectoryEntry {
+  /** Texts in the line that are still previews because the blob with their whole text is gone; absent when none. */
+  cut_fields?: number;
 }
 
 export interface TrajectorySkip extends TrajectoryEntry {
@@ -92,30 +97,44 @@ function emptyReason(t: AtifTrajectory): string | undefined {
 
 /** Why `x` is not a usable chat example, or undefined when it is. */
 function openAIReason(x: OpenAIExample): string | undefined {
-  const first = x.messages.find((m) => m.role !== "system");
-  if (!first) return SKIP.noPrompt;
-  if (first.role !== "user") return SKIP.replyFirst;
+  if (!x.messages.some((m) => m.role === "user")) return SKIP.noPrompt;
   if (!x.messages.some((m) => m.role === "assistant")) return SKIP.noReply;
   return undefined;
+}
+
+/** The cut_fields of `t` and of every subagent trajectory in it. */
+function atifCut(t: AtifTrajectory): number {
+  const own = (t.extra?.coding_sh as { cut_fields?: number } | undefined)?.cut_fields ?? 0;
+  return own + (t.subagent_trajectories ?? []).reduce((n, s) => n + atifCut(s), 0);
 }
 
 /** One session read with its whole text, its subagents with it (atifFromStore). */
 async function trajectoryOf(session: Session, o: TrajectoryOptions): Promise<AtifTrajectory> {
   const cache = new Map<string, Promise<AgentEvent[]>>();
+  const cut = new Map<string, string[]>();
+  const whole = async (e: AgentEvent, blobs: BlobStore): Promise<AgentEvent> => {
+    const r = await wholeEventRead(e, blobs);
+    if (r.cut.length) cut.set(e.id, r.cut);
+    return r.event;
+  };
   const events = (id: string): Promise<AgentEvent[]> => {
     let p = cache.get(id);
-    if (!p) cache.set(id, (p = o.index.listEvents(id).then((evs) => mapWhole(evs, o.blobs))));
+    if (!p) cache.set(id, (p = o.index.listEvents(id).then((evs) => mapWhole(evs, o.blobs, whole))));
     return p;
   };
   const index = { getSession: (id: string) => (id === session.id ? Promise.resolve(session) : o.index.getSession(id)), listEvents: events };
   const { systemPrompt, toolDefinitions } = await promptAndTools(await events(session.id), o.blobs);
-  return atifFromStore(index, session.id, { redactor: o.redactor, obsMax: Infinity, systemPrompt, toolDefinitions });
+  return atifFromStore(index, session.id, { redactor: o.redactor, obsMax: Infinity, systemPrompt, toolDefinitions, cut });
 }
 
-/** Write one line per session that has its text; say why each other one was skipped. */
-export async function exportTrajectories(sessions: Iterable<Session>, o: TrajectoryOptions): Promise<{ exported: TrajectoryEntry[]; skipped: TrajectorySkip[] }> {
-  const exported: TrajectoryEntry[] = [];
+/**
+ * Write one line per session that has its text; say why each other one was
+ * skipped. `cut_fields`: the texts still previews over every line written.
+ */
+export async function exportTrajectories(sessions: Iterable<Session>, o: TrajectoryOptions): Promise<{ exported: TrajectoryExported[]; skipped: TrajectorySkip[]; cut_fields: number }> {
+  const exported: TrajectoryExported[] = [];
   const skipped: TrajectorySkip[] = [];
+  let total = 0;
   for (const s of sessions) {
     const entry = { session_id: s.id, agent: s.agent };
     if (o.metadata) {
@@ -125,19 +144,25 @@ export async function exportTrajectories(sessions: Iterable<Session>, o: Traject
     const t = await trajectoryOf(s, o);
     let reason = emptyReason(t);
     let line = "";
+    let cut = 0;
     if (!reason && o.format === "openai") {
       const x = toOpenAI(t);
       reason = openAIReason(x);
       line = JSON.stringify(x);
-    } else if (!reason) line = JSON.stringify(t);
+      cut = (x.metadata.cut_fields as number | undefined) ?? 0;
+    } else if (!reason) {
+      line = JSON.stringify(t);
+      cut = atifCut(t);
+    }
     if (reason) {
       skipped.push({ ...entry, reason });
       continue;
     }
     await o.write(`${line}\n`);
-    exported.push(entry);
+    exported.push(cut ? { ...entry, cut_fields: cut } : entry);
+    total += cut;
   }
-  return { exported, skipped };
+  return { exported, skipped, cut_fields: total };
 }
 
 /** A seed for --sample when none is given: 8 hex characters. */

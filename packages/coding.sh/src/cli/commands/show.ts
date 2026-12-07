@@ -15,7 +15,7 @@ import { SKILL_EVENT_KINDS, SKILL_TAG_PREFIX, skillUse, type SkillUseReport } fr
 import { isAgentPromptMark } from "../../core/waiting.ts";
 import { pageTree, subagentsOf, type TreeNode } from "../../core/tree.ts";
 import { checkpointRunsText, weightsEventText, weightsSummaryText } from "../../core/weights.ts";
-import { mapWhole, wholeText, withWholePayload } from "../../core/whole-payload.ts";
+import { keptOf, mapWhole, wholeText, withWholePayload } from "../../core/whole-payload.ts";
 import type { AgentEvent, Session } from "../../core/types.ts";
 import type { CheckpointRun } from "../../experiments/checkpoints.ts";
 import type { DurableStats, Usage, WaitKind } from "../../schema/index.ts";
@@ -113,7 +113,7 @@ export async function withFullFailedOutputs(events: AgentEvent[], blobs: BlobSto
       const p = e.payload;
       if (e.kind !== "tool.end" || p.ok !== false || typeof p.output !== "string") return e;
       const own = str(p.outputBlob);
-      if (!own && !p.truncated && !p.output.endsWith("…")) return e;
+      if (!own && !p.truncated && keptOf(p.output) === undefined) return e;
       const refs = [...(e.blobs ?? [])].reverse();
       if (own) refs.unshift(own);
       const full = await wholeText(p.output, refs, blobs);

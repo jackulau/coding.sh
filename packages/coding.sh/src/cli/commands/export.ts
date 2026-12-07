@@ -6,7 +6,7 @@
 // (src/query/export.ts). Works on every store. `trajectories` writes one session per
 // line for training or evals (src/query/trajectories.ts). --evidence writes the matching
 // sessions' raw traces as a directory instead (src/core/evidence.ts).
-import { createWriteStream, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createWriteStream, existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { writeEvidence } from "../../core/evidence.ts";
 import { createRedactor } from "../../core/redact.ts";
@@ -227,38 +227,67 @@ export async function run(c: CommandContext): Promise<number> {
       }
       if (!sessions.length) await rejectTypos(ctx.index);
       const file = outDir ? join(outDir, TRAJECTORIES_FILE) : outPath;
-      const fw = file ? fileWriter(file) : undefined;
+      const manifest = outDir ? join(outDir, MANIFEST_FILE) : undefined;
+      // --out DIR: both files are written under temporary names and renamed into place at the end,
+      // so a failed run (or one with --force over an earlier export) never leaves a manifest that
+      // describes other lines.
+      const temp = (name: string) => join(outDir!, `.${name}.${process.pid}.tmp`);
+      const linesAt = outDir ? temp(TRAJECTORIES_FILE) : file;
+      const manifestAt = outDir ? temp(MANIFEST_FILE) : undefined;
+      // On a failed run: what this run wrote under a temporary name goes; the error that stopped it is the one reported.
+      const dropTemps = () => {
+        if (!outDir) return;
+        for (const t of [linesAt!, manifestAt!]) {
+          try {
+            rmSync(t, { force: true });
+          } catch {
+            // Not ours to remove (a directory by that name): left as it is.
+          }
+        }
+      };
+      const fw = linesAt ? fileWriter(linesAt) : undefined;
       let r: Awaited<ReturnType<typeof exportTrajectories>>;
       try {
         r = await exportTrajectories(sessions, { index: ctx.index, blobs: ctx.blobs, format: format as TrajectoryFormat, redactor, metadata: ctx.config.capture.mode === "metadata", write: fw?.write ?? stdoutWriter() });
         await fw?.finish();
       } catch (e) {
         fw?.abort();
+        dropTemps();
         throw e;
       }
       const sampled = seed !== undefined ? `Sampled ${sessions.length} of ${plural(matched, "matching session")} (--seed ${seed}). ` : "";
-      const summary = `${sampled}Exported ${plural(r.exported.length, "trajectory", "trajectories")} (${format})${r.skipped.length ? `; skipped ${r.skipped.length}: ${skipReasons(r.skipped)}` : ""}`;
-      let manifest: string | undefined;
+      const cut = r.cut_fields ? `; ${plural(r.cut_fields, "text")} still cut (gc removed the blobs with the whole text)` : "";
+      const summary = `${sampled}Exported ${plural(r.exported.length, "trajectory", "trajectories")} (${format})${cut}${r.skipped.length ? `; skipped ${r.skipped.length}: ${skipReasons(r.skipped)}` : ""}`;
       if (outDir) {
-        manifest = join(outDir, MANIFEST_FILE);
         const given = (k: string) => (c.flags[k] === undefined || c.flags[k] === false ? undefined : c.flags[k]);
         const filters = Object.fromEntries(["agent", "repo", "since", "until", "flag", "project", "subagents", "limit"].map((k) => [k, given(k)]).filter(([, v]) => v !== undefined));
+        const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date(ms).toISOString());
         const body = {
           format,
           coding_sh_version: version(),
           created_at: new Date().toISOString(),
           where: str(c.flags.where) ?? null,
           filters,
+          time_range: since !== undefined || until !== undefined ? { since: iso(since), until: iso(until) } : undefined,
           sample: seed !== undefined ? { n: sampleN, seed, matched } : undefined,
-          counts: { selected: sessions.length, exported: r.exported.length, skipped: r.skipped.length },
+          counts: { selected: sessions.length, exported: r.exported.length, skipped: r.skipped.length, cut_fields: r.cut_fields },
           file: TRAJECTORIES_FILE,
           exported: r.exported,
           skipped: r.skipped,
         };
-        writeFileSync(manifest, `${JSON.stringify(body, null, 2)}\n`);
+        try {
+          writeFileSync(manifestAt!, `${JSON.stringify(body, null, 2)}\n`);
+          // The old manifest goes first: between the renames there is no manifest, never a wrong one.
+          rmSync(manifest!, { force: true });
+          renameSync(linesAt!, file!);
+          renameSync(manifestAt!, manifest!);
+        } catch (e) {
+          dropTemps();
+          throw e;
+        }
       }
       // JSON.stringify drops the undefined fields: no manifest without a directory, no seed without --sample.
-      if (c.out.json) c.out.data({ outcome: "written", path: file, manifest, format, exported: r.exported.length, skipped: r.skipped, seed, matched: seed !== undefined ? matched : undefined });
+      if (c.out.json) c.out.data({ outcome: "written", path: file, manifest, format, exported: r.exported.length, cut_fields: r.cut_fields, skipped: r.skipped, seed, matched: seed !== undefined ? matched : undefined });
       else {
         if (file) c.out.print(outDir ?? file);
         c.out.note(summary);

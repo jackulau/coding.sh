@@ -4,8 +4,8 @@
 // preview, so the export has to read them back whole and redact them.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { after, before, describe, test } from "node:test";
 import * as exportCmd from "../../src/cli/commands/export.ts";
 import * as ingestCmd from "../../src/cli/commands/ingest.ts";
@@ -68,7 +68,8 @@ interface Manifest {
   where: string | null;
   filters: Record<string, unknown>;
   sample?: { n: number; seed: string; matched: number };
-  counts: { selected: number; exported: number; skipped: number };
+  time_range?: { since?: string; until?: string };
+  counts: { selected: number; exported: number; skipped: number; cut_fields: number };
   file: string;
   exported: { session_id: string; agent: string }[];
   skipped: { session_id: string; agent: string; reason: string }[];
@@ -187,7 +188,7 @@ describe("selecting sessions", () => {
     assert.deepEqual(m.filters, {});
     assert.equal(m.sample, undefined);
     assert.equal(m.file, "trajectories.jsonl");
-    assert.deepEqual(m.counts, { selected: 2, exported: 2, skipped: 0 });
+    assert.deepEqual(m.counts, { selected: 2, exported: 2, skipped: 0, cut_fields: 0 });
     assert.deepEqual(m.skipped, []);
     // Line i of the file is exported[i].
     assert.deepEqual(m.exported, written.map((x) => ({ session_id: x.metadata.session_id, agent: "codex" })));
@@ -245,6 +246,74 @@ describe("--out DIR over an earlier export", () => {
     assert.equal(r.error, undefined, String(r.error));
     assert.equal(manifestOf(dir).counts.exported, 2);
   });
+
+  test("a path ending in a backslash counts as DIR", async () => {
+    const out = `${fresh("backslash")}\\`;
+    const r = await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out, where: "agent:codex" }, json: true });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.manifest, join(resolve(out), "manifest.json"));
+    assert.equal(manifestOf(resolve(out)).counts.exported, 2);
+  });
+
+  test("--force replaces both files by renaming them into place, and leaves no temporary file", async () => {
+    const dir = fresh("renamed");
+    await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out: `${dir}/` } });
+    const forced = await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out: `${dir}/`, where: "agent:codex", force: true } });
+    assert.equal(forced.error, undefined, String(forced.error));
+    assert.deepEqual(readdirSync(dir).sort(), ["manifest.json", "trajectories.jsonl"]);
+    assert.equal(lines(join(dir, "trajectories.jsonl")).length, manifestOf(dir).counts.exported);
+  });
+
+  test("a forced run that fails leaves the earlier export as it was", async () => {
+    const dir = fresh("failed");
+    await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out: `${dir}/` } });
+    const before = ["manifest.json", "trajectories.jsonl"].map((f) => readFileSync(join(dir, f)));
+    // The name this run writes its lines to is taken by a directory: the write fails.
+    const squat = join(dir, `.trajectories.jsonl.${process.pid}.tmp`);
+    mkdirSync(squat);
+    const forced = await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out: `${dir}/`, where: "agent:codex", force: true } });
+    assert.ok(forced.error, "the run fails");
+    assert.deepEqual(["manifest.json", "trajectories.jsonl"].map((f) => readFileSync(join(dir, f))), before);
+    assert.deepEqual(readdirSync(dir).sort(), [`.trajectories.jsonl.${process.pid}.tmp`, "manifest.json", "trajectories.jsonl"]);
+  });
+});
+
+describe("the manifest's time range", () => {
+  test("keeps --since and --until as given, and the times they resolved to", async () => {
+    const dir = fresh("range");
+    const start = Date.now();
+    const r = await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out: `${dir}/`, since: "36500d", until: "2100-01-01T00:00:00Z" } });
+    const end = Date.now();
+    assert.equal(r.error, undefined, String(r.error));
+    const m = manifestOf(dir);
+    assert.deepEqual(m.filters, { since: "36500d", until: "2100-01-01T00:00:00Z" });
+    assert.equal(m.time_range!.until, "2100-01-01T00:00:00.000Z");
+    const since = Date.parse(m.time_range!.since!);
+    assert.ok(since >= start - 36500 * 86_400_000 && since <= end - 36500 * 86_400_000, m.time_range!.since);
+    assert.equal(m.counts.exported, ROOTS.length);
+    // No --since or --until: no time range.
+    const all = fresh("no-range");
+    await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { out: `${all}/` } });
+    assert.equal(manifestOf(all).time_range, undefined);
+  });
+});
+
+describe("redaction rules", () => {
+  test("a rule added to the config after capture still applies to the export", async () => {
+    const config = join(sb.env.CODING_SH_HOME!, "config.toml");
+    writeFileSync(config, "[capture]\nredactPatterns = ['END-OF-PROMPT-\\w+']\n");
+    try {
+      const out = fresh("rule.jsonl");
+      const r = await runCmd(exportCmd, sb, { positionals: ["trajectories"], flags: { format: "openai", out } });
+      assert.equal(r.error, undefined, String(r.error));
+      const text = readFileSync(out, "utf8");
+      assert.ok(!text.includes(PROMPT_END));
+      assert.match(text, /\[redacted:pattern\]/);
+      assert.ok(text.includes(OUTPUT_END), "only what the rule matches is redacted");
+    } finally {
+      rmSync(config);
+    }
+  });
 });
 
 describe("sessions without their text", () => {
@@ -257,7 +326,7 @@ describe("sessions without their text", () => {
       assert.equal(r.error, undefined, String(r.error));
       assert.equal(readFileSync(join(dir, "trajectories.jsonl"), "utf8"), "");
       const m = manifestOf(dir);
-      assert.deepEqual(m.counts, { selected: 4, exported: 0, skipped: 4 });
+      assert.deepEqual(m.counts, { selected: 4, exported: 0, skipped: 4, cut_fields: 0 });
       assert.deepEqual(m.skipped.map((s) => s.session_id).sort(), ROOTS);
       for (const s of m.skipped) assert.equal(s.reason, SKIP.metadata);
       assert.match(r.stderr, /Exported 0 trajectories \(atif\); skipped 4: capture\.mode is metadata: text is not exported \(4\)/);

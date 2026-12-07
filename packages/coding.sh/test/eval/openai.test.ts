@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { toAtif, type AtifTrajectory } from "../../src/eval/atif.ts";
-import { functionName, NO_RESULT, openAITool, toOpenAI } from "../../src/eval/openai.ts";
+import { functionName, functionNames, NO_RESULT, openAITool, toOpenAI } from "../../src/eval/openai.ts";
 import { validateAtif } from "./_atif.ts";
 import { validateOpenAI } from "./_openai.ts";
 
@@ -84,7 +84,7 @@ describe("toOpenAI", () => {
         { step_id: 1, source: "user", message: "List the files" },
         { step_id: 2, source: "agent", message: "", tool_calls: [{ tool_call_id: "c1", function_name: "shell", arguments: { command: "ls" } }], observation: { results: [{ source_call_id: "c1", content: "a.txt" }] } },
         { step_id: 3, source: "agent", message: "", tool_calls: [{ tool_call_id: "c1", function_name: "web.run", arguments: {} }] },
-        { step_id: 4, source: "agent", message: "" },
+        { step_id: 4, source: "agent", message: " \n" },
         { step_id: 5, source: "agent", message: "One file: a.txt." },
         { step_id: 6, source: "user", message: "Thanks" },
       ],
@@ -102,14 +102,120 @@ describe("toOpenAI", () => {
     assert.equal(x.metadata.tool_calls_without_result, 1);
     assert.equal(x.tools, undefined);
   });
+
+  it("gives a subagent call with no result the subagent's last reply", () => {
+    const sub: AtifTrajectory = {
+      schema_version: "ATIF-v1.8",
+      session_id: "kid",
+      trajectory_id: "kid",
+      agent: { name: "codex", version: "1" },
+      steps: [
+        { step_id: 1, source: "user", message: "Find the callers of f" },
+        { step_id: 2, source: "agent", message: "Only b.ts calls f." },
+        { step_id: 3, source: "agent", message: "  " },
+      ],
+    };
+    const t: AtifTrajectory = {
+      schema_version: "ATIF-v1.8",
+      session_id: "t",
+      agent: { name: "codex", version: "1" },
+      steps: [
+        { step_id: 1, source: "user", message: "Who calls f?" },
+        { step_id: 2, source: "agent", message: "", tool_calls: [{ tool_call_id: "c1", function_name: "spawn_agent", arguments: {} }], observation: { results: [{ source_call_id: "c1", subagent_trajectory_ref: [{ trajectory_id: "kid", session_id: "kid" }] }] } },
+        { step_id: 3, source: "agent", message: "b.ts." },
+      ],
+      subagent_trajectories: [sub],
+    };
+    const x = toOpenAI(t);
+    assert.deepEqual(validateOpenAI(x), []);
+    assert.deepEqual(x.messages[2], { role: "tool", tool_call_id: "c1", content: "Only b.ts calls f." });
+    assert.equal(x.metadata.tool_calls_without_result, undefined);
+  });
+
+  it("leaves out what the agent said before the first prompt, counts it, and keeps the rest", () => {
+    const t = toAtif(session, [
+      ev("assistant.message", { text: "Picking up where we left off." }),
+      ev("tool.start", { tool: "shell", toolUseId: "c0", input: { command: "git status" } }),
+      ev("tool.end", { tool: "shell", toolUseId: "c0", ok: true, output: "clean" }),
+      ev("user.message", { text: "Go on" }),
+      ev("assistant.message", { text: "Done." }),
+    ]);
+    const x = toOpenAI(t);
+    assert.deepEqual(validateOpenAI(x), []);
+    assert.deepEqual(x.messages, [
+      { role: "user", content: "Go on" },
+      { role: "assistant", content: "Done." },
+    ]);
+    assert.equal(x.metadata.replies_before_prompt, 1);
+    assert.equal(toOpenAI(toAtif(session, compacted())).metadata.replies_before_prompt, undefined);
+  });
+
+  it("counts the texts in its messages that are still previews", () => {
+    const evs = compacted();
+    const at = (kind: AgentEvent["kind"], i = 0) => evs.filter((e) => e.kind === kind)[i]!.id;
+    const cut = new Map([
+      [at("user.message"), ["text"]],
+      [at("assistant.message"), ["text"]],
+      [at("tool.start"), ["input"]],
+      [at("tool.end"), ["output"]],
+      // The copied summary is cut too, but it has no message: ATIF counts it, the chat example does not.
+      [at("user.message", 1), ["text"]],
+    ]);
+    const t = toAtif(session, evs, { cut });
+    assert.equal((t.extra!.coding_sh as { cut_fields?: number }).cut_fields, 5);
+    const x = toOpenAI(t);
+    assert.deepEqual(validateOpenAI(x), []);
+    assert.equal(x.metadata.cut_fields, 4);
+    assert.equal(toOpenAI(toAtif(session, evs)).metadata.cut_fields, undefined);
+  });
 });
 
 describe("functionName", () => {
-  it("keeps A-Z a-z 0-9 _ - and at most 64 characters", () => {
+  it("keeps A-Z a-z 0-9 _ - and at most 64 characters; a longer name ends in a hash of the whole name", () => {
     assert.equal(functionName("Bash"), "Bash");
     assert.equal(functionName("mcp__fs.read file"), "mcp__fs_read_file");
-    assert.equal(functionName("x".repeat(80)), "x".repeat(64));
+    assert.equal(functionName("x".repeat(64)), "x".repeat(64));
+    const long = functionName("x".repeat(80));
+    assert.match(long, /^x{55}_[0-9a-f]{8}$/);
+    assert.equal(functionName("x".repeat(80)), long);
+    assert.notEqual(functionName(`${"x".repeat(79)}y`), long);
     assert.equal(functionName(""), "tool");
+  });
+});
+
+describe("functionNames", () => {
+  // Two MCP tool names that share their first 64 characters, and two that differ only in a character OpenAI does not accept.
+  const a = `mcp__docs__${"search_".repeat(10)}pages`;
+  const b = `mcp__docs__${"search_".repeat(10)}sites`;
+  const names = [a, b, "web.run", "web_run"];
+
+  it("gives names that would come out the same a hash each; one that nothing shares keeps its plain form", () => {
+    const m = functionNames([...names, "Bash"]);
+    const out = names.map((n) => m.get(n)!);
+    assert.equal(new Set(out).size, 4);
+    for (const n of out) assert.match(n, /^[A-Za-z0-9_-]{1,64}$/);
+    assert.equal(m.get("Bash"), "Bash");
+    assert.deepEqual(functionNames(["web.run", "Bash"]), new Map([["web.run", "web_run"], ["Bash", "Bash"]]));
+  });
+
+  it("names each tool call as its tool in the tools list", () => {
+    const t: AtifTrajectory = {
+      schema_version: "ATIF-v1.8",
+      session_id: "t",
+      agent: { name: "codex", version: "1", tool_definitions: names.map((name) => ({ type: "function", function: { name, parameters: { type: "object" } } })) },
+      steps: [
+        { step_id: 1, source: "user", message: "Search the docs" },
+        { step_id: 2, source: "agent", message: "", tool_calls: names.map((n, i) => ({ tool_call_id: `c${i}`, function_name: n, arguments: {} })), observation: { results: names.map((_, i) => ({ source_call_id: `c${i}`, content: "ok" })) } },
+        { step_id: 3, source: "agent", message: "Found it." },
+      ],
+    };
+    const x = toOpenAI(t);
+    assert.deepEqual(validateOpenAI(x), []);
+    const tools = x.tools!.map((d) => d.function.name);
+    assert.equal(new Set(tools).size, 4);
+    const call = x.messages[1]!;
+    assert.equal(call.role, "assistant");
+    assert.deepEqual(call.role === "assistant" ? call.tool_calls!.map((c) => c.function.name) : [], tools);
   });
 });
 

@@ -943,7 +943,7 @@ export const COMMANDS: CommandSpec[] = [
     args: [{ name: "what", desc: "sessions, events, labels, scores or trajectories (not needed with --evidence)" }],
     flags: [
       { name: "format", type: "string", value: "<FORMAT>", choices: ["jsonl", "csv", "atif", "openai"], desc: "Output format: jsonl (default) or csv for rows; atif (default) or openai for trajectories" },
-      { name: "out", short: "o", type: "string", value: "<FILE|DIR>", desc: "Write the rows to FILE instead of stdout and print its path. With trajectories, a directory (a path ending in / or one that exists) gets trajectories.jsonl and manifest.json" },
+      { name: "out", short: "o", type: "string", value: "<FILE|DIR>", desc: "Write the rows to FILE instead of stdout and print its path. With trajectories, a directory (a path ending in a slash or backslash, or one that exists) gets trajectories.jsonl and manifest.json" },
       { name: "evidence", type: "string", value: "<DIR>", desc: "Instead: write each matching session's events, tool inputs and full outputs, redacted, as files under DIR" },
       { ...FORCE, desc: "With --evidence, write into a directory that is not empty. With trajectories and --out DIR, replace the trajectories.jsonl and manifest.json there" },
       { name: "sample", type: "number", value: "<N>", desc: "With trajectories: N of the matching sessions picked at random (after --limit)" },

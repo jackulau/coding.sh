@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { claudeCode } from "../../src/adapters/claude-code.ts";
 import { applyPricing, pricesFor } from "../../src/core/pricing.ts";
+import { createRedactor } from "../../src/core/redact.ts";
 import { buildSession } from "../../src/core/sessions.ts";
 import { parseToml } from "../../src/core/toml.ts";
 import type { AgentEvent, EvalTask, Session } from "../../src/core/types.ts";
@@ -133,6 +134,77 @@ describe("toAtif", () => {
     assert.ok(output(toAtif(s, evs)).length < 16_100);
     assert.ok(!output(toAtif(s, evs)).includes("END"));
     assert.equal(output(toAtif(s, evs, { obsMax: Infinity })), long);
+  });
+});
+
+describe("toAtif redaction", () => {
+  const key = ["sk-ant-api03-", "A".repeat(90), "AA"].join("");
+  const ev = (id: string, kind: AgentEvent["kind"], payload: Record<string, unknown>, ts: number): AgentEvent => ({ id, v: 0, sessionId: "s", ts, agent: "codex", kind, payload });
+  const s: Session = {
+    id: "s",
+    agent: "codex",
+    provider: `gateway ${key}`,
+    startedAt: 1,
+    stats: { events: 5, turns: 1, toolCalls: 1, toolErrors: 0, filesChanged: 0 },
+    flags: [],
+    repo: { root: `/work/${key}`, head: `head ${key}`, branch: `deploy/${key}` },
+  };
+  const evs = [
+    ev("u", "user.message", { text: "Deploy it" }, 1),
+    ev("c", "llm.call", { model: "gpt-5", messageId: "m1", provider: `proxy ${key}`, stopReason: `stop ${key}`, error: `401 for ${key}` }, 2),
+    ev("a", "assistant.message", { text: "Deploying.", messageId: "m1" }, 3),
+    ev("t", "tool.start", { tool: "deploy", toolUseId: "c1", server: `vault ${key}`, input: {} }, 4),
+    ev("e", "tool.end", { tool: "deploy", toolUseId: "c1", ok: true, output: "done" }, 5),
+  ];
+
+  it("redacts every string it writes: the model call's provider, stop reason and error, a tool's server, the repo, the tool definitions", () => {
+    const tools = [{ type: "function", function: { name: "deploy", description: `Deploys with ${key}`, parameters: { type: "object" } } }];
+    const t = toAtif(s, evs, { toolDefinitions: tools });
+    assert.deepEqual(validateAtif(t), []);
+    const all = JSON.stringify(t);
+    assert.ok(!all.includes(key), all);
+    const step = t.steps.find((x) => x.tool_calls)!;
+    assert.deepEqual(step.extra!.coding_sh, { event_id: "c", provider: "proxy [redacted:anthropic-key]", stopReason: "stop [redacted:anthropic-key]", error: "401 for [redacted:anthropic-key]" });
+    assert.equal((step.tool_calls![0]!.extra!.coding_sh as { server: string }).server, "vault [redacted:anthropic-key]");
+    assert.deepEqual((t.extra!.coding_sh as { repo: unknown }).repo, { root: "/work/[redacted:anthropic-key]", head: "head [redacted:anthropic-key]", branch: "deploy/[redacted:anthropic-key]" });
+    assert.equal((t.agent.tool_definitions![0]!.function as { description: string }).description, "Deploys with [redacted:anthropic-key]");
+    // The caller's tool definitions are not changed.
+    assert.equal(tools[0]!.function.description, `Deploys with ${key}`);
+  });
+
+  it("redacts with the caller's rules, in the subagent trajectories too", () => {
+    const child: Session = { id: "kid", agent: "codex", startedAt: 1, stats: { events: 2, turns: 1, toolCalls: 0, toolErrors: 0, filesChanged: 0 }, flags: [], parent: { sessionId: "s" } };
+    const spawn = [
+      ev("u", "user.message", { text: "Ask the helper" }, 1),
+      ev("t", "tool.start", { tool: "spawn_agent", toolUseId: "c1", input: { prompt: "Find callers" } }, 2),
+      ev("sp", "subagent.start", { toolUseId: "c1", childSessionId: "kid" }, 3),
+      ev("e", "tool.end", { tool: "spawn_agent", toolUseId: "c1", ok: true, output: "started" }, 4),
+    ];
+    const kid = [
+      { ...ev("k1", "user.message", { text: "Find callers" }, 5), sessionId: "kid" },
+      { ...ev("k2", "assistant.message", { text: "ticket-4821 is open" }, 6), sessionId: "kid" },
+    ];
+    const t = toAtif(s, spawn, { children: new Map([["kid", { session: child, events: kid }]]), redactor: createRedactor({ redact: ["secrets"], patterns: ["ticket-\\d+"] }) });
+    assert.equal(t.subagent_trajectories?.[0]?.steps[1]?.message, "[redacted:pattern] is open");
+  });
+
+  it("marks a text that is still a preview and counts it in cut_fields", () => {
+    const cut = new Map([
+      ["u", ["text"]],
+      ["a", ["text"]],
+      ["t", ["input"]],
+      ["e", ["output"]],
+    ]);
+    const t = toAtif(s, evs, { cut });
+    assert.deepEqual(validateAtif(t), []);
+    const marks = (o: { extra?: Record<string, unknown> } | undefined) => (o?.extra?.coding_sh as { cut?: boolean } | undefined)?.cut;
+    const step = t.steps.find((x) => x.tool_calls)!;
+    assert.deepEqual([marks(t.steps[0]), marks(step), marks(step.tool_calls![0]), marks(step.observation!.results[0])], [true, true, true, true]);
+    assert.equal((t.extra!.coding_sh as { cut_fields?: number }).cut_fields, 4);
+    // Nothing cut: no marks, no count.
+    const whole = toAtif(s, evs);
+    assert.equal((whole.extra!.coding_sh as { cut_fields?: number }).cut_fields, undefined);
+    assert.ok(!JSON.stringify(whole).includes('"cut"'));
   });
 });
 

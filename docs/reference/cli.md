@@ -1401,7 +1401,7 @@ coding.sh export [what] [options]
 | Option | Default | Description |
 |---|---|---|
 | `--format <FORMAT>` |  | Output format: jsonl (default) or csv for rows; atif (default) or openai for trajectories. One of: `jsonl`, `csv`, `atif`, `openai`. |
-| `-o, --out <FILE|DIR>` |  | Write the rows to FILE instead of stdout and print its path. With trajectories, a directory (a path ending in / or one that exists) gets trajectories.jsonl and manifest.json. |
+| `-o, --out <FILE|DIR>` |  | Write the rows to FILE instead of stdout and print its path. With trajectories, a directory (a path ending in a slash or backslash, or one that exists) gets trajectories.jsonl and manifest.json. |
 | `--evidence <DIR>` |  | Instead: write each matching session's events, tool inputs and full outputs, redacted, as files under DIR. |
 | `--force` |  | With --evidence, write into a directory that is not empty. With trajectories and --out DIR, replace the trajectories.jsonl and manifest.json there. |
 | `--sample <N>` |  | With trajectories: N of the matching sessions picked at random (after --limit) |

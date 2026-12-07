@@ -21,9 +21,13 @@
 //   llm.call of an advisor (payload.advisor, Claude Code) → no step of its own: its tokens and cost add
 //                           to the executor's step (the one with its executorMessageId), llm_call_count
 //                           counts it, and extra.coding_sh.advisor_calls names its model
+//   opts.cut              → extra.coding_sh.cut: true on a message, tool call or result that is still a
+//                           preview (its blob is gone), counted in the trajectory's extra.coding_sh.cut_fields
 // Everything coding.sh knows that ATIF has no field for goes under extra.coding_sh.
-// Strings go through the secrets redactor (src/core/redact.ts); `mode: "metadata"`
-// drops text, tool input and output as capture.mode="metadata" does.
+// Every string of the finished trajectory, its subagents' included, goes through
+// the redactor (src/core/redact.ts: opts.redactor, else the secrets rules) in one
+// pass. `mode: "metadata"` drops text, tool input and output as
+// capture.mode="metadata" does.
 import { isoMs } from "../core/dates.ts";
 import { isAdvisorCall } from "../core/models.ts";
 import { createRedactor, toMetadata, type Redactor } from "../core/redact.ts";
@@ -110,6 +114,8 @@ export interface AtifOpts {
   systemPrompt?: string;
   /** The tools the agent was given, in OpenAI function form (root trajectory only, full mode only). */
   toolDefinitions?: Record<string, unknown>[];
+  /** Event id to the payload fields still cut because the blob with their whole text is gone (wholeEventRead). */
+  cut?: ReadonlyMap<string, readonly string[]>;
   /** Internal: how deep this trajectory is (root 0). */
   depth?: number;
 }
@@ -163,6 +169,9 @@ function argumentsOf(input: unknown): Record<string, unknown> {
   return { input };
 }
 
+/** A tool.end's result fields, the first one set is the tool's result. */
+const OUTPUT_KEYS = ["output", "result", "error"] as const;
+
 function outputOf(e: AgentEvent | undefined, max: number): string | undefined {
   if (!e) return undefined;
   const o = e.payload.output ?? e.payload.result ?? e.payload.error;
@@ -180,7 +189,13 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
   const mode = opts.mode ?? "full";
   const depth = opts.depth ?? 0;
   const redactor = opts.redactor ?? createRedactor();
-  const r = <T>(v: T): T => (mode === "metadata" ? v : redactor.value(v));
+  let cutFields = 0;
+  /** True when field `k` of `e` is still a cut preview (opts.cut); each one counts in cut_fields. */
+  const isCut = (e: AgentEvent, k: string): true | undefined => {
+    if (!opts.cut?.get(e.id)?.includes(k)) return undefined;
+    cutFields++;
+    return true;
+  };
   const evs = ordered(events.filter((e) => e.sessionId === session.id)).map((e) => (mode === "metadata" ? toMetadata(e) : e));
 
   const ends = new Map<string, AgentEvent>();
@@ -199,7 +214,7 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
 
   const steps: AtifStep[] = [];
   const full = mode !== "metadata";
-  if (full && opts.systemPrompt) steps.push({ step_id: 1, source: "system", message: r(opts.systemPrompt), extra: { coding_sh: { kind: "system_prompt" } } });
+  if (full && opts.systemPrompt) steps.push({ step_id: 1, source: "system", message: opts.systemPrompt, extra: { coding_sh: { kind: "system_prompt" } } });
   /** The agent step of each model call, by its messageId: where an advisor call's usage goes. */
   const callSteps = new Map<string, AtifStep>();
   const usedReplies = new Set<string>();
@@ -225,7 +240,8 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
       if (id) callSteps.set(id, step);
       const reply = id ? replies.get(id) : undefined;
       if (reply) {
-        step.message = r(str(reply.payload.text) ?? "");
+        step.message = str(reply.payload.text) ?? "";
+        if (isCut(reply, "text")) extra.cut = true;
         usedReplies.add(reply.id);
       }
     }
@@ -239,7 +255,7 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
       case "user.message": {
         agentStep = undefined;
         const text = str(e.payload.text) ?? "";
-        steps.push(compact({ step_id: steps.length + 1, timestamp: iso(e.ts), source: "user" as const, message: r(text), is_copied_context: COPIED_CONTEXT.test(text) || undefined, extra: { coding_sh: { event_id: e.id } } }));
+        steps.push(compact({ step_id: steps.length + 1, timestamp: iso(e.ts), source: "user" as const, message: text, is_copied_context: COPIED_CONTEXT.test(text) || undefined, extra: { coding_sh: compact({ event_id: e.id, cut: isCut(e, "text") }) } }));
         break;
       }
       case "llm.call": {
@@ -261,12 +277,9 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
         const id = str(e.payload.messageId);
         // Its model call comes later in the stream (stamped at the call's start): the call takes it then.
         if (id && evs.some((x) => x.kind === "llm.call" && x.payload.messageId === id)) break;
-        if (agentStep && !agentStep.message && !agentStep.tool_calls) {
-          agentStep.message = r(str(e.payload.text) ?? "");
-          break;
-        }
-        agentStep = newAgentStep(e, false);
-        agentStep.message = r(str(e.payload.text) ?? "");
+        if (!agentStep || agentStep.message || agentStep.tool_calls) agentStep = newAgentStep(e, false);
+        agentStep.message = str(e.payload.text) ?? "";
+        if (isCut(e, "text")) (agentStep.extra!.coding_sh as Record<string, unknown>).cut = true;
         break;
       }
       case "tool.start": {
@@ -277,11 +290,13 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
         const call: AtifToolCall = compact({
           tool_call_id: id,
           function_name: str(e.payload.tool) ?? "tool",
-          arguments: r(argumentsOf(e.payload.input)),
-          extra: compact({ coding_sh: compact({ event_id: e.id, server: e.payload.server, ok: end?.payload.ok, durationMs: (end?.payload.durationMs as number | undefined) ?? end?.durationMs }) }),
+          arguments: argumentsOf(e.payload.input),
+          extra: compact({ coding_sh: compact({ event_id: e.id, server: e.payload.server, ok: end?.payload.ok, durationMs: (end?.payload.durationMs as number | undefined) ?? end?.durationMs, cut: isCut(e, "input") }) }),
         });
         (agentStep.tool_calls ??= []).push(call);
-        const result: AtifObservationResult = compact({ source_call_id: id, content: end ? r(outputOf(end, opts.obsMax ?? OBS_MAX)) : undefined, extra: end ? undefined : { coding_sh: { no_result: true } } });
+        const shown = end && OUTPUT_KEYS.find((k) => end.payload[k] !== undefined && end.payload[k] !== null);
+        const resultCut = end && shown ? isCut(end, shown) : undefined;
+        const result: AtifObservationResult = compact({ source_call_id: id, content: end ? outputOf(end, opts.obsMax ?? OBS_MAX) : undefined, extra: !end ? { coding_sh: { no_result: true } } : resultCut ? { coding_sh: { cut: true } } : undefined });
         const sp = spawned.get(id);
         if (sp?.child) {
           result.subagent_trajectory_ref = [compact({ trajectory_id: sp.child, session_id: sp.child, extra: compact({ coding_sh: compact({ subagent_id: sp.subagentId, type: sp.type }) }) })];
@@ -337,7 +352,7 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
       name: session.agent,
       version: session.agentVersion ?? evs.find((e) => e.agentVersion)?.agentVersion ?? "unknown",
       model_name: session.model ?? models[0],
-      tool_definitions: full && opts.toolDefinitions?.length ? r(opts.toolDefinitions) : undefined,
+      tool_definitions: full && opts.toolDefinitions?.length ? opts.toolDefinitions : undefined,
     }),
     steps,
     final_metrics: compact({
@@ -358,13 +373,15 @@ export function toAtif(session: Session, events: readonly AgentEvent[], opts: At
         repo: session.repo && mode !== "metadata" ? compact({ root: session.repo.root, head: session.repo.head, snapshot: session.repo.snapshot, branch: session.repo.branch }) : undefined,
         end_snapshot: session.endSnapshot,
         parent_session_id: session.parent?.sessionId,
+        cut_fields: cutFields || undefined,
         stats: compact({ turns: session.stats.turns, tool_calls: session.stats.toolCalls, tool_errors: session.stats.toolErrors, files_changed: session.stats.filesChanged, tests_passed: session.stats.testsPassed, tests_failed: session.stats.testsFailed }),
         mode,
       }),
     },
     subagent_trajectories: subs.length ? subs : undefined,
   });
-  return out;
+  // One pass over everything written, the subagents' trajectories with the root's.
+  return depth === 0 ? redactor.value(out) : out;
 }
 
 /** Load a session, its events and its subagents (to ATIF_MAX_DEPTH) from the store, then convert. */

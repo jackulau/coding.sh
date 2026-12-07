@@ -439,7 +439,14 @@ The session filters pick the sessions as above. Subagent sessions are not rows o
 
 Each trajectory holds the whole text: prompts, replies, tool inputs and tool outputs are read back
 from the store's blobs, not the cut previews kept on the events, and tool outputs are not cut. Every
-string goes through your `[capture]` redaction rules first, with the secret rules always on.
+string goes through your `[capture]` redaction rules first, with the secret rules always on. The
+rules are the ones in your config when you export, so a rule added after capture still applies.
+
+A text whose blob is gone stays the preview the event kept. `coding.sh gc` removes tool output blobs
+older than `retention.toolOutputDays` (see [Configuration](config.md#retention)). The line marks
+each such text: ATIF sets `extra.coding_sh.cut: true` on its step, tool call or result, and
+`extra.coding_sh.cut_fields` on each trajectory counts its own. The openai format counts the ones
+in its messages in `metadata.cut_fields`. The manifest gives the totals.
 
 `--format atif` (the default) writes an ATIF-v1.8 trajectory, the one `coding.sh eval export
 --format atif` writes (see [Evals](../guides/evals.md)). Subagent sessions are embedded under
@@ -463,13 +470,19 @@ string goes through your `[capture]` redaction rules first, with the secret rule
 - A call that started a subagent gets the tool's result, or the subagent's last reply when no
   result was recorded. To train on what the subagent did, select it as its own row.
 - `arguments` is a JSON string. A tool name with characters OpenAI does not accept has them
-  replaced with `_`, and is cut to 64 characters.
+  replaced with `_`.
+- A tool name over 64 characters keeps its first 55 and ends in `_` and 8 hex characters of its
+  SHA-256. Two names that would still come out the same each get that hash too.
+- A tool call and its entry in `tools` always have the same name.
 - The `system` message and `tools` are there only when the session ran through coding.sh proxy,
   which records the system prompt and tools list. Other sessions have neither key.
 - A prompt at the end with no reply after it is left out.
+- An example opens with the user's turn. What the agent said or ran before the first prompt is left
+  out and counted in `metadata.replies_before_prompt`; the rest of the session is kept.
 - `metadata` has session_id, agent, model, started_at, ended_at, parent_session_id, turns,
   tool_calls, tool_errors, tests_passed, tests_failed, files_changed, flags and cost_usd, each
-  only when known.
+  only when known, and these counts only when above 0: `tool_calls_without_result`,
+  `replies_before_prompt`, `copied_context_messages` and `cut_fields`.
 
 `metadata` is not an OpenAI field. For a trainer that accepts only OpenAI's keys, drop it with
 `jq -c 'del(.metadata)' trajectories.jsonl > train.jsonl`.
@@ -487,11 +500,11 @@ A session is skipped, never written half-empty, when:
 - `capture.mode` is `metadata`: no session is written.
 - No prompt text is stored: it was captured in metadata mode, or its source records none.
 - No reply is stored.
-- In the openai format, a reply comes before the first prompt.
 
-Without `--out`, trajectories go to stdout and one line on stderr says how many were exported and
-why any were skipped. `--out <file>` writes the lines to a file. `--out <dir>` (a path ending in `/`,
-or a directory that exists) writes `trajectories.jsonl` and `manifest.json`:
+Without `--out`, trajectories go to stdout and one line on stderr says how many were exported, how
+many texts are still cut when any are, and why any were skipped. `--out <file>` writes the lines to a file.
+`--out <dir>` (a path ending in a slash or backslash, or a directory that exists) writes `trajectories.jsonl`
+and `manifest.json`:
 
 | Manifest key | Value |
 |---|---|
@@ -499,15 +512,18 @@ or a directory that exists) writes `trajectories.jsonl` and `manifest.json`:
 | `coding_sh_version` | The coding.sh version that wrote it |
 | `created_at` | When it was written (ISO 8601) |
 | `where` | The `--where` query, or `null` |
-| `filters` | The other session filters given |
+| `filters` | The other session filters given, as typed |
+| `time_range` | `{since, until}`: the times `--since` and `--until` resolved to (ISO 8601), with either only |
 | `sample` | `{n, seed, matched}`, with `--sample` only |
-| `counts` | `{selected, exported, skipped}` |
+| `counts` | `{selected, exported, skipped, cut_fields}` |
 | `file` | `trajectories.jsonl` |
-| `exported` | `{session_id, agent}` per line of the file, in the same order |
+| `exported` | `{session_id, agent}` per line of the file, in the same order, with `cut_fields` when the line has texts still cut |
 | `skipped` | `{session_id, agent, reason}` per skipped session |
 
 A directory that already holds either file stops with `target_exists` unless you pass `--force`.
-`--json` prints the outcome, and needs `--out`.
+Both files are written under temporary names and renamed into place at the end, so a run that fails
+leaves an earlier export as it was. `--json` prints the outcome, `cut_fields` included, and needs
+`--out`.
 
 `--sample <n>` picks n of the matching sessions at random, kept in the order they were listed.
 `--seed <s>` makes the pick repeatable: the same seed over the same sessions picks the same ones.
