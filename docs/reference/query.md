@@ -293,11 +293,11 @@ candidate event, so pair them with an indexed key (`kind:tool.end timeout`) on a
 `file` and `file.read` find events through the `kind` and `tool` indexes, then work out each path.
 
 The Postgres and ClickHouse store plugins run every session and event key, `has:`, `is:`, bare words,
-`sort:`, `limit:` and `--facets` in their own database, except `invariant:`, `is:violating` and
-`score.<name>`, which read `scores` and need the SQLite or memory store: on a plugin they fail with
-`unsupported_store`. A plugin older than coding.sh fails on a key it
-does not know, with reason `unsupported_store`. Event rows (`GET /api/events`) need the SQLite
-store.
+`sort:`, `limit:` and `--facets` in their own database. They keep no scores, so `invariant:`,
+`is:violating` and `score.<name>` fail there with reason `unsupported_store`.
+
+A plugin older than coding.sh fails on a key it does not know, with reason `unsupported_store`.
+Event rows (`GET /api/events`) need the SQLite store.
 
 Any other store plugin answers session keys by reading at most the newest 20,000 sessions; event
 keys and bare words fail there with `unsupported_store`.
