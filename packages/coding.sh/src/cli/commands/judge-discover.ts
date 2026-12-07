@@ -37,7 +37,7 @@ import {
   type DiscoverQuestion,
   type ParsedGroups,
 } from "../../judge/discover.ts";
-import { ABSTAINED, inputHash, type LabelItem } from "../../judge/label.ts";
+import { ABSTAINED, inputHash, LABEL_SYSTEM, labelPrompt, REPLY_TOKENS, type LabelItem, type LabelQuestion } from "../../judge/label.ts";
 import { estimator, metered } from "../../judge/meter.ts";
 import type { ChatRequest, ChatResponse } from "../../judge/providers.ts";
 import { positiveInt, UsageError } from "../args.ts";
@@ -55,6 +55,13 @@ export const MAX_SAMPLE = 200;
 const EXAMPLES = 3;
 const OTHER_DEFINITION = "Fits none of the other categories.";
 const OFFLINE = "Or try it offline with the mock provider (its notes say how each item ended): --provider mock";
+/** The printed judge label command's --max-usd, as a multiple of its estimate. */
+const LABEL_HEADROOM = 2;
+
+/** A cap for an estimate: LABEL_HEADROOM times it, rounded up to a cent, at least a cent (--max-usd must be above 0). */
+export function labelCap(estimateUsd: number): number {
+  return Math.max(1, Math.ceil(estimateUsd * LABEL_HEADROOM * 100 - 1e-9)) / 100;
+}
 
 /** An item a category names, for `coding.sh show`: the session, and the turn for a turn. */
 export interface DiscoverExample {
@@ -228,7 +235,16 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     // judge label needs two categories: one found and other.
     const names = categories.length >= 2 ? categories.map((x) => x.name) : [];
     const next: string[] = [];
+    // What judge label would spend on every match: each noted item's label call priced as judge
+    // label prices it (with the input ratio the note replies showed), the mean scaled to all matches.
+    let labelUsd: number | undefined;
     if (names.length) {
+      const lq: LabelQuestion = { name: plan.name, categories: names };
+      if (plan.prompt) lq.prompt = plan.prompt;
+      const priced = entries.map((e) => est.cost(LABEL_SYSTEM.length + labelPrompt(lq, e.item, redactor).length, REPLY_TOKENS));
+      labelUsd = (priced.reduce((a, b) => a + b, 0) / priced.length) * matched;
+    }
+    if (labelUsd !== undefined) {
       const args = ["judge", "label", plan.name, "--where", plan.where, "--categories", names.join(",")];
       if (plan.grain === "turn") args.push("--grain", "turn");
       if (plan.prompt) args.push("--prompt", plan.prompt);
@@ -236,7 +252,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
       if (flag) args.push("--provider", flag);
       const model = str(c.flags.model);
       if (model) args.push("--model", model);
-      args.push("--max-usd", String(plan.maxUsd));
+      args.push("--max-usd", String(labelCap(labelUsd)));
       next.push(cliCommand(env, args));
     }
 
@@ -251,7 +267,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         }
         return row;
       });
-      out.data({
+      const data: Record<string, unknown> = {
         name: plan.name,
         grain: plan.grain,
         where: plan.where,
@@ -273,7 +289,9 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         overCap: groups?.overCap ?? 0,
         categories,
         next,
-      });
+      };
+      if (labelUsd !== undefined) data.labelEstimatedUsd = labelUsd;
+      out.data(data);
       return stopped ? 1 : 0;
     }
 
@@ -298,10 +316,11 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     if (groups?.overCap) out.note(`The model proposed ${plural(groups.overCap, "category", "categories")} past --max-categories ${maxCategories}; their ${what}s count as ${OTHER}.`);
     if (groups && !names.length) out.warn(`The grouping found no category, so every note counts as ${OTHER}. Try a larger --sample or a narrower --where.`);
     else if (!groups && !groupStopped && !stopped) out.warn(`No ${what} got a note, so there was nothing to group.`);
-    if (next.length) {
+    if (labelUsd !== undefined) {
       out.print("");
-      out.print(`Label every ${what} the query matches with these categories (add --dry-run to see the cost first):`);
+      out.print(`Label ${matched === 1 ? `the ${what}` : `all ${plural(matched, what)}`} the query matches with these categories, estimated ${usd(labelUsd)} (add --dry-run to check the cost first):`);
       out.print(`  ${next[0]}`);
+      out.note(`The estimate prices each noted ${what}'s label call and scales the mean to all ${matched}; --max-usd is twice it, rounded up to a cent.`);
       out.note("To give the label model each category's definition too, save this run with --json (a rerun is cached) and pass the file as --categories-file in place of --categories.");
     }
     return stopped ? 1 : 0;

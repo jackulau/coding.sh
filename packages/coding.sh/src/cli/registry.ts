@@ -2129,7 +2129,7 @@ export const COMMANDS: CommandSpec[] = [
       "judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost.",
       "judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.",
       "judge label caches verdicts by label name, categories and their definitions, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.",
-      "judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.",
+      "judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.",
     ],
     load: () => import("./commands/judge.ts"),
   },
