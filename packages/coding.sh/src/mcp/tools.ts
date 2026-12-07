@@ -48,6 +48,7 @@ import { andQuery, FACET_KEYS, parseWhere, QueryError, QueryUnsupported, scopesS
 import { viewQuery, ViewError } from "../query/views.ts";
 import { fitAnswer, pageIndex, pageRange, pageStep } from "./replay-page.ts";
 import { toolText, ToolError, type ToolDef } from "./protocol.ts";
+import { judgeTools } from "../judge/mcp.ts";
 import { scoreTools } from "../scores/mcp.ts";
 import { BUCKETS, needYou, readWorkQueue, settleWorkFiles, STAGES, SUPERVISION_RISKS, WORK_GROUP_BY, WORK_KINDS, WORK_MODES, WORK_WINDOW_MS, workAsOf, workFiles, workGroupsJson, workItemJson, workJson, type Bucket, type Stage, type SupervisionRisk, type WorkGroupBy, type WorkItem, type WorkKind, type WorkMode } from "../core/work.ts";
 import { readOverlay } from "../core/work-overlay.ts";
@@ -290,7 +291,7 @@ function ignoredDirectives(where: Query | undefined, how: string): string | unde
   return `${d.join(" and ")} in where ${d.length > 1 ? "do" : "does"} not apply here: ${how}.${where?.sort ? " sessions_list orders by sort:." : ""}`;
 }
 
-function queryToolError(e: unknown): unknown {
+export function queryToolError(e: unknown): unknown {
   if (e instanceof QueryError) return new ToolError(`Invalid where at character ${e.offset + 1}: ${e.message}.${e.next.length ? ` ${e.next.join("; ")}` : ""}`, { reason: e.reason, offset: e.offset });
   if (e instanceof QueryUnsupported) return new ToolError(e.message, { reason: e.reason });
   return e;
@@ -1997,6 +1998,7 @@ function toolDefs(): PagedTool[] {
       },
     },
     ...scoreTools(),
+    ...judgeTools(),
   ];
 }
 
