@@ -32,6 +32,7 @@ grouped by area, with links to the docs for the details.
 - **Docs.** New how-to on trace analytics by workload: the unit each question needs, from session to test run, with commands and SQL for training data, datasets and evals, quality review, cost and latency, and audits. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/how-to/trace-analytics-by-workload.md))
 - **Query.** `coding.sh sql` queries can read `session_state`, one row per session: the repo state it started and ended on (HEAD, snapshot, partial), its last test run and how many files it changed. A value the capture did not store is NULL, and the view runs no git. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#session_state))
 - **Evals.** `coding.sh judge label <name> --where <query> --categories a,b,c` has a model pick one category per session, or per turn with `--grain turn`, and stores it as a categorical score. It needs `--max-usd` unless `--dry-run`, caches verdicts, and records an answer off the list as `abstained`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#labelling-sessions-with-a-model))
+- **Query.** A `steps` view for `coding.sh sql`: one row per step, a model call and the tool calls it asked for, with their failures, tokens and cost. `tool_calls` gains `step` and `llm_event_id`. Steps group tool calls as ATIF trajectories do. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#derived-views))
 
 ### Changed
 
