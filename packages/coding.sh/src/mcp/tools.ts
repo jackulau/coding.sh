@@ -1587,7 +1587,7 @@ function toolDefs(): PagedTool[] {
       name: "experiment_compare",
       title: "Compare experiments",
       description:
-        "Paired comparison of two experiments on the same cases: pass-rate difference with a bootstrap CI, McNemar p, verdict, regressed and improved cases, cases gained and lost (passed in any trial), per-grader deltas, power warnings and a ship gate.",
+        "Paired comparison of two experiments on the same cases: pass-rate difference with a bootstrap CI, McNemar p, verdict, regressed and improved cases, cases gained and lost (passed in any trial), per-grader deltas, splits by case kind and label, power warnings and a ship gate.",
       inputSchema: input(
         {
           baseline: { type: "string", minLength: 1, description: "Experiment id of the baseline (A)." },
@@ -1618,6 +1618,8 @@ function toolDefs(): PagedTool[] {
             lostCases: arr(S),
           }),
           coverage: out({ baseline: N, candidate: N, gained: I, lost: I, kept: I, lostCases: arr(S) }),
+          kinds: arr(out({ kind: S, paired: I })),
+          labels: arr(out({ key: S, values: arr(out({ value: S, paired: I, diff: N })), moreValues: I })),
           warnings: arr(S),
         },
         ["baseline", "candidate", "verdict", "diff", "paired"],
@@ -1625,7 +1627,12 @@ function toolDefs(): PagedTool[] {
       annotations: READ,
       async run(a, c) {
         const ctx = await c.store();
-        const [{ FileEvalStore }, { compareExperiments, IncompleteExperimentError }, { checkpointSessions, withSessions }] = await Promise.all([import("../datasets/store.ts"), import("../experiments/compare.ts"), import("../experiments/checkpoints.ts")]);
+        const [{ FileEvalStore }, { compareExperiments, IncompleteExperimentError }, { checkpointSessions, withSessions }, { byCount }] = await Promise.all([
+          import("../datasets/store.ts"),
+          import("../experiments/compare.ts"),
+          import("../experiments/checkpoints.ts"),
+          import("../datasets/labels.ts"),
+        ]);
         const store = new FileEvalStore({ env: c.env, index: ctx.index });
         const ids = [strArg(a, "baseline")!, strArg(a, "candidate")!];
         const [ea, eb] = await Promise.all(ids.map((id) => store.getExperiment(id).catch(() => undefined)));
@@ -1644,14 +1651,39 @@ function toolDefs(): PagedTool[] {
           ...(cmp.gradeWarning ? [cmp.gradeWarning] : []),
           ...cmp.power.warnings.map((w) => w.message),
           ...(cmp.turnover.warning ? [cmp.turnover.warning] : []),
+          // The lines exp compare prints under its kinds line: bad cases still failing or passing before, guards and controls that broke.
+          ...(cmp.kinds?.notes ?? []),
         ];
+        // Per case kind: a count for each id list in exp compare's kinds, with at most `limit` of the ids when there are any.
+        const kinds = cmp.kinds?.kinds.map((k) => {
+          const row: Obj = { kind: k.kind, paired: k.paired, baseline: round(k.a), candidate: round(k.b) };
+          for (const [name, xs] of [["fixed", k.fixed], ["stillFailing", k.stillFailing], ["passedBefore", k.passedBefore], ["broken", k.broken]] as const) {
+            if (!xs) continue;
+            row[name] = xs.length;
+            if (xs.length) row[`${name}Cases`] = xs.slice(0, limit);
+          }
+          return row;
+        });
+        // Per label: its values with the most paired cases first, as exp compare prints them. A label can have many
+        // values, so each keeps at most `limit` and moreValues counts the rest.
+        const labels =
+          cmp.labels &&
+          Object.entries(cmp.labels).map(([key, values]) => {
+            const rows = byCount(values, (x) => x.paired);
+            const entry: Obj = {
+              key,
+              values: rows.slice(0, limit).map(([value, x]) => ({ value, paired: x.paired, baseline: round(x.a), candidate: round(x.b), diff: round(x.diff.mean), lo: round(x.diff.lo), hi: round(x.diff.hi) })),
+            };
+            if (rows.length > limit) entry.moreValues = rows.length - limit;
+            return entry;
+          });
         // First: with one checkpoint on both sides, nothing below compares two models.
         if (cmp.weightsWarning) warnings.unshift(cmp.weightsWarning);
         const gate = cmp.gate;
         const t = cmp.turnover;
         // Each side's stamp names the sessions that recorded that weights file as a checkpoint (weights.sessions).
         const checkpoints = await checkpointSessions(ctx.index, [cmp.a.weights?.sha256, cmp.b.weights?.sha256]);
-        return {
+        const result: Obj = {
           baseline: withSessions({ ...cmp.a, passRate: round(cmp.a.passRate) }, checkpoints),
           candidate: withSessions({ ...cmp.b, passRate: round(cmp.b.passRate) }, checkpoints),
           verdict: cmp.verdict,
@@ -1682,8 +1714,12 @@ function toolDefs(): PagedTool[] {
             : {}),
           // Passed in any trial: cases B stopped solving at all, apart from reliability dips.
           coverage: { baseline: round(t.coverage.a), candidate: round(t.coverage.b), gained: t.gained.length, lost: t.lost.length, kept: t.keptCovered, lostCases: t.lost.slice(0, limit) },
-          warnings,
         };
+        // Absent when no paired case has a kind or a label, as in exp compare --json.
+        if (kinds) result.kinds = kinds;
+        if (labels) result.labels = labels;
+        result.warnings = warnings;
+        return result;
       },
     },
     {
