@@ -498,7 +498,7 @@ export { latestSession, MIN_ID_PREFIX, shortSessionId, wholeRef } from "../core/
 
 /**
  * `--where <query>`, parsed; undefined without the flag. A bad query is a usage error (exit 2) naming where it broke.
- * A view:<name> in it stays a ref: resolveWhere loads it once the store is open.
+ * A view:<name> or sql:<name> in it stays a ref: resolveWhere loads it once the store is open.
  */
 export function whereFlag(c: CommandContext, opts: ParseOptions = {}): Query | undefined {
   const raw = str(c.flags.where);
@@ -511,10 +511,10 @@ export function whereFlag(c: CommandContext, opts: ParseOptions = {}): Query | u
 }
 
 /**
- * `q` with each `view:<name>` replaced by the saved view's query (src/query/refs.ts). Call it once
- * the store is open, before the window or the subagent scope is read from the query. A query
- * with no view comes back as it is, with no store read. A missing view or a loop is a usage
- * error (exit 2) pointing into `raw`.
+ * `q` with each `view:<name>` replaced by the saved view's query, and each `sql:<name>` by the ids
+ * its saved SQL query returns (src/query/refs.ts). Call it once the store is open, before the
+ * window or the subagent scope is read from the query. A query with neither comes back as it is,
+ * with no store read. A missing view or query, or a loop, is a usage error (exit 2) pointing into `raw`.
  */
 export async function resolveWhere(ctx: Pick<Context, "index">, q: Query | undefined, raw?: string): Promise<Query | undefined> {
   if (!q || !hasRefs(q.root)) return q;

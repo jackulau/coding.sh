@@ -263,7 +263,7 @@ function cursorArg(a: Obj): number {
   return Number(c);
 }
 
-/** The `where` argument, parsed, with each view:<name> in it resolved; a bad query is a tool error naming where it broke. */
+/** The `where` argument, parsed, with each view:<name> and sql:<name> in it resolved; a bad query is a tool error naming where it broke. */
 async function whereArg(a: Obj, now: number, index: IndexStore): Promise<Query | undefined> {
   const raw = strArg(a, "where");
   if (raw === undefined) return undefined;

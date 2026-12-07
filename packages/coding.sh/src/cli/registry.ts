@@ -72,7 +72,7 @@ const WHERE = (what: string): FlagSpec => ({ name: "where", type: "string", dash
 /** Help notes for the query language, generated from its key table. */
 const WHERE_NOTES: string[] = [
   "--where: key:value clauses, AND by default; OR between clauses; ( ) to group; - to negate; a,b for either value; * as a wildcard in text; > >= < <= and a..b on numbers. Bare words search prompts, replies, tool calls and errors (every word in one event).",
-  `Session keys: ${keyDocs().filter((k) => k.level === "session").map((k) => k.name).join(", ")}. Event keys (the session has a matching event; event keys in one group match the same event): ${keyDocs().filter((k) => k.level === "event").map((k) => k.name).join(", ")} (user, env and release read the session's start event and match on their own). Also sort:-cost, limit:N and view:<name> (a saved view). Full list with examples: https://coding.sh/docs/query.`,
+  `Session keys: ${keyDocs().filter((k) => k.level === "session").map((k) => k.name).join(", ")}. Event keys (the session has a matching event; event keys in one group match the same event): ${keyDocs().filter((k) => k.level === "event").map((k) => k.name).join(", ")} (user, env and release read the session's start event and match on their own). Also sort:-cost, limit:N, view:<name> (a saved view) and sql:<name> (the sessions in a saved SQL query's session_id column). Full list with examples: https://coding.sh/docs/query.`,
 ];
 const GATEWAY_NAME: FlagSpec = { name: "gateway", type: "string", value: "<NAME>", choices: GATEWAY_IDS, desc: "Only this gateway" };
 
