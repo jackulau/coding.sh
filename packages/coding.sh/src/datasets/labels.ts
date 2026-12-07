@@ -99,6 +99,70 @@ export function summarizeLabels(runs: readonly LabelRun[], trials: number, boot:
   );
 }
 
+/** One label value in an old-vs-new comparison, over its cases graded on both sides. */
+export interface LabelComparison {
+  /** Cases with this value graded on both sides. */
+  paired: number;
+  /** Mean per-case pass rate over those cases on A and on B. */
+  a: number;
+  b: number;
+  /** Mean per-case B − A, with the comparison's paired interval. */
+  diff: { mean: number; lo: number; hi: number };
+}
+
+/**
+ * Split an old-vs-new comparison by each label's values, as `compareKinds` splits it by kind.
+ * A case takes its labels from its runs on either side; a case whose runs disagree on a label
+ * is left out of that label. `a` and `b` map case id → pass rate over that side's graded trials,
+ * and `interval` is the comparison's paired bootstrap over per-case differences. Undefined
+ * when no case graded on both sides has a label.
+ */
+export function compareLabels(
+  runs: readonly Pick<LabelRun, "caseId" | "labels">[],
+  a: ReadonlyMap<string, number>,
+  b: ReadonlyMap<string, number>,
+  interval: (caseIds: readonly string[], diffs: readonly number[]) => { mean: number; lo: number; hi: number },
+): Record<string, Record<string, LabelComparison>> | undefined {
+  // label key → case id → value, or null once the case's runs disagree.
+  const valueOf = new Map<string, Map<string, string | null>>();
+  for (const r of runs) {
+    if (!a.has(r.caseId) || !b.has(r.caseId)) continue;
+    for (const [key, value] of Object.entries(r.labels ?? {})) {
+      let byCase = valueOf.get(key);
+      if (!byCase) valueOf.set(key, (byCase = new Map()));
+      const cur = byCase.get(r.caseId);
+      byCase.set(r.caseId, cur === undefined || cur === value ? value : null);
+    }
+  }
+  const out: [string, Record<string, LabelComparison>][] = [];
+  for (const key of [...valueOf.keys()].sort()) {
+    const groups = new Map<string, string[]>();
+    for (const [id, value] of valueOf.get(key)!) {
+      if (value === null) continue;
+      const list = groups.get(value);
+      if (list) list.push(id);
+      else groups.set(value, [id]);
+    }
+    if (!groups.size) continue;
+    const values = [...groups.keys()].sort().map((value): [string, LabelComparison] => {
+      const ids = groups.get(value)!.sort();
+      const ra = ids.map((id) => a.get(id)!);
+      const rb = ids.map((id) => b.get(id)!);
+      const d = interval(
+        ids,
+        ids.map((_, i) => rb[i]! - ra[i]!),
+      );
+      return [value, { paired: ids.length, a: mean(ra), b: mean(rb), diff: { mean: d.mean, lo: d.lo, hi: d.hi } }];
+    });
+    out.push([key, Object.fromEntries(values)]);
+  }
+  return out.length ? Object.fromEntries(out) : undefined;
+}
+
+function mean(xs: readonly number[]): number {
+  return xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : NaN;
+}
+
 /** Cases per value of each label (label key → value → cases), for what `dataset add` prints. */
 export function countLabels(cases: readonly Pick<Case, "metadata">[]): Record<string, Record<string, number>> {
   const counts = new Map<string, Map<string, number>>();

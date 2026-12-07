@@ -2230,6 +2230,7 @@ curl -sS "$CSH/api/compare?a=$EXP_A&b=$EXP_B" -H "Authorization: Bearer $READ_KE
 | `verdict` | `better` or `worse` only when `diff` excludes zero and `signFlip.p` is below 0.05 |
 | `power.exact` | The exact McNemar design when some case flipped: `{"n", "discordance", "alpha", "power", "minDiscordant", "ceiling", "mde"}`. `ceiling` is the power at the largest possible gap |
 | `timing.interleaved` | Also true for two cells of one `exp run` matrix (both carry the same `metadata.matrix.id`) |
+| `labels` | The comparison split by case label: label key → value → `{"paired", "a", "b", "diff": {"mean", "lo", "hi"}}` over the value's cases graded on both sides. Absent when no such case has a label |
 
 When `power.exact.mde` is `null`, no gap reaches `power`, and `power.warnings` has a `no-power`
 entry.
