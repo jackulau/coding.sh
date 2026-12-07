@@ -6,6 +6,8 @@
 // score per session or turn, picked by a model (judge-label.ts).
 // coding.sh judge discover <name> --where <QUERY>: the categories for judge label,
 // proposed by a model from notes on a sample (judge-discover.ts).
+// coding.sh judge agreement <name>: judge label's labels against a person's labels
+// of the same name (judge-agreement.ts, src/judge/agreement.ts).
 // coding.sh judge calibrate <experiment>: agreement between an LLM judge's
 // verdicts (a grader in the experiment's runs) and human labels, reported on
 // a held-out split only (src/judge/calibrate.ts). --probe-injection re-judges
@@ -215,6 +217,7 @@ export async function run(c: CommandContext): Promise<number> {
   if (c.action === "slop") return (await import("./judge-slop.ts")).slop(c);
   if (c.action === "label") return (await import("./judge-label.ts")).label(c);
   if (c.action === "discover") return (await import("./judge-discover.ts")).discover(c);
+  if (c.action === "agreement") return (await import("./judge-agreement.ts")).agreementCmd(c);
   if (c.action !== "calibrate" && c.action !== "sample") throw new UsageError(`Unknown judge command ${c.action}`);
   const sampling = c.action === "sample";
   const budget = positiveInt(c.flags.budget, "budget");

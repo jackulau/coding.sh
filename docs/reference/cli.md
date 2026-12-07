@@ -76,7 +76,7 @@ Every command accepts these.
 | [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
 | [`monitor`](#codingsh-monitor) | Evaluate | Score new sessions automatically with an LLM judge rubric, a command or an HTTP evaluator |
 | [`invariants`](#codingsh-invariants) | Evaluate | Check, test, list, validate and prune compiled runtime invariants from invariants.toml |
-| [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, find and apply labels on sessions with a model, or check an LLM judge or a test verifier against human labels |
+| [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, find and apply labels on sessions with a model and check them against yours, or check an LLM judge or a test verifier against human labels |
 | [`toolevals`](#codingsh-toolevals) | Evaluate | Measure how well agents use a CLI, MCP server or API |
 | [`workflows`](#codingsh-workflows) | Evaluate | Capture, measure and A/B-test multi-agent workflow runs |
 | [`bench`](#codingsh-bench) | Evaluate | Dynamic benchmarks: fresh cases every run, same set for every contender |
@@ -2896,10 +2896,12 @@ coding.sh review create <QUEUE> [options]
 | `--where <QUERY>` |  | The sessions to review, in the --where language (keys: coding.sh sessions --help). A query that does not parse is refused (exit 2) |
 | `--config <NAMES>` |  | Score config(s) every item is scored with (repeatable or comma list, e.g. correct,stars; coding.sh score configs); each must exist. |
 | `--sample <N>` |  | Pick N of the matching sessions at random (default: all of them) |
+| `--stratify <LABEL>` |  | With --sample: split the N evenly across the categories of this judge label (judge label), so rare ones get sessions too; sessions without it, or that the judge abstained on, are left out. |
 | `--assign <NAME>` |  | Every item is for this person or serve read key name: on serve, only the key with that name sees it, while the CLI sees every item. |
 
 ```sh
 coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20
+coding.sh review create task-type-check --where 'has:score.task-type@judge' --config task-type --sample 30 --stratify task-type
 coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice
 ```
 
@@ -3211,7 +3213,7 @@ coding.sh invariants prune --json
 
 ## `coding.sh judge`
 
-Grade one output or the slop in captured diffs, find and apply labels on sessions with a model, or check an LLM judge or a test verifier against human labels.
+Grade one output or the slop in captured diffs, find and apply labels on sessions with a model and check them against yours, or check an LLM judge or a test verifier against human labels.
 
 ```text
 coding.sh judge <action>
@@ -3224,11 +3226,13 @@ coding.sh judge <action>
 | [`calibrate`](#codingsh-judge-calibrate) | Measure judge-human agreement (Cohen's kappa) on a held-out split, or a verifier's precision |
 | [`sample`](#codingsh-judge-sample) | Plan which cases to label next: a seeded random sample stratified by judge verdict and confidence |
 | [`label`](#codingsh-judge-label) | Label each session a query matches, or each of its turns, with one of your categories, picked by a model and stored as a categorical score |
+| [`agreement`](#codingsh-judge-agreement) | Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted) |
 | [`discover`](#codingsh-judge-discover) | Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns, then groups the notes into categories with definitions, counts and examples |
 
 - judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost.
 - judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.
 - judge label caches verdicts by label name, categories and their definitions, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.
+- judge agreement reads the labels people gave under the same name (score add, or review done on a queue scored with that name). With several people on one item it takes each one's latest label, then the most common value; a tie, or an item every person marked abstained, is left out, and so is an item the judge abstained on. When the sample is stratified by the judge's label (review create --stratify), each item counts for the judge's sessions in its category.
 - judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.
 
 ### `coding.sh judge grade`
@@ -3381,6 +3385,31 @@ coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refa
 coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --max-usd 2
 coding.sh judge label outcome --where 'agent:codex' --grain turn --categories done,partial,stuck --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1
 coding.sh judge label failure --where 'since:7d' --categories-file categories.json --max-usd 2
+```
+
+### `coding.sh judge agreement`
+
+Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted).
+
+```text
+coding.sh judge agreement <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | The label's score name, as judge label stored it. |
+
+| Option | Default | Description |
+|---|---|---|
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--grain <GRAIN>` |  | Compare labels on sessions, or on turns (default: the grain the judge's labels have, session when it has both) One of: `session`, `turn`. |
+| `--threshold <KAPPA>` | `0.6` | Minimum kappa. |
+| `--min-n <N>` | `20` | Minimum items with both labels. |
+
+```sh
+coding.sh judge agreement task-type
+coding.sh judge agreement outcome --grain turn --json
+coding.sh judge agreement task-type --where 'agent:codex' --threshold 0.7
 ```
 
 ### `coding.sh judge discover`

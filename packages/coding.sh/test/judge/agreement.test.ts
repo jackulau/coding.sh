@@ -1,0 +1,267 @@
+// judge agreement: the judge's labels (source judge) against a person's (source human), by
+// session or by turn. The κ, precision and recall values below are worked out by hand in the
+// comments; readLabels runs on the SQLite and the memory store.
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import type { AgentEvent, IndexStore, Score } from "../../src/core/types.ts";
+import { agreement, humanVote, readLabels } from "../../src/judge/agreement.ts";
+import { addScore } from "../../src/scores/scores.ts";
+import { MemoryIndexStore } from "../../src/store/memory.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
+import { session, T0 } from "../query/_seed.ts";
+
+let seq = 0;
+function score(source: "judge" | "human", targetId: string, value: string, o: { by?: string; ts?: number; target?: Score["target"]; sessionId?: string } = {}): Score {
+  const target = o.target ?? "session";
+  return {
+    id: `id${++seq}`,
+    target,
+    targetId,
+    sessionId: o.sessionId ?? (target === "session" ? targetId : undefined),
+    name: "kind",
+    dataType: "categorical",
+    value,
+    source,
+    by: o.by ?? (source === "judge" ? "judge" : "alice"),
+    ts: o.ts ?? T0,
+  } as Score;
+}
+
+/** Judge and human scores from [judge, human] pairs, one session each (s01, s02, …). */
+function pairs(list: readonly (readonly [string, string])[], from = 0): { judge: Score[]; human: Score[] } {
+  const judge: Score[] = [];
+  const human: Score[] = [];
+  list.forEach(([j, h], i) => {
+    const id = `s${String(from + i + 1).padStart(2, "0")}`;
+    judge.push(score("judge", id, j));
+    human.push(score("human", id, h));
+  });
+  return { judge, human };
+}
+
+const times = <T>(n: number, x: T): T[] => Array.from({ length: n }, () => x);
+const close = (a: number | undefined, b: number, msg?: string) => assert.ok(a !== undefined && Math.abs(a - b) < 1e-9, `${msg ?? ""} ${a} != ${b}`);
+
+describe("agreement: kappa, precision and recall", () => {
+  test("kappa over three categories matches the hand-worked value", () => {
+    // judge→person: a→a ×3, a→b, b→b ×3, b→c, c→c, c→a.
+    // Judge a 4, b 4, c 2; person a 4, b 4, c 2. p_o = 7/10.
+    // p_e = .4·.4 + .4·.4 + .2·.2 = .36. κ = (.7 − .36) / (1 − .36) = .34/.64 = 0.53125.
+    const { judge, human } = pairs([...times(3, ["a", "a"] as const), ["a", "b"], ...times(3, ["b", "b"] as const), ["b", "c"], ["c", "c"], ["c", "a"]]);
+    const r = agreement(judge, human, { name: "kind", grain: "session", minN: 10 });
+    assert.equal(r.n, 10);
+    assert.equal(r.judged, 10);
+    assert.equal(r.people, 1);
+    close(r.agreement, 0.7);
+    close(r.kappa, 0.53125);
+    assert.equal(r.weighted, undefined, "every judged session is compared, so no weights");
+    assert.deepEqual(
+      r.categories.map((c) => [c.category, c.judged, c.judge, c.human, c.both, c.precision, c.recall]),
+      [
+        ["a", 4, 4, 4, 3, 0.75, 0.75],
+        ["b", 4, 4, 4, 3, 0.75, 0.75],
+        ["c", 2, 2, 2, 1, 0.5, 0.5],
+      ],
+    );
+    // Each disagreement once; ties go by name. Each has an example session.
+    assert.deepEqual(
+      r.confusions.map((c) => [c.judge, c.human, c.count, c.examples]),
+      [
+        ["a", "b", 1, [{ sessionId: "s04", targetId: "s04" }]],
+        ["b", "c", 1, [{ sessionId: "s08", targetId: "s08" }]],
+        ["c", "a", 1, [{ sessionId: "s10", targetId: "s10" }]],
+      ],
+    );
+    assert.equal(r.verdict, "not-trusted");
+    assert.deepEqual(r.reasons, ["κ = 0.53 is below the 0.6 threshold"]);
+    // The pairs to merge or define better, either way round.
+    assert.deepEqual(r.confused, [
+      { categories: ["a", "b"], count: 1 },
+      { categories: ["a", "c"], count: 1 },
+      { categories: ["b", "c"], count: 1 },
+    ]);
+    assert.ok(r.kappaCI && r.kappaCI.lo < 0.53125 && r.kappaCI.hi > 0.53125 && r.kappaCI.iters === 2000 && r.kappaCI.level === 0.95);
+    // The same scores in another order give the same CI.
+    const again = agreement([...judge].reverse(), [...human].reverse(), { name: "kind", grain: "session", minN: 10 });
+    assert.deepEqual(again.kappaCI, r.kappaCI);
+  });
+
+  test("a stratified sample weights each compared item by the judged items it stands for", () => {
+    // The judge put 20 sessions in a and 4 in b. The person labelled 4 of each:
+    // a→a ×3, a→b ×1, b→b ×4. Each a stands for 20/4 = 5 sessions, each b for 4/4 = 1.
+    // Weighted: total 24, agree 3·5 + 4 = 19, p_o = 19/24. Judge a 20/24, b 4/24; person a 15/24, b 9/24.
+    // p_e = (20·15 + 4·9) / 576 = 336/576. κ = (456 − 336) / (576 − 336) = 0.5.
+    // Unweighted it would be p_o 7/8, p_e .5, κ .75: the rare category would count as much as the common one.
+    const sampled = pairs([...times(3, ["a", "a"] as const), ["a", "b"], ...times(4, ["b", "b"] as const)]);
+    const unlabelled = Array.from({ length: 16 }, (_, i) => score("judge", `u${String(i).padStart(2, "0")}`, "a"));
+    const r = agreement([...sampled.judge, ...unlabelled], sampled.human, { name: "kind", grain: "session", minN: 8, threshold: 0.4 });
+    assert.equal(r.weighted, true);
+    assert.equal(r.judged, 24);
+    assert.equal(r.n, 8);
+    close(r.agreement, 19 / 24);
+    close(r.kappa, 0.5);
+    const b = r.categories.find((c) => c.category === "b")!;
+    // Precision counts the compared items: 4 of 4. Recall is weighted: 4 of 5 + 4.
+    assert.deepEqual([b.judged, b.judge, b.human, b.both, b.precision], [4, 4, 5, 4, 1]);
+    close(b.recall, 4 / 9);
+    close(r.categories.find((c) => c.category === "a")!.recall, 1);
+    assert.equal(r.verdict, "trusted");
+    assert.equal(r.confused, undefined, "named only when κ is below the threshold");
+    // The CI resamples within each judge category, so both stay in every resample.
+    assert.ok(r.kappaCI && r.kappaCI.lo <= 0.5 && r.kappaCI.hi >= 0.5);
+    assert.match(r.reasons.join(), /lower bound .* is below 0\.4: label more sessions/);
+
+    // A simple random sample (the same share of each category) gives equal weights: none applied.
+    const even = agreement([...sampled.judge, ...Array.from({ length: 4 }, (_, i) => score("judge", `v${i}`, "a")), ...Array.from({ length: 4 }, (_, i) => score("judge", `w${i}`, "b"))], sampled.human, { name: "kind", grain: "session", minN: 8 });
+    assert.equal(even.weighted, undefined);
+    close(even.kappa, 0.75);
+  });
+
+  test("with no disagreement the CI is an exact lower bound and 1", () => {
+    // 20 items, a and b 10 each: p_e = .5. lo = ((.025)^(1/20) − .5) / .5.
+    const r = agreement(...Object.values(pairs([...times(10, ["a", "a"] as const), ...times(10, ["b", "b"] as const)])) as [Score[], Score[]], { name: "kind", grain: "session" });
+    assert.equal(r.kappa, 1);
+    close(r.kappaCI?.lo, (0.025 ** (1 / 20) - 0.5) / 0.5);
+    assert.equal(r.kappaCI?.hi, 1);
+    assert.equal(r.kappaCI?.iters, 0);
+    assert.equal(r.verdict, "trusted");
+    assert.deepEqual(r.reasons, []);
+    assert.deepEqual(r.confusions, []);
+  });
+
+  test("too few compared items, or one category on both sides, gives no verdict on kappa", () => {
+    const few = agreement(...Object.values(pairs([["a", "a"], ["b", "a"], ["b", "b"]])) as [Score[], Score[]], { name: "kind", grain: "session" });
+    assert.equal(few.verdict, "too-few");
+    assert.deepEqual(few.reasons, ["only 3 sessions have a label from the judge and from a person (need 20)"]);
+    assert.ok(few.kappa !== undefined, "κ is still reported");
+
+    const one = agreement(...Object.values(pairs(times(20, ["a", "a"] as const))) as [Score[], Score[]], { name: "kind", grain: "turn" });
+    assert.equal(one.verdict, "undefined");
+    assert.equal(one.kappa, undefined);
+    assert.equal(one.kappaCI, undefined);
+    close(one.agreement, 1);
+    assert.match(one.reasons[0]!, /one category only/);
+
+    const none = agreement([score("judge", "s1", "a")], [], { name: "kind", grain: "session", minN: 1 });
+    assert.deepEqual([none.n, none.agreement, none.kappa, none.verdict, none.people], [0, undefined, undefined, "too-few", 0]);
+    assert.equal(none.excluded, undefined, "absent when nothing is left out");
+    assert.deepEqual(none.reasons, ["no sessions have a label from the judge and from a person (need 1)"]);
+  });
+});
+
+describe("agreement: people, abstentions and values off the judge's list", () => {
+  test("each person's latest label counts once; the most common value wins and a tie is left out", () => {
+    assert.deepEqual(humanVote(["a", "b", "a"]), { value: "a" });
+    assert.deepEqual(humanVote(["a", "b"]), { none: "tied" });
+    assert.deepEqual(humanVote(["abstained", "b"]), { value: "b" });
+    assert.deepEqual(humanVote(["abstained", "abstained"]), { none: "humanAbstained" });
+
+    const judge = ["x", "y", "z", "w"].map((id) => score("judge", id, "a"));
+    const human = [
+      // x: alice first said b, then a; bob says b; carol says a. Latest per person: a, b, a → a.
+      score("human", "x", "b", { by: "alice", ts: T0 }),
+      score("human", "x", "a", { by: "alice", ts: T0 + 1 }),
+      score("human", "x", "b", { by: "bob" }),
+      score("human", "x", "a", { by: "carol" }),
+      // y: a against b, a tie.
+      score("human", "y", "a", { by: "alice" }),
+      score("human", "y", "b", { by: "bob" }),
+      // z: everyone abstained.
+      score("human", "z", "abstained", { by: "alice" }),
+      // w: one abstains, one says b: b.
+      score("human", "w", "abstained", { by: "alice" }),
+      score("human", "w", "b", { by: "dave" }),
+    ];
+    const r = agreement(judge, human, { name: "kind", grain: "session", minN: 1 });
+    assert.equal(r.n, 2);
+    assert.equal(r.people, 4);
+    assert.deepEqual(r.excluded, { tied: 1, humanAbstained: 1 });
+    assert.deepEqual(r.confusions.map((c) => [c.judge, c.human, c.count]), [["a", "b", 1]]);
+  });
+
+  test("items the judge abstained on, or did not label, are counted apart", () => {
+    const judge = [score("judge", "s1", "a"), score("judge", "s2", "b"), score("judge", "s3", "abstained"), score("judge", "s4", "abstained")];
+    const human = [score("human", "s1", "a"), score("human", "s2", "b"), score("human", "s3", "a"), score("human", "s9", "b")];
+    const r = agreement(judge, human, { name: "kind", grain: "session", minN: 1 });
+    assert.equal(r.judged, 4);
+    assert.equal(r.abstained, 2);
+    assert.equal(r.n, 2);
+    assert.deepEqual(r.excluded, { noJudge: 1, judgeAbstained: 1 });
+    assert.ok(!r.categories.some((c) => c.category === "abstained"));
+    // A later judge label replaces the earlier one.
+    const relabelled = agreement([...judge, score("judge", "s3", "a", { ts: T0 + 5 })], human, { name: "kind", grain: "session", minN: 1 });
+    assert.deepEqual([relabelled.n, relabelled.abstained, relabelled.excluded], [3, 1, { noJudge: 1 }]);
+  });
+
+  test("a value people gave that the judge never gave is a category of its own, counted as outside", () => {
+    const { judge, human } = pairs([["a", "a"], ["a", "d"], ["b", "b"], ["b", "d"]]);
+    const r = agreement(judge, human, { name: "kind", grain: "session", minN: 1 });
+    assert.deepEqual(r.outside, [{ value: "d", count: 2 }]);
+    const d = r.categories.find((c) => c.category === "d")!;
+    assert.deepEqual(d, { category: "d", judged: 0, judge: 0, human: 2, both: 0, recall: 0 });
+    assert.equal(r.categories.at(-1)!.category, "d", "after the judge's categories");
+    close(r.agreement, 0.5);
+  });
+
+  test("the --json shape: optional fields are absent when empty", () => {
+    const { judge, human } = pairs([...times(12, ["a", "a"] as const), ...times(8, ["b", "b"] as const), ["a", "b"]]);
+    const r = agreement(judge, human, { name: "kind", grain: "session" });
+    assert.deepEqual(Object.keys(r), ["name", "grain", "judged", "n", "people", "agreement", "kappa", "kappaCI", "categories", "confusions", "threshold", "minN", "verdict", "reasons"]);
+    assert.deepEqual(Object.keys(r.categories[0]!), ["category", "judged", "judge", "human", "both", "precision", "recall"]);
+    assert.deepEqual(Object.keys(r.confusions[0]!), ["judge", "human", "count", "examples"]);
+    assert.deepEqual(Object.keys(r.kappaCI!), ["lo", "hi", "level", "iters"]);
+    assert.deepEqual([r.threshold, r.minN], [0.6, 20]);
+    assert.equal(JSON.parse(JSON.stringify(r)).kappa, r.kappa);
+  });
+});
+
+describe("readLabels on SQLite and memory", () => {
+  const stores = [
+    ["sqlite", () => SqliteIndexStore.open(":memory:")],
+    ["memory", async () => new MemoryIndexStore()],
+  ] as const;
+  const ev = (sessionId: string, n: number): AgentEvent => ({ id: `${sessionId}-e${n}`, v: 0, sessionId, ts: T0 + n, agent: "claude-code", kind: "user.message", payload: { text: `prompt ${n}` } });
+  const add = (index: IndexStore, source: "judge" | "human", target: string, value: string, by = source === "judge" ? "judge" : "alice") =>
+    addScore(index, { ...(target.startsWith("event:") ? { target: "event", targetId: target.slice(6) } : { target: "session", targetId: target }), name: "kind", dataType: "categorical", value, source }, { by, source, now: T0 });
+
+  for (const [kind, open] of stores) {
+    test(`${kind}: sessions by default, turns when only turns have judge labels, and --where scope`, async () => {
+      const index: IndexStore = await open();
+      try {
+        for (const id of ["s1", "s2", "s3"]) await index.upsertSession(session(id));
+        await index.putEvents([ev("s1", 1), ev("s1", 2), ev("s2", 1)]);
+        await add(index, "judge", "s1", "a");
+        await add(index, "judge", "s2", "b");
+        await add(index, "human", "s1", "a");
+        await add(index, "human", "s2", "a", "bob");
+        await add(index, "judge", "event:s1-e1", "a");
+        await add(index, "judge", "event:s1-e2", "b");
+        await add(index, "human", "event:s1-e2", "b");
+        // A human label of another name is never read.
+        await addScore(index, { target: "session", targetId: "s3", name: "other", dataType: "categorical", value: "a", source: "human" }, { by: "alice", source: "human", now: T0 });
+
+        const bySession = await readLabels(index, { name: "kind" });
+        assert.equal(bySession.grain, "session", "both grains: sessions first");
+        assert.deepEqual(bySession.judge.map((s) => s.targetId).sort(), ["s1", "s2"]);
+        assert.deepEqual(bySession.human.map((s) => [s.targetId, s.by]).sort(), [["s1", "alice"], ["s2", "bob"]]);
+        assert.equal(bySession.otherGrain, 2);
+
+        const byTurn = await readLabels(index, { name: "kind", grain: "turn" });
+        assert.deepEqual(byTurn.judge.map((s) => [s.targetId, s.sessionId]).sort(), [["s1-e1", "s1"], ["s1-e2", "s1"]]);
+        assert.deepEqual(byTurn.human.map((s) => s.targetId), ["s1-e2"]);
+        const turns = agreement(byTurn.judge, byTurn.human, { name: "kind", grain: "turn", minN: 1 });
+        assert.deepEqual([turns.n, turns.judged, turns.agreement], [1, 2, 1]);
+
+        const scoped = await readLabels(index, { name: "kind", sessions: new Set(["s2"]) });
+        assert.deepEqual([scoped.judge.map((s) => s.targetId), scoped.human.map((s) => s.targetId), scoped.otherGrain], [["s2"], ["s2"], 0]);
+
+        // With judge labels on turns only, the grain follows them.
+        await addScore(index, { target: "event", targetId: "s2-e1", name: "steps", dataType: "categorical", value: "a", source: "judge" }, { by: "judge", source: "judge", now: T0 });
+        const onlyTurns = await readLabels(index, { name: "steps" });
+        assert.deepEqual([onlyTurns.grain, onlyTurns.judge.length, onlyTurns.otherGrain], ["turn", 1, 0]);
+      } finally {
+        await index.close();
+      }
+    });
+  }
+});
