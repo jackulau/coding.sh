@@ -22,13 +22,20 @@
 // stored score's judge version is the version of the model that gave the label.
 // --max-usd caps all passes together. --agreement-sample <N> also sends a seeded N of
 // the items to the stronger model, confident or not, and reports how often the two agree.
+//
+// Every label a run gives is stored with the run's start time, unchanged ones too: judge
+// agreement counts the newest run's labels only, and a cascade's two versions as one run.
+//
+// After a run it counts the items in scope (the sessions or turns --where matches, before
+// --sample) whose judge label has another version than this run's, and prints the command
+// that labels them again: this one without --sample.
 import { resolve } from "node:path";
 import type { Context } from "../../core/context.ts";
 import { createRedactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
 import { isEmptySession } from "../../core/sessions.ts";
 import { readTextFile } from "../../core/text-file.ts";
-import type { AgentEvent, Session, SessionFilter } from "../../core/types.ts";
+import type { AgentEvent, Score, Session, SessionFilter } from "../../core/types.ts";
 import { turnEvents } from "../../datasets/dataset.ts";
 import { providerFromSpec, type LlmProviderSpec } from "../../graders/index.ts";
 import { mockProvider } from "../../graders/mock.ts";
@@ -56,7 +63,7 @@ import type { ChatProvider, ChatRequest } from "../../judge/providers.ts";
 import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
 import { parseWhere, scopesSubagents, scoreClauseText } from "../../query/where.ts";
-import { addScore, hasScores, listScoreConfigs, NAME_RE } from "../../scores/scores.ts";
+import { addScore, hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
 import { wilson } from "../../stats/interval.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { positiveInt, UsageError } from "../args.ts";
@@ -329,10 +336,10 @@ export interface ItemRef {
 /**
  * The items a query names: each top-level session it matches (subagents too when the query
  * asks for them), or with --grain turn each turn of those that opens with a prompt. Throws
- * not_found when there are none. `matched` counts them all; `refs` is the seeded sample of
- * `sample` of them, or all of them without one.
+ * not_found when there are none. `all` is every one and `matched` counts them; `refs` is the
+ * seeded sample of `sample` of them, or all of them without one.
  */
-export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number }> {
+export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number; all: ItemRef[] }> {
   const cmd = `judge ${c.action ?? "label"}`;
   const verb = c.action === "discover" ? "sample" : "label";
   let found: Session[];
@@ -362,9 +369,47 @@ export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan
     });
     if (!refs.length) throw new CliError(`The ${plural(found.length, "session")} ${JSON.stringify(plan.where)} matches have no turn that opens with a prompt`, { reason: "not_found", next: ["Use whole sessions instead (leave out --grain turn)"] });
   }
-  const matched = refs.length;
+  const all = refs;
   if (sample !== undefined) refs = sampleItems(refs, sample, plan.seed);
-  return { refs, matched };
+  return { refs, matched: all.length, all };
+}
+
+/**
+ * How many of `items` have a judge label named `name` (the newest, as judge agreement reads it)
+ * with a version not in `versions`: a label from another run, older than this one.
+ */
+async function olderLabels(ctx: Context, name: string, grain: "session" | "turn", items: readonly ItemRef[], versions: ReadonlySet<string>): Promise<number> {
+  const newest = new Map<string, Score>();
+  for (const s of await listScores(ctx.index, { name, source: "judge", target: grain === "session" ? "session" : "event" })) {
+    const prev = newest.get(s.targetId);
+    if (!prev || s.ts > prev.ts || (s.ts === prev.ts && s.id > prev.id)) newest.set(s.targetId, s);
+  }
+  let n = 0;
+  for (const ref of items) {
+    const s = newest.get(ref.targetId);
+    if (s && !(s.judgeVersion !== undefined && versions.has(s.judgeVersion))) n++;
+  }
+  return n;
+}
+
+/** This judge label command without --sample (and --seed and --agreement-sample, which pick from it): it labels every item in scope. */
+function relabelCommand(c: CommandContext, plan: Plan): string {
+  const args = ["judge", "label", plan.name, "--where", plan.where];
+  if (plan.grain === "turn") args.push("--grain", "turn");
+  const file = str(c.flags["categories-file"]);
+  if (file !== undefined) args.push("--categories-file", file);
+  else args.push("--categories", plan.categories.join(","));
+  if (plan.prompt) args.push("--prompt", plan.prompt);
+  for (const flag of ["provider", "model"]) {
+    const v = str(c.flags[flag]);
+    if (v !== undefined) args.push(`--${flag}`, v);
+  }
+  if (plan.escalateTo !== undefined) {
+    args.push("--escalate-to", plan.escalateTo);
+    if (c.flags["escalate-below"] !== undefined) args.push("--escalate-below", String(plan.escalateBelow));
+  }
+  args.push("--max-usd", String(plan.maxUsd));
+  return cliCommand(c.env, args);
 }
 
 /** The item with its events: the whole session, or the turn's slice from its prompt to the next turn's. */
@@ -412,7 +457,9 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     }
 
     const what = plan.grain === "session" ? "session" : "turn";
-    const { refs, matched } = await findItems(c, ctx, plan, now);
+    const { refs, matched, all } = await findItems(c, ctx, plan, now);
+    // Every label this run gives is stored with this time: judge agreement reads the labels with the newest time as the newest run's.
+    const started = now();
 
     const q: LabelQuestion = { name: plan.name, categories: plan.categories };
     if (plan.prompt) q.prompt = plan.prompt;
@@ -570,7 +617,8 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           }
         }
       }
-      await addScore(ctx.index, { target: item.target, targetId: item.targetId, name: plan.name, dataType: "categorical", value: final.value, source: "judge", judgeVersion: finalVersion, comment: redactor.string(final.reason).slice(0, 4000) }, { by: "judge", source: "judge", now: now() });
+      const body = { target: item.target, targetId: item.targetId, name: plan.name, dataType: "categorical", value: final.value, source: "judge", judgeVersion: finalVersion, comment: redactor.string(final.reason).slice(0, 4000) };
+      await addScore(ctx.index, { ...body, ts: started }, { by: "judge", source: "judge", now: started });
       counts.set(final.value, (counts.get(final.value) ?? 0) + 1);
       const row: Labelled = { target: item.target, targetId: item.targetId, sessionId: item.sessionId, value: final.value };
       if (cascade) {
@@ -638,6 +686,9 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     const top = [...counts].filter(([k, n]) => k !== ABSTAINED && n > 0).sort((a, b) => b[1] - a[1])[0]?.[0];
     if (top !== undefined) steps.push({ label: `List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`, commands: [cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")])] });
     steps.push({ label: "Sessions, failures and cost per label over the last 30 days:", commands: [cliCommand(env, ["stats", "--by", `score:${plan.name}@judge`])] });
+    // Items in scope still labelled by another run: judge agreement counts only the newest run's labels.
+    const older = await olderLabels(ctx, plan.name, plan.grain, all, new Set(cascade ? [version, cascade.version] : [version]));
+    const relabel = older ? relabelCommand(c, plan) : undefined;
     const next = steps.flatMap((st) => st.commands);
     const agreed = wilson(agreement.confidentAgree, agreement.confident);
     if (out.json) {
@@ -690,6 +741,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           };
         }
       }
+      if (relabel !== undefined) data.olderVersion = { items: older, command: relabel };
       data.scores = labelled;
       data.next = next;
       out.data(data);
@@ -720,6 +772,10 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       }
       if (stopped) out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left unlabelled. Raise --max-usd and run again; labels already made are cached.`);
       if (abstained) out.note(`${plural(abstained, what)} got "${ABSTAINED}": the model's answer was not one of the categories (the score comment says what it said).`);
+      if (relabel !== undefined) {
+        out.warn(`${plural(older, what)} in scope still ${older === 1 ? "has" : "have"} a ${plan.name} label from an older judge version; judge agreement counts only this run's. Label ${older === 1 ? "it" : "them"} again with this version:`);
+        out.note(`  ${out.style(relabel, "cyan", "err")}`);
+      }
       if (labelled.length) {
         out.print("");
         for (const st of steps) {

@@ -7,10 +7,14 @@
 // a review queue of sessions stratified by the judge's label (review create --stratify), and
 // the review commands. judge label prints the same steps after a run. The judge_agreement MCP
 // tool (src/judge/mcp.ts) returns what --json prints, through agreementResult and agreementJson.
+//
+// When the judge's labels mix versions from more than one run, it warns, names each version,
+// and the verdict counts the newest run's labels only. --by version or --by month adds a
+// report for each judge version, or each UTC month of the judge's label time.
 import type { Context } from "../../core/context.ts";
 import { shortener } from "../../core/session-ref.ts";
 import type { IndexStore, SessionFilter } from "../../core/types.ts";
-import { agreement, readLabels, type AgreementOptions, type AgreementReport, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
+import { agreement, readLabels, type AgreementBy, type AgreementOptions, type AgreementReport, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
 import { ABSTAINED } from "../../judge/label.ts";
 import { findSessions } from "../../query/run.ts";
 import { parseWhere, printScoreRef, scopesSubagents, scoreClauseText } from "../../query/where.ts";
@@ -97,6 +101,8 @@ export interface AgreementRequest {
   where?: string;
   /** For the query's relative times. Default: now. */
   now?: number;
+  /** Also report each judge version, or each UTC month of the judge's label time. */
+  by?: AgreementBy;
 }
 
 /** A step after the report, with its commands named for the user's shell. */
@@ -131,13 +137,22 @@ export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv,
   const opts: AgreementOptions = { name, grain };
   if (req.threshold !== undefined) opts.threshold = req.threshold;
   if (req.minN !== undefined) opts.minN = req.minN;
+  if (req.by) opts.by = req.by;
   const report = agreement(read.judge, read.human, opts);
   const configs = await listScoreConfigs(index);
   const judgeCategories = report.categories.filter((x) => x.judged > 0).map((x) => x.category);
   const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
   const open = grain === "session" ? await openQueue(index, name) : undefined;
   if (open !== undefined) plan.open = open;
-  return { report, next: nextSteps(env, report, plan) };
+  const next = nextSteps(env, report, plan);
+  // Labels from more than one run: the report on each version shows which one drifted.
+  if (report.versions && !req.by) {
+    const args = ["judge", "agreement", name, "--by", "version"];
+    if (grain === "turn") args.push("--grain", "turn");
+    if (where !== undefined) args.push("--where", where);
+    next.push({ label: "Compare each judge version:", commands: [cliCommand(env, args)] });
+  }
+  return { report, next };
 }
 
 /** The report as --json prints it: `next` holds the steps' commands when there are any. */
@@ -158,9 +173,12 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
   if (threshold !== undefined && !(Number.isFinite(threshold) && threshold >= -1 && threshold <= 1)) throw new UsageError(`--threshold is a kappa from -1 to 1, got ${JSON.stringify(c.flags.threshold)}`, { reason: "invalid_argument" });
   const minN = positiveInt(c.flags["min-n"], "min-n");
   const where = str(c.flags.where)?.trim() || undefined;
+  const by = str(c.flags.by);
+  if (by !== undefined && by !== "version" && by !== "month") throw new UsageError(`--by must be version or month, got ${JSON.stringify(by)}`, { reason: "invalid_argument" });
 
   return withContext(c, async (ctx) => {
     const req: AgreementRequest = { name };
+    if (by) req.by = by;
     if (rawGrain) req.grain = rawGrain as Grain;
     if (threshold !== undefined) req.threshold = threshold;
     if (minN !== undefined) req.minN = minN;
@@ -172,6 +190,13 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
     }
     const items = report.grain === "session" ? "sessions" : "turns";
     const scope = scopeText(where);
+    if (report.versions) {
+      const list = report.versions.map((v) => `${v.version ?? "(no version)"} on ${v.judged} ${v.judged === 1 ? items.slice(0, -1) : items}${v.newest ? " (newest)" : ""}`).join(", ");
+      out.warn(
+        `The judge's labels of ${name}${scope} come from ${report.versions.length} versions: ${list}. Only the newest run's labels count toward the verdict. To count them all, label the rest again as the newest run did${report.by === "version" ? "" : "; to see how each version agrees, add --by version"}.`,
+      );
+    }
+    if (report.groups) renderGroups(c, report);
     // No one has labelled a judged item yet: say so, and how to get labels, in place of an empty report.
     const onJudged = report.n + (report.excluded?.judgeAbstained ?? 0) + (report.excluded?.humanAbstained ?? 0) + (report.excluded?.tied ?? 0);
     if (onJudged === 0) {
@@ -224,6 +249,29 @@ function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan):
   return steps;
 }
 
+/** --by: one row for each judge version or month, oldest first. */
+function renderGroups(c: CommandContext, r: AgreementReport): void {
+  const { out } = c;
+  const items = r.grain === "session" ? "sessions" : "turns";
+  const newest = new Set(r.versions?.filter((v) => v.newest).map((v) => v.version));
+  out.print(r.by === "version" ? `Agreement on ${r.name} for each judge version, by ${r.grain}:` : `Agreement on ${r.name} for each month the judge's labels were stored (UTC), by ${r.grain}:`);
+  out.table(
+    [r.by === "version" ? "VERSION" : "MONTH", "JUDGED", "COMPARED", "AGREEMENT", "KAPPA", "CI", "VERDICT"],
+    (r.groups ?? []).map((g) => [
+      r.by === "version" ? `${g.version ?? "(no version)"}${newest.has(g.version ?? null) ? " (newest)" : ""}` : (g.month ?? ""),
+      String(g.judged),
+      String(g.n),
+      pct(g.agreement),
+      g.kappa === undefined ? "-" : fixed(g.kappa),
+      g.kappaCI ? `${fixed(g.kappaCI.lo)} to ${fixed(g.kappaCI.hi)}` : "-",
+      g.verdict,
+    ]),
+    { keep: ["VERSION"] },
+  );
+  out.print(`  JUDGED counts the ${items} whose judge label is in the row; COMPARED, those a person labelled too.`);
+  out.print("");
+}
+
 async function render(c: CommandContext, ctx: Context, r: AgreementReport): Promise<void> {
   const { out } = c;
   const items = r.grain === "session" ? "sessions" : "turns";
@@ -257,6 +305,7 @@ async function render(c: CommandContext, ctx: Context, r: AgreementReport): Prom
       ex.humanAbstained ? `${ex.humanAbstained} every person marked ${ABSTAINED}` : "",
       ex.tied ? `${ex.tied} with a tie between people` : "",
       ex.noJudge ? `${ex.noJudge} the judge did not label` : "",
+      ex.olderVersion ? `${ex.olderVersion} with a judge label from an older version` : "",
     ].filter(Boolean);
     out.print("");
     out.print(`Left out of ${plural(Object.values(ex).reduce((a, b) => a + (b ?? 0), 0), "labelled item")}: ${parts.join(", ")}.`);

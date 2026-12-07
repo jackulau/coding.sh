@@ -15,6 +15,14 @@
 // not "abstained". A tie is left out (excluded.tied), and so is an item every person marked
 // "abstained" (excluded.humanAbstained). An item the judge abstained on is left out too
 // (excluded.judgeAbstained), the way calibrate leaves out tied votes.
+//
+// Judge versions: each judge label carries the version of the prompt and model that gave it
+// (labelVersion), and judge label stores every label of a run with the run's start time. When
+// the labels in scope come from more than one run of different versions, only the newest run's
+// labels count, and the report lists each version (versions). The newest run is the one with the
+// most recent label time. Versions that share a label time are one run: a cascade (judge label
+// --escalate-to) stores two. A label with no version is a version of its own (null). --by
+// version or --by month adds a report for each version, or each UTC month of the label's time.
 import type { IndexStore, Score, ScoreFilter } from "../core/types.ts";
 import { listScores } from "../scores/scores.ts";
 import { mulberry32 } from "../stats/prng.ts";
@@ -36,7 +44,24 @@ export interface AgreementOptions {
   seed?: number;
   /** The CI is 1 − alpha. Default 0.05. */
   alpha?: number;
+  /** Also report each judge version, or each UTC month of the judge's label time (groups). */
+  by?: AgreementBy;
 }
+
+export type AgreementBy = "version" | "month";
+
+/** One judge version in scope, when there are several. */
+export interface VersionCount {
+  /** The judge version; null for labels stored without one. */
+  version: string | null;
+  /** Items in scope whose judge label has this version. */
+  judged: number;
+  /** In the newest run: only these versions count toward the verdict. */
+  newest?: true;
+}
+
+/** The report for one version or month (--by), without the fields every group shares. */
+export type AgreementGroup = { version?: string | null; month?: string } & Omit<AgreementReport, "name" | "grain" | "threshold" | "minN" | "versions" | "by" | "groups">;
 
 export interface CategoryAgreement {
   category: string;
@@ -88,13 +113,18 @@ export interface AgreementReport {
   /** Items in scope the judge abstained on. */
   abstained?: number;
   /** Items a person labelled that are not compared, by why. */
-  excluded?: { noJudge?: number; judgeAbstained?: number; humanAbstained?: number; tied?: number };
+  excluded?: { noJudge?: number; judgeAbstained?: number; humanAbstained?: number; tied?: number; olderVersion?: number };
   /** When κ is below the threshold: the pairs of categories confused most, either way round. */
   confused?: { categories: [string, string]; count: number }[];
   threshold: number;
   minN: number;
   verdict: "trusted" | "not-trusted" | "too-few" | "undefined";
   reasons: string[];
+  /** When the judge's labels in scope mix versions from more than one run: each version, oldest first. The report counts the newest run's only. */
+  versions?: VersionCount[];
+  /** With AgreementOptions.by: what the groups split by, and a report for each, oldest first. */
+  by?: AgreementBy;
+  groups?: AgreementGroup[];
 }
 
 interface Pair {
@@ -152,17 +182,112 @@ function kappaOf(js: ArrayLike<number>, hs: ArrayLike<number>, ws: ArrayLike<num
   return { po, pe, kappa: Math.abs(kappa) < 1e-12 ? 0 : kappa };
 }
 
+/** A judge label's version key: null when it was stored without one. */
+const versionOf = (s: Score): string | null => s.judgeVersion ?? null;
+
+/** The UTC month of a judge label's time, as YYYY-MM. */
+export function monthOf(ts: number): string {
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? "unknown" : d.toISOString().slice(0, 7);
+}
+
+/**
+ * The versions of the judge's labels, joined into runs: versions with a label stored at the same
+ * time are one run (a cascade). Runs come oldest first, by their most recent label.
+ */
+function runsOf(labels: readonly Score[]): { versions: (string | null)[]; last: number }[] {
+  const parent = new Map<string | null, string | null>();
+  const find = (v: string | null): string | null => {
+    let r = v;
+    while (parent.get(r) !== r) r = parent.get(r)!;
+    parent.set(v, r);
+    return r;
+  };
+  const atTs = new Map<number, string | null>();
+  for (const s of labels) {
+    const v = versionOf(s);
+    if (!parent.has(v)) parent.set(v, v);
+    const other = atTs.get(s.ts);
+    if (other === undefined) atTs.set(s.ts, v);
+    else {
+      const a = find(other);
+      const b = find(v);
+      if (a !== b) parent.set(a, b);
+    }
+  }
+  const runs = new Map<string | null, { versions: (string | null)[]; last: number }>();
+  const last = new Map<string | null, number>();
+  for (const s of labels) last.set(versionOf(s), Math.max(last.get(versionOf(s)) ?? -Infinity, s.ts));
+  for (const v of parent.keys()) {
+    const root = find(v);
+    const run = runs.get(root) ?? { versions: [], last: -Infinity };
+    run.versions.push(v);
+    run.last = Math.max(run.last, last.get(v)!);
+    runs.set(root, run);
+  }
+  return [...runs.values()].sort((a, b) => a.last - b.last);
+}
+
+/** Version keys in a fixed order: by their most recent label, then by name; null (no version) sorts as "". */
+function versionOrder(labels: readonly Score[]): (string | null)[] {
+  const last = new Map<string | null, number>();
+  for (const s of labels) last.set(versionOf(s), Math.max(last.get(versionOf(s)) ?? -Infinity, s.ts));
+  return [...last.keys()].sort((a, b) => last.get(a)! - last.get(b)! || ((a ?? "") < (b ?? "") ? -1 : (a ?? "") > (b ?? "") ? 1 : 0));
+}
+
 /**
  * The report for one label name and grain, from its judge scores and human scores (already
- * narrowed to the grain's target and to the sessions in scope).
+ * narrowed to the grain's target and to the sessions in scope). When the judge's labels come
+ * from more than one run of different versions, only the newest run's count (versions).
  */
 export function agreement(judgeScores: readonly Score[], humanScores: readonly Score[], o: AgreementOptions): AgreementReport {
+  const judgeBy = latest(judgeScores, (s) => s.targetId);
+  const labels = [...judgeBy.values()];
+  const runs = runsOf(labels);
+  let r: AgreementReport;
+  if (runs.length > 1) {
+    const newest = new Set(runs.at(-1)!.versions);
+    const keep = new Map([...judgeBy].filter(([, s]) => newest.has(versionOf(s))));
+    const older = new Set([...judgeBy.keys()].filter((id) => !keep.has(id)));
+    r = compare(keep, humanScores, o, older);
+    const counts = new Map<string | null, number>();
+    for (const s of labels) counts.set(versionOf(s), (counts.get(versionOf(s)) ?? 0) + 1);
+    r.versions = versionOrder(labels).map((version) => {
+      const v: VersionCount = { version, judged: counts.get(version)! };
+      if (newest.has(version)) v.newest = true;
+      return v;
+    });
+    const count = (n: number) => `${n} ${o.grain}${n === 1 ? "" : "s"}`;
+    r.reasons.push(
+      `the judge's labels mix ${r.versions.length} versions: only the labels of the newest run count (${[...newest].map((v) => v ?? "no version").join(" and ")}, on ${count(keep.size)}); ${count(older.size)} with an older label ${older.size === 1 ? "is" : "are"} left out`,
+    );
+  } else r = compare(judgeBy, humanScores, o);
+  if (o.by) {
+    const by = o.by;
+    const keyOf = (s: Score) => (by === "version" ? versionOf(s) : monthOf(s.ts));
+    const order = by === "version" ? versionOrder(labels) : [...new Set(labels.map((s) => monthOf(s.ts)))].sort();
+    r.by = by;
+    r.groups = order.map((key) => {
+      const mine = new Map([...judgeBy].filter(([, s]) => keyOf(s) === key));
+      const others = new Set([...judgeBy.keys()].filter((id) => !mine.has(id)));
+      const { name: _n, grain: _g, threshold: _t, minN: _m, ...rest } = compare(mine, humanScores, o, others, false);
+      return by === "version" ? { version: key, ...rest } : { month: key as string, ...rest };
+    });
+  }
+  return r;
+}
+
+/**
+ * The report on one set of judge labels (the newest per item). Human labels on `others` (items
+ * whose judge label is left out) are not compared; with `countOthers` they count as
+ * excluded.olderVersion.
+ */
+function compare(judgeBy: ReadonlyMap<string, Score>, humanScores: readonly Score[], o: AgreementOptions, others?: ReadonlySet<string>, countOthers = true): AgreementReport {
   const threshold = o.threshold ?? DEFAULT_KAPPA_THRESHOLD;
   const minN = o.minN ?? DEFAULT_MIN_N;
   const iters = o.iters ?? 2000;
   const alpha = o.alpha ?? 0.05;
 
-  const judgeBy = latest(judgeScores, (s) => s.targetId);
   const population = new Map<string, number>();
   let abstained = 0;
   for (const s of judgeBy.values()) {
@@ -178,13 +303,14 @@ export function agreement(judgeScores: readonly Score[], humanScores: readonly S
     list.push(s);
     byItem.set(s.targetId, list);
   }
-  const excluded = { noJudge: 0, judgeAbstained: 0, humanAbstained: 0, tied: 0 };
+  const excluded = { noJudge: 0, judgeAbstained: 0, humanAbstained: 0, tied: 0, olderVersion: 0 };
   const people = new Set<string>();
   const pairs: Pair[] = [];
   for (const [targetId, labels] of byItem) {
     const j = judgeBy.get(targetId);
     if (!j) {
-      excluded.noJudge++;
+      if (!others?.has(targetId)) excluded.noJudge++;
+      else if (countOthers) excluded.olderVersion++;
       continue;
     }
     for (const s of labels) people.add(s.by);
