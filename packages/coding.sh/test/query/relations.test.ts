@@ -373,6 +373,94 @@ describe("derived views on hand-written edge cases", () => {
   });
 });
 
+describe("derived views: one session per counting rule", () => {
+  // Each session tests one rule, and each test reads only its sessions. Event ids are
+  // `<session>-<name>`, so the order of events in one millisecond is set by their names.
+  let env: TmpEnv;
+  let db = "";
+  const MS = "same-ms";
+  const IDLESS = "idless";
+  const ENDS = "end-kinds";
+  const BOUNDS = "start-end";
+  const BARE = "bare";
+  const at = (ms: number) => T0 + ms;
+  const ev = (sid: string, name: string, ms: number, kind: AgentEvent["kind"], payload: Record<string, unknown> = {}, over: Partial<AgentEvent> = {}): AgentEvent =>
+    event(sid, 0, { id: `${sid}-${name}`, ts: at(ms), kind, payload, ...over });
+
+  before(async () => {
+    env = tmpEnv();
+    const events: AgentEvent[] = [
+      // A file change and a tool call in the millisecond of a prompt, stored before it.
+      ev(MS, "a", 0, "user.message", { text: "one" }),
+      ev(MS, "b1", 1000, "file.change", { path: "x.ts", op: "add" }),
+      ev(MS, "b2", 1000, "tool.start", { tool: "Read", toolUseId: "u" }),
+      ev(MS, "c", 1000, "user.message", { text: "two" }),
+      ev(MS, "d", 1100, "tool.end", { tool: "Read", toolUseId: "u", ok: true }),
+      ev(MS, "e", 1100, "test.result", { runner: "vitest", passed: 2, failed: 0, toolUseId: "u" }),
+      // Calls with no tool use id, more starts than ends and more ends than starts; an empty id is no id.
+      ev(IDLESS, "p", 0, "user.message", { text: "go" }),
+      ev(IDLESS, "s1", 100, "tool.start", { tool: "Grep" }),
+      ev(IDLESS, "s2", 200, "tool.start", { tool: "Grep" }),
+      ev(IDLESS, "e1", 300, "tool.end", { tool: "Grep", ok: true }),
+      ev(IDLESS, "s3", 400, "tool.start", { tool: "Glob" }),
+      ev(IDLESS, "e2", 500, "tool.end", { tool: "Glob", ok: true }),
+      ev(IDLESS, "e3", 600, "tool.end", { tool: "Glob", ok: false, error: "bad" }, { durationMs: 50 }),
+      ev(IDLESS, "s4", 700, "tool.start", { tool: "Read", toolUseId: "" }),
+      ev(IDLESS, "s5", 710, "tool.start", { tool: "Read", toolUseId: "" }),
+      ev(IDLESS, "e4", 720, "tool.end", { tool: "Read", toolUseId: "", ok: true }),
+      ev(IDLESS, "f", 720, "file.change", { path: "a.ts", op: "modify", toolUseId: "" }),
+      ev(IDLESS, "e5", 730, "tool.end", { tool: "Read", toolUseId: "", ok: true }),
+      // A turn.end is stamped at its end: its duration does not move the turn's end.
+      ev(ENDS, "p", 0, "user.message", { text: "go" }),
+      ev(ENDS, "l", 1500, "llm.call", {}, { model: "m", durationMs: 300 }),
+      ev(ENDS, "t", 1700, "turn.end", {}, { durationMs: 1700 }),
+      // session.start and session.end are not part of a turn.
+      ev(BOUNDS, "a", 0, "session.start"),
+      ev(BOUNDS, "p", 100, "user.message", { text: "go" }),
+      ev(BOUNDS, "b", 200, "tool.start", { tool: "Read", toolUseId: "r" }),
+      ev(BOUNDS, "c", 300, "tool.end", { tool: "Read", toolUseId: "r", ok: true }),
+      ev(BOUNDS, "z", 5000, "session.end"),
+      ev(BARE, "a", 0, "session.start"),
+      ev(BARE, "z", 1000, "session.end"),
+    ];
+    const plain = [MS, IDLESS, ENDS, BOUNDS, BARE].map((id) => session(id));
+    db = await seed(env.dataHome, { sessions: plain, events });
+  });
+  after(() => env.restore());
+
+  test("an event in the millisecond of a prompt belongs to the prompt's turn, even when stored before it", async () => {
+    assert.deepEqual(await rows(db, `SELECT turn, event_id FROM file_changes WHERE session_id = '${MS}'`), [{ turn: 2, event_id: `${MS}-b1` }]);
+    assert.deepEqual(await rows(db, `SELECT turn, start_event_id FROM tool_calls WHERE session_id = '${MS}'`), [{ turn: 2, start_event_id: `${MS}-b2` }]);
+    assert.deepEqual(await rows(db, `SELECT turn, started_at, ended_at, tool_calls FROM turns WHERE session_id = '${MS}' ORDER BY turn`), [
+      { turn: 1, started_at: at(0), ended_at: at(0), tool_calls: 0 },
+      { turn: 2, started_at: at(1000), ended_at: at(1100), tool_calls: 1 },
+    ]);
+  });
+
+  test("tool_calls pairs calls with no tool use id when starts and ends do not balance, and an empty id is no id", async () => {
+    const got = await rows(db, `SELECT tool_use_id, tool, started_at, ended_at, duration_ms, ok, start_event_id, end_event_id
+      FROM tool_calls WHERE session_id = '${IDLESS}' ORDER BY coalesce(started_at, ended_at)`);
+    const id = (name: string | null) => (name ? `${IDLESS}-${name}` : null);
+    const call = (tool: string, s: string | null, e: string | null, started: number, ended: number | null, duration: number | null, ok: number | null) =>
+      ({ tool_use_id: null, tool, started_at: at(started), ended_at: ended === null ? null : at(ended), duration_ms: duration, ok, start_event_id: id(s), end_event_id: id(e) });
+    assert.deepEqual(got, [
+      call("Grep", "s1", "e1", 100, 300, 200, 1),
+      call("Grep", "s2", null, 200, null, null, null),
+      call("Glob", "s3", "e2", 400, 500, 100, 1),
+      call("Glob", null, "e3", 550, 600, 50, 0),
+      call("Read", "s4", "e4", 700, 720, 20, 1),
+      call("Read", "s5", "e5", 710, 730, 20, 1),
+    ]);
+    assert.deepEqual(await rows(db, `SELECT tool_use_id FROM file_changes WHERE session_id = '${IDLESS}'`), [{ tool_use_id: null }]);
+  });
+
+  test("turns: an end-stamped event ends at its time, and session.start and session.end are left out", async () => {
+    assert.deepEqual(await rows(db, `SELECT turn, started_at, ended_at FROM turns WHERE session_id = '${ENDS}'`), [{ turn: 1, started_at: at(0), ended_at: at(1800) }]);
+    assert.deepEqual(await rows(db, `SELECT turn, started_at, ended_at, prompt FROM turns WHERE session_id = '${BOUNDS}'`), [{ turn: 1, started_at: at(100), ended_at: at(300), prompt: "go" }]);
+    assert.deepEqual(await rows(db, `SELECT * FROM turns WHERE session_id = '${BARE}'`), []);
+  });
+});
+
 describe("NOT_PERSON_GLOBS", () => {
   // The globs mirror isSyntheticPrompt, the task notice, the delegated-task notice and the
   // interrupt marker (wait-stats.ts promptBy): each sample is tested both ways, in SQLite.
