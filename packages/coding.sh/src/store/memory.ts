@@ -15,6 +15,7 @@ import type {
   ReviewItem,
   ReviewQueue,
   RunResult,
+  SavedQuery,
   SavedView,
   Score,
   ScoreConfig,
@@ -65,6 +66,7 @@ export class MemoryIndexStore implements IndexStore {
   private readonly scoreConfigs = new Map<string, ScoreConfig>();
   private readonly kv = new Map<string, string>();
   private readonly views = new Map<string, SavedView>();
+  private readonly savedQueries = new Map<string, SavedQuery>();
   private readonly reviewQueues = new Map<string, ReviewQueue>();
   /** queue name → item id → item. */
   private readonly reviewItems = new Map<string, Map<number, ReviewItem>>();
@@ -482,6 +484,18 @@ export class MemoryIndexStore implements IndexStore {
 
   async deleteView(name: string): Promise<boolean> {
     return this.views.delete(name);
+  }
+
+  async putSavedQuery(q: SavedQuery): Promise<void> {
+    this.savedQueries.set(q.name, clone(q));
+  }
+
+  async listSavedQueries(): Promise<SavedQuery[]> {
+    return [...this.savedQueries.values()].sort((a, b) => cmp(a.name, b.name)).map(clone);
+  }
+
+  async deleteSavedQuery(name: string): Promise<boolean> {
+    return this.savedQueries.delete(name);
   }
 
   async createReviewQueue(q: ReviewQueue, items: ReviewItem[]): Promise<boolean> {
