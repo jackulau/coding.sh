@@ -396,6 +396,7 @@ with a Postgres or ClickHouse store, use `coding.sh export` or the database's ow
 ## `coding.sh export`
 
 Streams sessions, events, labels or scores as JSONL (the default) or CSV to stdout or `--out <file>`.
+`export trajectories` writes sessions as training data (see [Training trajectories](#training-trajectories)).
 
 ```sh
 coding.sh export sessions --since 30d --format csv > sessions.csv
@@ -423,6 +424,94 @@ with `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet shows it instead 
 | `events` | id, session_id, ts, kind, agent, model, tool, ok, duration_ms, turn_id, subagent_id, input_tokens, output_tokens, cost_usd, payload (JSON) |
 | `labels` | id, session_id, case_id, criterion, value, note, by, ts |
 | `scores` | id, target, target_id, session_id, name, data_type, value, source, config_id, judge_version, calibrated, comment, by, ts |
+
+### Training trajectories
+
+`export trajectories` writes one trajectory per selected session, one JSON object per line:
+
+```sh
+coding.sh export trajectories --where 'tests.failed=0 tool.errors=0' > trajectories.jsonl
+coding.sh export trajectories --format openai --sample 200 --seed 1 --out train/
+```
+
+The session filters pick the sessions as above. Subagent sessions are not rows of their own unless
+`--subagents` or `--where is:child` selects them.
+
+Each trajectory holds the whole text: prompts, replies, tool inputs and tool outputs are read back
+from the store's blobs, not the cut previews kept on the events, and tool outputs are not cut. Every
+string goes through your `[capture]` redaction rules first, with the secret rules always on.
+
+`--format atif` (the default) writes an ATIF-v1.8 trajectory, the one `coding.sh eval export
+--format atif` writes (see [Evals](../guides/evals.md)). Subagent sessions are embedded under
+`subagent_trajectories`, with a ref on the tool call that started each one.
+
+`--format openai` writes an example in OpenAI's chat fine-tuning shape:
+
+```json
+{"messages": [
+  {"role": "system", "content": "You are Claude Code..."},
+  {"role": "user", "content": "Add a sum function in sum.js and run the tests"},
+  {"role": "assistant", "content": "I'll create sum.js.", "tool_calls": [{"id": "toolu_01", "type": "function", "function": {"name": "Write", "arguments": "{\"file_path\":\"sum.js\"}"}}]},
+  {"role": "tool", "tool_call_id": "toolu_01", "content": "File created"},
+  {"role": "assistant", "content": "Done."}],
+ "tools": [{"type": "function", "function": {"name": "Write", "parameters": {"type": "object"}}}],
+ "metadata": {"session_id": "...", "agent": "claude-code", "model": "claude-opus-4-5", "started_at": "...", "tests_passed": 3, "tests_failed": 0, "tool_errors": 0, "flags": [], "cost_usd": 0.03}}
+```
+
+- Each tool call gets a `tool` message after its assistant message, in call order. A call with no
+  recorded result gets `[no result recorded]`, counted in `metadata.tool_calls_without_result`.
+- A call that started a subagent gets the tool's result, or the subagent's last reply when no
+  result was recorded. To train on what the subagent did, select it as its own row.
+- `arguments` is a JSON string. A tool name with characters OpenAI does not accept has them
+  replaced with `_`, and is cut to 64 characters.
+- The `system` message and `tools` are there only when the session ran through coding.sh proxy,
+  which records the system prompt and tools list. Other sessions have neither key.
+- A prompt at the end with no reply after it is left out.
+- `metadata` has session_id, agent, model, started_at, ended_at, parent_session_id, turns,
+  tool_calls, tool_errors, tests_passed, tests_failed, files_changed, flags and cost_usd, each
+  only when known.
+
+`metadata` is not an OpenAI field. For a trainer that accepts only OpenAI's keys, drop it with
+`jq -c 'del(.metadata)' trajectories.jsonl > train.jsonl`.
+
+A compaction is not a turn. In ATIF it is a `system` step. In the openai format it has no message:
+`metadata.compactions` lists each one with `message_index`, the index of the message after it, and
+its trigger and token counts.
+
+Claude Code's compaction summary is not stored as a prompt. A prompt that opens with Claude Code's
+or Codex's summary words is context carried over from before the compaction. ATIF marks its step `is_copied_context: true`, and the openai format leaves it out and
+counts it in `metadata.copied_context_messages`.
+
+A session is skipped, never written half-empty, when:
+
+- `capture.mode` is `metadata`: no session is written.
+- No prompt text is stored: it was captured in metadata mode, or its source records none.
+- No reply is stored.
+- In the openai format, a reply comes before the first prompt.
+
+Without `--out`, trajectories go to stdout and one line on stderr says how many were exported and
+why any were skipped. `--out <file>` writes the lines to a file. `--out <dir>` (a path ending in `/`,
+or a directory that exists) writes `trajectories.jsonl` and `manifest.json`:
+
+| Manifest key | Value |
+|---|---|
+| `format` | `atif` or `openai` |
+| `coding_sh_version` | The coding.sh version that wrote it |
+| `created_at` | When it was written (ISO 8601) |
+| `where` | The `--where` query, or `null` |
+| `filters` | The other session filters given |
+| `sample` | `{n, seed, matched}`, with `--sample` only |
+| `counts` | `{selected, exported, skipped}` |
+| `file` | `trajectories.jsonl` |
+| `exported` | `{session_id, agent}` per line of the file, in the same order |
+| `skipped` | `{session_id, agent, reason}` per skipped session |
+
+A directory that already holds either file stops with `target_exists` unless you pass `--force`.
+`--json` prints the outcome, and needs `--out`.
+
+`--sample <n>` picks n of the matching sessions at random, kept in the order they were listed.
+`--seed <s>` makes the pick repeatable: the same seed over the same sessions picks the same ones.
+Without `--seed`, a seed is made and printed, so the pick can be made again.
 
 ### Evidence folders
 

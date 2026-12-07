@@ -22,6 +22,7 @@ import type { BlobStore, IndexStore } from "./types.ts";
 import type { Redactor } from "./redact.ts";
 import { isoMs } from "./dates.ts";
 import { byTime } from "./sessions.ts";
+import { fullInput, fullOutput } from "./whole-payload.ts";
 
 /** Per tool-call file. */
 export const EVIDENCE_MAX_FILE_BYTES = 200_000;
@@ -87,79 +88,6 @@ const oneLine = (s: string, max = 120): string => {
 };
 /** Markdown table cell: no pipes or newlines. */
 const cell = (s: string): string => oneLine(s, 100).replace(/\|/g, "\\|");
-
-/** A string inside `v` that starts with `prefix` (a blob holding the JSON an output was cut from). */
-function findString(v: unknown, prefix: string, depth = 0): string | undefined {
-  if (typeof v === "string") return v.startsWith(prefix) ? v : undefined;
-  if (depth > 16 || typeof v !== "object" || v === null) return undefined;
-  for (const x of Object.values(v)) {
-    const hit = findString(x, prefix, depth + 1);
-    if (hit !== undefined) return hit;
-  }
-  return undefined;
-}
-
-async function blobText(blobs: BlobStore | undefined, ref: string): Promise<string | undefined> {
-  if (!blobs) return undefined;
-  try {
-    return await blobs.getText(ref);
-  } catch {
-    return undefined;
-  }
-}
-
-/** A tool output whole: the stored text, or the blob it was cut from. */
-async function fullOutput(blobs: BlobStore | undefined, end: AgentEvent): Promise<string | undefined> {
-  const o = end.payload.output ?? end.payload.error;
-  const text = typeof o === "string" ? o : o === undefined || o === null ? undefined : JSON.stringify(o, null, 2);
-  if (text === undefined || !text.endsWith("…") || !end.blobs?.length) return text;
-  const prefix = text.slice(0, -1);
-  for (const ref of end.blobs) {
-    const b = await blobText(blobs, ref);
-    if (b === undefined) continue;
-    if (b.startsWith(prefix)) return b;
-    try {
-      const hit = findString(JSON.parse(b), prefix);
-      if (hit !== undefined) return hit;
-    } catch {
-      // not JSON
-    }
-  }
-  return text;
-}
-
-/**
- * A tool input whole: the stored value, or the blob it was cut from. An event's
- * blobs can hold other things (a hook line too long to keep inline), so a blob
- * counts only when it fits: the stored preview string is its start, or the
- * stored object (strings cut, shape kept) has the same keys and was cut.
- */
-async function fullInput(blobs: BlobStore | undefined, start: AgentEvent | undefined): Promise<unknown> {
-  const input = start?.payload.input;
-  if (!start?.blobs?.length || input === undefined || input === null) return input;
-  const keys = (v: object) => Object.keys(v).sort().join("\u0000");
-  const cutObject = typeof input === "object" && JSON.stringify(input).includes("…");
-  if (typeof input !== "string" && !cutObject) return input;
-  for (const ref of start.blobs) {
-    const b = await blobText(blobs, ref);
-    if (b === undefined) continue;
-    if (typeof input === "string") {
-      if (!input.endsWith("…") || !b.startsWith(input.slice(0, -1))) continue;
-      try {
-        return JSON.parse(b) as unknown;
-      } catch {
-        return b;
-      }
-    }
-    try {
-      const v = JSON.parse(b) as unknown;
-      if (typeof v === "object" && v !== null && Array.isArray(v) === Array.isArray(input) && keys(v) === keys(input as object)) return v;
-    } catch {
-      // not JSON
-    }
-  }
-  return input;
-}
 
 interface ToolCall {
   n: number;

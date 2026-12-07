@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import * as sessions from "../../src/cli/commands/sessions.ts";
 import * as show from "../../src/cli/commands/show.ts";
-import { withWholePayload } from "../../src/cli/commands/show.ts";
+import { withWholePayload } from "../../src/core/whole-payload.ts";
 import { buildSession, FLAGS } from "../../src/core/sessions.ts";
 import type { AgentEvent } from "../../src/core/types.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";

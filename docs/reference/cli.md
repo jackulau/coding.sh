@@ -64,7 +64,7 @@ Every command accepts these.
 | [`cache`](#codingsh-cache) | Explore | Score prompt-cache health and name what breaks the cached prefix |
 | [`stats`](#codingsh-stats) | Explore | Sessions, failures, cost, tokens and latency per day or week, split by agent, model, repo, flag or prompt, or a scorecard per model |
 | [`sql`](#codingsh-sql) | Explore | Run one read-only SQL query against the SQLite index |
-| [`export`](#codingsh-export) | Explore | Stream sessions, events, labels or scores as JSONL or CSV, or write raw traces to a directory |
+| [`export`](#codingsh-export) | Explore | Stream sessions, events, labels or scores as JSONL or CSV, sessions as training trajectories, or raw traces to a directory |
 | [`ui`](#codingsh-ui) | Explore | Open the local session viewer |
 | [`mcp`](#codingsh-mcp) | Explore | Serve captured sessions to agents over MCP (stdio) |
 | [`work`](#codingsh-work) | Explore | What needs you across every agent's sessions: blocked, failed, stalled, your turn, ready for review |
@@ -1388,7 +1388,7 @@ coding.sh sql "select name, sql from sqlite_schema where type = 'table'"
 
 ## `coding.sh export`
 
-Stream sessions, events, labels or scores as JSONL or CSV, or write raw traces to a directory.
+Stream sessions, events, labels or scores as JSONL or CSV, sessions as training trajectories, or raw traces to a directory.
 
 ```text
 coding.sh export [what] [options]
@@ -1396,14 +1396,16 @@ coding.sh export [what] [options]
 
 | Argument | Required | Description |
 |---|---|---|
-| `what` | no | sessions, events, labels or scores (not needed with --evidence) |
+| `what` | no | sessions, events, labels, scores or trajectories (not needed with --evidence) |
 
 | Option | Default | Description |
 |---|---|---|
-| `--format <FORMAT>` | `jsonl` | Output format. One of: `jsonl`, `csv`. |
-| `-o, --out <FILE>` |  | Write the rows to FILE instead of stdout and print its path. |
+| `--format <FORMAT>` |  | Output format: jsonl (default) or csv for rows; atif (default) or openai for trajectories. One of: `jsonl`, `csv`, `atif`, `openai`. |
+| `-o, --out <FILE|DIR>` |  | Write the rows to FILE instead of stdout and print its path. With trajectories, a directory (a path ending in / or one that exists) gets trajectories.jsonl and manifest.json. |
 | `--evidence <DIR>` |  | Instead: write each matching session's events, tool inputs and full outputs, redacted, as files under DIR. |
-| `--force` |  | With --evidence, write into a directory that is not empty. |
+| `--force` |  | With --evidence, write into a directory that is not empty. With trajectories and --out DIR, replace the trajectories.jsonl and manifest.json there. |
+| `--sample <N>` |  | With trajectories: N of the matching sessions picked at random (after --limit) |
+| `--seed <SEED>` |  | With --sample: the same seed picks the same sessions from the same matches (default: a new one, printed and kept in the manifest) |
 | `-a, --agent <AGENT>` |  | Only sessions from this agent (repeatable, or a comma list: a,b) |
 | `-r, --repo <PATH|NAME>` |  | Only sessions in this repo: a path (matches at or under it; a checkout's root or a folder in a linked worktree takes in every worktree) or a repo name (its main checkout and every worktree) |
 | `--since <WHEN>` |  | Only at or after this time: 7d, 12h, 30m, today, yesterday or a date. A date without a zone is local time: 2026-11-09 is local midnight. |
@@ -1423,9 +1425,12 @@ coding.sh export events --where 'agent:codex tool.errors>0' > events.jsonl
 coding.sh export labels --format csv
 coding.sh export scores --name helpfulness --source judge --format csv --out scores.csv
 coding.sh export --evidence traces/ --where 'flag:repeated-tool-failure' --limit 20
+coding.sh export trajectories --where 'tests.failed=0 tool.errors=0' > trajectories.jsonl
+coding.sh export trajectories --format openai --sample 200 --seed 1 --out train/
 ```
 
 - --evidence writes DIR/index.md and, per session, index.md (stats and a timeline), session.json, events.jsonl and tools/NNNN-&lt;tool&gt;.txt (one tool call: input and whole output, read back from the blob store). Everything is redacted first; a tool file stops at 200 KB and events.jsonl at 5 MB. The same index gives the same bytes. Prints DIR.
+- export trajectories writes one session per line with its whole text, read back from the blob store and redacted: an ATIF-v1.8 trajectory (subagents embedded), or with --format openai a chat fine-tuning example ({messages, tools, metadata}). A session with no prompt text or no reply stored is skipped and the reason is given; so is every session when capture.mode is metadata. Context an agent carried over from before a compaction is marked is_copied_context in ATIF and left out of the openai messages. Prints a summary on stderr; with --out DIR, manifest.json lists what was written and skipped (docs/reference/query.md).
 - JSONL rows are the stored objects, one per line. CSV has fixed columns (docs/reference/query.md); event payloads are a JSON column.
 - export scores redacts string score values and comments with your [capture] rules (secrets always on). Without a session filter it exports every matching score, including event, case and run scores.
 - Text cells that start with = + - or @ get a leading ' in CSV so a spreadsheet does not run them as formulas.
