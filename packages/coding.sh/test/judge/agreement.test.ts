@@ -203,6 +203,31 @@ describe("agreement: people, abstentions and values off the judge's list", () =>
     close(r.agreement, 0.5);
   });
 
+  test("labels outside the score config's categories are listed with their counts; kappa is unchanged", () => {
+    // The config dropped flaky and slow. People gave flaky 3 times and slow once; the judge gave flaky twice.
+    const { judge, human } = pairs([...times(3, ["a", "a"] as const), ...times(2, ["a", "flaky"] as const), ["flaky", "flaky"], ...times(3, ["b", "b"] as const), ["flaky", "b"], ["a", "slow"]]);
+    const plain = agreement(judge, human, { name: "kind", grain: "session", minN: 1 });
+    const r = agreement(judge, human, { name: "kind", grain: "session", minN: 1, categories: ["a", "b", "other"] });
+    assert.deepEqual(r.offConfig, [
+      { value: "flaky", human: 3, judge: 2 },
+      { value: "slow", human: 1, judge: 0 },
+    ]);
+    const added = r.reasons.slice(plain.reasons.length);
+    assert.deepEqual(r.reasons.slice(0, plain.reasons.length), plain.reasons);
+    assert.deepEqual(added, ["5 compared sessions have labels outside the categories of the score config kind: flaky (3 from people, 2 from the judge), slow (1 from people); relabel them, or add the categories back to the config"]);
+    // Nothing else moves: the same κ, CI, categories and verdict.
+    const { offConfig: _o, reasons: _r, ...rest } = r;
+    const { reasons: _p, ...same } = plain;
+    assert.deepEqual(rest, same);
+    assert.deepEqual(Object.keys(r).slice(-5), ["offConfig", "threshold", "minN", "verdict", "reasons"]);
+    // A config with every value: no field and no reason.
+    const all = agreement(judge, human, { name: "kind", grain: "session", minN: 1, categories: ["a", "b", "flaky", "slow"] });
+    assert.deepEqual(["offConfig" in all, all.reasons], [false, plain.reasons]);
+    // One label: the reason says so.
+    const one = pairs([["a", "a"], ["b", "b"], ["a", "gone"]]);
+    assert.match(agreement(one.judge, one.human, { name: "kind", grain: "session", minN: 1, categories: ["a", "b"] }).reasons.at(-1)!, /^1 compared session has a label outside the categories of the score config kind: gone \(1 from people\); relabel it, or add the category back/);
+  });
+
   test("the --json shape: optional fields are absent when empty", () => {
     const { judge, human } = pairs([...times(12, ["a", "a"] as const), ...times(8, ["b", "b"] as const), ["a", "b"]]);
     const r = agreement(judge, human, { name: "kind", grain: "session" });

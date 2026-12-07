@@ -23,6 +23,10 @@
 // most recent label time. Versions that share a label time are one run: a cascade (judge label
 // --escalate-to) stores two. A label with no version is a version of its own (null). --by
 // version or --by month adds a report for each version, or each UTC month of the label's time.
+//
+// The score config's categories (AgreementOptions.categories): a compared label, the judge's or
+// a person's, whose value the config no longer has is listed (offConfig) and named in reasons.
+// It still counts as before; a config that drops a category leaves the stored labels in it.
 import type { IndexStore, Score, ScoreFilter } from "../core/types.ts";
 import { listScores } from "../scores/scores.ts";
 import { mulberry32 } from "../stats/prng.ts";
@@ -46,6 +50,8 @@ export interface AgreementOptions {
   alpha?: number;
   /** Also report each judge version, or each UTC month of the judge's label time (groups). */
   by?: AgreementBy;
+  /** The categories of the score config named `name`. Compared labels outside them are listed (offConfig). */
+  categories?: readonly string[];
 }
 
 export type AgreementBy = "version" | "month";
@@ -116,6 +122,8 @@ export interface AgreementReport {
   excluded?: { noJudge?: number; judgeAbstained?: number; humanAbstained?: number; tied?: number; olderVersion?: number };
   /** When κ is below the threshold: the pairs of categories confused most, either way round. */
   confused?: { categories: [string, string]; count: number }[];
+  /** With AgreementOptions.categories: values on compared labels that the config's categories leave out, with how many came from people and from the judge, most first. */
+  offConfig?: { value: string; human: number; judge: number }[];
   threshold: number;
   minN: number;
   verdict: "trusted" | "not-trusted" | "too-few" | "undefined";
@@ -435,6 +443,21 @@ function compare(judgeBy: ReadonlyMap<string, Score>, humanScores: readonly Scor
   }
   const outside = cats.filter((c) => !population.has(c)).map((value) => ({ value, count: compared("human", value) }));
   const ex = Object.fromEntries(Object.entries(excluded).filter(([, v]) => v > 0));
+  // Compared labels whose value the score config no longer has: they count as before, and are named.
+  let offConfig: AgreementReport["offConfig"];
+  if (o.categories) {
+    const kept = new Set(o.categories);
+    const off = cats.filter((c) => !kept.has(c)).map((value) => ({ value, human: compared("human", value), judge: compared("judge", value) }));
+    if (off.length) {
+      offConfig = off.sort((a, b) => b.human + b.judge - (a.human + a.judge) || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0));
+      const on = pairs.filter((p) => !kept.has(p.human) || !kept.has(p.judge)).length;
+      const labels = offConfig.reduce((n, x) => n + x.human + x.judge, 0);
+      const from = (x: { human: number; judge: number }) => [x.human ? `${x.human} from people` : "", x.judge ? `${x.judge} from the judge` : ""].filter(Boolean).join(", ");
+      reasons.push(
+        `${on} compared ${on === 1 ? items.slice(0, -1) : items} ${on === 1 ? "has" : "have"} ${labels === 1 ? "a label" : "labels"} outside the categories of the score config ${o.name}: ${offConfig.map((x) => `${x.value} (${from(x)})`).join(", ")}; relabel ${labels === 1 ? "it" : "them"}, or add the ${offConfig.length === 1 ? "category" : "categories"} back to the config`,
+      );
+    }
+  }
 
   // Built in this order so --json keeps it; a field with nothing to report is left out.
   const r: Partial<AgreementReport> = { name: o.name, grain: o.grain, judged: judgeBy.size, n, people: people.size };
@@ -448,6 +471,7 @@ function compare(judgeBy: ReadonlyMap<string, Score>, humanScores: readonly Scor
   if (abstained) r.abstained = abstained;
   if (Object.keys(ex).length) r.excluded = ex;
   if (confused) r.confused = confused;
+  if (offConfig) r.offConfig = offConfig;
   Object.assign(r, { threshold, minN, verdict, reasons });
   return r as AgreementReport;
 }

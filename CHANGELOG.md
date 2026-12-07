@@ -61,6 +61,7 @@ grouped by area, with links to the docs for the details.
 - **Query.** `tool_calls` and `steps` in `coding.sh sql` work out each tool call's step with fewer sorts and return the same rows. Over a whole 300,000-event store, `tool_calls` took 25% less time (96% CI 17 to 31) and `steps` 19% less (96% CI 8 to 28), Windows. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#steps))
 - **Query.** `coding.sh sql` keeps the rows of `llm_calls`, `tool_calls`, `steps` and `turns` in the index and reads them in a query over the whole store. On a 300,000-event store (Windows) such queries took 0.31 to 0.36 s instead of 2.2 to 12.9 s. The first one stores the rows and takes 13 to 30% longer. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#stored-rows))
 - **Evals.** `judge agreement --by version` or `--by month` reports kappa for each judge version or UTC month. When a label mixes versions, it warns and bases its verdict and exit code on the newest run only, so a pooled verdict can change. `judge label` counts items in scope with an older version and prints the command that relabels them. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#labels-from-more-than-one-judge-version))
+- **Scores.** `score config` reports labels left in categories it drops; `judge agreement` warns when compared labels fall outside the config. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#changing-a-score-config))
 
 ### Fixed
 

@@ -1445,6 +1445,28 @@ SQLite store; the Postgres and ClickHouse stores answer 501 for now.
 To filter sessions by a score, `--where` takes `score.<name>`: `score.helpfulness>=4`,
 `score.correct@human:false` or `has:score.correct` ([scores and labels](../reference/query.md#scores-and-labels)).
 
+### Changing a score config
+
+Saving a config again replaces it. Stored scores keep their values. A categorical config that drops
+a category leaves the labels in it, so `score config` counts them per category and source. It
+also prints a `review create` command for the sessions they are on:
+
+```sh
+coding.sh score config failure-mode --type categorical --categories timeout,other
+```
+
+```
+! 12 labels named failure-mode are in categories this config no longer has: flaky (12 from people). Relabel them in the config's categories, or add the category back.
+
+  Review the sessions they are on and relabel them:
+    coding.sh review create failure-mode-relabel --where score.failure-mode:flaky --config failure-mode
+```
+
+Relabel them in the queue, or add the category back. A person's new label on a session replaces
+their old one, and `judge label` run again replaces the judge's. `--json` and
+`POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged or wider
+config says nothing new.
+
 ### Monitors
 
 A monitor scores each new session once, after `coding.sh ingest`, in the viewer and in `coding.sh
@@ -2049,6 +2071,11 @@ Some labels are left out, and the report says which:
 - **An older judge version.** When the judge's labels mix versions, a person's label on an item
   whose judge label is from an older run is left out.
 
+A compared label can also be outside the score config: a [changed config](#changing-a-score-config)
+keeps the labels in the categories it drops. They still count. The command warns and names each
+value, with how many came from people and from the judge. Relabel them, or add the category back
+with `score config`.
+
 `--where` compares only the sessions a [query](../reference/query.md) matches, for example one
 agent. `--grain turn` compares turn labels, which target each turn's prompt event. A review queue
 holds sessions, so for turns the steps print a SQL query that picks the same number of turns from
@@ -2058,9 +2085,10 @@ scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
 `--json` prints the report: `judged`, `n`, `people`, `agreement`, `kappa` and `kappaCI`, one entry
 per category with `precision` and `recall`, the confusion pairs with up to three example ids each,
 `verdict` and `reasons`. Fields with nothing to report are left out: `weighted`, `outside`,
-`abstained`, `excluded`, `confused` and `versions`. With `--by`, `by` names the split and `groups`
-holds a report for each version or month. `next` holds the printed commands when there are any. All
-flags are in the [CLI reference](../reference/cli.md#codingsh-judge-agreement).
+`abstained`, `excluded`, `confused`, `offConfig` (labels outside the score config) and `versions`.
+With `--by`, `by` names the split and `groups` holds a report for each version or month. `next`
+holds the printed commands when there are any. All flags are in the
+[CLI reference](../reference/cli.md#codingsh-judge-agreement).
 
 Over MCP, the `judge_agreement` tool returns the same report. It takes `name`, `where`, `grain`,
 `threshold` and `minN`, as the command takes its flags, and calls no model. An answer over 25,000

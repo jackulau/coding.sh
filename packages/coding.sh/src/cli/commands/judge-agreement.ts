@@ -11,6 +11,9 @@
 // When the judge's labels mix versions from more than one run, it warns, names each version,
 // and the verdict counts the newest run's labels only. --by version or --by month adds a
 // report for each judge version, or each UTC month of the judge's label time.
+//
+// When compared labels have a value the score config's categories leave out (a config that
+// dropped a category keeps the labels in it), it warns and names each value with its counts.
 import type { Context } from "../../core/context.ts";
 import { shortener } from "../../core/session-ref.ts";
 import type { IndexStore, SessionFilter } from "../../core/types.ts";
@@ -138,8 +141,10 @@ export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv,
   if (req.threshold !== undefined) opts.threshold = req.threshold;
   if (req.minN !== undefined) opts.minN = req.minN;
   if (req.by) opts.by = req.by;
-  const report = agreement(read.judge, read.human, opts);
   const configs = await listScoreConfigs(index);
+  const config = configs.find((x) => x.name === name);
+  if (config?.dataType === "categorical" && config.categories?.length) opts.categories = config.categories;
+  const report = agreement(read.judge, read.human, opts);
   const judgeCategories = report.categories.filter((x) => x.judged > 0).map((x) => x.category);
   const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
   const open = grain === "session" ? await openQueue(index, name) : undefined;
@@ -194,6 +199,12 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
       const list = report.versions.map((v) => `${v.version ?? "(no version)"} on ${v.judged} ${v.judged === 1 ? items.slice(0, -1) : items}${v.newest ? " (newest)" : ""}`).join(", ");
       out.warn(
         `The judge's labels of ${name}${scope} come from ${report.versions.length} versions: ${list}. Only the newest run's labels count toward the verdict. To count them all, label the rest again as the newest run did${report.by === "version" ? "" : "; to see how each version agrees, add --by version"}.`,
+      );
+    }
+    if (report.offConfig) {
+      const list = report.offConfig.map((x) => `${x.value} (${[x.human ? `${x.human} from people` : "", x.judge ? `${x.judge} from the judge` : ""].filter(Boolean).join(", ")})`).join(", ");
+      out.warn(
+        `Compared labels of ${name}${scope} have values its score config no longer has: ${list}. They still count toward the verdict. Relabel them in the config's categories, or add ${report.offConfig.length === 1 ? "the category" : "the categories"} back with score config.`,
       );
     }
     if (report.groups) renderGroups(c, report);
