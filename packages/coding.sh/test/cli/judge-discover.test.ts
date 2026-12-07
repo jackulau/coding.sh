@@ -8,10 +8,12 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { discover, labelCap } from "../../src/cli/commands/judge-discover.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
+import * as reviewCmd from "../../src/cli/commands/review.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { LABEL_SYSTEM } from "../../src/judge/label.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
 import { runSql } from "../../src/query/sql.ts";
+import * as scoreCmd from "../../src/scores/cli.ts";
 import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
 
 const T0 = Date.parse("2026-11-01T10:00:00Z");
@@ -413,5 +415,212 @@ describe("judge discover", () => {
     const noWhere = await runCmd({ run: (c) => discover(c) }, sb, { action: "discover", positionals: ["failure"], flags: { "dry-run": true } });
     assert.equal(noWhere.error?.reason, "missing_argument");
     assert.match(noWhere.error.message, /the sessions to sample/);
+  });
+});
+
+/** Review every matched session in a new queue scored with `config`: done with values[targetId] when there is one, skip otherwise. */
+async function reviewAll(sb: Sandbox, config: string, values: Record<string, { value: string; comment?: string }>): Promise<void> {
+  const queue = `${config}-q`;
+  const made = await runCmd(reviewCmd, sb, { action: "create", positionals: [queue], flags: { where: "agent:claude-code", config }, json: true });
+  assert.equal(made.error, undefined, String(made.error));
+  for (;;) {
+    const r = await runCmd(reviewCmd, sb, { action: "next", positionals: [queue], json: true });
+    assert.equal(r.error, undefined, String(r.error));
+    const it = r.json.next;
+    if (!it) return;
+    const v = values[it.targetId];
+    const d = v
+      ? await runCmd(reviewCmd, sb, { action: "done", positionals: [queue, String(it.item), v.value], flags: v.comment ? { comment: v.comment } : {}, json: true })
+      : await runCmd(reviewCmd, sb, { action: "skip", positionals: [queue, String(it.item)], json: true });
+    assert.equal(d.error, undefined, String(d.error));
+  }
+}
+
+async function scoreConfig(sb: Sandbox, name: string, type: string): Promise<void> {
+  const r = await runCmd(scoreCmd, sb, { action: "config", positionals: [name], flags: { type }, json: true });
+  assert.equal(r.error, undefined, String(r.error));
+}
+
+async function scoreAdd(sb: Sandbox, target: string, name: string, value: string, flags: Flags = {}): Promise<void> {
+  const r = await runCmd(scoreCmd, sb, { action: "add", positionals: [target, name, value], flags, json: true });
+  assert.equal(r.error, undefined, String(r.error));
+}
+
+/** Seven sessions; a person wrote a text note named note on five of them in a review queue. */
+async function seedNotes(sb: Sandbox): Promise<void> {
+  await seed(
+    sb,
+    ["s1", "s2", "s3", "s4", "s5", "s6", "s7"].map((id) => oneTurn(id, `task ${id}`)),
+  );
+  await scoreConfig(sb, "note", "text");
+  await reviewAll(sb, "note", {
+    s1: { value: "ran no tests" },
+    s2: { value: "edited the wrong file" },
+    s3: { value: "ran no tests" },
+    s4: { value: "ran no tests" },
+    s5: { value: "edited the wrong file" },
+  });
+}
+
+const sortedTargets = (rows: { targetId: string }[]) => rows.map((x) => x.targetId).sort();
+
+describe("judge discover --notes", () => {
+  test("groups the notes people wrote in review with one model call, and the examples are the noted sessions", async () => {
+    await seedNotes(sb);
+    const model = fake();
+    const r = await run(sb, model, { notes: "note", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 0);
+    // One grouping call and no call per item.
+    assert.equal(model.reqs.length, 1);
+    assert.ok(isGroup(model.reqs[0]!));
+    assert.equal(r.json.calls, 1);
+    const sent = model.reqs[0]!.user;
+    assert.match(sent, /what a person wrote while reviewing one session or turn \(the score note\)/);
+    assert.equal([...sent.matchAll(/^\[\d+\] ran no tests$/gm)].length, 3);
+    assert.equal([...sent.matchAll(/^\[\d+\] edited the wrong file$/gm)].length, 2);
+    assert.equal(r.json.notesFrom, "note");
+    assert.equal(r.json.noteVersion, undefined);
+    assert.equal(r.json.matched, 7);
+    assert.equal(r.json.items, 5);
+    assert.equal(r.json.notesFound, 5);
+    assert.deepEqual(sortedTargets(r.json.notes), ["s1", "s2", "s3", "s4", "s5"]);
+    const [all] = r.json.categories;
+    assert.equal(all.name, "all");
+    assert.equal(all.count, 5);
+    assert.equal(all.examples.length, 3);
+    for (const e of all.examples) assert.ok(["s1", "s2", "s3", "s4", "s5"].includes(e.sessionId), e.sessionId);
+    // The judge label command covers every match, not only the noted sessions.
+    assert.match(r.json.next[0], /judge label failure --where .?agent:claude-code.? --categories .?all,other.? --max-usd/);
+  });
+
+  test("with the mock: identical notes form a category, and the text names the notes and the sessions", async () => {
+    await seedNotes(sb);
+    const r = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 0.000001 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.calls, 1);
+    assert.deepEqual(
+      r.json.categories.map((c: { name: string; count: number; examples: { sessionId: string }[] }) => [c.name, c.count, sortedTargets(c.examples.map((e) => ({ targetId: e.sessionId })))]),
+      [
+        ["mock-1", 3, ["s1", "s3", "s4"]],
+        ["mock-2", 2, ["s2", "s5"]],
+        ["other", 0, []],
+      ],
+    );
+    const text = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 0.000001 }, { json: false });
+    assert.equal(text.code, 0, text.stderr);
+    assert.match(text.stdout, /^2 categories from 5 notes people wrote as note on 5 sessions, for failure: /m);
+    assert.match(text.stdout, /judge label failure --where agent:claude-code --categories .?mock-1,mock-2,other.? --provider mock --max-usd /);
+  });
+
+  test("with no notes it exits 1, calls no model and names the review step that writes them", async () => {
+    await seed(sb, [oneTurn("s1", "a"), oneTurn("s2", "b")]);
+    const model = fake();
+    const r = await run(sb, model, { notes: "note", "max-usd": 1 });
+    assert.equal(r.error?.reason, "not_found");
+    assert.equal(r.error.exitCode, 1);
+    assert.equal(model.reqs.length, 0);
+    assert.match(r.error.message, /No notes named note are on the 2 sessions "agent:claude-code" matches/);
+    // No score config named note yet: make one, then a review queue; review done writes each note.
+    assert.match(r.error.next[0], /score config note --type text$/);
+    assert.match(r.error.next[1], /review create note-notes --where .?agent:claude-code.? --config note --sample 30$/);
+    assert.match(r.error.message, /review done note-notes <ITEM> '<what went wrong>'/);
+
+    // With the config, the steps are the queue and review done; a taken queue name gets a number.
+    await scoreConfig(sb, "note", "text");
+    const made = await runCmd(reviewCmd, sb, { action: "create", positionals: ["note-notes"], flags: { where: "agent:claude-code", config: "note" }, json: true });
+    assert.equal(made.error, undefined, String(made.error));
+    const again = await run(sb, model, { notes: "note", "max-usd": 1 });
+    assert.equal(again.error?.exitCode, 1);
+    assert.match(again.error.next[0], /review create note-notes-2 /);
+    assert.match(again.error.next[1], /review done note-notes-2 <ITEM> '<what went wrong>'$/);
+    assert.equal(model.reqs.length, 0);
+  });
+
+  test("a secret inside a note is redacted before the grouping call", async () => {
+    await seed(sb, [oneTurn("s1", "a"), oneTurn("s2", "b")]);
+    writeFileSync(join(sb.env.CODING_SH_HOME!, "config.toml"), "[capture]\nredactPatterns = ['SECRET-\\w+']\n");
+    await scoreAdd(sb, "session:s1", "note", "pasted SECRET-abc123 into the log", { type: "text" });
+    await scoreAdd(sb, "session:s2", "note", "stopped early", { type: "text", comment: "the token SECRET-def456 was in the prompt" });
+    const model = fake();
+    const r = await run(sb, model, { notes: "note", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(model.reqs.length, 1);
+    const sent = `${model.reqs[0]!.system}\n${model.reqs[0]!.user}`;
+    assert.doesNotMatch(sent, /SECRET-/);
+    assert.equal([...sent.matchAll(/\[redacted:pattern\]/g)].length, 2);
+    assert.match(sent, /stopped early; the token \[redacted:pattern\] was in the prompt/);
+    assert.doesNotMatch(JSON.stringify(r.json), /SECRET-/);
+  });
+
+  test("reads the comments on human scores of any type, and only human scores", async () => {
+    await seed(sb, [oneTurn("s1", "a"), oneTurn("s2", "b"), oneTurn("s3", "c")]);
+    await scoreConfig(sb, "correct", "boolean");
+    await reviewAll(sb, "correct", { s1: { value: "false", comment: "claimed tests passed; they did not run" }, s2: { value: "true" }, s3: { value: "false", comment: "claimed tests passed; they did not run" } });
+    // A score from the API is not a person's note.
+    await scoreAdd(sb, "session:s2", "correct", "false", { source: "api", comment: "an api comment" });
+    const model = fake();
+    const r = await run(sb, model, { notes: "correct", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.notesFound, 2);
+    assert.deepEqual(sortedTargets(r.json.notes), ["s1", "s3"]);
+    assert.doesNotMatch(model.reqs[0]!.user, /api comment|true/);
+    assert.equal([...model.reqs[0]!.user.matchAll(/^\[\d+\] claimed tests passed; they did not run$/gm)].length, 2);
+  });
+
+  test("--sample caps the notes with a seeded sample, and says so", async () => {
+    await seedNotes(sb);
+    // Before any run, so the grouping is not cached yet.
+    const dry = await run(sb, fake(), { notes: "note", sample: 2, "dry-run": true });
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.equal(dry.json.notesFound, 5);
+    assert.equal(dry.json.notesGrouped, 2);
+    assert.equal(dry.json.calls, 1);
+    const picked = async (seed: number): Promise<string> => {
+      const r = await run(sb, fake(), { notes: "note", sample: 2, seed, "max-usd": 1 });
+      assert.equal(r.error, undefined, String(r.error));
+      assert.equal(r.json.notesFound, 5);
+      assert.equal(r.json.notes.length, 2);
+      return sortedTargets(r.json.notes).join(",");
+    };
+    assert.equal(await picked(1), await picked(1));
+    const seeds = new Set<string>();
+    for (let s = 0; s < 6; s++) seeds.add(await picked(s));
+    assert.ok(seeds.size > 1, "another seed picks other notes");
+    const text = await run(sb, fake(), { notes: "note", sample: 2, "max-usd": 1 }, { json: false });
+    assert.match(text.stdout, /from 2 notes people wrote as note on 2 sessions, for failure \(a seeded sample of 5 notes, seed 0\)/);
+  });
+
+  test("--grain turn reads the notes on each turn's opening prompt, and a session-grain run points there", async () => {
+    const s1 = mkSession("s1", T0, { model: "model-a" });
+    await sb.seed(
+      [s1],
+      [
+        ev("s1", 1, "user.message", { text: "first" }),
+        ev("s1", 2, "assistant.message", { text: "ok" }),
+        ev("s1", 3, "user.message", { text: "second" }),
+        ev("s1", 4, "assistant.message", { text: "ok" }),
+      ],
+    );
+    await scoreAdd(sb, "event:s1-e3", "note", "ignored the second ask", { type: "text" });
+    const model = fake();
+    const r = await run(sb, model, { notes: "note", grain: "turn", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(model.reqs.length, 1);
+    assert.equal(r.json.matched, 2);
+    assert.deepEqual(
+      r.json.notes.map((n: { targetId: string; turn: number }) => [n.targetId, n.turn]),
+      [["s1-e3", 2]],
+    );
+    assert.deepEqual(r.json.categories[0].examples, [{ target: "event", targetId: "s1-e3", sessionId: "s1", turn: 2 }]);
+    const sessions = await run(sb, model, { notes: "note", "max-usd": 1 });
+    assert.equal(sessions.error?.reason, "not_found");
+    assert.match(sessions.error.message, /1 note named note is on events in these sessions: --grain turn groups/);
+  });
+
+  test("--notes takes a score name", async () => {
+    const r = await runCmd({ run: (c) => discover(c) }, sb, { action: "discover", positionals: ["failure"], flags: { where: "x", "dry-run": true, notes: "not a name" } });
+    assert.equal(r.error?.reason, "invalid_argument");
+    assert.match(r.error.message, /--notes takes the score name/);
   });
 });
