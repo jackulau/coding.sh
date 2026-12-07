@@ -500,6 +500,48 @@ coding.sh dataset mine stuck-proofs --proof-steps --proof-outcome stuck --dry-ru
 - **Stuck goals** (`outcome: "stuck"`): a failing proof check that repeats or remains unresolved at session end, giving eval suites a benchmark of real unresolved proof goals.
 - **Filtering and safety**: pass `--proof-lang` to limit languages and `--proof-outcome solved|stuck|all` to pick outcomes. Every error, goal snippet, command, path, and winning diff is redacted and deduplicated before storage.
 
+### Datasets from a query, with labels
+
+`coding.sh dataset add <name> --where <QUERY>` adds a case for each session the query matches,
+as `--session` does for one: the first prompt is the input and the last reply is
+`metadata.output`. Each case keeps the session's labels: its newest categorical or boolean
+score per name and source (from `score add`, `judge label` or a review queue), in
+`metadata.labels` as `{"name","source","value"}`. Numeric and text scores are not labels.
+
+```sh
+$ coding.sh dataset add failures --where 'has:score.failure' --dry-run
+Matched 4 sessions; 4 new cases
+  failure@judge (4 of 4 cases): tool-error 2, outage 1, wrong-file 1
+  resolved@human (1 of 4 cases): false 1
+Would add 4 cases to failures (4 cases)
+  Dry run: nothing written
+```
+
+- **Which sessions.** Top-level sessions only, unless the query names subagents (`is:child`,
+  `parent:`, `id:`). Eval run sessions only when it names a run.
+- **Left out.** Empty sessions, sessions already in the dataset (by `sourceSessionId`) and
+  sessions with no prompt, each counted on the first line. A rerun adds only new sessions.
+- **Sampling.** `--sample N` adds a seeded random N of the matching sessions; `--seed` (default
+  `0`) picks the same ones each time.
+- **Cap.** One add takes at most 1000 sessions. Past that it exits 2 and asks for a narrower
+  query or `--sample`.
+- **Privacy.** The prompt, reply, title and labels are redacted as capture redacts them, with
+  secrets always on. `--session` does the same.
+- **JSON.** `--json` adds a `where` object with the counts and cases per label value.
+
+`exp run` copies each case's labels onto its runs (`labels` on each run) and adds a `label` line
+per label with the pass rate for each value (`summary.labels` in `--json`):
+
+```text
+pass    25.0% [4.6%, 69.9%] (1/4, 95% Wilson)
+label   failure@judge: tool-error 50.0% (1/2)  outage 0.0% (0/1)  wrong-file 0.0% (0/1)
+label   resolved@human: false 0.0% (0/1)
+```
+
+`exp compare` does not split by label yet. There is no `--expected` either: the last reply is
+not a valid `expected` for every grader (`next-action` needs a call spec, `numeric` a number).
+Set `expected` on the cases you keep instead.
+
 ### Case kinds: bad, guard, control
 
 When a dataset tests a change (a new prompt, new tool text, a new model), give its cases a `kind`.
@@ -1451,13 +1493,26 @@ name or to no one. Review queues are kept in the SQLite store; the other stores 
 Over MCP, the `review_queues` tool lists the queues newest first, with how many items each has
 done, skipped and left, and the `review next` command for a queue with items left.
 
-The viewer's Review page (`#/review`, or `g r`) lists the queues with their progress. A queue's
-page shows its next item: the session's title, agent, repo, start, cost and flags, a control for
-the config (Yes and No, one button per category, a number box with the config's range, or a text
-box) and an optional comment. Enter is Done, `s` skips, `o` opens the session, `y` and `n` answer a
-boolean config, and 1 to 9 pick a category. No key acts while a box has focus. A value the server
-refuses shows its message next to the control and keeps what you typed. The tab is hidden when the
-server has no review queues.
+The viewer's Review page (`#/review`, or `g r`) lists the queues with their done, skipped and
+pending counts, and who the items are for. With no queue it shows the `review create` command. The
+tab is hidden when the server has no review queues.
+
+A queue's page shows its next item: the session's title, agent, repo, start, cost and flags, its
+conversation (each prompt, one line for the steps after it, then the replies) and its other
+scores. Beside them is one control per config (Yes and No, one button per category, a number box
+with the config's range, or a text box) and an optional comment.
+
+Enter is Done, `s` skips, `o` opens the session, `c` goes to the comment, `y` and `n` answer a
+boolean config, and 1 to 9 pick a category. With several configs, a key goes to the control of its
+kind that has focus, else to the first one still empty, which the page marks. No key acts while a
+box has focus. Done and Skip move on to the next item, and the page says when the queue is finished.
+A value the server refuses shows its message next to the control and keeps what you typed.
+
+While you label, the page hides the item's scores named like one of the queue's configs, whoever gave
+them (a judge, a script or another person), and says how many it hid, so they do not sway your
+answer. Only the Review page hides them; `score list` and the API return them. On `serve` the page
+offers the items assigned to your read key's name or to no one, and says so when the pending items
+left are someone else's.
 
 ### Finding categories with a model
 

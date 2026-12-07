@@ -70,7 +70,6 @@ coding.sh judge label failure --where 'tool.errors>0 since:30d' --categories-fil
 - Each answer is a categorical score named after the label, here failure, with source judge and
   the model's reason as its comment. An answer off the list is stored as abstained. A rerun
   replaces each label, and an unchanged session is cached.
-- A turn label goes on the prompt event that opens the turn, and counts for the turn's session.
 - It prints the count per category and the commands to run next.
 - `--escalate-to <MODEL>` sends only the labels the first model is unsure of to a stronger model.
 
@@ -162,4 +161,5 @@ LIMIT 20
   and the command or query behind each number.
 - Open two or three sessions per category with `session_get` to check the labels.
 - Then offer the next step: the improve-agent-setup skill finds the AGENTS.md line for the top
-  category, and build-agent-evals turns its sessions into eval cases.
+  category, and build-agent-evals turns its sessions into eval cases (`dataset add --where`
+  keeps their labels).

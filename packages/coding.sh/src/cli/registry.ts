@@ -1252,11 +1252,24 @@ export const COMMANDS: CommandSpec[] = [
         flags: [
           { name: "case", type: "list", value: "<JSON|FILE>", desc: 'Case as JSON or a JSON file: {"input":…,"expected":…} (repeatable)' },
           { name: "session", type: "list", commas: true, value: "<ID>", desc: "Case from a captured session (repeatable)" },
+          {
+            ...WHERE("sessions"),
+            desc: "A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions and sessions already in the dataset are skipped; at most 1000 new sessions per add",
+          },
+          { name: "sample", type: "number", value: "<N>", desc: "With --where: add a seeded random N of the matching sessions instead of all" },
+          { name: "seed", type: "number", value: "<N>", desc: "With --sample: sample seed", default: "0" },
           { name: "split", type: "string", value: "<SPLIT>", choices: ["train", "dev", "test"], desc: "Split for the added cases (default: stable hash of the case id, 60/20/20)" },
           { name: "kind", type: "string", value: "<KIND>", choices: ["bad", "guard", "control"], desc: "Kind for the added cases: bad fails before the fix, guard and control pass before and after" },
           { name: "note", type: "string", value: "<TEXT>", desc: "Version note" },
+          DRY_RUN,
+          FRESH,
         ],
-        examples: ['coding.sh dataset add smoke --case \'{"input":"2+2","expected":"4"}\'', "coding.sh dataset add labelled --session <ID> --split test", 'coding.sh dataset add prompt-fix --kind control --case \'{"input":"What is 2+2?","expected":"4"}\''],
+        examples: [
+          'coding.sh dataset add smoke --case \'{"input":"2+2","expected":"4"}\'',
+          "coding.sh dataset add labelled --session <ID> --split test",
+          "coding.sh dataset add failures --where 'has:score.failure' --sample 50 --dry-run",
+          'coding.sh dataset add prompt-fix --kind control --case \'{"input":"What is 2+2?","expected":"4"}\'',
+        ],
       },
       {
         name: "import",

@@ -251,14 +251,18 @@ export interface QueueStatus {
   done: number;
   skipped: number;
   total: number;
+  /** Who the items are for, by name; absent when every item is for anyone. */
+  assignees?: string[];
 }
 
 function counts(q: ReviewQueue, items: readonly ReviewItem[]): QueueStatus {
   let done = 0;
   let skipped = 0;
+  const assignees = new Set<string>();
   for (const it of items) {
     if (it.status === "done") done++;
     else if (it.status === "skipped") skipped++;
+    if (it.assignee !== undefined) assignees.add(it.assignee);
   }
   const out: QueueStatus = {
     queue: q.name,
@@ -268,6 +272,7 @@ function counts(q: ReviewQueue, items: readonly ReviewItem[]): QueueStatus {
     total: items.length,
   };
   if (q.configs && q.configs.length > 1) out.configs = [...q.configs];
+  if (assignees.size) out.assignees = [...assignees].sort();
   return out;
 }
 
