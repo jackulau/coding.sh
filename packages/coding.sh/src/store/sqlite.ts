@@ -19,6 +19,7 @@ import type {
   ReviewQueue,
   RunResult,
   Score,
+  SavedQuery,
   SavedView,
   ScoreConfig,
   ScoreDeleteFilter,
@@ -630,6 +631,19 @@ ALTER TABLE review_items ADD COLUMN score_ids_json TEXT;
 CREATE INDEX IF NOT EXISTS scores_invariant_viol
   ON scores(target, target_id, name)
   WHERE source = 'monitor' AND by = 'invariant' AND data_type = 'boolean' AND value = 0;
+`,
+  },
+  {
+    // Saved SQL queries (src/query/saved-sql.ts): a read-only query kept under a name. A table of
+    // its own, so the views table keeps the columns older builds read.
+    version: 18,
+    sql: `
+CREATE TABLE saved_queries (
+  name TEXT PRIMARY KEY,
+  sql TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `,
   },
 ];
@@ -1917,6 +1931,26 @@ export class SqliteIndexStore implements IndexStore {
 
   async deleteView(name: string): Promise<boolean> {
     return Number(this.stmt("DELETE FROM views WHERE name = ?").run(name).changes) > 0;
+  }
+
+  // ------------------------------------------------------------ saved SQL queries
+
+  async putSavedQuery(q: SavedQuery): Promise<void> {
+    this.stmt(`INSERT INTO saved_queries (name, sql, created_at, updated_at) VALUES (?, ?, ?, ?)
+      ON CONFLICT(name) DO UPDATE SET sql = excluded.sql, created_at = excluded.created_at, updated_at = excluded.updated_at`).run(q.name, q.sql, q.createdAt, q.updatedAt);
+  }
+
+  async listSavedQueries(): Promise<SavedQuery[]> {
+    return (this.stmt("SELECT name, sql, created_at, updated_at FROM saved_queries ORDER BY name").all() as Row[]).map((r) => ({
+      name: String(r.name),
+      sql: String(r.sql),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+  }
+
+  async deleteSavedQuery(name: string): Promise<boolean> {
+    return Number(this.stmt("DELETE FROM saved_queries WHERE name = ?").run(name).changes) > 0;
   }
 
   // ------------------------------------------------------------ review queues
