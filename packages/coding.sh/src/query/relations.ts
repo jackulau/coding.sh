@@ -1,4 +1,4 @@
-// The derived relations every `coding.sh sql` query can read: tool_calls, llm_calls, turns,
+// The derived relations every `coding.sh sql` query can read: turns, steps, llm_calls, tool_calls,
 // file_changes, tests and subagents. Each is a TEMP VIEW over `events` that the query child
 // creates before it turns query_only on, so nothing is written to the index and no migration
 // is needed. The views live in the connection's temp schema and go away with it.
@@ -169,9 +169,11 @@ function pairColumns(): string {
 // pushes it into a subquery partitioned by session_id, not under a GROUP BY, and only when every
 // window of that subquery has the same PARTITION BY, so n and the prompt flag are computed a level
 // apart. One read of the three kinds, not a read per kind, lets that filter pick events_session_ts
-// over events_kind_ts.
-const TOOL_CALLS = `SELECT session_id, turn, use_id, call_tool, call_mcp, coalesce(s_ts, ${wholeMs("e_ts - dur")}), e_ts,
-  coalesce(dur, e_ts - s_ts), call_ok, call_error, call_subagent, call_parent, s_id, e_id
+// over events_kind_ts. `at` is the time the turn and the step are taken at: the start, else the end.
+const TOOL_ROWS = `SELECT session_id, turn, use_id AS tool_use_id, call_tool AS tool, call_mcp AS mcp,
+  coalesce(s_ts, ${wholeMs("e_ts - dur")}) AS started_at, e_ts AS ended_at, coalesce(dur, e_ts - s_ts) AS duration_ms,
+  call_ok AS ok, call_error AS error, call_subagent AS subagent_id, call_parent AS parent_id, s_id AS start_event_id, e_id AS end_event_id,
+  coalesce(s_ts, e_ts) AS at
 FROM (SELECT *, ${turnOf("coalesce(s_ts, e_ts)")} AS turn
   FROM (SELECT session_id, use_id, max(prompt) OVER p AS prompt, max(kind = 'user.message') OVER p AS message,
       ${pairColumns()}, row_number() OVER p AS row
@@ -203,8 +205,12 @@ const CARRIES_USAGE = "(input_tokens > 0 OR output_tokens > 0 OR cache_read_toke
 // that share a response id, the first that carries usage is kept (the first, when none does). A
 // call with no response id is a partition of its own. The paths a session has are window aggregates
 // over session_id, so a filter on it still reaches the events index.
-const LLM_CALLS = `SELECT session_id, turn, id, ts, model, provider, duration_ms, ttft_ms,
-  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, ok, error, subagent_id, source
+//
+// With `resets`, the rows the steps read: the same calls, each with `kind` and an `advisor` flag
+// (Claude Code's advisor, payload.advisor), and beside them the rows that end a step: a prompt that
+// opens a turn and a context.compact. A reset is a partition of its own in `copy`, so it is kept.
+const llmRows = (resets: boolean): string => `SELECT session_id, turn, id, ts, model, provider, duration_ms, ttft_ms,
+  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, ok, error, subagent_id, source${resets ? ", kind, advisor" : ""}
 FROM (SELECT *, row_number() OVER (PARTITION BY session_id, response ORDER BY ${CARRIES_USAGE} IS NOT 1, ts, id) AS copy
   FROM (SELECT *,
       max(kind = 'llm.call' AND source IS NOT 'proxy') OVER s AS other_calls,
@@ -217,20 +223,77 @@ FROM (SELECT *, row_number() OVER (PARTITION BY session_id, response ORDER BY ${
         json_extract(e.usage, '$.cacheReadTokens') AS cache_read_tokens,
         json_extract(e.usage, '$.cacheWriteTokens') AS cache_write_tokens,
         json_extract(e.usage, '$.costUsd') AS cost_usd,
-        e.kind = 'llm.call' AND instr(e.payload, '"replay"') > 0 AND json_extract(e.payload, '$.replay') IS 1 AS replay,
+        e.kind = 'llm.call' AND instr(e.payload, '"replay"') > 0 AND json_extract(e.payload, '$.replay') IS 1 AS replay,${
+          resets ? `\n        e.kind = 'llm.call' AND instr(e.payload, '"advisor"') > 0 AND json_extract(e.payload, '$.advisor') IS 1 AS advisor,` : ""
+        }
         coalesce(${RESPONSE_ID}, e.id) AS response, ${PROMPT_FACTS}
       FROM events e
-      WHERE e.kind IN ('user.message', 'llm.call')`)})
+      WHERE e.kind IN ('user.message', 'llm.call'${resets ? ", 'context.compact'" : ""})`)})
     WINDOW s AS (PARTITION BY session_id))
-  WHERE kind = 'llm.call' AND NOT replay AND NOT (source IS 'proxy' AND other_calls IS 1)
-    AND NOT (source IS 'otel-log' AND history_calls IS 1))
+  WHERE (kind = 'llm.call' AND NOT replay AND NOT (source IS 'proxy' AND other_calls IS 1)
+    AND NOT (source IS 'otel-log' AND history_calls IS 1))${resets ? "\n    OR (kind = 'user.message' AND prompt = 1) OR kind = 'context.compact'" : ""})
 WHERE copy = 1`;
+
+const LLM_CALLS = llmRows(false);
+
+// Steps. A step is one model call and the tool calls it asked for: each llm_calls row opens one, and
+// a tool call joins the step of the latest call at or before its time, in the session's events in
+// time order on every thread, as toAtif() (src/eval/atif.ts) reads them. A prompt that opens a turn
+// or a context.compact ends the step. A tool call with no call before it since then opens a step of
+// its own with no call (ATIF's agent step with no model call), and the tools after it join that one.
+// An advisor call opens no step: it joins the one it falls in. At the same millisecond a reset sorts
+// first, then a call, then an advisor call, then a tool call; then the event id.
+//
+// MARKS is the calls, resets and tool calls in one list, by rank: 0 a reset, 1 a call, 2 an advisor
+// call, 3 a tool call. Each arm of the UNION ALL reads its own view's rows and has no window of its
+// own, so a filter on session_id reaches both. `opens` is 1 on a row that opens a step: a call, or a
+// tool or advisor call right after a reset or first in the session. `step` is the running count of
+// openers; a reset has none. Every window is partitioned by session_id, the last level's by
+// (session_id, step), so the filter still reaches events_session_ts.
+const STEP_ORDER = "ORDER BY ts, rank, id";
+const MARKS = `SELECT session_id, turn, ts, CASE WHEN kind <> 'llm.call' THEN 0 WHEN advisor THEN 2 ELSE 1 END AS rank, id,
+    model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
+    CASE WHEN kind = 'llm.call' THEN ${wholeMs("ts + coalesce(duration_ms, 0)")} END AS last_ts,
+    NULL AS tool_use_id, NULL AS tool, NULL AS mcp, NULL AS started_at, NULL AS ended_at, NULL AS duration_ms, NULL AS ok, NULL AS error,
+    NULL AS subagent_id, NULL AS parent_id, NULL AS start_event_id, NULL AS end_event_id
+  FROM (${llmRows(true)})
+  UNION ALL
+  SELECT session_id, turn, at, 3, coalesce(start_event_id, end_event_id),
+    NULL, NULL, NULL, NULL, NULL, NULL, coalesce(ended_at, at),
+    tool_use_id, tool, mcp, started_at, ended_at, duration_ms, ok, error, subagent_id, parent_id, start_event_id, end_event_id
+  FROM (${TOOL_ROWS})`;
+
+const STEP_ROWS = `SELECT *, CASE WHEN rank > 0 THEN sum(opens) OVER (PARTITION BY session_id ${STEP_ORDER} ROWS UNBOUNDED PRECEDING) END AS step
+FROM (SELECT *, CASE WHEN rank = 1 THEN 1 WHEN rank = 0 THEN 0 WHEN coalesce(lag(rank) OVER (PARTITION BY session_id ${STEP_ORDER}), 0) = 0 THEN 1 ELSE 0 END AS opens
+  FROM (${MARKS}))`;
+
+// The tool calls with the step each one joined and that step's call.
+const TOOL_CALLS = `SELECT session_id, turn, tool_use_id, tool, mcp, started_at, ended_at, duration_ms, ok, error, subagent_id, parent_id,
+  start_event_id, end_event_id, step, llm_event_id
+FROM (SELECT *, max(CASE WHEN rank = 1 THEN id END) OVER (PARTITION BY session_id, step) AS llm_event_id FROM (${STEP_ROWS}))
+WHERE rank = 3`;
+
+// One row per step: window aggregates over (session_id, step) with one row kept, not a GROUP BY.
+// The step's first row is the one that opened it, so its turn is the step's.
+const STEPS = `SELECT session_id, turn, step, llm_event_id, model, llm_calls, tool_calls, failed_tools,
+  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, first_ts, last_ts
+FROM (SELECT session_id, step, first_value(turn) OVER w AS turn,
+    max(CASE WHEN rank = 1 THEN id END) OVER w AS llm_event_id, max(CASE WHEN rank = 1 THEN model END) OVER w AS model,
+    count(CASE WHEN rank IN (1, 2) THEN 1 END) OVER w AS llm_calls, count(CASE WHEN rank = 3 THEN 1 END) OVER w AS tool_calls,
+    count(CASE WHEN rank = 3 AND ok = 0 THEN 1 END) OVER w AS failed_tools,
+    sum(input_tokens) OVER w AS input_tokens, sum(output_tokens) OVER w AS output_tokens,
+    sum(cache_read_tokens) OVER w AS cache_read_tokens, sum(cache_write_tokens) OVER w AS cache_write_tokens,
+    sum(cost_usd) OVER w AS cost_usd, min(ts) OVER w AS first_ts, max(last_ts) OVER w AS last_ts, row_number() OVER w AS row
+  FROM (${STEP_ROWS})
+  WHERE rank > 0
+  WINDOW w AS (PARTITION BY session_id, step ${STEP_ORDER} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
+WHERE row = 1`;
 
 /** Kinds stamped at the end of what they describe (sessions.ts END_KINDS): their ts is the end. */
 const END_KINDS = "'turn.end', 'tool.end', 'subagent.end'";
 
 // The turn's span, turn id and prompt come from its events; the counts and tokens from the rows of
-// llm_calls and tool_calls, so they agree with those views. The sums are window aggregates over
+// llm_calls and tool_calls (TOOL_ROWS, the tool calls without their steps), so they agree with those views. The sums are window aggregates over
 // (session_id, turn) with one row kept per turn, not a GROUP BY, so a filter on session_id reaches
 // each source. The turn id is the first one by time on the session's own thread: `w` orders the
 // rows that have one first, by time, and its frame is the whole turn, so the sums stay whole. A
@@ -261,7 +324,7 @@ FROM (SELECT session_id, turn, first_value(turn_id) OVER w AS turn_id, min(start
     FROM llm_calls
     UNION ALL
     SELECT session_id, turn, NULL, NULL, NULL, NULL, NULL, 1, ok, NULL, NULL, NULL, NULL, NULL
-    FROM tool_calls
+    FROM (${TOOL_ROWS})
   )
   WINDOW w AS (PARTITION BY session_id, turn ORDER BY turn_id IS NULL, started_at, turn_id
     ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)) t
@@ -331,7 +394,7 @@ export const DERIVED: readonly DerivedRelation[] = [
     name: "turns",
     grain: "One row per turn: a person's prompt and everything until the next one",
     keys: ["session_id", "turn"],
-    joins: ["sessions on turns.session_id = sessions.id", "llm_calls, tool_calls, file_changes, tests, subagents on (session_id, turn)"],
+    joins: ["sessions on turns.session_id = sessions.id", "steps, llm_calls, tool_calls, file_changes, tests, subagents on (session_id, turn)"],
     columns: [
       SESSION_ID,
       { name: "turn", type: "INTEGER", desc: "Turn number, from 1. Events before the first prompt belong to turn 1" },
@@ -350,6 +413,30 @@ export const DERIVED: readonly DerivedRelation[] = [
       { name: "cost_usd", type: "REAL", desc: "Sum of llm_calls.cost_usd" },
     ],
     select: TURNS,
+  },
+  {
+    name: "steps",
+    grain: "One row per step: one model call and the tool calls it asked for, up to the next call, prompt or compaction",
+    keys: ["session_id", "step"],
+    joins: ["turns on (session_id, turn)", "tool_calls on (session_id, step)", "llm_calls on steps.llm_event_id = llm_calls.event_id"],
+    columns: [
+      SESSION_ID,
+      { name: "turn", type: "INTEGER", desc: "Turn of the step's first row: its call, else its first tool call" },
+      { name: "step", type: "INTEGER", desc: "Step number in the session, from 1, in time order" },
+      { name: "llm_event_id", type: "TEXT", desc: "The model call that opened the step (llm_calls.event_id); NULL for tool calls with no call before them since the prompt or a compaction" },
+      { name: "model", type: "TEXT", desc: "Model of that call" },
+      { name: "llm_calls", type: "INTEGER", desc: "Model calls in the step: its call and any advisor calls" },
+      { name: "tool_calls", type: "INTEGER", desc: "Tool calls in the step (rows of tool_calls)" },
+      { name: "failed_tools", type: "INTEGER", desc: "Tool calls in the step that ended with ok = 0" },
+      { name: "input_tokens", type: "INTEGER", desc: "Sum of the step's llm_calls.input_tokens; NULL when no call recorded any" },
+      { name: "output_tokens", type: "INTEGER", desc: "Sum of llm_calls.output_tokens" },
+      { name: "cache_read_tokens", type: "INTEGER", desc: "Sum of llm_calls.cache_read_tokens" },
+      { name: "cache_write_tokens", type: "INTEGER", desc: "Sum of llm_calls.cache_write_tokens" },
+      { name: "cost_usd", type: "REAL", desc: "Sum of llm_calls.cost_usd" },
+      { name: "first_ts", type: "INTEGER", desc: "Time of the step's first row: its call, else its first tool call" },
+      { name: "last_ts", type: "INTEGER", desc: "When the step's last call or tool call ended (a call's ts plus its duration; a tool call with no end, its start)" },
+    ],
+    select: STEPS,
   },
   {
     name: "llm_calls",
@@ -381,7 +468,7 @@ export const DERIVED: readonly DerivedRelation[] = [
     name: "tool_calls",
     grain: "One row per tool call: its tool.start and tool.end paired on the tool use id (calls with no id: the n-th start of a tool with its n-th end)",
     keys: ["session_id", "tool_use_id"],
-    joins: ["turns on (session_id, turn)", "file_changes, tests, subagents on (session_id, tool_use_id)", "events on start_event_id or end_event_id"],
+    joins: ["turns on (session_id, turn)", "steps on (session_id, step)", "file_changes, tests, subagents on (session_id, tool_use_id)", "events on start_event_id or end_event_id"],
     columns: [
       SESSION_ID,
       { name: "turn", type: "INTEGER", desc: "Turn of the start (of the end, for a call seen only by its end)" },
@@ -397,6 +484,8 @@ export const DERIVED: readonly DerivedRelation[] = [
       { name: "parent_id", type: "TEXT", desc: "Event that ran this call, such as a Codex code-mode cell's tool.start" },
       { name: "start_event_id", type: "TEXT", desc: "The tool.start event; NULL when only the end was captured" },
       { name: "end_event_id", type: "TEXT", desc: "The tool.end event; NULL when the call has no end" },
+      { name: "step", type: "INTEGER", desc: "Step the call is in (steps.step): that of the latest model call at or before its start, with no prompt or compaction between" },
+      { name: "llm_event_id", type: "TEXT", desc: "That model call (llm_calls.event_id); NULL when there is none" },
     ],
     select: TOOL_CALLS,
   },
@@ -464,9 +553,9 @@ export const DERIVED: readonly DerivedRelation[] = [
   },
 ];
 
-/** The statements that create the derived views, in dependency order (turns reads llm_calls and tool_calls). */
+/** The statements that create the derived views, in dependency order (turns reads llm_calls). */
 export function viewStatements(): { name: string; sql: string }[] {
-  const order = ["llm_calls", "tool_calls", "turns", "file_changes", "tests", "subagents"];
+  const order = ["llm_calls", "tool_calls", "steps", "turns", "file_changes", "tests", "subagents"];
   return order.map((name) => {
     const r = DERIVED.find((d) => d.name === name)!;
     return { name, sql: `CREATE TEMP VIEW ${r.name}(${r.columns.map((c) => c.name).join(", ")}) AS ${r.select}` };

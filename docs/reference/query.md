@@ -434,8 +434,8 @@ The index is opened read-only, with `PRAGMA query_only` on. `sql` reads only the
 with a Postgres or ClickHouse store, use `coding.sh export` or the database's own client.
 
 Besides the [tables](#tables), every query can read the [derived views](#derived-views):
-`turns`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents`. They are built from
-`events` for each query and are not stored in the index.
+`turns`, `steps`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents`. They are
+built from `events` for each query and are not stored in the index.
 
 ## `coding.sh export`
 
@@ -723,27 +723,31 @@ coding.sh sql --schema
 
 ## Derived views
 
-Every `coding.sh sql` query can also read six views built from `events`. Each is a temporary view
+Every `coding.sh sql` query can also read seven views built from `events`. Each is a temporary view
 on the query's own connection: nothing is written to the index, and they are read-only like the
 tables. `coding.sh sql --schema` lists them with their columns.
 
 They join in a chain, from a session down to what one tool call did:
 
 ```text
-sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
+sessions <- turns <- steps <- llm_calls, tool_calls <- file_changes, tests
 ```
 
 - `turns.session_id` is `sessions.id`.
-- `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents` join `turns` on
+- `steps`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents` join `turns` on
   `(session_id, turn)`.
+- `tool_calls` joins `steps` on `(session_id, step)`. `steps.llm_event_id` is the
+  `llm_calls.event_id` of the call that started the step.
 - `file_changes`, `tests` and `subagents` join the call that made them on
   `(session_id, tool_use_id)` in `tool_calls`.
 - `subagents.child_session_id` is the subagent's own session, when it has one.
-- `event_id`, `start_event_id`, `end_event_id` and `prompt_event_id` are `events.id`.
+- `event_id`, `start_event_id`, `end_event_id`, `prompt_event_id` and `llm_event_id` are
+  `events.id`.
 
 | View | One row per | Keys |
 |---|---|---|
 | `turns` | Turn: a person's prompt and everything until the next one | `session_id`, `turn` |
+| `steps` | Step: one model call and the tool calls it asked for | `session_id`, `step` |
 | `llm_calls` | Model call: an `llm.call` event, each call once | `event_id` |
 | `tool_calls` | Tool call: its `tool.start` and `tool.end` paired on the tool use id | `session_id`, `tool_use_id` |
 | `file_changes` | `file.change` event: one file one edit touched | `event_id` |
@@ -785,6 +789,22 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
   cost, or the earliest when none does.
 - `stats.usage` also folds gateway bills, nested calls and usage snapshots, so its totals can
   differ from a sum over `llm_calls`.
+- A step is one `llm_calls` row and the tool calls after it, up to the next call, a prompt that
+  starts a turn, or a `context.compact`.
+- Each tool call is in one step, placed at its start, or at its end when only the end was
+  captured.
+- The view reads the session's events in time order, on every thread. In one millisecond a prompt
+  or compaction comes first, then the call, then advisor calls, then tool calls, then the event id.
+- Tool calls with no call before them since the prompt or a compaction are a step of their own,
+  with `llm_event_id` NULL. Steps are numbered from 1 in each session.
+- An advisor call (Claude Code's `advisor`) starts no step: it counts in the step it falls in,
+  with its tokens and cost. A call `llm_calls` leaves out, such as a proxy copy, starts none either.
+- Codex writes some calls late and stamps them at their usage record, after the tool calls they
+  asked for. Those tool calls stay in the step before.
+- An ATIF trajectory from [`export trajectories`](#training-trajectories) groups tool calls the same
+  way, except that it keeps the stored order in one millisecond and keeps every copy of a call.
+- ATIF also starts a step at every `user.message` and at a reply no call carries, and it leaves out
+  tool calls with no start.
 - Durations are REAL milliseconds, as the capture stored them. A start or end worked out from a
   duration is rounded to a whole millisecond.
 - `file_changes.path` is the path as the capture recorded it. The view does not resolve it
@@ -816,6 +836,28 @@ One row per turn: a person's prompt and everything until the next one. Keys: `se
 | `cache_read_tokens` | INTEGER | Sum of llm_calls.cache_read_tokens |
 | `cache_write_tokens` | INTEGER | Sum of llm_calls.cache_write_tokens |
 | `cost_usd` | REAL | Sum of llm_calls.cost_usd |
+
+### `steps`
+
+One row per step: one model call and the tool calls it asked for, up to the next call, prompt or compaction. Keys: `session_id`, `step`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `session_id` | TEXT | The session (sessions.id) |
+| `turn` | INTEGER | Turn of the step's first row: its call, else its first tool call |
+| `step` | INTEGER | Step number in the session, from 1, in time order |
+| `llm_event_id` | TEXT | The model call that opened the step (llm_calls.event_id); NULL for tool calls with no call before them since the prompt or a compaction |
+| `model` | TEXT | Model of that call |
+| `llm_calls` | INTEGER | Model calls in the step: its call and any advisor calls |
+| `tool_calls` | INTEGER | Tool calls in the step (rows of tool_calls) |
+| `failed_tools` | INTEGER | Tool calls in the step that ended with ok = 0 |
+| `input_tokens` | INTEGER | Sum of the step's llm_calls.input_tokens; NULL when no call recorded any |
+| `output_tokens` | INTEGER | Sum of llm_calls.output_tokens |
+| `cache_read_tokens` | INTEGER | Sum of llm_calls.cache_read_tokens |
+| `cache_write_tokens` | INTEGER | Sum of llm_calls.cache_write_tokens |
+| `cost_usd` | REAL | Sum of llm_calls.cost_usd |
+| `first_ts` | INTEGER | Time of the step's first row: its call, else its first tool call |
+| `last_ts` | INTEGER | When the step's last call or tool call ended (a call's ts plus its duration; a tool call with no end, its start) |
 
 ### `llm_calls`
 
@@ -861,6 +903,8 @@ One row per tool call: its tool.start and tool.end paired on the tool use id (ca
 | `parent_id` | TEXT | Event that ran this call, such as a Codex code-mode cell's tool.start |
 | `start_event_id` | TEXT | The tool.start event; NULL when only the end was captured |
 | `end_event_id` | TEXT | The tool.end event; NULL when the call has no end |
+| `step` | INTEGER | Step the call is in (steps.step): that of the latest model call at or before its start, with no prompt or compaction between |
+| `llm_event_id` | TEXT | That model call (llm_calls.event_id); NULL when there is none |
 
 ### `file_changes`
 
