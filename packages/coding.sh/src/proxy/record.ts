@@ -20,7 +20,7 @@ import { foldSession, sessionOf, type SessionState } from "../core/sessions.ts";
 import type { BlobStore, IndexStore } from "../core/types.ts";
 import { gatewayForUrl } from "../integrations/gateway/providers.ts";
 import { type AgentEvent, SCHEMA_VERSION, type Session } from "../schema/index.ts";
-import { messagesKey, putMessages, RecentBlobs } from "./blocks.ts";
+import { messagesKey, putMessages, RecentBlobs, Skips } from "./blocks.ts";
 import { accountHash, callLineage, type Client, detectClient, type Headers, type Lineage, type Link, linkCall, ResponseSessions, upstreamAuth } from "./link.ts";
 import { type CallResult, compacted, parseRequest, type RequestInfo, type Route } from "./wire.ts";
 
@@ -67,6 +67,11 @@ export interface RecorderOptions {
   env?: NodeJS.ProcessEnv;
   /** false: store each request body whole (format 1) instead of in message blocks; for benchmarks. */
   blocks?: boolean;
+  /**
+   * Reads the index's blob delete mark (proxy/blocks.ts blobDeletesOf), so the recorder checks
+   * the blobs it skipped putting only after a gc or purge. Without it each call checks them.
+   */
+  blobDeletes?: () => Promise<string | undefined>;
   onError?: (err: Error) => void;
   /** Called with each event after it is written. */
   onEvent?: (e: AgentEvent) => void;
@@ -192,16 +197,15 @@ async function storeContent(call: CapturedCall, body: unknown, info: RequestInfo
   // them is written. Refs reach `recent` only once they are durable.
   const batch = o.blobs.batch?.();
   const blobs = batch ?? o.blobs;
-  const added: string[] = [];
-  const seen = batch ? { has: (ref: string) => recent.has(ref), add: (ref: string) => void added.push(ref) } : recent;
+  const skips = await Skips.begin(recent, o.blobDeletes, batch ? new Set() : undefined);
   const putOnce = async (text: string, ref: string) => {
-    // A ref this process remembers is confirmed: another process (purge) may have deleted it since.
-    if (seen.has(ref) && (await blobs.has([ref]))[0]) return;
+    if (skips.has(ref)) return skips.skip(ref, text);
     await blobs.put(text);
-    seen.add(ref);
+    skips.add(ref);
   };
   if (sysText && sysField) await putOnce(sysText, out.systemSha!);
   if (toolsText) await putOnce(toolsText, out.toolsSha!);
+  let request: string | undefined;
   if (body !== undefined) {
     const stored: Record<string, unknown> = { ...(red.value(body) as Record<string, unknown>) };
     hashAccount(stored);
@@ -209,18 +213,22 @@ async function storeContent(call: CapturedCall, body: unknown, info: RequestInfo
     if (toolsText && stored.tools !== undefined) stored.tools = { $blob: out.toolsSha };
     const key = o.blocks === false ? undefined : messagesKey(call.route.api, stored);
     if (key) {
-      stored[key] = await putMessages(blobs, stored[key] as unknown[], seen);
+      stored[key] = await putMessages(blobs, stored[key] as unknown[], skips);
       out.paged = true;
     }
     const doc = { v: key ? 2 : 1, provider: call.route.provider, api: call.route.api, method: call.method, path: call.path.split("?")[0], headers: pick(call.reqHeaders, REQUEST_HEADERS), body: stored };
-    out.requestRef = await blobs.put(JSON.stringify(doc));
+    request = JSON.stringify(doc);
   }
+  // One check covers every put skipped above (system prompt, tools, message blocks), and only
+  // when a gc or purge may have deleted one since (Skips.confirm).
+  await skips.confirm(blobs);
+  if (request !== undefined) out.requestRef = await blobs.put(request);
   if (call.result?.body !== undefined || call.status !== undefined) {
     const doc = { v: 1, status: call.status, headers: pick(call.resHeaders, RESPONSE_HEADERS), body: call.result?.body !== undefined ? red.value(call.result.body) : undefined };
     out.responseRef = await blobs.put(JSON.stringify(doc));
   }
   await batch?.flush();
-  for (const ref of added) recent.add(ref);
+  skips.flushed();
   return out;
 }
 

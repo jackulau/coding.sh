@@ -12,7 +12,7 @@ import { defaultConfig } from "../../src/core/config.ts";
 import { gc } from "../../src/core/gc.ts";
 import { createRedactor } from "../../src/core/redact.ts";
 import { buildSession } from "../../src/core/sessions.ts";
-import type { BlobMeta, BlobStore } from "../../src/core/types.ts";
+import type { BlobMeta, BlobStore, IndexStore } from "../../src/core/types.ts";
 import { decodeLogsJson, decodeTraceJson } from "../../src/otel/json.ts";
 import { type MapContext, mapLogs, mapTraces, mergeCallCopies, TraceSessionMap } from "../../src/otel/map.ts";
 import { isPagedRaw, pageRaw, rawBlobRefs, readableBlobs, restoreRaw, splitJsonArray, storedBlobs } from "../../src/otel/raw.ts";
@@ -164,6 +164,17 @@ class CountingBlobs extends MemoryBlobStore {
   override async put(data: Uint8Array | string, meta?: BlobMeta): Promise<string> {
     this.puts++;
     return super.put(data, meta);
+  }
+}
+
+/** A memory store counting its has() calls and the refs they ask about. */
+class HasCounting extends MemoryBlobStore {
+  calls = 0;
+  refs = 0;
+  override async has(refs: string[]): Promise<boolean[]> {
+    this.calls++;
+    this.refs += refs.length;
+    return super.has(refs);
   }
 }
 
@@ -497,6 +508,59 @@ describe("OTel model-call spans with their history in blocks", () => {
       const r = await purgeLiterals({ dbPath, blobs: view, literals: [LITERAL] });
       assert.ok(r.blobs >= 2, "the block, and the documents above it");
       // The next calls send the same first messages, so their first block hashes to the deleted ref.
+      const later = await ingest(conversation(28, { from: 25 }));
+      assert.equal(later.length, 3);
+      for (const [k, e] of later.entries()) {
+        const span = JSON.parse((await view.getText(e.blobs![0]!))!);
+        assert.equal(span.v, 0, `call ${25 + k} reads back whole`);
+        assert.equal(JSON.parse(span.span.attributes["gen_ai.input.messages"]).length, 2 * (25 + k) + 2);
+      }
+    } finally {
+      await index.close();
+    }
+  });
+
+  it("serve checks no remembered block while no gc or purge has marked the index, and without a kv one has() a request", async () => {
+    const CALLS = 100;
+    const run = async (store: IndexStore) => {
+      const blobs = new HasCounting();
+      const p = createOtlpPipeline({ store, blobs });
+      let last: AgentEvent | undefined;
+      // A request a call, as an agent exports them: each sends the whole history so far.
+      for (let n = 0; n < CALLS; n++) {
+        const { events } = await p.map("traces", decodeTraceJson(conversation(n + 1, { from: n, compactAt: CALLS })));
+        last = events.find((e) => e.payload.rawPaged === true) ?? last;
+      }
+      const span = JSON.parse((await readableBlobs(blobs).getText(last!.blobs![0]!))!);
+      assert.equal(JSON.parse(span.span.attributes["gen_ai.input.messages"]).length, 2 * (CALLS - 1) + 2, "the last call reads back whole");
+      return blobs;
+    };
+    const marked = await run(new MemoryIndexStore());
+    assert.equal(marked.refs, 0, `${marked.refs} refs checked in ${marked.calls} has() calls`);
+    const plain = await run(Object.assign(new MemoryIndexStore(), { kvGet: undefined, kvSet: undefined }));
+    assert.ok(plain.calls > 0 && plain.calls <= CALLS, `${plain.calls} has() calls for ${CALLS} requests`);
+  });
+
+  it("serve puts a block again when gc deleted it, though it remembers putting it", async () => {
+    const root = tmp();
+    const env = { CODING_SH_HOME: join(root, "home"), HOME: root };
+    const blobs = fsBlobs(join(root, "blobs"));
+    const view = readableBlobs(blobs);
+    const index = await SqliteIndexStore.open(join(root, "index.db"));
+    try {
+      const p = createOtlpPipeline({ store: index, blobs: view });
+      const ingest = async (req: unknown) => {
+        const { events } = await p.map("traces", decodeTraceJson(req));
+        await index.putEvents(events);
+        await index.upsertSession(buildSession(events));
+        return events.filter((e) => e.payload.rawPaged === true);
+      };
+      assert.ok((await ingest(conversation(25))).length >= 10);
+      // The session goes, and a gc two days on sweeps its blocks.
+      await index.deleteBefore(Date.now() + DAY);
+      const r = await gc({ index, blobs: view, config: defaultConfig(env), env, judgeCacheDir: false, lock: false, now: Date.now() + 2 * DAY });
+      assert.ok(r.blobs.deleted >= 10, `${r.blobs.deleted} blobs deleted`);
+      // The next calls send the same first messages, so their first blocks hash to deleted refs.
       const later = await ingest(conversation(28, { from: 25 }));
       assert.equal(later.length, 3);
       for (const [k, e] of later.entries()) {

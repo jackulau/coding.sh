@@ -202,9 +202,9 @@ function rebuild(e: Pick<HistoryEntry, "text">, items: readonly unknown[]): unkn
  * The v1 text of a source document (`text`: the v0 text as it would be stored,
  * already redacted), its history put as blocks through `blobs`. Undefined: keep
  * the v0 text (nothing to share, or putting it back would not give it exactly).
- * `seen` skips puts of blocks known stored (RecentBlobs), once `has` confirms them.
+ * `seen` skips puts of blocks known stored and notes them for the caller to confirm (Skips).
  */
-export async function pageRaw(text: string, blobs: Pick<BlobStore, "put" | "has">, seen?: Seen): Promise<string | undefined> {
+export async function pageRaw(text: string, blobs: Pick<BlobStore, "put">, seen?: Seen): Promise<string | undefined> {
   const kind = text.startsWith(SPAN_V0) ? "span" : text.startsWith(LOG_V0) ? "log" : undefined;
   if (!kind) return undefined;
   let doc: unknown;

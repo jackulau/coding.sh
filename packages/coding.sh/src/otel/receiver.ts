@@ -130,7 +130,7 @@ import { enrichFromEve } from "../integrations/eve/map.ts";
 import { enrichGatewaySpan } from "../integrations/gateway/otel.ts";
 import { LOG_SOURCE, type MapContext, type MapResult, mergeCallCopies, type Rehome, mapLogs, mapTraces, rehomeTarget, type SpanEnricher, SpanTree, TraceSessionMap, traceKvKey } from "./map.ts";
 import { InsertedEvents } from "./ingest-shared.ts";
-import { RecentBlobs, type Seen } from "../proxy/blocks.ts";
+import { blobDeletesOf, RecentBlobs, Skips } from "../proxy/blocks.ts";
 import { OtlpDecodeError, type ResourceLogs, type ResourceSpans } from "./model.ts";
 import { decodeLogsRequest, decodeTraceRequest, encodeExportResponse, encodeStatus, validateMessage } from "./proto.ts";
 
@@ -371,14 +371,15 @@ export function createOtlpPipeline(opts: OtlpPipelineOptions): OtlpPipeline {
   if (redactor) mapCtx.redactor = redactor;
   if (opts.enrichSpan !== false) mapCtx.enrichSpan = opts.enrichSpan ?? defaultEnricher;
   // History blocks known durable (otel/raw.ts): consecutive model calls share all but the newest.
-  // A batch's puts count once it is flushed (committed()); until then only for that batch.
+  // A batch's puts count once it is flushed (committed()); until then only for that batch. A
+  // gc or purge marks the index while it deletes blobs, and each map() reads that mark once.
   const recent = new RecentBlobs();
-  const pending = new WeakMap<BlobStore, Set<string>>();
-  const seenThrough = (into: BlobStore): Seen => {
+  const deletes = blobDeletesOf(opts.store);
+  const pending = new WeakMap<BlobStore, { refs: Set<string>; era: number }>();
+  const pendingIn = (into: BlobStore) => {
     let mine = pending.get(into);
-    if (!mine) pending.set(into, (mine = new Set()));
-    const set = mine;
-    return { has: (ref) => recent.has(ref) || set.has(ref), add: (ref) => void set.add(ref) };
+    if (!mine) pending.set(into, (mine = { refs: new Set(), era: recent.era }));
+    return mine;
   };
 
   // trace → conversation entries survive restarts in the index kv (when the
@@ -401,16 +402,16 @@ export function createOtlpPipeline(opts: OtlpPipelineOptions): OtlpPipeline {
       let mapped: MapResult;
       blobs = into ?? opts.blobs;
       // A replaced blob write (serve's metadata mode) stores nothing: nothing is known stored.
-      if (!opts.blob) {
-        mapCtx.seen = into ? seenThrough(into) : recent;
-        mapCtx.has = (refs) => blobs.has(refs);
-      }
+      const batch = into && !opts.blob ? pendingIn(into) : undefined;
+      const skips = opts.blob ? undefined : await Skips.begin(recent, deletes, batch?.refs);
+      if (skips) mapCtx.seen = skips;
       try {
         mapped = signal === "traces" ? await mapTraces(decoded as ResourceSpans[], mapCtx) : await mapLogs(decoded as ResourceLogs[], mapCtx);
+        await skips?.confirm(blobs);
+        if (batch && skips) batch.era = skips.era;
       } finally {
         blobs = opts.blobs;
         delete mapCtx.seen;
-        delete mapCtx.has;
       }
       const events = redactor ? mapped.events.map((e) => redactEventCounted(redactor, e)) : mapped.events;
       // A span mapped again replaces its stored events with the redacted copies the put stores.
@@ -429,9 +430,9 @@ export function createOtlpPipeline(opts: OtlpPipelineOptions): OtlpPipeline {
       if (rehome.length) await rehomeStored(opts.store, mapCtx.spanTree!, rehome);
     },
     committed(into) {
-      const refs = pending.get(into);
+      const batch = pending.get(into);
       pending.delete(into);
-      if (refs) for (const ref of refs) recent.add(ref);
+      if (batch) for (const ref of batch.refs) recent.add(ref, batch.era);
     },
   };
 }

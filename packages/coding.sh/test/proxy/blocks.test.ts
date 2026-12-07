@@ -10,7 +10,7 @@ import { defaultConfig } from "../../src/core/config.ts";
 import { gc } from "../../src/core/gc.ts";
 import { pricesFor } from "../../src/core/pricing.ts";
 import { createRedactor } from "../../src/core/redact.ts";
-import { BIG_BYTES, FANOUT, getMessages, HOLD_BACK, putMessages, requestBlobRefs } from "../../src/proxy/blocks.ts";
+import { BIG_BYTES, blobDeletesOf, FANOUT, getMessages, HOLD_BACK, MARK_LASTS_MS, putMessages, RecentBlobs, requestBlobRefs } from "../../src/proxy/blocks.ts";
 import { loadCall } from "../../src/proxy/calls.ts";
 import { type CapturedCall, createRecorder, storeWriter } from "../../src/proxy/record.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
@@ -67,6 +67,17 @@ function captured(n: number): CapturedCall {
     startedAt: 1_700_000_000_000 + n * 1000,
     endedAt: 1_700_000_000_500 + n * 1000,
   } as unknown as CapturedCall;
+}
+
+/** A memory store counting its has() calls and the refs they ask about. */
+class HasCounting extends MemoryBlobStore {
+  calls = 0;
+  refs = 0;
+  override async has(refs: string[]): Promise<boolean[]> {
+    this.calls++;
+    this.refs += refs.length;
+    return super.has(refs);
+  }
 }
 
 const redactor = createRedactor({ redact: defaultConfig({}).capture.redact, patterns: [], env: {} });
@@ -227,14 +238,62 @@ describe("proxy request blocks", () => {
     assert.ok(!all.includes(LITERAL), "no blob keeps it");
   });
 
-  it("a running recorder puts a block and the system prompt again when a purge in another process deleted them", async () => {
+  it("a running recorder checks no remembered blob while no gc or purge has marked the index, and without a kv one has() a call", async () => {
+    const CALLS = 100;
+    const run = async (index: MemoryIndexStore, marked: boolean) => {
+      const blobs = new HasCounting();
+      const blobDeletes = marked ? blobDeletesOf(index) : undefined;
+      const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index), ...(blobDeletes ? { blobDeletes } : {}) });
+      for (let n = 0; n < CALLS; n++) {
+        rec.record(captured(n));
+        await rec.flush();
+      }
+      const events = await index.listEvents(SESSION, { kinds: ["llm.call"] });
+      const l = await loadCall(blobs, events.at(-1)!);
+      assert.equal(JSON.stringify(l.request?.body), JSON.stringify(redactor.value(body(CALLS - 1))), "the last call reads back whole");
+      return blobs;
+    };
+    const marked = await run(new MemoryIndexStore(), true);
+    assert.equal(marked.refs, 0, `${marked.refs} refs checked in ${marked.calls} has() calls`);
+    const plain = await run(new MemoryIndexStore(), false);
+    assert.ok(plain.calls > 0 && plain.calls <= CALLS, `${plain.calls} has() calls for ${CALLS} calls`);
+  });
+
+  it("RecentBlobs forgets every ref when the delete mark changes, and trusts a mark once it has been quiet for MARK_LASTS_MS", () => {
+    const r = new RecentBlobs();
+    const t = 1_000_000;
+    assert.equal(r.synced, false);
+    assert.equal(r.sync(undefined, t), true, "no mark: nothing is deleting");
+    r.add("a", r.era, t);
+    assert.equal(r.sync(undefined, t + 1), true);
+    assert.ok(r.has("a", t + 1), "an unchanged mark keeps what it remembers");
+    const before = r.era;
+    assert.equal(r.sync("k1", t + 2), false, "a new mark: a deleter may still be deleting");
+    assert.notEqual(r.era, before);
+    assert.ok(!r.has("a", t + 2), "a new mark forgets every ref");
+    r.add("stale", before, t + 2);
+    assert.ok(!r.has("stale", t + 2), "a call from before the mark changed adds nothing");
+    r.add("b", r.era, t + 2);
+    assert.equal(r.sync("k1", t + 2 + MARK_LASTS_MS - 1), false);
+    assert.ok(r.has("b", t + 3), "the same mark keeps what it remembers while active");
+    assert.equal(r.sync("k1", t + 2 + MARK_LASTS_MS), true, "quiet once seen unchanged for MARK_LASTS_MS");
+    assert.ok(!r.has("b", t + 3), "turning quiet forgets refs put while a deleter may have run");
+    r.add("c", r.era, t + 3);
+    assert.equal(r.sync("k1", t + 3 * MARK_LASTS_MS), true);
+    assert.ok(r.has("c", t + 4));
+    assert.equal(r.sync("k2", t + 3 * MARK_LASTS_MS), false, "another deletion");
+    assert.ok(!r.has("c", t + 4));
+  });
+
+  for (const marked of [true, false]) it(`a running recorder puts a block and the system prompt again when a purge in another process deleted them (${marked ? "delete mark" : "no mark: has() each call"})`, async () => {
     const root = tmp();
     const blobs = fsBlobs(join(root, "blobs"));
     const dbPath = join(root, "index.db");
     const index = await SqliteIndexStore.open(dbPath);
     try {
       // One recorder throughout, as in a running proxy: it remembers the blobs it put (RecentBlobs).
-      const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index) });
+      const blobDeletes = marked ? blobDeletesOf(index) : undefined;
+      const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index), ...(blobDeletes ? { blobDeletes } : {}) });
       const run = async (from: number, to: number) => {
         for (let n = from; n < to; n++) {
           rec.record(captured(n));

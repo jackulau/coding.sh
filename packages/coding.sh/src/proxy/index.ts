@@ -4,6 +4,7 @@ import { pricesFor } from "../core/pricing.ts";
 import { createRedactor } from "../core/redact.ts";
 import type { BlobStore, Config, IndexStore } from "../core/types.ts";
 import type { AgentEvent } from "../schema/index.ts";
+import { blobDeletesOf } from "./blocks.ts";
 import { createRecorder, type Recorder, storeWriter } from "./record.ts";
 import { type ProxyServer, type ProxyServerOptions, startProxy } from "./server.ts";
 
@@ -33,6 +34,7 @@ export function recorderFor(o: {
   onEvent?: (e: AgentEvent) => void;
 }): Recorder {
   const cap = o.config.capture;
+  const blobDeletes = blobDeletesOf(o.index);
   return createRecorder({
     blobs: o.blobs,
     redactor: createRedactor({ redact: cap.redact, patterns: cap.redactPatterns, env: o.env ?? process.env }),
@@ -40,6 +42,7 @@ export function recorderFor(o: {
     prices: pricesFor(o.config.pricing),
     write: o.write ?? storeWriter(o.index),
     env: o.env ?? process.env,
+    ...(blobDeletes ? { blobDeletes } : {}),
     ...(o.project ? { project: o.project } : {}),
     ...(o.onError ? { onError: o.onError } : {}),
     ...(o.onEvent ? { onEvent: o.onEvent } : {}),

@@ -32,6 +32,7 @@ import { run as runGit } from "../core/git.ts";
 import type { BlobStore } from "../core/types.ts";
 import { markerLive, recordingMarkers } from "../llmcache/store.ts";
 import { storedBlobs } from "../otel/raw.ts";
+import { markDeletes } from "../proxy/blocks.ts";
 import type { AgentEvent } from "../schema/index.ts";
 import { errorText, searchableText } from "./common.ts";
 import { loadSqlite, searchIndexOk } from "./sqlite.ts";
@@ -814,8 +815,15 @@ export async function purgeLiterals(o: PurgeOptions): Promise<PurgeResult> {
         db.exec("ROLLBACK");
         throw e;
       }
-      // The rows point at the new blobs now; the old ones go.
-      for (const ref of oldRefs) await o.blobs.delete(ref);
+      // The rows point at the new blobs now; the old ones go. The delete mark has a proxy or serve
+      // that remembers putting one of them check the blobs it skipped putting (proxy/blocks.ts).
+      const setKv = db.prepare(`INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`);
+      const mark = markDeletes((key, value) => setKv.run(key, value, Date.now()));
+      for (const ref of oldRefs) {
+        await mark();
+        await o.blobs.delete(ref);
+      }
     }
 
     // ---- raw files: hook payloads not yet (or already) ingested, cached judge prompts, eval run dirs.

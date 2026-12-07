@@ -84,13 +84,11 @@ export interface MapContext {
    * the whole document in one blob, as before.
    */
   pageHistory?: boolean;
-  /** Blocks known stored, whose puts the history paging skips (proxy/blocks.ts RecentBlobs). */
-  seen?: Seen;
   /**
-   * Which refs the blob store holds, to confirm those `seen` remembers before a put is
-   * skipped (another process may have deleted one). Without it they are put again.
+   * Blocks known stored, whose puts the history paging skips and notes for the caller to
+   * confirm (proxy/blocks.ts Skips).
    */
-  has?: (refs: string[]) => Promise<boolean[]>;
+  seen?: Seen;
   /**
    * Redacts what goes into a blob before it is serialized: each string of a source
    * span or log record, or of an oversize structured value, on its own, and a
@@ -896,8 +894,7 @@ class Blobs {
     const r = this.ctx.redactor;
     const text = r ? redactBlobValue(r, v, redactionTally()) : serialize(v);
     if (page && this.ctx.pageHistory !== false) {
-      const has = this.ctx.has ?? (async (refs: string[]) => refs.map(() => false));
-      const paged = await pageRaw(text, { put: (t) => this.ctx.blob(t), has }, this.ctx.seen);
+      const paged = await pageRaw(text, { put: (t) => this.ctx.blob(t) }, this.ctx.seen);
       if (paged !== undefined) return { ref: await this.ctx.blob(paged), whole: text };
     }
     return { ref: await this.ctx.blob(text) };

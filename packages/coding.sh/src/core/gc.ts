@@ -12,7 +12,10 @@
 // reading the documents of the calls marked `requestPaged`. An OTel model
 // call's source span stores its input history the same way (otel/raw.ts): the
 // event marked `rawPaged` points at it, and its blocks are marked likewise.
-// gc reads the stored bytes, not the read view's (storedBlobs).
+// gc reads the stored bytes, not the read view's (storedBlobs). The proxy and
+// serve skip putting a block they put a few minutes ago; before gc deletes a
+// blob it sets the index's delete mark (proxy/blocks.ts markDeletes), so they
+// check those blocks against the store again.
 //
 // Safety: blobs younger than `minBlobAgeMs` are never swept, so an ingest that
 // has stored a blob but not yet committed the event referencing it is safe.
@@ -31,7 +34,7 @@ import type { BlobRef } from "../schema/index.ts";
 import type { BlobStore, Config, IndexStore } from "./types.ts";
 import { paths } from "./paths.ts";
 import { bundleBlobs, runBlobs, taskBlobs } from "../store/common.ts";
-import { requestBlobRefs } from "../proxy/blocks.ts";
+import { markDeletes, requestBlobRefs } from "../proxy/blocks.ts";
 import { rawBlobRefs, storedBlobs } from "../otel/raw.ts";
 import { gcJudgeCache, type JudgeCacheGcResult } from "../judge/cache.ts";
 import { gcLlmCache, type LlmCacheGcResult } from "../llmcache/store.ts";
@@ -196,6 +199,8 @@ async function sweepBlobs(opts: GcOptions, result: GcResult, now: number, minAge
   const statFn = statOf(blobs);
   const deleteIfOlder = (blobs as BlobStore & { deleteIfOlder?: DeleteIfOlder }).deleteIfOlder;
   const seen: { tmp?: string[] } = {};
+  const kvSet = index.kvSet;
+  const mark = markDeletes(kvSet && ((key: string, value: string) => kvSet.call(index, key, value)));
   for await (const ref of (blobs.list as ListSeeing).call(blobs, { seen })) {
     result.blobs.scanned++;
     if (referenced.has(ref)) continue;
@@ -212,6 +217,7 @@ async function sweepBlobs(opts: GcOptions, result: GcResult, now: number, minAge
     let size = s.size;
     if (!dryRun) {
       lock?.assertHeld();
+      await mark();
       if (typeof deleteIfOlder === "function") {
         // Writers outside the ingest lock (backfill, otel, eval) may re-capture it right now.
         const removed = await deleteIfOlder.call(blobs, ref, { olderThanMs: minAge, now });
