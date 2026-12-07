@@ -618,7 +618,7 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
 - Events before the first prompt belong to turn 1. An event in the same millisecond as a prompt
   belongs to the prompt's turn.
 - `turns` counts prompts, so it can differ from `stats.turns`, which counts the agent's `turn.end`
-  events.
+  events. A session with no `turn.end` counts its user messages there, copies included.
 - The viewer also starts a turn at harness text and at a new turn id, so `turns.turn` N need not
   be the viewer's turn N.
 - `session.start` and `session.end` are not part of a turn. A session with only those events has
@@ -639,7 +639,7 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
 - It leaves out the `otel-log` copy when the session also has calls from a transcript, backfill
   or store, and it leaves out replays.
 - Of the calls that share a response id, `llm_calls` keeps the first that carries tokens or a
-  cost.
+  cost, or the earliest when none does.
 - `stats.usage` also folds gateway bills, nested calls and usage snapshots, so its totals can
   differ from a sum over `llm_calls`.
 - Durations are REAL milliseconds, as the capture stored them. A start or end worked out from a
