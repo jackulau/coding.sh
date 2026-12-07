@@ -72,6 +72,8 @@ coding.sh judge label failure --where 'tool.errors>0 since:30d' --categories-fil
   replaces each label, and an unchanged session is cached.
 - A turn label goes on the prompt event that opens the turn, and counts for the turn's session.
 - It prints the count per category and the commands to run next.
+- On many sessions, add `--escalate-to <MODEL>`, a stronger model than `--model`: only the labels
+  the first model is unsure of go to it, and `--max-usd` caps both passes.
 
 To label a handful of sessions yourself instead, read each with `session_get` with `sessionId`,
 then store the labels with `score_add_batch` with `scores`: one `score_add` input per session,
