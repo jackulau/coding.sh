@@ -360,9 +360,19 @@ byte for byte.
 
 A model call's span, or a `gen_ai.client.inference.operation.details` log record, repeats the whole
 conversation in its message history (`gen_ai.input.messages`, `gen_ai.prompt` or
-`ai.prompt.messages`, as JSON text or an array). Serve stores that history in blocks of 16 messages
-shared with the calls before it, so a block of older messages is stored once. The event that holds
-such a blob has `payload.rawPaged: true`.
+`ai.prompt.messages`, as JSON text or an array). Serve and `coding.sh collector --keep-raw` store
+that history in blocks of 16 messages shared with the calls before it, so a block of older messages
+is stored once.
+
+One event marks such a blob with `payload.rawPaged: true`: the first `llm.call` mapped from the
+span, or the log record's `assistant.message`. Other events can hold the same blob without the mark,
+such as the `user.message` of a prompt held for that call. A span that maps to no `llm.call`, such
+as a gateway drain's attempt span, keeps its history whole.
+
+An older coding.sh, from before these blocks, returns such a blob as stored, with a list of blocks
+in place of the history. Its `gc` deletes those blocks, and after that no version can read the
+history back. Once serve or the collector has stored blocks, run `gc` only with that coding.sh or a
+newer one.
 
 | Status | When | Body (JSON requests) |
 |---|---|---|

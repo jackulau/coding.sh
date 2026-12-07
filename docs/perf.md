@@ -389,11 +389,17 @@ store that history the way `coding.sh proxy` stores request messages
 - The span's blob (`"v":1`) keeps the history's place and lists its blocks. Every reader gets the
   span back as it was sent, each string byte for byte. The history is stored this way only when
   that rebuild matches the text, and a store written before reads as it did.
-- Ingest skips a block it has already stored, within a request and across requests.
+- Ingest skips a block it has already stored, within a request and across requests. Before it
+  skips one, one lookup per call checks that the store still has it, since a `purge` in another
+  process may have deleted it.
 
 This covers `gen_ai.input.messages`, `gen_ai.prompt` and `ai.prompt.messages`, as JSON text or an
 array, on a model call's span and on a `gen_ai.client.inference.operation.details` log record.
 Other spans and log records, such as tool calls and `invoke_agent`, are kept whole.
+
+An older coding.sh, from before these blocks, does not read them, and its `gc` deletes them. After
+that no version can read that history back, so once blocks are stored, run `gc` only with that
+coding.sh or a newer one.
 
 [scripts/dogfood/bench-otel-history.mjs](https://github.com/jackulau/coding.sh/blob/main/scripts/dogfood/bench-otel-history.mjs)
 starts the built collector with `--keep-raw` in a temp home and sends one seeded conversation of

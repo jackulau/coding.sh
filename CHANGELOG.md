@@ -32,6 +32,7 @@ grouped by area, with links to the docs for the details.
 - **MCP.** `session_get` names a session's flagged subagents, worst first, with the costliest child and their tool errors, and folds repeated timeline rows into one row with a `repeat` count. Paging still counts every entry. ([docs](https://coding.sh/docs/mcp#tools))
 - **Work.** User fan-outs with CODING_SH_RUN_ID now stay visible in sessions, improve, refine, and work instead of being hidden as eval trials, group into one compact work item with per-state agent counts, and capture optional CODING_SH_SCOPE; eval trials tag run:trial via CODING_SH_TRIAL (filter with is:trial). ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#fan-out-runs))
 - **Capture.** `coding.sh serve` and `collector --keep-raw` store a model call's message history in blocks shared with earlier calls, not whole in each source span, and every reader still gets the span back byte for byte. A 200-call conversation's blobs took 0.96 MB instead of 5.41 MB, and ingest 1.8 s less (95% CI 1.2 to 2.3, Windows). ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/perf.md#message-history-in-blocks))
+- **Capture.** A coding.sh older than 0.1.9 does not read the message history blocks that `serve` and `collector --keep-raw` now write, and its `gc` deletes them. After that no version can read that history back, so run `gc` with 0.1.9 or newer on a store that 0.1.9 has written to. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/perf.md#message-history-in-blocks))
 
 ### Fixed
 
