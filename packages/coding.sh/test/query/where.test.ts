@@ -281,6 +281,11 @@ describe("SQL and the scan fallback agree", () => {
     const pg = Object.assign(Object.create(memory) as IndexStore, { kind: "postgres" });
     assert.throws(() => sessionMatcher(pg, p("tool:Bash").root), (e: unknown) => e instanceof QueryUnsupported && /postgres store answers --where with session keys only/.test(e.message));
     assert.throws(() => sessionMatcher(pg, p("migration").root), QueryUnsupported);
+    // file: and file.read: too, never an empty answer, and the message names them among the event keys.
+    for (const q of ["file:a.ts", "-file:a.ts", "file.read:a.ts"]) {
+      assert.throws(() => sessionMatcher(pg, p(q).root), (e: unknown) => e instanceof QueryUnsupported && /event keys \([^)]*\bfile, file\.read\)/.test(e.message), q);
+      await assert.rejects(() => findSessions(pg, p(q)), QueryUnsupported, q);
+    }
     // Session keys still work there.
     assert.deepEqual((await findSessions(pg, p("agent:codex"))).sessions.map((s) => s.id), ["s4", "s1"]);
   });

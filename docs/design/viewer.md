@@ -87,7 +87,7 @@ with the closest match.
 | level | keys |
 |---|---|
 | session | `agent model project dir branch status flag label.<criterion> score.<name> tag run bench task parent is:root is:child is:running since until duration turns tools tool.errors tokens cost cache.hit subagents compactions tests.failed` |
-| event | `kind tool ok mcp subagent.type file event.duration ttft tokens.in tokens.out event.cost error.class` + text |
+| event | `kind tool ok mcp subagent.type file file.read event.duration ttft tokens.in tokens.out event.cost error.class` + text |
 | has: | `subagents compaction tests diff error label blob` |
 
 - `status` is derived at upsert: `failed` = detector flag, failed tests, "fail" label or errored; `passed` = passing

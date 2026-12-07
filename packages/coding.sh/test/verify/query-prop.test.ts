@@ -270,6 +270,14 @@ function buildCorpus(): { sessions: Session[]; events: AgentEvent[]; scores: Sco
     ev("p08", { kind: "tool.start", payload: { tool: "mcp__linear__list", server: "linear", input: { q: "timeout" } } }),
     ev("p08", { kind: "tool.end", payload: { tool: "mcp__linear__list", ok: false, error: "timeout after 30s" }, durationMs: 31_000 }),
     ev("p08", { kind: "user.message", payload: { text: "Investigate flaky timeout" } }),
+
+    // file: and file.read: paths, relative to the event's cwd, on POSIX and Windows, and with no cwd.
+    ev("p01", { kind: "file.change", cwd: "/work/alpha", payload: { path: "src/50%_service.ts", op: "modify" } }),
+    ev("p02", { kind: "tool.start", cwd: "/work/alpha", payload: { tool: "Read", input: { file_path: "/work/alpha/docs/Deploy.md" } } }),
+    ev("p03", { kind: "file.change", cwd: "C:\\work\\beta", payload: { path: "parser\\lexer.ts", movedTo: "parser\\Lexer2.ts", op: "modify" } }),
+    ev("p07", { kind: "tool.start", cwd: "/work/alpha", payload: { tool: "view", input: { path: "./src/app.ts" } } }),
+    ev("p07", { kind: "file.change", cwd: "/work/alpha", payload: { path: "/work/alpha/src/app.ts", op: "add" } }),
+    ev("p08", { kind: "file.change", payload: { path: "a b/x.ts", op: "delete" } }),
   ];
 
   const sc = (id: string, over: Partial<Score> & Pick<Score, "target" | "targetId" | "name">): Score => ({
@@ -315,6 +323,8 @@ const TEXT_VALUES = [
   "github", "linear", "enoent", "ENOENT", "50%_missing", "typeerror", "*null*", "quota", "timeout", "denied",
   "alice", "bob", "carol", "dave", "production", "prod*", "staging", "v1.4.*", "v2.0.0",
   "tests-before-done", "proof-no-sorry", "proof-*", "run-budget", "50%_inv",
+  "src/app.ts", "app.ts", "./src/app.ts", "/work/alpha/*", "*.ts", "*.TS", "50%_service.ts", "Deploy.md", "deploy.md",
+  "C:\\work\\beta\\parser\\lexer.ts", "c:/work/beta/*", "lexer2.ts", "Lexer2.ts", "x.ts", "a b/x.ts", "/x.ts",
 ];
 
 const SPECIAL_TEXT_VALUES = [
@@ -344,7 +354,7 @@ const SESSION_COUNT_KEYS = [
 ] as const;
 
 const SESSION_USD_KEYS = ["cost", "cache.cost"] as const;
-const EVENT_TEXT_KEYS = ["kind", "tool", "mcp", "error"] as const;
+const EVENT_TEXT_KEYS = ["kind", "tool", "mcp", "error", "file", "file.read"] as const;
 const ALONE_KEYS = ["user", "env", "release"] as const;
 
 const countValGen: Gen<string> = gen.oneOf(

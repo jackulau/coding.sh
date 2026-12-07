@@ -117,6 +117,8 @@ test each hit.
 | `user` | event | User the app named (the SDKs' `trace()` user id, `langfuse.user.id`, `user.id` or `enduser.id`) | `user:alice` |
 | `env` | event | Deployment environment (`langfuse.environment` or `deployment.environment.name`) | `env:production` |
 | `release` | event | Release or app version (`langfuse.release` or `service.version`) | `release:v1.4.*` |
+| `file` | event | File the agent created, changed, moved or deleted ([file paths](#file-paths)) | `file:src/*.ts` |
+| `file.read` | event | File a read tool such as `Read` or `view` read, not a shell `cat` | `file.read:package.json` |
 
 `error` reads a failed tool call's output as well as its error. Claude Code, Codex, Cursor, OpenCode,
 pi and T3 Code keep a failed call's text in its output, so `error:TypeError` finds a Bash call that
@@ -132,6 +134,33 @@ conversation has one start event per `trace()` turn, and the session matches if 
 
 Beside other event keys they match on their own:
 `user:alice tool:Bash` is a session of alice's that ran Bash.
+
+### File paths
+
+Both keys first make each path a full path: a relative path is joined to its event's working
+directory, and every `\` becomes `/`.
+
+| Value | Matches | Example |
+|---|---|---|
+| A path that starts with `/`, `\` or a drive such as `C:\` | The whole path | `file:/work/demo/src/app.ts` |
+| Any other path | The end of the path, from a `/` | `file:app.ts` matches `/work/demo/src/app.ts`, not `/work/demo/myapp.ts` |
+| A path with `*` | As above, with `*` for any text, in any ASCII case | `file:src/*.ts` |
+
+- A path without `*` is case-sensitive. A leading `./` is dropped. `..` is kept as typed, not
+  resolved.
+- On Windows, type `\` or `/` and a drive letter in either case: `file:c:\w\a.ts` matches
+  `C:\w\a.ts`.
+- An event with no working directory keeps its relative path, so only a relative value matches it.
+- `-file:a.ts` is a session where no change touched `a.ts`. `file:a.ts tool:Edit` is a change to
+  `a.ts` that the Edit tool made.
+
+`file.read` counts a call to `Read`, `read_file`, `ReadFile`, `view`, `view_file` or `NotebookRead`,
+in any case. It reads the first of the input fields `file_path`, `filePath`, `path`,
+`absolute_path`, `absolutePath`, `AbsolutePath`, `target_file`, `targetFile` and `notebook_path`
+that holds text.
+
+`file.read` misses a shell read such as `cat` (how Codex reads files), Gemini CLI's
+`read_many_files`, a tool with another name, and an input too long to keep, which moves to a blob.
 
 ### has, is, sort and limit
 
@@ -197,6 +226,8 @@ answers 400 with `reason`, `offset` and `next`, and the viewer shows the error u
 On the SQLite index a query becomes one SQL statement, with every value bound as a parameter.
 `kind`, `tool`, `ok`, `mcp`, `event.duration` and `error` read indexes. Bare words read every
 candidate event, so pair them with an indexed key (`kind:tool.end timeout`) on a large store.
+
+`file` and `file.read` find events through the `kind` and `tool` indexes, then work out each path.
 
 The Postgres and ClickHouse store plugins run every session and event key, `has:`, `is:`, bare words,
 `sort:`, `limit:` and `--facets` in their own database, except `invariant:` and `is:violating` (which

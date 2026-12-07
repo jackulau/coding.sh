@@ -61,6 +61,20 @@ const slashed = (x: string) => `replaceAll(${x}, '\\\\', '/')`;
 const claudeRepo = (x: string) => `if(match(${slashed(x)}, '(?s).+/[.]claude/worktrees/.'), substring(${x}, 1, position(${slashed(x)}, '/.claude/worktrees/') - 1), NULL)`;
 const groupPath = `coalesce(${MAIN}, ${claudeRepo(DIR)})`;
 const groupName = `multiIf(isNotNull(${MAIN}), ${base(MAIN)}, isNotNull(${claudeRepo(DIR)}), ${base(claudeRepo(DIR))}, match(${slashed(DIR)}, '(?s)/[.]t3/worktrees/.+/.'), extract(${slashed(DIR)}, '/[.]t3/worktrees/([^/]*)/'), match(${slashed(DIR)}, '(?s)/[.]codex/worktrees/.+/.'), extract(${slashed(DIR)}, '/[.]codex/worktrees/[^/]*/([^/]*)'), ${base(DIR)})`;
+/** coding.sh's pathSpelling: / for every \, and an upper-case drive letter (c:/w is C:/w). */
+const spelled = (x: string) => `if(match(${slashed(x)}, '^[a-z]:(/|$)'), concat(upper(substring(${slashed(x)}, 1, 1)), substring(${slashed(x)}, 2)), ${slashed(x)})`;
+/**
+ * coding.sh's fullFilePath of `path` and the event's cwd: an absolute path as it is, a relative one
+ * (less a leading ./) after the cwd. ClickHouse works out a repeated expression once.
+ */
+const fullPath = (path: string): string => {
+  const p = spelled(path);
+  const rel = `if(startsWith(${p}, './'), substring(${p}, 3), ${p})`;
+  return `multiIf(ifNull(${path}, '') = '', NULL, match(${p}, '^(/|[A-Za-z]:(/|$))'), ${p}, ifNull(cwd, '') = '', ${rel}, concat(replaceRegexpOne(${spelled("cwd")}, '/+$', ''), '/', ${rel}))`;
+};
+/** Tools that read the one file their input names, and the input fields that name it (coding.sh's FILE_READ_TOOLS, FILE_READ_FIELDS). */
+const READ_TOOLS = ["read", "view", "read_file", "readfile", "view_file", "notebookread"];
+const READ_FIELDS = ["file_path", "filePath", "path", "absolute_path", "absolutePath", "AbsolutePath", "target_file", "targetFile", "notebook_path"];
 const tokens = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"].map((k) => `ifNull(${stat(`usage.${k}`)}, 0)`).join(" + ");
 
 /**
@@ -126,7 +140,20 @@ export const KEY_SQL: Record<string, string[]> = {
   user: ["user", "userId"].map((f) => `if(kind = 'session.start', ${jstr("payload", f)}, NULL)`),
   env: [`if(kind = 'session.start', ${jstr("payload", "environment")}, NULL)`],
   release: [`if(kind = 'session.start', ${jstr("payload", "release")}, NULL)`],
+  // Full paths, compared by pathSql: a file change's path or where it moved the file, and the file a read tool read.
+  file: ["path", "movedTo"].map((f) => `if(kind = 'file.change', ${fullPath(jstr("payload", f))}, NULL)`),
+  "file.read": [`if(kind = 'tool.start' AND lower(ifNull(tool, '')) IN (${READ_TOOLS.map((t) => `'${t}'`).join(", ")}), ${fullPath(`coalesce(${READ_FIELDS.map((f) => jstr("payload", `input.${f}`)).join(", ")})`)}, NULL)`],
 };
+/** Keys over full file paths: an absolute value matches the whole path, a relative one its end after a / (pathSql). */
+const PATH_KEYS = new Set(["file", "file.read"]);
+const isAbsolutePath = (p: string): boolean => p.startsWith("/") || /^[A-Za-z]:(?:\/|$)/.test(p);
+/** coding.sh's pathPattern: the value's pieces between wildcards, less a leading ./ when relative. */
+function pathPattern(v: Value): { absolute: boolean; parts: string[] } {
+  const parts = v.kind === "glob" ? [...(v.parts ?? v.raw.split("*"))] : [v.raw];
+  const absolute = isAbsolutePath(parts[0]!);
+  if (!absolute && parts[0]!.startsWith("./")) parts[0] = parts[0]!.slice(2);
+  return { absolute, parts };
+}
 /** Facet value when it differs from the key's first expression. */
 const FACET_SQL: Record<string, string> = { repo: groupName };
 
@@ -205,8 +232,20 @@ class Compiler {
     return name === "trial" ? chTrialSql((t) => this.table(t)) : IS_SQL[name]!;
   }
 
+  /** A path value against a full path, as coding.sh's compiler: exact text is case-sensitive, `*` folds ASCII case. */
+  private pathSql(v: Value, expr: string): string {
+    const { absolute, parts } = pathPattern(v);
+    if (v.kind === "glob") {
+      const pattern = parts.map(esc).join("%");
+      return absolute ? `lower(${expr}) LIKE ${this.bind("String", asciiLower(pattern))}` : `lower(concat('/', ${expr})) LIKE ${this.bind("String", asciiLower(`%/${pattern}`))}`;
+    }
+    if (absolute) return `${expr} = ${this.bind("String", parts[0]!)}`;
+    return `endsWith(concat('/', ${expr}), ${this.bind("String", `/${parts[0]!}`)})`;
+  }
+
   private valueSql(def: KeyDef, c: Cmp, v: Value, expr: string): string {
     if (def.type === "text") {
+      if (PATH_KEYS.has(c.key)) return this.pathSql(v, expr);
       const p = def.multi?.prefix ?? "";
       // lower() folds ASCII only, as SQLite's LIKE does.
       if (def.match === "contains") return `lower(${expr}) LIKE ${this.bind("String", asciiLower(`%${likePattern(v)}%`))}`;
