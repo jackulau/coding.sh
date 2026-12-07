@@ -50,6 +50,7 @@ import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, list, num, queryCliError, readIngest, str, withContext } from "../common.ts";
 import { cliCommand, envLine, envRef } from "../next-steps.ts";
+import { checkCommands, checkQueue, openQueue, type CheckPlan } from "./judge-agreement.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -415,15 +416,22 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     }
 
     const abstained = counts.get(ABSTAINED) ?? 0;
-    const steps = [
-      { label: "Count the labels by model:", command: cliCommand(env, ["sql", byModelSql(plan.name, plan.grain)]) },
-      { label: "Check labels by hand:", command: cliCommand(env, ["score", "list", "--name", plan.name, "--source", "judge"]) },
+    // A check already under way (a review queue for this label with items left) goes on; otherwise a new one.
+    const open = plan.grain === "session" ? await openQueue(ctx.index, plan.name) : undefined;
+    const check: CheckPlan = { name: plan.name, grain: plan.grain, categories: plan.categories, config: config !== undefined, queue: await checkQueue(ctx.index, plan.name) };
+    if (open !== undefined) check.open = open;
+    const steps: { label: string; commands: string[] }[] = [
+      { label: "Count the labels by model:", commands: [cliCommand(env, ["sql", byModelSql(plan.name, plan.grain)])] },
+      {
+        label: open !== undefined ? `Check the labels against your own before you trust the counts: label the rest of the ${open} queue, then compare:` : `Check the labels against your own before you trust the counts: label a sample by hand, the same number from each category, then compare:`,
+        commands: checkCommands(env, check),
+      },
     ];
     // The most common category as a --where clause: the sessions with it, or with a turn that has it.
     const top = [...counts].filter(([k, n]) => k !== ABSTAINED && n > 0).sort((a, b) => b[1] - a[1])[0]?.[0];
-    if (top !== undefined) steps.push({ label: `List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`, command: cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")]) });
-    steps.push({ label: "Sessions, failures and cost per label over the last 30 days:", command: cliCommand(env, ["stats", "--by", `score:${plan.name}@judge`]) });
-    const next = steps.map((st) => st.command);
+    if (top !== undefined) steps.push({ label: `List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`, commands: [cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")])] });
+    steps.push({ label: "Sessions, failures and cost per label over the last 30 days:", commands: [cliCommand(env, ["stats", "--by", `score:${plan.name}@judge`])] });
+    const next = steps.flatMap((st) => st.commands);
     if (out.json) {
       out.data({
         name: plan.name,
@@ -455,7 +463,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         out.print("");
         for (const st of steps) {
           out.print(st.label);
-          out.print(`  ${st.command}`);
+          for (const cmd of st.commands) out.print(`  ${cmd}`);
         }
       }
     }

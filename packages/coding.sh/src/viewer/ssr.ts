@@ -9,7 +9,7 @@ import type { Session } from "../schema/index.ts";
 export const BOOT_LIST_PATHS = [
   "/api/sessions?scope=top&limit=50",
   "/api/stats?scope=top",
-  "/api/facets?scope=top&keys=agent%2Cmodel%2Crepo%2Cbranch%2Cflag&limit=40",
+  "/api/facets?scope=top&keys=agent%2Cmodel%2Crepo%2Cbranch%2Cflag&limit=40&scores=4",
   "/api/facets?scope=top&keys=tool%2Cmcp%2Ckind&limit=40",
   "/api/where",
 ] as const;

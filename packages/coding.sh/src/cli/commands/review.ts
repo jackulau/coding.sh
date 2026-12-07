@@ -1,4 +1,4 @@
-// coding.sh review create <queue> --where <q> --config <name>[,<name>...] [--sample n] [--assign <name>]
+// coding.sh review create <queue> --where <q> --config <name>[,<name>...] [--sample n [--stratify <label>]] [--assign <name>]
 //                  | list | status <queue> | next <queue> | done <queue> <item> <value>|<name>=<value>... | skip <queue> <item>
 //
 // A review queue (src/scores/review.ts): the sessions a query matched, scored by hand one at
@@ -79,17 +79,26 @@ async function create(c: CommandContext): Promise<number> {
   for (const cfg of rawConfigs) if (!configs.includes(cfg)) configs.push(cfg);
   if (!configs.length) throw new UsageError("--config is required: one or more score configs every item is scored with (coding.sh score configs)", { reason: "missing_value" });
   const sample = positiveInt(c.flags.sample, "sample");
+  const stratify = str(c.flags.stratify)?.trim();
+  if (c.flags.stratify !== undefined && !stratify) throw new UsageError("--stratify needs the name of a judge label, e.g. --stratify task-type", { reason: "missing_value" });
+  if (stratify !== undefined && sample === undefined) throw new UsageError("--stratify needs --sample <n>: how many sessions to pick across the label's categories", { reason: "missing_value" });
   const assign = str(c.flags.assign);
   if (assign !== undefined && !assign.trim()) throw new UsageError("--assign needs a name", { reason: "missing_value" });
   return withContext(c, async (ctx) => {
-    const r = await createQueue(ctx.index, { name, where, configs, sample, assign: assign?.trim() }).catch(fail(where.trim(), configs[0], c.env));
+    const r = await createQueue(ctx.index, { name, where, configs, sample, stratify, assign: assign?.trim() }).catch(fail(where.trim(), configs[0], c.env));
     if (out.json) {
-      out.data({ queue: r.queue, total: r.items.length, matched: r.matched });
+      out.data(r.strata ? { queue: r.queue, total: r.items.length, matched: r.matched, strata: r.strata } : { queue: r.queue, total: r.items.length, matched: r.matched });
       return 0;
     }
     const of = r.items.length < r.matched ? ` (of ${r.matched} matching)` : "";
     const cfgLabel = r.queue.configs ? r.queue.configs.join(", ") : r.queue.config;
     out.ok(`Made review queue ${r.queue.name}: ${plural(r.items.length, "session")}${of}, scored with ${cfgLabel}${assign ? `, for ${assign.trim()}` : ""}`);
+    if (r.strata) {
+      const st = r.strata;
+      out.print(`  By the judge's ${st.label}: ${Object.entries(st.categories).map(([k, v]) => `${k} ${v.picked} of ${v.matched}`).join(", ")}`);
+      const left = [st.abstained ? `${st.abstained} the judge abstained on` : "", st.unlabelled ? `${plural(st.unlabelled, "session")} without the label` : ""].filter(Boolean);
+      if (left.length) out.note(`Left out: ${left.join(", ")}`);
+    }
     out.next("Review the first one", `coding.sh review next ${r.queue.name}`);
     return 0;
   });

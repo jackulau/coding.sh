@@ -1480,6 +1480,10 @@ coding.sh review status flagged     # flagged: 1 done, 1 skipped, 18 pending of 
 coding.sh review list
 ```
 
+`--stratify <label>` with `--sample` splits the sample across the categories of a `judge label`
+label, the same number from each where a category has enough sessions. It is how you
+[check a label against your own](#checking-a-label-against-your-own).
+
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
 item done with that score's id. An item is its number or its session id. `coding.sh ui` and
@@ -1586,11 +1590,12 @@ coding.sh judge label outcome --where 'agent:codex' --grain turn --categories do
   --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1
 ```
 
-The second command prints counts per category, then four commands to run next. The third lists
-the sessions with the most common label. The fourth gives sessions, failures and cost per label,
-one row each with its trend ([Count by a score](../reference/query.md#count-by-a-score)). Here it
-is run with `--provider mock` on two sessions; the mock answers the first category. Each printed
-command is quoted for your shell, so in sh the SQL's own single quotes are written `'\''`:
+The second command prints counts per category, then the commands to run next: SQL that counts
+the labels by model, the steps to [check the labels against your own](#checking-a-label-against-your-own),
+the sessions with the most common label, and sessions, failures and cost per label, one row each
+with its trend ([Count by a score](../reference/query.md#count-by-a-score)). Here it is run with
+`--provider mock` on two sessions; the mock answers the first category. Each printed command is
+quoted for your shell, so in sh the SQL's own single quotes are written `'\''`:
 
 ```text
 Labelled 2 sessions as task-type: 2 model calls, 0 cached, $0.0000 of $2.00
@@ -1602,8 +1607,11 @@ Labelled 2 sessions as task-type: 2 model calls, 0 cached, $0.0000 of $2.00
 
 Count the labels by model:
   coding.sh sql 'SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = '\''session'\'' AND s.name = '\''task-type'\'' AND s.source = '\''judge'\'' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2'
-Check labels by hand:
-  coding.sh score list --name task-type --source judge
+Check the labels against your own before you trust the counts: label a sample by hand, the same number from each category, then compare:
+  coding.sh score config task-type --type categorical --categories bug,feature,refactor,question,abstained
+  coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+  coding.sh review next task-type-check
+  coding.sh judge agreement task-type
 List the sessions labelled bug:
   coding.sh sessions --where score.task-type@judge:bug
 Sessions, failures and cost per label over the last 30 days:
@@ -1681,6 +1689,131 @@ coding.sh sql "SELECT target_id, comment FROM scores WHERE name = 'task-type' AN
 ```
 
 All flags are in the [CLI reference](../reference/cli.md#codingsh-judge-label).
+
+### Checking a label against your own
+
+Counts by a model's label are only as good as the labels. Before you trust them, label a sample by
+hand and compare with `judge agreement`. It reads the labels `judge label` stored (source `judge`)
+and the labels people gave under the same name (source `human`, from `review done` or `score add`),
+on the items that have both.
+
+```sh
+coding.sh judge agreement task-type
+coding.sh score config task-type --type categorical --categories bug,feature,question,abstained
+coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+coding.sh review next task-type-check
+coding.sh judge agreement task-type
+```
+
+The examples below ran on a throwaway store of 40 sessions, labelled by `judge label --provider
+mock`, with the person's labels given through `review done`. Before anyone has labelled a session,
+`judge agreement` says so and prints the steps, then exits 1:
+
+```text
+No one has labelled any of the 40 sessions the judge labelled as task-type.
+
+  Label a sample of sessions by hand, the same number from each of the judge's categories, then compare:
+    coding.sh score config task-type --type categorical --categories bug,feature,question,abstained
+    coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+    coding.sh review next task-type-check
+    coding.sh judge agreement task-type
+```
+
+`review create --stratify task-type` takes the same number of sessions from each of the judge's
+categories, so a rare category gets enough to measure. A category with fewer sessions than its share
+gives all it has, and the rest goes to the others. The queue shows the session, not the judge's
+label:
+
+```text
+✓ Made review queue task-type-check: 30 sessions (of 40 matching), scored with task-type
+  By the judge's task-type: bug 11 of 20, feature 11 of 12, question 8 of 8
+
+  Review the first one:
+    coding.sh review next task-type-check
+```
+
+While the queue has items left, `judge agreement` and `judge label` point at `review next` on it
+instead of making another. With the 30 labelled, the report reads:
+
+```text
+Agreement on task-type, by session: 30 compared of 40 judged, 1 person
+  agreement  72%
+  kappa      0.54 (95% CI 0.33 to 0.75)
+  Weighted: each item counts JUDGED / JUDGE times, so the numbers stand for every item the judge labelled.
+
+CATEGORY  JUDGED  JUDGE  PERSON  PRECISION  RECALL
+bug       20      11     12      91%        89%
+feature   12      11     13      64%        53%
+question  8       8      5       38%        58%
+
+Confused most (the judge said, a person said):
+  question -> feature    5  e.g. session 06b689f6
+  feature -> bug         2  e.g. session 93aadd36
+  feature -> question    2  e.g. session 47be1835
+  bug -> feature         1  e.g. session 6f47c2a3
+
+✗ Not trusted: kappa 0.54 is below 0.6; the counts by label are not yet a stand-in for yours
+  Confused most: feature and question (7), bug and feature (3). Merge each pair into one category, or sharpen their definitions in the categories file.
+
+  Read the sessions the judge called question and a person called feature:
+    coding.sh sessions --where 'score.task-type@judge:question score.task-type@human:feature'
+
+  Then sharpen the definitions in a categories file (judge discover --json writes one) and label again:
+    coding.sh judge label task-type --where '<QUERY>' --categories-file categories.json --max-usd 1
+```
+
+How to read it:
+
+- `agreement` is the share of compared items where the judge and the person gave the same category.
+- `kappa` is Cohen's kappa over every category: agreement corrected for what chance would give.
+  The CI is a percentile bootstrap of 2,000 resamples; with no disagreement, an exact lower bound.
+- `JUDGED` counts the judge's labels in scope, `JUDGE` and `PERSON` the compared items each put in
+  the category.
+- Precision is the share of the judge's items in a category that the person put there too. Recall
+  is the share of the person's items in a category that the judge found. The person is the truth.
+
+When the sample takes more from some categories than their share, as a stratified one does, each
+compared item stands for `JUDGED / JUDGE` items of its judge category. Agreement, kappa and recall
+are weighted that way, and the bootstrap resamples within each category, so the numbers estimate
+the whole labelled set. With every item compared, or a plain random sample, the weights are equal
+and the line is not printed.
+
+The verdict uses the same thresholds as `judge calibrate`:
+
+- **Too few to tell** when fewer than `--min-n` items (default 20) have both labels.
+- **Can't tell** when kappa is undefined: the judge and the people each used one category only.
+- **Not trusted** when kappa is below `--threshold` (default 0.6).
+- **Trusted** otherwise. When the CI's lower bound is below the threshold, a line says to label
+  more items to tighten it.
+
+The command exits 0 only when the label is trusted, so a script can gate on it.
+
+When kappa is low, the report names the pairs of categories confused most, either way round, and
+the sessions behind the top pair. Read a few. Two categories the person can't tell apart either
+should be one. Otherwise write a one-line definition of each in a categories file, label again with
+`--categories-file`, and compare again; the rerun replaces the judge's labels.
+
+Some labels are left out, and the report says which:
+
+- **Several people.** Each person's latest label on an item counts, then the most common value. A tie
+  between people is left out.
+- **Abstained.** An item the judge abstained on is left out and counted apart, as is one every
+  person marked `abstained`.
+- **Values the judge never gave.** A person's category that is not one of the judge's counts as a
+  disagreement and is listed, so you can add it to the categories.
+- **No judge label.** A person's label on an item the judge did not label is left out.
+
+`--where` compares only the sessions a [query](../reference/query.md) matches, for example one
+agent. `--grain turn` compares turn labels, which target each turn's prompt event. A review queue
+holds sessions, so for turns the steps print a SQL query that picks the same number of turns from
+each category, and `score add event:<EVENT>` for each label. The command needs a store that keeps
+scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
+
+`--json` prints the report: `judged`, `n`, `people`, `agreement`, `kappa` and `kappaCI`, one entry
+per category with `precision` and `recall`, the confusion pairs with up to three example ids each,
+`verdict` and `reasons`. Fields with nothing to report are left out: `weighted`, `outside`,
+`abstained`, `excluded` and `confused`. `next` holds the printed commands when there are any. All
+flags are in the [CLI reference](../reference/cli.md#codingsh-judge-agreement).
 
 ## Judges
 
