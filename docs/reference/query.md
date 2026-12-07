@@ -554,6 +554,26 @@ says when to use it, with worked queries that join the views.
 A write, a syntax error or a timeout is a tool error whose reason is `read_only`, `sql_error` or
 `timeout`.
 
+### Saved queries
+
+Keep a query you run often under a name, with a `:name` placeholder for each value that changes.
+
+```sh
+coding.sh sql --save session-tools "select tool, count(*) as calls from tool_calls where session_id = :session group by tool"
+coding.sh sql --run session-tools --param session=<ID>
+coding.sh sql --saved
+coding.sh sql --rm session-tools
+```
+
+- A name is 1 to 64 letters, digits, `-`, `_` and `.`. Saving a name that exists replaces its query.
+- `--save` refuses a query that writes, with exit 2. `--run` checks the saved query again.
+- Each placeholder needs a `--param`. A missing one, or one the query has no placeholder for,
+  exits 2. Name placeholders with a colon: `?`, `@name` and `$name` are refused.
+- SQLite binds the values; they are never pasted into the query text. A plain decimal number such
+  as `5` binds as a number, anything else as text.
+- An unknown name exits 1 and lists the saved queries. They live in the index, in the
+  `saved_queries` table.
+
 ## `coding.sh export`
 
 Streams sessions, events, labels or scores as JSONL (the default) or CSV to stdout or `--out <file>`.

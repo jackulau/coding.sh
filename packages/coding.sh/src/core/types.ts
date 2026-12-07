@@ -199,6 +199,19 @@ export interface SavedView {
 }
 
 /**
+ * A saved read-only SQL query (src/query/saved-sql.ts): `sql --save <name>`, run again with
+ * `sql --run <name>`, its :name placeholders bound from --param. Name: 1 to 64 letters, digits, - _ and .
+ */
+export interface SavedQuery {
+  name: string;
+  /** One SELECT or WITH statement, as typed (trimmed). */
+  sql: string;
+  /** Epoch ms. */
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
  * A review queue (src/scores/review.ts): the sessions a --where query matched when it was
  * made, to be scored by hand one at a time with the score config named `config`.
  * Name: 1 to 64 letters, digits, - _ and .
@@ -603,6 +616,14 @@ export interface IndexStore {
   putView?(view: SavedView): Promise<void>;
   listViews?(): Promise<SavedView[]>;
   deleteView?(name: string): Promise<boolean>;
+
+  /**
+   * Saved SQL queries (src/query/saved-sql.ts). putSavedQuery upserts by name and writes the
+   * query as given; listSavedQueries is sorted by name; deleteSavedQuery says whether one was there.
+   */
+  putSavedQuery?(query: SavedQuery): Promise<void>;
+  listSavedQueries?(): Promise<SavedQuery[]>;
+  deleteSavedQuery?(name: string): Promise<boolean>;
 
   /**
    * Review queues (src/scores/review.ts). createReviewQueue writes a queue and its items
