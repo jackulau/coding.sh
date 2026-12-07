@@ -389,9 +389,13 @@ store that history the way `coding.sh proxy` stores request messages
 - The span's blob (`"v":1`) keeps the history's place and lists its blocks. Every reader gets the
   span back as it was sent, each string byte for byte. The history is stored this way only when
   that rebuild matches the text, and a store written before reads as it did.
-- Ingest skips a block it has already stored, within a request and across requests. Before it
-  skips one, one lookup per call checks that the store still has it, since a `purge` in another
-  process may have deleted it.
+- Ingest remembers the blocks it has stored, within a request and across requests, and skips them
+  without asking the store.
+- `gc` and `purge` set a delete mark in the index before they delete blobs, and renew it while
+  they run. Ingest reads the mark once per request.
+- A new mark makes ingest forget the blocks it remembers. For 5 minutes after it first sees the
+  mark, one lookup per request checks the blocks it skips. An index store without a key-value
+  table gets that lookup on every request.
 
 This covers `gen_ai.input.messages`, `gen_ai.prompt` and `ai.prompt.messages`, as JSON text or an
 array, on a model call's span and on a `gen_ai.client.inference.operation.details` log record.
