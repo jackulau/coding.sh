@@ -10,6 +10,7 @@
 //  - pairwise judge           → {"winner": "tie"} (it never picks a side)
 //  - judge panel member       → {"score": 10 or 1, "reason"} (a 1-10 score)
 //  - verifier cross-check     → {"valid", "reason"} (eval crosscheck)
+//  - label                    → {"category", "reason"}: the first category offered (judge label)
 //
 // Its name and model are "mock", so its judge versions never collide with (or
 // inherit calibration from) a real model's.
@@ -27,6 +28,14 @@ const REASON = 'mock verdict (provider "mock": no model was called)';
 function wants(schema: Record<string, unknown> | undefined, prop: string): boolean {
   const props = schema?.properties;
   return !!props && typeof props === "object" && prop in props;
+}
+
+/** The first value of the schema's category enum, or "" when it lists none. */
+function firstCategory(schema: Record<string, unknown> | undefined): string {
+  const props = schema?.properties;
+  const cat = props && typeof props === "object" ? (props as Record<string, unknown>).category : undefined;
+  const values = cat && typeof cat === "object" ? (cat as Record<string, unknown>).enum : undefined;
+  return Array.isArray(values) && typeof values[0] === "string" ? values[0] : "";
 }
 
 /** Question ids from a batched checklist prompt (`- [id] question`). Unknown extras are ignored by the parser. */
@@ -50,6 +59,7 @@ export function mockProvider(opts: MockProviderOpts = {}): ChatProvider {
       else if (wants(req.jsonSchema, "winner")) body = { winner: "tie", reason: REASON };
       else if (wants(req.jsonSchema, "answer")) body = { answer, explanation: REASON, citations: [] };
       else if (wants(req.jsonSchema, "valid")) body = { valid: yes, reason: REASON };
+      else if (wants(req.jsonSchema, "category")) body = { category: firstCategory(req.jsonSchema), reason: REASON };
       else if (wants(req.jsonSchema, "score") && !wants(req.jsonSchema, "pass")) body = { score: yes ? 10 : 1, reason: REASON };
       else body = { score: yes ? 1 : 0, pass: yes, reason: REASON, citations: [] };
       return { text: JSON.stringify(body), model: "mock", stopReason: "end_turn" };
