@@ -119,6 +119,11 @@ export class SqlFailed extends Error {
   }
 }
 
+/** True when the SQLite error is a refused write: the read-only connection, query_only, or a write to a view. */
+export function refusedWrite(e: SqlFailed): boolean {
+  return /readonly|read-only|query_only|not authorized|because it is a view/i.test(e.message);
+}
+
 // CommonJS source for the query child (`node -e`): works from src/ and from the bundled dist/ alike.
 // The job arrives as JSON on stdin; the answer leaves as one JSON line on stdout.
 const CHILD = `
@@ -180,21 +185,26 @@ export function runUnchecked(path: string, sql: string, o: SqlOptions): Promise<
     let out = "";
     let err = "";
     let settled = false;
+    let timedOut = false;
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       fn();
     };
+    // A timeout settles once the killed child has exited: on Windows, opening the index while it
+    // still maps the WAL index fails with "disk I/O error". The cap keeps a stuck exit from hanging.
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGKILL");
-      finish(() => reject(new SqlTimeout(o.timeoutMs)));
+      setTimeout(() => finish(() => reject(new SqlTimeout(o.timeoutMs))), 2000).unref();
     }, o.timeoutMs);
     child.stdout.setEncoding("utf8").on("data", (d: string) => (out += d));
     child.stderr.setEncoding("utf8").on("data", (d: string) => (err += d));
     child.once("error", (e) => finish(() => reject(new SqlFailed(e.message))));
     child.once("close", (code) =>
       finish(() => {
+        if (timedOut) return reject(new SqlTimeout(o.timeoutMs));
         let m: (SqlResult & { error?: string }) | undefined;
         try {
           m = JSON.parse(out) as SqlResult & { error?: string };

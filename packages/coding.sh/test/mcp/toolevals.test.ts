@@ -50,7 +50,7 @@ describe("tool evals against the coding.sh MCP server", () => {
     const target = cfg.targets.get(TARGET) as McpTarget;
     const env = { HOME: join(root, "home"), CODING_SH_HOME: join(root, "surface-data") };
     const s = await measureSurface({ ...target, env }, { name: "base" }, { cwd: root });
-    assert.equal(s.items.length, 27);
+    assert.equal(s.items.length, 28);
     // Every tool definition (name, description, input + output schema) costs context in every turn.
     // 24 KB for 13 tools; harness_compare (the 14th) adds about 1.3 KB, exp_session_summary and
     // exp_session_note about 1.9 KB together. The where query on sessions_list, search and usage
@@ -102,7 +102,9 @@ describe("tool evals against the coding.sh MCP server", () => {
     // experiment text paid for it.
     // sessions_list's where (`invariant`, `is:violating`) and score_list's `by` add 84 bytes; shorter usage baseline, benchmarks metric/anchor and eval_from_session verifier text paid for them.
     // sessions_list's where event keys file and file.read add 14 bytes.
-    assert.ok(s.surfaceBytes < 45_050, `surface is ${s.surfaceBytes} bytes`);
+    // sql (the 28th: one read-only query on the index and its derived views, for the questions no
+    // other tool answers, in place of a tool per question) adds about 1.1 KB, 0.37 KB of it descriptions.
+    assert.ok(s.surfaceBytes < 46_150, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);
   });

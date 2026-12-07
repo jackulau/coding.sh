@@ -13,6 +13,7 @@ const TOOLS: [string, string][] = [
   ["session_get", "Session digest: turns, violations, up to 5 flagged subagents worst first, and a folded timeline of prompts, replies, tool and model calls. View: coding.sh steer or handoff."],
   ["session_replay", "A session as numbered steps, with the files as of any step, and a step's or a range's diff. With fork, a step's model call sent again with changed files."],
   ["search", "Full-text search over prompts, replies and tool input/output across all sessions. Takes where too."],
+  ["sql", "Read-only SQL on the index and its views; schema: true lists them."],
   ["failures", "The raw data behind improve: flagged sessions, frequent tool errors, prompts where the user pushed back."],
   ["latency", "Model-call p50/p95 and time to first token, plus the slowest tools and calls."],
   ["usage", "Tokens and cost by day, agent, model or repo, with the most expensive sessions. Takes where too."],
@@ -30,8 +31,8 @@ const TOOLS: [string, string][] = [
   ["score_list", "Typed scores on sessions, events, cases and runs, newest first, with target, name, source and by filters."],
   ["score_add", "Score a session, event, case or run: a number, true or false, or a category. Scoring the same thing again replaces it."],
   ["score_add_batch", "Store up to 100 scores in one call, each checked as score_add checks one. If one is invalid, none is stored."],
-  ["work", "What needs you across agents, as coding.sh work --json gives it: each item with its reason, next step, phases and supersededBy, paged with limit and cursor, and the index's age. With all, running and done items too. With id (a work id, a prefix of one, or a session id), the one item coding.sh work show names."],
-  ["status", "Health of coding.sh: version, available update, the store URL with any password shown as ***, recent captures, pending spool, last error, the index's age (index.updatedAt, index.ageMs), 5h and weekly plan usage. Its work field holds what needs you (coding.sh work): the count per bucket and the top 5 items, each with a reason and a next step; coding.sh work --json lists the rest."],
+  ["work", "What needs you across agents, as coding.sh work --json gives it: each item with its reason, next step, phases and supersededBy, paged with limit and cursor, and the index's age. With all, running and done items too. With id (a work id, its prefix or a session id), the one item coding.sh work show names."],
+  ["status", "Health of coding.sh: version, available update, the store URL with any password shown as ***, recent captures, pending spool, last error, the index's age, 5h and weekly plan usage. Its work field holds what needs you: the count per bucket and the top 5 items, each with a reason and a next step."],
 ];
 
 // The skills follow packages/coding.sh/skills/<name>/SKILL.md.
@@ -39,6 +40,7 @@ const SKILLS: [string, string][] = [
   ["improve-agent-setup", "Find what goes wrong most and the AGENTS.md line that fixes it, then check whether a committed change helped."],
   ["trim-agent-setup", "Find the memory files, rules and skills that sessions never read and what the loaded ones cost, and trim them without losing a protected line."],
   ["review-agent-session", "Read one recorded session: what the agent did, where it failed or went in circles, and what it cost."],
+  ["query-agent-sessions", "Read-only SQL for what other tools can't answer, with worked queries."],
   ["build-agent-evals", "Turn failed sessions, a skill's trigger prompts or your own cases into an eval suite, and read a paired comparison of two runs."],
 ];
 
@@ -203,7 +205,7 @@ const gemini = `// ~/.gemini/settings.json
 
   <h2 id="skills">Skills</h2>
   <p>
-    The server also serves four <a href="https://agentskills.io">Agent Skills</a>. Each tells the agent which tools to call, in what
+    The server also serves five <a href="https://agentskills.io">Agent Skills</a>. Each tells the agent which tools to call, in what
     order, for one job. A host with MCP skills lists them beside its own and loads one when your request matches.
   </p>
   <div class="doc-table">
