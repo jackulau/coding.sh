@@ -1362,29 +1362,32 @@ coding.sh stats --scorecard --by agent --where 'repo:coding.sh' --json
 Run one read-only SQL query against the SQLite index.
 
 ```text
-coding.sh sql <QUERY>... [options]
+coding.sh sql [query]... [options]
 ```
 
 | Argument | Required | Description |
 |---|---|---|
-| `query` | yes | One SELECT or WITH statement. Takes the rest of the arguments. |
+| `query` | no | One SELECT or WITH statement; none with --schema. Takes the rest of the arguments. |
 
 | Option | Default | Description |
 |---|---|---|
 | `--csv` |  | Print CSV instead of a table. |
 | `-n, --limit <N>` | `1000` | Most rows to return. |
 | `--timeout <SECONDS>` | `10` | Stop the query after this long. |
+| `--schema` |  | List every table and view with its columns, what one row is and its keys, instead of running a query. |
 | `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
 ```sh
 coding.sh sql "select agent, count(*) as n from sessions group by agent"
 coding.sh sql "select tool, count(*) from events where kind = 'tool.end' and ok = 0 group by tool order by 2 desc" --csv
-coding.sh sql "select name, sql from sqlite_schema where type = 'table'"
+coding.sh sql "select tool, count(*) as calls, sum(ok = 0) as errors from tool_calls group by tool order by errors desc"
+coding.sh sql --schema
 ```
 
 - Read-only: the index is opened read-only with query_only on, and only one SELECT or WITH statement is accepted. INSERT, UPDATE, DELETE, ATTACH, PRAGMA statements and a second statement exit 2.
+- Derived views, built from events for each query: turns, llm_calls, tool_calls, file_changes, tests and subagents. They join on (session_id, turn); coding.sh sql --schema lists their columns and keys.
 - Postgres and ClickHouse stores are not supported here: use coding.sh export, or the database's own client.
-- Tables and columns: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').
+- Tables, views and worked queries: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').
 
 ## `coding.sh export`
 

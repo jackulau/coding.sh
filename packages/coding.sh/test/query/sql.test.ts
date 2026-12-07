@@ -132,7 +132,7 @@ describe("coding.sh sql", () => {
     const r = cli(["sql", "select nope from sessions"]);
     assert.equal(r.status, 1);
     assert.match(r.stderr, /no such column: nope/);
-    assert.match(r.stderr, /sqlite_schema/);
+    assert.match(r.stderr, /coding\.sh sql --schema/);
   });
 
   test("a non-SQLite store gets a clear error with the export alternative", () => {
