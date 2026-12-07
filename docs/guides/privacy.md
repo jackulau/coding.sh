@@ -96,8 +96,9 @@ exclude = ["~/work/secret-client/**"]    # never capture sessions in these folde
 - Card numbers must have a known issuer prefix and pass the Luhn check. IBANs must have their
   country's length and a valid check. So ids, versions, dates and timestamps pass through.
 - National ids are a US SSN, a UK National Insurance number or a Canadian SIN.
-- A span or log record that `coding.sh serve` or `coding.sh collector --keep-raw` keeps as a blob
-  is redacted one string at a time, so the blob hides what its events hide.
+- A span or log record that `coding.sh serve` or `coding.sh collector --keep-raw` keeps as a
+  blob is redacted one string at a time, so the blob, history blocks included, hides what its
+  events hide.
 :::
 
 ## Metadata mode

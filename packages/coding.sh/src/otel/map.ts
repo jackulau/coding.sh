@@ -51,7 +51,9 @@ import { noteBlobHits, type RedactionTally, type Redactor, redactBlobValue, reda
 import { geoValue, tierValue, tokenCount } from "../core/pricing.ts";
 import { WEIGHTS_CHECKPOINT_ATTRS, WEIGHTS_CHECKPOINT_KIND, WEIGHTS_EDIT_ATTRS, WEIGHTS_EDIT_KIND, weightsCheckpointOf, weightsEditOf } from "../core/weights.ts";
 import { anthropicPriceHints } from "../adapters/_shared/normalize.ts";
+import type { Seen } from "../proxy/blocks.ts";
 import { type DurableTag, durableOf, durableSessionId } from "./durable.ts";
+import { pageRaw } from "./raw.ts";
 import {
   type Attrs,
   nanosDiffMs,
@@ -76,6 +78,14 @@ export interface MapContext {
   spanTree?: SpanTree;
   /** Keep the normalized source span/log as blobs[0] (default true). */
   keepRaw?: boolean;
+  /**
+   * Store a model call's input history in a kept source span or details log record
+   * once, as blocks shared across calls (otel/raw.ts). Default true; false keeps
+   * the whole document in one blob, as before.
+   */
+  pageHistory?: boolean;
+  /** Blocks known stored, whose puts the history paging skips (proxy/blocks.ts RecentBlobs). */
+  seen?: Seen;
   /**
    * Redacts what goes into a blob before it is serialized: each string of a source
    * span or log record, or of an oversize structured value, on its own, and a
@@ -852,6 +862,12 @@ interface StoredBlob {
   text: string;
 }
 
+/** A kept source document. `whole`: set when `ref` is a paged (v1) document, the v0 text it stands for. */
+interface RawBlob {
+  ref: BlobRef;
+  whole?: string;
+}
+
 class Blobs {
   private readonly cache = new Map<string, Promise<StoredBlob>>();
   private readonly ctx: MapContext;
@@ -862,29 +878,40 @@ class Blobs {
   put(v: unknown, text: string): Promise<StoredBlob> {
     const key = sha256Hex(text);
     let p = this.cache.get(key);
-    if (!p) this.cache.set(key, (p = this.store(v, text, true)));
+    if (!p) this.cache.set(key, (p = this.store(v, text)));
     return p;
   }
-  /** The source span or log record (MapContext.keepRaw). */
-  async raw(v: unknown): Promise<BlobRef> {
-    return (await this.store(v, undefined, false)).ref;
+  /**
+   * The source span or log record (MapContext.keepRaw), redacted as store() does
+   * but uncounted: several events share it and count its content inline.
+   * `page`: a model call's, whose input history is stored as blocks when there
+   * is one (otel/raw.ts).
+   */
+  async raw(v: unknown, page: boolean): Promise<RawBlob> {
+    const r = this.ctx.redactor;
+    const text = r ? redactBlobValue(r, v, redactionTally()) : serialize(v);
+    if (page && this.ctx.pageHistory !== false) {
+      const paged = await pageRaw(text, { put: (t) => this.ctx.blob(t) }, this.ctx.seen);
+      if (paged !== undefined) return { ref: await this.ctx.blob(paged), whole: text };
+    }
+    return { ref: await this.ctx.blob(text) };
+  }
+  /** Stores `text` as it is. */
+  async text(text: string): Promise<BlobRef> {
+    return this.ctx.blob(text);
   }
   /**
    * Redacts `v` (redactBlobValue), then serializes; the JSON text gets the string
-   * rules too, as it did before. `counted`: the hits count for the event that
-   * points at the blob (redactEventCounted). Not for a source span, which several
-   * events share and whose content they count inline.
+   * rules too, as it did before. The hits count for the event that points at the
+   * blob (redactEventCounted).
    */
-  private async store(v: unknown, unredacted: string | undefined, counted: boolean): Promise<StoredBlob> {
+  private async store(v: unknown, unredacted: string): Promise<StoredBlob> {
     const r = this.ctx.redactor;
-    if (!r) {
-      const text = unredacted ?? serialize(v);
-      return { ref: await this.ctx.blob(text), text };
-    }
+    if (!r) return { ref: await this.ctx.blob(unredacted), text: unredacted };
     const tally = redactionTally();
     const text = redactBlobValue(r, v, tally);
     const ref = await this.ctx.blob(text);
-    if (counted) noteBlobHits(ref, tally.kinds);
+    noteBlobHits(ref, tally.kinds);
     return { ref, text };
   }
 }
@@ -1214,6 +1241,26 @@ function weightsCheckpointDraft(d: Draft, a: Attrs): Draft {
 /** The draft a span or log record of this name fills: a weight edit's or a checkpoint's. Undefined for any other name. */
 const weightsDraft = (name: string | undefined): ((d: Draft, a: Attrs) => Draft) | undefined => (name === WEIGHTS_EDIT_KIND ? weightsEditDraft : name === WEIGHTS_CHECKPOINT_KIND ? weightsCheckpointDraft : undefined);
 
+/**
+ * A paged source document (RawBlob.whole) is read by gc through the event marked
+ * payload.rawPaged: the first of `kind` that points at it. With no such event
+ * (an enricher replaced it) the events that point at it get the whole document
+ * instead, so gc never sees a paged document it cannot reach.
+ */
+async function anchorRaw(events: AgentEvent[], kept: RawBlob | undefined, kind: EventKind, store: Blobs, held?: AgentEvent): Promise<void> {
+  if (kept?.whole === undefined) return;
+  const anchor = events.find((e) => e.kind === kind && e.blobs?.[0] === kept.ref);
+  if (anchor) {
+    anchor.payload.rawPaged = true;
+    return;
+  }
+  const users = events.filter((e) => e.blobs?.includes(kept.ref));
+  if (held?.blobs?.includes(kept.ref)) users.push(held);
+  if (!users.length) return;
+  const whole = await store.text(kept.whole);
+  for (const e of users) e.blobs = e.blobs!.map((b) => (b === kept.ref ? whole : b));
+}
+
 async function mapSpan(c: SpanCtx, ctx: MapContext, store: Blobs): Promise<AgentEvent[]> {
   const { span, traceId, spanId } = c;
   const a = span.attributes;
@@ -1227,10 +1274,13 @@ async function mapSpan(c: SpanCtx, ctx: MapContext, store: Blobs): Promise<Agent
   const cc = c.agent === "claude-code";
   const max = ctx.maxInlineBytes;
 
-  let raw: BlobRef | undefined;
+  let kept: RawBlob | undefined;
   if (ctx.keepRaw !== false) {
-    raw = await store.raw({ format: "otlp.span", v: 0, resource: c.resource, scope: { name: c.scope.name, version: c.scope.version }, span });
+    // A model call's span carries its input history: paged, when it maps to an llm.call to mark (anchorRaw).
+    const page = (klass === "llm" || klass === "embedding") && (isRoot || !weightsDraft(span.name));
+    kept = await store.raw({ format: "otlp.span", v: 0, resource: c.resource, scope: { name: c.scope.name, version: c.scope.version }, span }, page);
   }
+  const raw = kept?.ref;
 
   const out: AgentEvent[] = [];
   const parentId = span.parentSpanId ? spanEventId(traceId, span.parentSpanId, 0) : undefined;
@@ -1464,10 +1514,12 @@ async function mapSpan(c: SpanCtx, ctx: MapContext, store: Blobs): Promise<Agent
         e.source ??= SPAN_SOURCE;
         if (derived && e.kind === "user.message" && e.id === derived) derivedPrompts.set(e, startMs);
       }
+      await anchorRaw(replaced, kept, "llm.call", store, c.heldPrompt?.event);
       return replaced;
     }
     for (const e of out) e.source ??= SPAN_SOURCE;
   }
+  await anchorRaw(out, kept, "llm.call", store, c.heldPrompt?.event);
   return out;
 }
 
@@ -1855,10 +1907,12 @@ async function mapLog(rec: OtelLogRecord, resource: Attrs, scope: OtelScope, ctx
     str(resource, "service.name") ?? "",
     sha256Hex(stableJson({ a, b: rec.body ?? null })),
   );
-  const raw =
+  // The details record of a model call carries its input history: paged, marked on its assistant.message (anchorRaw).
+  const kept =
     ctx.keepRaw === false
       ? undefined
-      : await store.raw({ format: "otlp.log", v: 0, resource, scope: { name: scope.name, version: scope.version }, log: rec });
+      : await store.raw({ format: "otlp.log", v: 0, resource, scope: { name: scope.name, version: scope.version }, log: rec }, name === "gen_ai.client.inference.operation.details");
+  const raw = kept?.ref;
   const version = str(resource, "service.version") ?? str(a, "app.version");
   const runId = str(a, ...RUN_KEYS) ?? str(resource, ...RUN_KEYS);
   const promptId = str(a, "prompt.id");
@@ -1988,6 +2042,7 @@ async function mapLog(rec: OtelLogRecord, resource: Attrs, scope: OtelScope, ctx
   } else if (name === "gen_ai.choice" || name === "gen_ai.client.inference.operation.details") {
     const text = assistantText(name === "gen_ai.choice" ? messagesFrom(rec.body, true) : outputMessages(a));
     if (text) emit(0, "assistant.message", ts, await draft().content("text", text), model ? { model } : {});
+    await anchorRaw(out, kept, "assistant.message", store);
   } else {
     const d = draft()
       .set("type", suffix && name !== suffix ? suffix : "log")

@@ -31,6 +31,7 @@ import { constants as zlibConstants, gunzipSync, gzipSync, inflateSync } from "n
 import { run as runGit } from "../core/git.ts";
 import type { BlobStore } from "../core/types.ts";
 import { markerLive, recordingMarkers } from "../llmcache/store.ts";
+import { storedBlobs } from "../otel/raw.ts";
 import type { AgentEvent } from "../schema/index.ts";
 import { errorText, searchableText } from "./common.ts";
 import { loadSqlite, searchIndexOk } from "./sqlite.ts";
@@ -674,6 +675,9 @@ async function repointNested(blobs: BlobStore, refs: readonly string[], repoint:
 }
 
 export async function purgeLiterals(o: PurgeOptions): Promise<PurgeResult> {
+  // Blobs as stored: a paged OTel span document and its message blocks are scrubbed and repointed
+  // like a proxied request's (otel/raw.ts), not the whole document a reader gets back.
+  o = { ...o, blobs: storedBlobs(o.blobs) };
   for (const l of o.literals) if (l.length < MIN_LITERAL_LENGTH) throw new Error(`a literal is shorter than ${MIN_LITERAL_LENGTH} characters; it would rewrite ordinary text`);
   const scrub = new Scrubber(o.literals);
   const needles = scrub.searchNeedles;
@@ -703,7 +707,7 @@ export async function purgeLiterals(o: PurgeOptions): Promise<PurgeResult> {
       const next = await o.blobs.put(clean);
       if (next !== ref) repoint.set(ref, next), oldRefs.push(ref);
     }
-    // Blobs that point at a rewritten blob (a proxied request's message pages
+    // Blobs that point at a rewritten blob (a proxied request's or an OTel span's message pages
     // and document, proxy/blocks.ts) are rewritten to its new ref, level by level.
     if (!dry) await repointNested(o.blobs, refs, repoint, oldRefs);
 
@@ -893,6 +897,7 @@ function eachString(v: unknown, f: (s: string) => void, depth = 0): void {
  * Read-only.
  */
 export async function findRuleMatches(o: RuleScanOptions): Promise<RuleScan> {
+  o = { ...o, blobs: storedBlobs(o.blobs) };
   const rules = o.rules.map((r) => new RegExp(r.source, r.flags.includes("g") ? r.flags : `${r.flags}g`));
   const values = new Set<string>();
   const short = new Set<string>();

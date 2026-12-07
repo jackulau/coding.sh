@@ -130,6 +130,7 @@ import { enrichFromEve } from "../integrations/eve/map.ts";
 import { enrichGatewaySpan } from "../integrations/gateway/otel.ts";
 import { LOG_SOURCE, type MapContext, type MapResult, mergeCallCopies, type Rehome, mapLogs, mapTraces, rehomeTarget, type SpanEnricher, SpanTree, TraceSessionMap, traceKvKey } from "./map.ts";
 import { InsertedEvents } from "./ingest-shared.ts";
+import { RecentBlobs, type Seen } from "../proxy/blocks.ts";
 import { OtlpDecodeError, type ResourceLogs, type ResourceSpans } from "./model.ts";
 import { decodeLogsRequest, decodeTraceRequest, encodeExportResponse, encodeStatus, validateMessage } from "./proto.ts";
 
@@ -345,6 +346,12 @@ export interface OtlpPipeline {
    * so events of an earlier request in the same group move too.
    */
   rehome(rehome: Rehome[]): Promise<void>;
+  /**
+   * Call once `blobs` (a batch passed to map()) is flushed: the history blocks put
+   * through it are durable, so later calls skip putting them again (RecentBlobs).
+   * Without it they are put again, which is only slower.
+   */
+  committed(blobs: BlobStore): void;
 }
 
 /** The decode → map → redact half of the receiver, shared with `coding.sh serve`. */
@@ -363,6 +370,16 @@ export function createOtlpPipeline(opts: OtlpPipelineOptions): OtlpPipeline {
   // Blob content is redacted by the mapping, before it is serialized (MapContext.redactor).
   if (redactor) mapCtx.redactor = redactor;
   if (opts.enrichSpan !== false) mapCtx.enrichSpan = opts.enrichSpan ?? defaultEnricher;
+  // History blocks known durable (otel/raw.ts): consecutive model calls share all but the newest.
+  // A batch's puts count once it is flushed (committed()); until then only for that batch.
+  const recent = new RecentBlobs();
+  const pending = new WeakMap<BlobStore, Set<string>>();
+  const seenThrough = (into: BlobStore): Seen => {
+    let mine = pending.get(into);
+    if (!mine) pending.set(into, (mine = new Set()));
+    const set = mine;
+    return { has: (ref) => recent.has(ref) || set.has(ref), add: (ref) => void set.add(ref) };
+  };
 
   // trace → conversation entries survive restarts in the index kv (when the
   // store has one): misses are looked up before a batch is mapped.
@@ -383,10 +400,13 @@ export function createOtlpPipeline(opts: OtlpPipelineOptions): OtlpPipeline {
       await seedTraces(signal, decoded);
       let mapped: MapResult;
       blobs = into ?? opts.blobs;
+      // A replaced blob write (serve's metadata mode) stores nothing: nothing is known stored.
+      if (!opts.blob) mapCtx.seen = into ? seenThrough(into) : recent;
       try {
         mapped = signal === "traces" ? await mapTraces(decoded as ResourceSpans[], mapCtx) : await mapLogs(decoded as ResourceLogs[], mapCtx);
       } finally {
         blobs = opts.blobs;
+        delete mapCtx.seen;
       }
       const events = redactor ? mapped.events.map((e) => redactEventCounted(redactor, e)) : mapped.events;
       // A span mapped again replaces its stored events with the redacted copies the put stores.
@@ -403,6 +423,11 @@ export function createOtlpPipeline(opts: OtlpPipelineOptions): OtlpPipeline {
     },
     async rehome(rehome) {
       if (rehome.length) await rehomeStored(opts.store, mapCtx.spanTree!, rehome);
+    },
+    committed(into) {
+      const refs = pending.get(into);
+      pending.delete(into);
+      if (refs) for (const ref of refs) recent.add(ref);
     },
   };
 }
@@ -793,6 +818,7 @@ export async function startReceiver(opts: ReceiverOptions): Promise<Receiver> {
     const puts: { inserted: number; ids: Set<string> }[] = [];
     try {
       await batch?.flush();
+      if (batch) pipeline.committed(batch);
       // The group's events and session rows commit together (one transaction
       // where the store has them), and each request still counts its own inserts.
       const write = async () => {

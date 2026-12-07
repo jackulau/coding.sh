@@ -2101,14 +2101,17 @@ export class SqliteIndexStore implements IndexStore {
   }
 
   /** See IndexStore.gcEventBlobs: the scan core/gc.ts does with listEvents, in SQL (no event is parsed in JS). */
-  async gcEventBlobs(cutoff: number | undefined): Promise<{ expired: BlobRef[]; pagedRequests: BlobRef[] }> {
+  async gcEventBlobs(cutoff: number | undefined): Promise<{ expired: BlobRef[]; pagedRequests: BlobRef[]; pagedRaw: BlobRef[] }> {
     const stored = "e.session_id IN (SELECT id FROM sessions)";
     const refs = (sql: string, ...params: (string | number | null)[]): BlobRef[] =>
       (this.db.prepare(sql).all(...params) as Row[]).map((r) => r.ref).filter((r): r is BlobRef => typeof r === "string");
     const pagedRequests = refs(`SELECT DISTINCT e.payload->>'$.requestRef' AS ref FROM events e
       WHERE (? IS NOT NULL OR e.kind = 'llm.call') AND instr(e.payload, '"requestPaged"') > 0
         AND json_type(e.payload, '$.requestPaged') = 'true' AND json_type(e.payload, '$.requestRef') = 'text' AND ${stored}`, cutoff ?? null);
-    if (cutoff === undefined) return { expired: [], pagedRequests };
+    const pagedRaw = refs(`SELECT DISTINCT j.value AS ref FROM events e, json_each(e.blobs) j
+      WHERE e.kind IN ('llm.call', 'assistant.message') AND e.blobs IS NOT NULL AND instr(e.payload, '"rawPaged"') > 0
+        AND json_type(e.payload, '$.rawPaged') = 'true' AND ${stored}`);
+    if (cutoff === undefined) return { expired: [], pagedRequests, pagedRaw };
     // Plain `?` placeholders, the cutoff passed twice: node:sqlite before Node 22.20 binds
     // positional arguments to `?` only, and fails a numbered `?1` with "column index out of range".
     const expired = refs(`SELECT j.value AS ref FROM events e, json_each(e.blobs) j
@@ -2116,7 +2119,7 @@ export class SqliteIndexStore implements IndexStore {
       EXCEPT
       SELECT j.value FROM events e, json_each(e.blobs) j
         WHERE e.blobs IS NOT NULL AND (e.kind <> 'tool.end' OR e.ts >= ?) AND ${stored}`, cutoff, cutoff);
-    return { expired, pagedRequests };
+    return { expired, pagedRequests, pagedRaw };
   }
 
   async compact(): Promise<void> {

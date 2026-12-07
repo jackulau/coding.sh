@@ -391,8 +391,10 @@ export interface IndexStore {
    * gc's pass over the events of stored sessions, without reading them one by one. `expired`: blob refs held
    * by tool.end events older than `cutoff` and by no other event (none without a cutoff). `pagedRequests`:
    * the request documents of events with payload.requestPaged (only llm.call events without a cutoff).
+   * `pagedRaw`: every blob of llm.call and assistant.message events with payload.rawPaged (otel/raw.ts);
+   * gc does not use an answer without it.
    */
-  gcEventBlobs?(cutoff: number | undefined): Promise<{ expired: BlobRef[]; pagedRequests: BlobRef[] }>;
+  gcEventBlobs?(cutoff: number | undefined): Promise<{ expired: BlobRef[]; pagedRequests: BlobRef[]; pagedRaw: BlobRef[] }>;
   /**
    * Whether an event of the session lists `ref` in its `blobs`. The viewer's blob route asks it for a
    * caller scoped to one project. Without it, the route reads the session's events.

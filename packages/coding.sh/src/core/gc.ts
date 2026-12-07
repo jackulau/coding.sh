@@ -9,7 +9,10 @@
 //
 // A proxied model call's request document points at its message pages and
 // message blobs (proxy/blocks.ts) rather than its event: those are marked by
-// reading the documents of the calls marked `requestPaged`.
+// reading the documents of the calls marked `requestPaged`. An OTel model
+// call's source span stores its input history the same way (otel/raw.ts): the
+// event marked `rawPaged` points at it, and its blocks are marked likewise.
+// gc reads the stored bytes, not the read view's (storedBlobs).
 //
 // Safety: blobs younger than `minBlobAgeMs` are never swept, so an ingest that
 // has stored a blob but not yet committed the event referencing it is safe.
@@ -29,6 +32,7 @@ import type { BlobStore, Config, IndexStore } from "./types.ts";
 import { paths } from "./paths.ts";
 import { bundleBlobs, runBlobs, taskBlobs } from "../store/common.ts";
 import { requestBlobRefs } from "../proxy/blocks.ts";
+import { rawBlobRefs, storedBlobs } from "../otel/raw.ts";
 import { gcJudgeCache, type JudgeCacheGcResult } from "../judge/cache.ts";
 import { gcLlmCache, type LlmCacheGcResult } from "../llmcache/store.ts";
 import { sinkCursorKey, spoolInFlightKeys } from "./ingest.ts";
@@ -123,6 +127,7 @@ function statOf(blobs: BlobStore): StatFn | undefined {
 }
 
 export async function gc(opts: GcOptions): Promise<GcResult> {
+  opts = { ...opts, blobs: storedBlobs(opts.blobs) };
   const { index } = opts;
   const dryRun = opts.dryRun ?? false;
   const now = opts.now ?? Date.now();
@@ -184,6 +189,7 @@ async function sweepBlobs(opts: GcOptions, result: GcResult, now: number, minAge
   }
   const seenPages = new Set<BlobRef>();
   for (const doc of scan.pagedRequests) for (const ref of await requestBlobRefs(blobs, doc, seenPages)) referenced.add(ref);
+  for (const doc of scan.pagedRaw) for (const ref of await rawBlobRefs(blobs, doc, seenPages)) referenced.add(ref);
   result.blobs.referenced = referenced.size;
 
   // ---- blobs: sweep
@@ -317,26 +323,33 @@ async function sweepOrphanRaw(opts: GcOptions, result: GcResult, now: number, sp
  * One pass over the stored events. `expired`: blob refs held only by tool.end
  * events older than `cutoff` (none without a cutoff); a ref also held by a newer
  * event, any other kind of event, a task, bundle or run is kept.
- * `pagedRequests`: request documents whose messages are in blocks.
+ * `pagedRequests`: request documents whose messages are in blocks. `pagedRaw`: source
+ * documents whose input history is in blocks.
  */
-async function scanEvents(index: IndexStore, cutoff: number | undefined): Promise<{ expired: Set<BlobRef>; pagedRequests: Set<BlobRef> }> {
+async function scanEvents(index: IndexStore, cutoff: number | undefined): Promise<{ expired: Set<BlobRef>; pagedRequests: Set<BlobRef>; pagedRaw: Set<BlobRef> }> {
   const candidates = new Set<BlobRef>();
   const keep = new Set<BlobRef>();
   const pagedRequests = new Set<BlobRef>();
-  if (index.gcEventBlobs) {
-    // The store answers from its rows (SQLite: one query each), without reading every event of every session.
-    const r = await index.gcEventBlobs(cutoff);
+  const pagedRaw = new Set<BlobRef>();
+  // The store answers from its rows (SQLite: one query each), without reading every event of every
+  // session. An answer without pagedRaw (a store written before it) is not used: its paged source
+  // documents would lose their blocks.
+  const r = await index.gcEventBlobs?.(cutoff);
+  if (r && Array.isArray(r.pagedRaw)) {
     for (const ref of r.expired) candidates.add(ref);
     for (const ref of r.pagedRequests) pagedRequests.add(ref);
+    for (const ref of r.pagedRaw) pagedRaw.add(ref);
   } else {
     const PAGE = 500;
-    // Without a cutoff only model calls matter.
-    const opts = cutoff === undefined ? { kinds: ["llm.call"] } : undefined;
+    // Without a cutoff only model calls and their replies matter (rawPaged: a details log record's assistant.message).
+    const opts = cutoff === undefined ? { kinds: ["llm.call", "assistant.message"] } : undefined;
     for (let offset = 0; ; offset += PAGE) {
       const sessions = await index.listSessions({ limit: PAGE, offset });
       for (const s of sessions) {
         for (const e of await index.listEvents(s.id, opts)) {
           if (e.payload?.requestPaged === true && typeof e.payload.requestRef === "string") pagedRequests.add(e.payload.requestRef);
+          // Every blob, not only the first: a call merged from a log copy lists the log record's first (mergeCallCopies).
+          if (e.payload?.rawPaged === true && (e.kind === "llm.call" || e.kind === "assistant.message")) for (const ref of e.blobs ?? []) pagedRaw.add(ref);
           if (cutoff === undefined || !e.blobs?.length) continue;
           const target = e.kind === "tool.end" && e.ts < cutoff ? candidates : keep;
           for (const ref of e.blobs) target.add(ref);
@@ -345,10 +358,10 @@ async function scanEvents(index: IndexStore, cutoff: number | undefined): Promis
       if (sessions.length < PAGE) break;
     }
   }
-  if (!candidates.size) return { expired: candidates, pagedRequests };
+  if (!candidates.size) return { expired: candidates, pagedRequests, pagedRaw };
   for (const t of await index.listTasks()) for (const r of taskBlobs(t)) keep.add(r);
   for (const b of await index.listBundles()) for (const r of bundleBlobs(b)) keep.add(r);
   for (const r of await index.listRuns()) for (const ref of runBlobs(r)) keep.add(ref);
   for (const ref of keep) candidates.delete(ref);
-  return { expired: candidates, pagedRequests };
+  return { expired: candidates, pagedRequests, pagedRaw };
 }

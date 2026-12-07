@@ -12,6 +12,7 @@ import { join, posix, resolve, win32 } from "node:path";
 import type { BlobStore, Config, IndexStore, Sink, SinkConfig } from "../core/types.ts";
 import { expandHome } from "../core/paths.ts";
 import { pricesFor } from "../core/pricing.ts";
+import { readableBlobs } from "../otel/raw.ts";
 import { deferReprice, priceStamp, REPRICE_CURSOR, repriceLock, repriceStored } from "../core/reprice.ts";
 import { version } from "../cli/meta.ts";
 import { ingestCli } from "../mcp/launch.ts";
@@ -246,7 +247,8 @@ export async function openBlobStore(url: string, config: Config): Promise<BlobSt
     }
     blobFactories.set(scheme, factory);
   }
-  return factory(url, config);
+  // Readers get an OTel span's raw document back whole (otel/raw.ts); gc and purge unwrap it.
+  return readableBlobs(await factory(url, config));
 }
 
 export async function openSink(sc: SinkConfig, config: Config): Promise<Sink> {

@@ -21,6 +21,8 @@
 // gc keeps the blocks and message blobs of every stored request (core/gc.ts,
 // via requestBlobRefs); purge rewrites the blocks and documents that point at a
 // message blob it rewrote (store/purge.ts).
+//
+// OTel model-call spans store their input history the same way (otel/raw.ts).
 import { sha256Hex } from "../core/ids.ts";
 import type { BlobStore } from "../core/types.ts";
 
@@ -99,7 +101,7 @@ async function pool<T, R>(xs: readonly T[], fn: (x: T, i: number) => Promise<R>)
   return out;
 }
 
-async function putText(blobs: BlobStore, text: string, recent: Seen | undefined): Promise<string> {
+async function putText(blobs: Pick<BlobStore, "put">, text: string, recent: Seen | undefined): Promise<string> {
   if (recent) {
     const ref = sha256Hex(text);
     if (recent.has(ref)) return ref;
@@ -109,8 +111,8 @@ async function putText(blobs: BlobStore, text: string, recent: Seen | undefined)
   return ref;
 }
 
-/** Stores a conversation (already redacted) as blocks and a tail. */
-export async function putMessages(blobs: BlobStore, items: readonly unknown[], recent?: Seen): Promise<StoredMessages> {
+/** Stores a conversation (already redacted) as blocks and a tail. Only `put` is called. */
+export async function putMessages(blobs: Pick<BlobStore, "put">, items: readonly unknown[], recent?: Seen): Promise<StoredMessages> {
   const sealed = Math.max(0, items.length - HOLD_BACK);
   const full = sealed - (sealed % FANOUT);
   const entry = async (m: unknown): Promise<unknown> => {
@@ -134,7 +136,7 @@ export async function putMessages(blobs: BlobStore, items: readonly unknown[], r
   return { $blocks: loose.reverse().flat(), $tail: tail };
 }
 
-async function json(blobs: BlobStore, ref: string): Promise<{ ok: true; value: unknown } | { ok: false }> {
+async function json(blobs: Pick<BlobStore, "getText">, ref: string): Promise<{ ok: true; value: unknown } | { ok: false }> {
   const text = await blobs.getText(ref).catch(() => undefined);
   if (text === undefined) return { ok: false };
   try {
@@ -145,7 +147,7 @@ async function json(blobs: BlobStore, ref: string): Promise<{ ok: true; value: u
 }
 
 /** The entries under some blocks, in order; undefined when one is gone. */
-async function entriesOf(blobs: BlobStore, refs: readonly string[]): Promise<unknown[] | undefined> {
+async function entriesOf(blobs: Pick<BlobStore, "getText">, refs: readonly string[]): Promise<unknown[] | undefined> {
   const blocks = await pool(refs, (r) => json(blobs, r));
   const out: unknown[] = [];
   for (const b of blocks) {
@@ -162,7 +164,7 @@ async function entriesOf(blobs: BlobStore, refs: readonly string[]): Promise<unk
 }
 
 /** The conversation back, exactly as stored; undefined when a block or message blob is gone. */
-export async function getMessages(blobs: BlobStore, stored: StoredMessages): Promise<unknown[] | undefined> {
+export async function getMessages(blobs: Pick<BlobStore, "getText">, stored: StoredMessages): Promise<unknown[] | undefined> {
   const head = await entriesOf(blobs, stored.$blocks);
   if (!head) return undefined;
   let missing = false;
@@ -184,6 +186,15 @@ export async function getMessages(blobs: BlobStore, stored: StoredMessages): Pro
 export async function requestBlobRefs(blobs: BlobStore, docRef: string, seen: Set<string>): Promise<string[]> {
   const doc = await json(blobs, docRef);
   if (!doc.ok || !isObj(doc.value) || doc.value.v !== 2 || !isObj(doc.value.body)) return [];
+  return messagesBlobRefs(blobs, Object.values(doc.value.body).filter(isStoredMessages), seen);
+}
+
+/**
+ * Every blob some stored conversations point at (their blocks and message
+ * blobs), for gc: requestBlobRefs for a proxied request, otel/raw.ts for a
+ * source span. `seen` works as there.
+ */
+export async function messagesBlobRefs(blobs: BlobStore, stored: readonly StoredMessages[], seen: Set<string>): Promise<string[]> {
   const out: string[] = [];
   const walk = async (refs: readonly string[]): Promise<void> => {
     const fresh = refs.filter((r) => !seen.has(r));
@@ -199,8 +210,7 @@ export async function requestBlobRefs(blobs: BlobStore, docRef: string, seen: Se
       }
     }
   };
-  for (const v of Object.values(doc.value.body)) {
-    if (!isStoredMessages(v)) continue;
+  for (const v of stored) {
     out.push(...v.$blocks);
     for (const e of v.$tail) if (typeof e === "string") out.push(e);
     await walk(v.$blocks);
