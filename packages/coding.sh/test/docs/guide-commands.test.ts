@@ -23,8 +23,11 @@ const read = (rel: string) => readFileSync(join(repo, "docs", rel), "utf8");
 /** The terse-mode recipe is a blog post on the site (/blog/terse-mode), relative to docs/ like the guides. */
 const TERSE = "../apps/site/src/content/blog/terse-mode.md";
 
+/** The MCP skill whose steps are coding.sh commands, relative to docs/ like the guides. */
+const FAILURES_SKILL = "../packages/coding.sh/skills/analyze-agent-failures/SKILL.md";
+
 /** Guides whose commands are checked. */
-const GUIDES = [TERSE, "how-to/does-this-plugin-help.md", "how-to/test-agents-md-change.md"];
+const GUIDES = [TERSE, "how-to/does-this-plugin-help.md", "how-to/test-agents-md-change.md", FAILURES_SKILL];
 
 /** The ```sh blocks of a Markdown doc. */
 function shBlocks(md: string): string[] {

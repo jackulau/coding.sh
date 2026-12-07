@@ -16,7 +16,7 @@ import { PKG, RawClient, cleanup, makeWorld, seed, type Rpc, type World } from "
 const META = "io.modelcontextprotocol/";
 const modernMeta = { [`${META}protocolVersion`]: "2026-07-28", [`${META}clientCapabilities`]: {}, [`${META}clientInfo`]: { name: "t", version: "0" } };
 const SKILLS_DIR = join(PKG, "skills");
-const NAMES = ["build-agent-evals", "improve-agent-setup", "query-agent-sessions", "review-agent-session", "trim-agent-setup"];
+const NAMES = ["analyze-agent-failures", "build-agent-evals", "improve-agent-setup", "query-agent-sessions", "review-agent-session", "trim-agent-setup"];
 /** The Agent Skills naming rules, as the SEP-2640 conformance suite checks them. */
 const NAME_RE = /^(?!.*--)[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$/;
 

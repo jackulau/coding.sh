@@ -41,6 +41,7 @@ const SKILLS: [string, string][] = [
   ["trim-agent-setup", "Find the memory files, rules and skills that sessions never read and what the loaded ones cost, and trim them without losing a protected line."],
   ["review-agent-session", "Read one recorded session: what the agent did, where it failed or went in circles, and what it cost."],
   ["query-agent-sessions", "Read-only SQL for what other tools can't answer, with worked queries."],
+  ["analyze-agent-failures", "Sort failures into categories, then count and cost them."],
   ["build-agent-evals", "Turn failed sessions, a skill's trigger prompts or your own cases into an eval suite, and read a paired comparison of two runs."],
 ];
 
@@ -205,8 +206,8 @@ const gemini = `// ~/.gemini/settings.json
 
   <h2 id="skills">Skills</h2>
   <p>
-    The server also serves five <a href="https://agentskills.io">Agent Skills</a>. Each tells the agent which tools to call, in what
-    order, for one job. A host with MCP skills lists them beside its own and loads one when your request matches.
+    The server also serves <a href="https://agentskills.io">Agent Skills</a>. Each tells the agent which tools to call, in what
+    order, for one job. A host with MCP skills loads one when your request matches.
   </p>
   <div class="doc-table">
     <table>
@@ -226,7 +227,7 @@ const gemini = `// ~/.gemini/settings.json
     </table>
   </div>
   <p>
-    The skills are built into the CLI, so they name the tools of the version you run. Nothing is written to your skills folders. In any host with MCP prompts, the prompts above run the improve and
+    Built into the CLI, the skills name the tools of the version you run. Nothing is written to your skills folders. In any host with MCP prompts, the prompts above run the improve and
     trim loops.
   </p>
   <p>
