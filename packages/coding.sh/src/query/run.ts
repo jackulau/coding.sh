@@ -268,6 +268,30 @@ async function scoreFacet(index: IndexStore, q: Query, ref: ScoreRef, o: QueryOp
   return ranked(counts, o.prefix, o.limit);
 }
 
+/** Most score names (each with its source) topScoreFacets reads, most scored first. */
+const TOP_SCORE_LOOK = 30;
+
+/**
+ * Facets for the `n` most scored categorical and boolean scores, keyed `score.<name>@<source>`,
+ * counted like facetCounts. A score with no session under the query and filter is left out, so a
+ * caller kept to one project sees no score that only other projects have. Empty on a store that
+ * keeps no scores.
+ */
+export async function topScoreFacets(index: IndexStore, q: Query, n: number, o: QueryOpts = {}): Promise<Record<string, FacetCount[]>> {
+  const out: Record<string, FacetCount[]> = {};
+  if (n <= 0 || !index.scoreNames || !index.listScores) return out;
+  const limit = o.limit ?? 20;
+  for (const { name, source } of (await index.scoreNames()).slice(0, TOP_SCORE_LOOK)) {
+    if (Object.keys(out).length >= n) break;
+    const [newest] = await index.listScores({ name, source, limit: 1 });
+    if (newest?.dataType !== "categorical" && newest?.dataType !== "boolean") continue;
+    const ref = { name, source };
+    const counts = await scoreFacet(index, q, ref, { ...o, limit });
+    if (counts.length) out[printScoreRef(ref)] = counts;
+  }
+  return out;
+}
+
 /** ASCII-only lower case, as SQLite's LIKE folds case. */
 const asciiLower = (s: string): string => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 

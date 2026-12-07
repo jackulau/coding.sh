@@ -17,7 +17,7 @@ import { type CommittedEntry, DIRTY_KEY, IngestQueue } from "../../src/server/qu
 import { startServe, type ServeHandle, type ServeOptions } from "../../src/server/serve.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
-import type { IndexStore, Sink } from "../../src/core/types.ts";
+import type { IndexStore, Score, Sink } from "../../src/core/types.ts";
 import { otlpSpan, otlpTraces, sAttr, secretRequests } from "../otel/_encode.ts";
 import { FileEvalStore } from "../../src/datasets/store.ts";
 import { openIndexStore } from "../../src/store/factory.ts";
@@ -432,6 +432,40 @@ for (const kind of ["memory", "sqlite"] as const) {
       const scoped = await call(h, ck, { key: rkDemo });
       assert.equal(scoped.status, 200, scoped.text);
       assert.equal("checkpointExperiments" in scoped.json, false);
+      await h.shutdown();
+    });
+
+    it("scopes the sidebar's score facets by project, as the other facets", async () => {
+      const rkAll = generateKey("read");
+      const rkDemo = generateKey("read");
+      const env = tmpEnv({ CODING_SH_READ_KEYS: `*:${rkAll},demo:${rkDemo}` });
+      const mem = new MemoryIndexStore();
+      const { h, cfg } = await serve(kind, env, kind === "memory" ? { stores: { index: mem, blobs: new MemoryBlobStore() } } : {});
+      const writer = kind === "memory" ? mem : await openIndexStore(cfg.core.store.index, cfg.core);
+      await writer.upsertSession(session("demo/s1", { project: "demo" }));
+      await writer.upsertSession(session("ops/s2", { project: "ops" }));
+      const score = (id: string, sessionId: string, name: string, value: string): Score => ({ id, target: "session", targetId: sessionId, sessionId, name, dataType: "categorical", value, source: "judge", by: "judge", ts: NOW });
+      await writer.putScore!(score("sc1", "demo/s1", "failure", "timeout"));
+      await writer.putScore!(score("sc2", "ops/s2", "failure", "auth"));
+      // Only project ops has this score: a demo key must not learn its name.
+      await writer.putScore!(score("sc3", "ops/s2", "ops-only", "leak"));
+      await writer.putScore!(score("sc4", "ops/s2", "ops-only", "leak2"));
+      if (kind !== "memory") await writer.close();
+
+      const scoreFacets = async (key: string, where = "") => {
+        const r = await call(h, `/api/facets?keys=agent&scores=4${where ? "&where=" + encodeURIComponent(where) : ""}`, { key });
+        assert.equal(r.status, 200, r.text);
+        return Object.fromEntries(Object.entries(r.json.facets).filter(([k]) => k.startsWith("score.")));
+      };
+      assert.deepEqual(await scoreFacets(rkAll), {
+        "score.ops-only@judge": [{ value: "leak", count: 1 }, { value: "leak2", count: 1 }],
+        "score.failure@judge": [{ value: "auth", count: 1 }, { value: "timeout", count: 1 }],
+      });
+      assert.deepEqual(await scoreFacets(rkDemo), { "score.failure@judge": [{ value: "timeout", count: 1 }] });
+      // Naming the other project's score in the query does not bring it back.
+      assert.deepEqual(await scoreFacets(rkDemo, "has:score.ops-only"), {});
+      const r = await call(h, "/api/facets?keys=agent&scores=4", { key: rkDemo });
+      assert.ok(!r.text.includes("ops-only") && !r.text.includes("auth"), r.text);
       await h.shutdown();
     });
 

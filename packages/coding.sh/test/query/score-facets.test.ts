@@ -9,7 +9,7 @@ import { after, before, describe, test } from "node:test";
 import { openContext, type Context } from "../../src/core/context.ts";
 import type { IndexStore, MetricRow, Score } from "../../src/core/types.ts";
 import { buildTools, type ToolCtx } from "../../src/mcp/tools.ts";
-import { facetCounts, scoreFacetRef, scoreValuesBySession } from "../../src/query/run.ts";
+import { facetCounts, scoreFacetRef, scoreValuesBySession, topScoreFacets } from "../../src/query/run.ts";
 import { parseWhere, QueryUnsupported } from "../../src/query/where.ts";
 import type { AgentEvent, Session } from "../../src/schema/index.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
@@ -18,6 +18,7 @@ import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { computeMetrics, metricsOf, MetricsError, NONE, OTHER, parseMetricGroup, SCORE_OTHER, scoreGroupRef, type MetricsSpec } from "../../src/viewer/metrics.ts";
 import { startViewer, type Viewer } from "../../src/viewer/server.ts";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
+import { FakeBlobs } from "../viewer/fakes.ts";
 import { cli, event, ok, seed, session, T0 } from "./_seed.ts";
 
 const H = 3_600_000;
@@ -123,6 +124,32 @@ describe("score facets: SQLite and the scan agree", () => {
     }
   });
 
+  test("the most scored categorical and boolean scores, one facet per source, under the query and filter", async () => {
+    const pairsOf = (f: Record<string, { value: string; count: number }[]>) => Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v.map((c) => [c.value, c.count])]));
+    for (const store of [sqlite, memory] as IndexStore[]) {
+      // failure@judge has the most scores. rubric is numeric, so it is left out.
+      const all = await topScoreFacets(store, {}, 4);
+      assert.deepEqual(Object.keys(all), ["score.failure@judge", "score.helpful@judge", "score.failure@human", "score.helpful@human"], store.kind);
+      assert.deepEqual(pairsOf(all), {
+        "score.failure@judge": [["timeout", 2], ["auth", 1], ["other", 1]],
+        "score.helpful@judge": [["false", 1], ["true", 1]],
+        "score.failure@human": [["timeout", 1]],
+        "score.helpful@human": [["true", 1]],
+      }, store.kind);
+      assert.deepEqual(Object.keys(await topScoreFacets(store, {}, 2)), ["score.failure@judge", "score.helpful@judge"], store.kind);
+      assert.deepEqual(await topScoreFacets(store, {}, 0), {}, store.kind);
+      // Only s1 has helpful@human: a score no session under the query has is left out, so a
+      // caller kept to one project learns nothing of another project's scores.
+      const codex = await topScoreFacets(store, parseWhere("agent:codex"), 4);
+      assert.deepEqual(pairsOf(codex), { "score.failure@judge": [["other", 1]], "score.helpful@judge": [["false", 1]], "score.failure@human": [["timeout", 1]] }, store.kind);
+      const late = await topScoreFacets(store, {}, 4, { filter: { since: T0 + 2 * H } });
+      assert.deepEqual(pairsOf(late), { "score.failure@judge": [["auth", 1], ["timeout", 1]], "score.helpful@judge": [["true", 1]], "score.failure@human": [["timeout", 1]] }, store.kind);
+      // A picked value drops out of its own facet, as with facetCounts.
+      const picked = await topScoreFacets(store, parseWhere("score.failure@judge:auth"), 1);
+      assert.deepEqual(pairsOf(picked), { "score.failure@judge": [["timeout", 2], ["auth", 1], ["other", 1]] }, store.kind);
+    }
+  });
+
   test("each session's values, once each, from the session and its turns", async () => {
     const values = await scoreValuesBySession(sqlite, { name: "failure" });
     assert.deepEqual(Object.fromEntries([...values].map(([id, v]) => [id, [...v].sort()]).sort()), { s1: ["timeout"], s2: ["other"], s3: ["auth", "timeout"], s4: ["timeout"] });
@@ -218,9 +245,22 @@ describe("score facets and stats --by score on a store that keeps no scores", ()
   test("refuses instead of counting nothing", async () => {
     await assert.rejects(facetCounts(scoreless, {}, ["score.failure"]), unsupported);
     await assert.rejects(computeMetrics(scoreless, { since: SINCE, until: UNTIL, bucket: "day", by: "score:failure" }), unsupported);
+    // The sidebar's top scores add nothing there rather than failing.
+    assert.deepEqual(await topScoreFacets(scoreless, {}, 4), {});
     // The built-in keys still count there.
     assert.deepEqual(await facetCounts(scoreless, {}, ["agent"]), { agent: [{ value: "claude-code", count: 1 }] });
     assert.equal((await computeMetrics(scoreless, { since: SINCE, until: UNTIL, bucket: "day", by: "agent" })).series.length, 1);
+  });
+
+  test("the viewer's sidebar facets leave scores out there, with no error", async () => {
+    const viewer = await startViewer({ index: scoreless, blobs: new FakeBlobs(), port: 0 });
+    try {
+      const r = await fetch(`http://127.0.0.1:${viewer.port}/api/facets?keys=agent&scores=4`, { headers: { authorization: `Bearer ${viewer.token}`, connection: "close" } });
+      assert.equal(r.status, 200);
+      assert.deepEqual(await r.json(), { facets: { agent: [{ value: "claude-code", count: 1 }] } });
+    } finally {
+      await viewer.close();
+    }
   });
 });
 
@@ -273,6 +313,25 @@ describe("score facets and stats --by score on the CLI, viewer and MCP", () => {
     }
     // The list itself still applies the clause.
     assert.deepEqual(viaMcp.sessions.map((s) => s.id), ["s2"]);
+  });
+
+  test("GET /api/facets?scores=N adds the N most scored categorical and boolean scores", async () => {
+    const r = await http("/api/facets?keys=agent&scores=4");
+    assert.equal(r.status, 200);
+    const facets = r.json.facets as Facets;
+    assert.deepEqual(Object.keys(facets), ["agent", "score.failure@judge", "score.helpful@judge", "score.failure@human", "score.helpful@human"]);
+    assert.deepEqual(pairs(facets, "score.failure@judge"), [["timeout", 2], ["auth", 1], ["other", 1]]);
+    assert.deepEqual(pairs(facets, "score.helpful@human"), [["true", 1]]);
+    // Under a filter, with the facets' own limit; a score no matching session has is left out.
+    const codex = (await http(`/api/facets?keys=agent&scores=4&limit=1&where=${encodeURIComponent("agent:codex")}`)).json.facets as Facets;
+    assert.deepEqual(Object.keys(codex), ["agent", "score.failure@judge", "score.helpful@judge", "score.failure@human"]);
+    assert.deepEqual(pairs(codex, "score.failure@judge"), [["other", 1]]);
+    // A key asked for by name is counted as asked, and not twice.
+    const both = (await http(`/api/facets?keys=${encodeURIComponent("score.failure@judge")}&scores=1&prefix=t`)).json.facets as Facets;
+    assert.deepEqual(both, { "score.failure@judge": [{ value: "timeout", count: 2 }] });
+    // No scores= asks for none.
+    assert.deepEqual(Object.keys((await http("/api/facets?keys=agent")).json.facets as Facets), ["agent"]);
+    for (const bad of ["9", "x", "-1"]) assert.equal((await http(`/api/facets?keys=agent&scores=${bad}`)).status, 400, bad);
   });
 
   test("sessions --facets prints a table per key, and an unknown score an empty one", () => {
