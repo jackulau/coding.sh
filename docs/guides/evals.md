@@ -1492,6 +1492,8 @@ item done with that score's id. An item is its number or its session id. `coding
 `coding.sh serve` take the same steps at `/api/review` ([API](../reference/api.md#get-apireview-get-apireviewqueue-get-apireviewqueuenext-post-apireviewqueueitem)).
 On `serve` the person is the read key's name, and `next` shows only the items assigned to that
 name or to no one. Review queues are kept in the SQLite store; the other stores exit 1.
+Over MCP, the `review_queues` tool lists the queues newest first, with how many items each has
+done, skipped and left, and the `review next` command for a queue with items left.
 
 The viewer's Review page (`#/review`, or `g r`) lists the queues with their done, skipped and
 pending counts, and who the items are for. With no queue it shows the `review create` command. The
@@ -1904,6 +1906,11 @@ per category with `precision` and `recall`, the confusion pairs with up to three
 `verdict` and `reasons`. Fields with nothing to report are left out: `weighted`, `outside`,
 `abstained`, `excluded` and `confused`. `next` holds the printed commands when there are any. All
 flags are in the [CLI reference](../reference/cli.md#codingsh-judge-agreement).
+
+Over MCP, the `judge_agreement` tool returns the same report. It takes `name`, `where`, `grain`,
+`threshold` and `minN`, as the command takes its flags, and calls no model. An answer over 25,000
+characters keeps the most frequent confusion pairs that fit and counts the rest in
+`moreConfusions`. A store that keeps no scores is a tool error with `reason: unsupported_store`.
 
 ## Judges
 

@@ -5,7 +5,8 @@
 //
 // With no labels from a person yet, it prints how to get some: a score config for the label,
 // a review queue of sessions stratified by the judge's label (review create --stratify), and
-// the review commands. judge label prints the same steps after a run.
+// the review commands. judge label prints the same steps after a run. The judge_agreement MCP
+// tool (src/judge/mcp.ts) returns what --json prints, through agreementResult and agreementJson.
 import type { Context } from "../../core/context.ts";
 import { shortener } from "../../core/session-ref.ts";
 import type { IndexStore, SessionFilter } from "../../core/types.ts";
@@ -86,6 +87,66 @@ export async function openQueue(index: IndexStore, name: string): Promise<string
 const pct = (x: number | undefined) => (x === undefined ? "-" : `${Math.round(x * 100)}%`);
 const fixed = (x: number) => x.toFixed(2);
 
+export interface AgreementRequest {
+  name: string;
+  /** Default: the grain of the judge's labels (readLabels). */
+  grain?: Grain;
+  threshold?: number;
+  minN?: number;
+  /** Only the sessions this query matches, as sessions --where lists them. */
+  where?: string;
+  /** For the query's relative times. Default: now. */
+  now?: number;
+}
+
+/** A step after the report, with its commands named for the user's shell. */
+export interface NextStep {
+  label: string;
+  commands: string[];
+}
+
+/**
+ * The report judge agreement prints and the steps after it. A CliError when the store keeps no
+ * scores (unsupported_store) or no item in scope has a judge label named `name` (not_found); a
+ * QueryError or QueryUnsupported, as parseWhere and findSessions throw them, for a bad `where`.
+ */
+export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv, req: AgreementRequest): Promise<{ report: AgreementReport; next: NextStep[] }> {
+  const { name, where } = req;
+  if (!hasScores(index)) throw new CliError(`the ${index.kind} store does not keep scores, so it has no labels to compare`, { reason: "unsupported_store", next: ["Use the default SQLite store"] });
+  const sessions = where !== undefined ? await sessionsMatching(index, where, req.now ?? Date.now()) : undefined;
+  const readOpts: ReadLabelsOptions = { name };
+  if (req.grain) readOpts.grain = req.grain;
+  if (sessions) readOpts.sessions = sessions;
+  const read = await readLabels(index, readOpts);
+  const { grain } = read;
+  if (!read.judge.length) {
+    const other = ["judge", "agreement", name, "--grain", grain === "session" ? "turn" : "session"];
+    if (where !== undefined) other.push("--where", where);
+    const next = read.otherGrain
+      ? [`${name} has ${plural(read.otherGrain, "judge label")} on ${grain === "session" ? "turns" : "sessions"}:`, cliCommand(env, other)]
+      : ["Label them with a model first, e.g.:", `${cliCommand(env, ["judge", "label", name])} --where '<QUERY>' --categories <A,B,C>${grain === "turn" ? " --grain turn" : ""} --max-usd 1`];
+    throw new CliError(`No ${grain === "session" ? "sessions" : "turns"} have a judge label named ${JSON.stringify(name)}${scopeText(where)}`, { reason: "not_found", next });
+  }
+
+  const opts: AgreementOptions = { name, grain };
+  if (req.threshold !== undefined) opts.threshold = req.threshold;
+  if (req.minN !== undefined) opts.minN = req.minN;
+  const report = agreement(read.judge, read.human, opts);
+  const configs = await listScoreConfigs(index);
+  const judgeCategories = report.categories.filter((x) => x.judged > 0).map((x) => x.category);
+  const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
+  const open = grain === "session" ? await openQueue(index, name) : undefined;
+  if (open !== undefined) plan.open = open;
+  return { report, next: nextSteps(env, report, plan) };
+}
+
+/** The report as --json prints it: `next` holds the steps' commands when there are any. */
+export function agreementJson(r: { report: AgreementReport; next: readonly NextStep[] }): AgreementReport & { next?: string[] } {
+  return r.next.length ? { ...r.report, next: r.next.flatMap((s) => s.commands) } : r.report;
+}
+
+const scopeText = (where: string | undefined) => (where !== undefined ? ` in the sessions ${JSON.stringify(where)} matches` : "");
+
 export async function agreementCmd(c: CommandContext): Promise<number> {
   const { out, env } = c;
   const name = c.positionals[0];
@@ -99,39 +160,18 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
   const where = str(c.flags.where)?.trim() || undefined;
 
   return withContext(c, async (ctx) => {
-    if (!hasScores(ctx.index)) throw new CliError(`the ${ctx.index.kind} store does not keep scores, so it has no labels to compare`, { reason: "unsupported_store", next: ["Use the default SQLite store"] });
-    const sessions = where !== undefined ? await sessionsIn(ctx, where) : undefined;
-    const readOpts: ReadLabelsOptions = { name };
-    if (rawGrain) readOpts.grain = rawGrain as Grain;
-    if (sessions) readOpts.sessions = sessions;
-    const read = await readLabels(ctx.index, readOpts);
-    const { grain } = read;
-    const items = grain === "session" ? "sessions" : "turns";
-    const scope = where !== undefined ? ` in the sessions ${JSON.stringify(where)} matches` : "";
-    if (!read.judge.length) {
-      const other = ["judge", "agreement", name, "--grain", grain === "session" ? "turn" : "session"];
-      if (where !== undefined) other.push("--where", where);
-      const next = read.otherGrain
-        ? [`${name} has ${plural(read.otherGrain, "judge label")} on ${grain === "session" ? "turns" : "sessions"}:`, cliCommand(env, other)]
-        : ["Label them with a model first, e.g.:", `${cliCommand(env, ["judge", "label", name])} --where '<QUERY>' --categories <A,B,C>${grain === "turn" ? " --grain turn" : ""} --max-usd 1`];
-      throw new CliError(`No ${items} have a judge label named ${JSON.stringify(name)}${scope}`, { reason: "not_found", next });
-    }
-
-    const opts: AgreementOptions = { name, grain };
-    if (threshold !== undefined) opts.threshold = threshold;
-    if (minN !== undefined) opts.minN = minN;
-    const report = agreement(read.judge, read.human, opts);
-    const configs = await listScoreConfigs(ctx.index);
-    const judgeCategories = report.categories.filter((x) => x.judged > 0).map((x) => x.category);
-    const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(ctx.index, name) };
-    const open = grain === "session" ? await openQueue(ctx.index, name) : undefined;
-    if (open !== undefined) plan.open = open;
-
-    const next = nextSteps(env, report, plan);
+    const req: AgreementRequest = { name };
+    if (rawGrain) req.grain = rawGrain as Grain;
+    if (threshold !== undefined) req.threshold = threshold;
+    if (minN !== undefined) req.minN = minN;
+    if (where !== undefined) req.where = where;
+    const { report, next } = await agreementResult(ctx.index, env, req).catch((e) => Promise.reject(queryCliError(e, where)));
     if (out.json) {
-      out.data(next.length ? { ...report, next: next.flatMap((s) => s.commands) } : report);
+      out.data(agreementJson({ report, next }));
       return report.verdict === "trusted" ? 0 : 1;
     }
+    const items = report.grain === "session" ? "sessions" : "turns";
+    const scope = scopeText(where);
     // No one has labelled a judged item yet: say so, and how to get labels, in place of an empty report.
     const onJudged = report.n + (report.excluded?.judgeAbstained ?? 0) + (report.excluded?.humanAbstained ?? 0) + (report.excluded?.tied ?? 0);
     if (onJudged === 0) {
@@ -152,21 +192,17 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
 }
 
 /** The ids of the sessions a query matches, as sessions --where lists them. */
-async function sessionsIn(ctx: Context, where: string): Promise<Set<string>> {
-  try {
-    const q = parseWhere(where, { now: Date.now() });
-    const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
-    const findOpts: { filter: SessionFilter; limit?: number } = { filter };
-    if (q.limit !== undefined) findOpts.limit = q.limit;
-    return new Set((await findSessions(ctx.index, q, findOpts)).sessions.map((s) => s.id));
-  } catch (e) {
-    throw queryCliError(e, where);
-  }
+async function sessionsMatching(index: IndexStore, where: string, now: number): Promise<Set<string>> {
+  const q = parseWhere(where, { now });
+  const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
+  const findOpts: { filter: SessionFilter; limit?: number } = { filter };
+  if (q.limit !== undefined) findOpts.limit = q.limit;
+  return new Set((await findSessions(index, q, findOpts)).sessions.map((s) => s.id));
 }
 
 /** What to do after the report: when κ is low, read the confused items and sharpen or merge categories; with too few, label more. */
-function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan): { label: string; commands: string[] }[] {
-  const steps: { label: string; commands: string[] }[] = [];
+function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan): NextStep[] {
+  const steps: NextStep[] = [];
   if (r.verdict === "not-trusted") {
     const top = r.confusions[0];
     if (top && r.grain === "session") {
