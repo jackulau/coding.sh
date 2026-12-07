@@ -64,6 +64,8 @@ export function messagesKey(api: string, body: Record<string, unknown>): "messag
  * Refs this process put recently, so a call does not re-put (and re-read, to
  * verify) the blocks it shares with the call before it. An entry lasts `ttlMs`,
  * well under gc's minimum blob age, so a blob gc could have swept since is put again.
+ * A ref it remembers is confirmed with the store's has() before its put is skipped:
+ * another process may have deleted it (putSkipped).
  */
 export class RecentBlobs {
   private readonly at = new Map<string, number>();
@@ -101,28 +103,51 @@ async function pool<T, R>(xs: readonly T[], fn: (x: T, i: number) => Promise<R>)
   return out;
 }
 
-async function putText(blobs: Pick<BlobStore, "put">, text: string, recent: Seen | undefined): Promise<string> {
+/** A put `recent` lets a call skip goes to `skipped` (ref to text), for putSkipped to confirm. */
+async function putText(blobs: Pick<BlobStore, "put">, text: string, recent: Seen | undefined, skipped: Map<string, string>): Promise<string> {
   if (recent) {
     const ref = sha256Hex(text);
-    if (recent.has(ref)) return ref;
+    if (recent.has(ref)) {
+      skipped.set(ref, text);
+      return ref;
+    }
   }
   const ref = await blobs.put(text);
   recent?.add(ref);
   return ref;
 }
 
-/** Stores a conversation (already redacted) as blocks and a tail. Only `put` is called. */
-export async function putMessages(blobs: Pick<BlobStore, "put">, items: readonly unknown[], recent?: Seen): Promise<StoredMessages> {
+/**
+ * Puts again each skipped text (ref to text) the store no longer has, with one has() for all.
+ * RecentBlobs knows what this process stored, not what another process deleted since: purge
+ * rewrites a block that holds a message it scrubbed and deletes the old block.
+ */
+async function putSkipped(blobs: Pick<BlobStore, "put" | "has">, skipped: ReadonlyMap<string, string>, recent: Seen | undefined): Promise<void> {
+  if (!skipped.size) return;
+  const refs = [...skipped.keys()];
+  const there = await blobs.has(refs);
+  await pool(refs.filter((_, i) => !there[i]), async (ref) => {
+    await blobs.put(skipped.get(ref)!);
+    recent?.add(ref);
+  });
+}
+
+/**
+ * Stores a conversation (already redacted) as blocks and a tail. Only `put` is called, and
+ * `has` once when `recent` let it skip a put (putSkipped).
+ */
+export async function putMessages(blobs: Pick<BlobStore, "put" | "has">, items: readonly unknown[], recent?: Seen): Promise<StoredMessages> {
   const sealed = Math.max(0, items.length - HOLD_BACK);
   const full = sealed - (sealed % FANOUT);
+  const skipped = new Map<string, string>();
   const entry = async (m: unknown): Promise<unknown> => {
     const text = JSON.stringify(m) ?? "null";
-    return typeof m === "string" || Buffer.byteLength(text) > BIG_BYTES ? putText(blobs, text, recent) : m;
+    return typeof m === "string" || Buffer.byteLength(text) > BIG_BYTES ? putText(blobs, text, recent, skipped) : m;
   };
   // Level 0 blocks over [0, full), then each level over the one below, while it fills a block.
   let level: string[] = await pool(Array.from({ length: full / FANOUT }, (_, k) => k), async (k) => {
     const e = await Promise.all(items.slice(k * FANOUT, (k + 1) * FANOUT).map(entry));
-    return putText(blobs, JSON.stringify({ l: 0, e }), recent);
+    return putText(blobs, JSON.stringify({ l: 0, e }), recent, skipped);
   });
   // levels[k]: the level k blocks not covered by a level k+1 block.
   const loose: string[][] = [];
@@ -130,9 +155,10 @@ export async function putMessages(blobs: Pick<BlobStore, "put">, items: readonly
     const whole = level.length - (level.length % FANOUT);
     loose.push(level.slice(whole));
     const kids = level;
-    level = await pool(Array.from({ length: whole / FANOUT }, (_, k) => k), (k) => putText(blobs, JSON.stringify({ l, e: kids.slice(k * FANOUT, (k + 1) * FANOUT) }), recent));
+    level = await pool(Array.from({ length: whole / FANOUT }, (_, k) => k), (k) => putText(blobs, JSON.stringify({ l, e: kids.slice(k * FANOUT, (k + 1) * FANOUT) }), recent, skipped));
   }
   const tail = await pool(items.slice(full), entry);
+  await putSkipped(blobs, skipped, recent);
   return { $blocks: loose.reverse().flat(), $tail: tail };
 }
 

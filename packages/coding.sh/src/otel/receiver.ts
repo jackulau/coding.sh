@@ -401,12 +401,16 @@ export function createOtlpPipeline(opts: OtlpPipelineOptions): OtlpPipeline {
       let mapped: MapResult;
       blobs = into ?? opts.blobs;
       // A replaced blob write (serve's metadata mode) stores nothing: nothing is known stored.
-      if (!opts.blob) mapCtx.seen = into ? seenThrough(into) : recent;
+      if (!opts.blob) {
+        mapCtx.seen = into ? seenThrough(into) : recent;
+        mapCtx.has = (refs) => blobs.has(refs);
+      }
       try {
         mapped = signal === "traces" ? await mapTraces(decoded as ResourceSpans[], mapCtx) : await mapLogs(decoded as ResourceLogs[], mapCtx);
       } finally {
         blobs = opts.blobs;
         delete mapCtx.seen;
+        delete mapCtx.has;
       }
       const events = redactor ? mapped.events.map((e) => redactEventCounted(redactor, e)) : mapped.events;
       // A span mapped again replaces its stored events with the redacted copies the put stores.

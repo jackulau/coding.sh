@@ -226,4 +226,35 @@ describe("proxy request blocks", () => {
     for await (const ref of blobs.list()) all += await blobs.getText(ref);
     assert.ok(!all.includes(LITERAL), "no blob keeps it");
   });
+
+  it("a running recorder puts a block and the system prompt again when a purge in another process deleted them", async () => {
+    const root = tmp();
+    const blobs = fsBlobs(join(root, "blobs"));
+    const dbPath = join(root, "index.db");
+    const index = await SqliteIndexStore.open(dbPath);
+    try {
+      // One recorder throughout, as in a running proxy: it remembers the blobs it put (RecentBlobs).
+      const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index) });
+      const run = async (from: number, to: number) => {
+        for (let n = from; n < to; n++) {
+          rec.record(captured(n));
+          await rec.flush();
+        }
+      };
+      await run(0, 20);
+      // Message 6 (in the first block) and the system prompt hold values no redaction rule knows.
+      const r = await purgeLiterals({ dbPath, blobs, literals: ["line 6 token=", "You are Claude Code."] });
+      assert.ok(r.blobs >= 3, "the block, the system prompt, and the documents above them");
+      // The next calls send the same block and system prompt, which hash to the deleted refs.
+      await run(20, 23);
+      const events = await index.listEvents(SESSION, { kinds: ["llm.call"] });
+      assert.equal(events.length, 23);
+      for (const n of [20, 21, 22]) {
+        const l = await loadCall(blobs, events[n]!);
+        assert.equal(JSON.stringify(l.request?.body), JSON.stringify(redactor.value(body(n))), `call ${n} reads back whole`);
+      }
+    } finally {
+      await index.close();
+    }
+  });
 });

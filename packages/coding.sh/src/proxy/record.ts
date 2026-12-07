@@ -195,7 +195,8 @@ async function storeContent(call: CapturedCall, body: unknown, info: RequestInfo
   const added: string[] = [];
   const seen = batch ? { has: (ref: string) => recent.has(ref), add: (ref: string) => void added.push(ref) } : recent;
   const putOnce = async (text: string, ref: string) => {
-    if (seen.has(ref)) return;
+    // A ref this process remembers is confirmed: another process (purge) may have deleted it since.
+    if (seen.has(ref) && (await blobs.has([ref]))[0]) return;
     await blobs.put(text);
     seen.add(ref);
   };

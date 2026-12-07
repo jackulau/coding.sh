@@ -166,6 +166,22 @@ class CountingBlobs extends MemoryBlobStore {
   }
 }
 
+/** A write-behind batch of `store`, as BlobStore.batch gives one: puts land here (counted) until flush() copies them over; has() sees both. */
+class CountingBatch extends CountingBlobs {
+  readonly store: BlobStore;
+  constructor(store: BlobStore) {
+    super();
+    this.store = store;
+  }
+  override async has(refs: string[]): Promise<boolean[]> {
+    const [mine, stored] = [await super.has(refs), await this.store.has(refs)];
+    return refs.map((_, i) => mine[i]! || stored[i]!);
+  }
+  async flush(): Promise<void> {
+    for (const ref of await listed(this)) await this.store.put((await this.get(ref))!);
+  }
+}
+
 const doc = (attributes: Record<string, unknown>, more: Record<string, unknown> = {}) =>
   JSON.stringify({ format: "otlp.span", v: 0, resource: { "service.name": "agent" }, scope: { name: "test" }, span: { traceId: "t1", spanId: "s1", name: "chat gpt-4o", attributes, ...more } });
 
@@ -415,24 +431,23 @@ describe("OTel model-call spans with their history in blocks", () => {
     const second = decodeTraceJson(conversation(30, { from: 25 }));
     const puts = async (warm: "none" | "direct" | "batch" | "committed") => {
       const blobs = new CountingBlobs();
-      const stores: BlobStore[] = [blobs];
       const p = createOtlpPipeline({ store: new MemoryIndexStore(), blobs });
       if (warm === "direct") await p.map("traces", first);
       if (warm === "batch" || warm === "committed") {
-        const batch = new CountingBlobs();
-        stores.push(batch);
+        const batch = new CountingBatch(blobs);
         await p.map("traces", first, batch);
-        if (warm === "committed") p.committed(batch);
+        if (warm === "committed") {
+          await batch.flush();
+          p.committed(batch);
+        }
       }
-      const into = new CountingBlobs();
-      stores.push(into);
+      const into = new CountingBatch(blobs);
       const { events } = await p.map("traces", second, into);
-      // Once both requests' blobs are flushed to one store, the second's documents read back whole.
-      const all = new MemoryBlobStore();
-      for (const st of stores) for (const ref of await listed(st)) await all.put((await st.get(ref))!);
+      await into.flush();
+      // The second request's documents read back whole from the store.
       const raw = events.filter((e) => e.payload.rawPaged === true);
       assert.equal(raw.length, 5);
-      for (const e of raw) assert.equal(JSON.parse((await readableBlobs(all).getText(e.blobs![0]!))!).v, 0);
+      for (const e of raw) assert.equal(JSON.parse((await readableBlobs(blobs).getText(e.blobs![0]!))!).v, 0);
       return into.puts;
     };
     const cold = await puts("none");
@@ -449,6 +464,41 @@ describe("OTel model-call spans with their history in blocks", () => {
     assert.ok(events.length > 40);
     assert.equal(blobs.puts, 0);
     assert.ok(events.every((e) => e.payload.rawPaged === undefined));
+  });
+
+  it("serve puts a block again when a purge in another process deleted it, though it remembers putting it", async () => {
+    const root = tmp();
+    const blobs = fsBlobs(join(root, "blobs"));
+    const view = readableBlobs(blobs);
+    const dbPath = join(root, "index.db");
+    const index = await SqliteIndexStore.open(dbPath);
+    try {
+      // serve's pipeline: no batch, so it writes to the store and remembers what it put (RecentBlobs).
+      const p = createOtlpPipeline({ store: index, blobs: view });
+      const all: AgentEvent[] = [];
+      const ingest = async (req: unknown) => {
+        const { events } = await p.map("traces", decodeTraceJson(req));
+        await index.putEvents(events);
+        all.push(...events);
+        await index.upsertSession(buildSession(all));
+        return events.filter((e) => e.payload.rawPaged === true);
+      };
+      const first = await ingest(conversation(25));
+      assert.ok(first.length >= 10, `${first.length} calls paged`);
+      // The literal sits in the first block of every call: purge rewrites that block and deletes the old one.
+      const r = await purgeLiterals({ dbPath, blobs: view, literals: [LITERAL] });
+      assert.ok(r.blobs >= 2, "the block, and the documents above it");
+      // The next calls send the same first messages, so their first block hashes to the deleted ref.
+      const later = await ingest(conversation(28, { from: 25 }));
+      assert.equal(later.length, 3);
+      for (const [k, e] of later.entries()) {
+        const span = JSON.parse((await view.getText(e.blobs![0]!))!);
+        assert.equal(span.v, 0, `call ${25 + k} reads back whole`);
+        assert.equal(JSON.parse(span.span.attributes["gen_ai.input.messages"]).length, 2 * (25 + k) + 2);
+      }
+    } finally {
+      await index.close();
+    }
   });
 
   it("gc keeps every block of a stored conversation, drops an orphaned one's, and sweeps them with the session", async () => {
