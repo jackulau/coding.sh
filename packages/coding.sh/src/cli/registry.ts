@@ -2015,7 +2015,7 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "judge",
     group: "Evaluate",
-    summary: "Grade one output or the slop in captured diffs, find and apply labels on sessions with a model and check them against yours, or check an LLM judge or a test verifier against human labels",
+    summary: "Grade one output or the slop in captured diffs, find and apply labels or fill a typed field on sessions with a model and check labels against yours, or check an LLM judge or a test verifier against human labels",
     actions: [
       {
         name: "grade",
@@ -2129,6 +2129,33 @@ export const COMMANDS: CommandSpec[] = [
         ],
       },
       {
+        name: "extract",
+        summary: "Fill one typed field (text, number or yes/no) on each session a query matches, or each of its turns, with a model, stored as a judge score that --where, stats --by and sql can read",
+        args: [{ name: "name", desc: "The score name the answers are stored under, e.g. ran-tests", required: true }],
+        flags: [
+          WHERE("sessions"),
+          { name: "type", type: "string", value: "<TYPE>", choices: ["text", "number", "yes-no"], desc: "What the field holds (required): text is stored as a text score, number as numeric, yes-no as boolean" },
+          { name: "prompt", type: "string", value: "<TEXT>", desc: "The question the field answers (required), e.g. 'Did the agent run the tests?'" },
+          { name: "min", type: "number", value: "<N>", desc: "With --type number: smallest answer kept; a smaller one is abstained (default: the score config's minimum)" },
+          { name: "max", type: "number", value: "<N>", desc: "With --type number: largest answer kept; a larger one is abstained (default: the score config's maximum)" },
+          { name: "max-chars", type: "number", value: "<N>", desc: "With --type text: a longer answer is cut to this many characters (at most 4000)", default: "500" },
+          { name: "grain", type: "string", value: "<GRAIN>", choices: ["session", "turn"], desc: "Fill the field on whole sessions, or on each turn (the score targets the turn's opening prompt event)", default: "session" },
+          { name: "sample", type: "number", value: "<N>", desc: "Fill it on a seeded random N of the items instead of all" },
+          { name: "seed", type: "number", value: "<N>", desc: "With --sample: sample seed", default: "0" },
+          { name: "max-usd", type: "number", value: "<USD>", desc: "The most the model calls may cost (required unless --dry-run); the run stops before a call that would pass it" },
+          { name: "dry-run", type: "boolean", desc: "Print the item count and the estimated cost, and call no model" },
+          { name: "provider", type: "string", value: "<PROVIDER>", choices: ["anthropic", "openai", "gateway", "gemini", "mock"], desc: "The model provider (default: the first of ANTHROPIC_API_KEY, OPENAI_API_KEY, AI_GATEWAY_API_KEY, GEMINI_API_KEY that is set); mock answers yes, the low end of the range, or the text mock value, offline" },
+          { name: "model", type: "string", value: "<MODEL>", desc: "The model (default: the provider's default)" },
+          FRESH,
+        ],
+        examples: [
+          `coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests before it finished?" --dry-run`,
+          `coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests before it finished?" --max-usd 2`,
+          `coding.sh judge extract files-touched --where 'agent:codex' --type number --min 0 --prompt "How many files did the agent change?" --max-usd 1`,
+          `coding.sh judge extract ask --where 'since:7d' --grain turn --type text --max-chars 80 --prompt "What did the user ask for, in a few words?" --sample 200 --max-usd 1`,
+        ],
+      },
+      {
         name: "agreement",
         summary: "Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted)",
         args: [{ name: "name", desc: "The label's score name, as judge label stored it", required: true }],
@@ -2171,6 +2198,7 @@ export const COMMANDS: CommandSpec[] = [
       "judge label caches verdicts by label name, categories and their definitions, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.",
       "judge label --escalate-to asks both models for a confidence (unless --escalate-below is 0), and --max-usd caps both passes together. Each model's labels get a judge version of their own, so the stored score says which model gave it; the dry run assumes a quarter of the uncached first labels go on.",
       "judge agreement reads the labels people gave under the same name (score add, or review done on a queue scored with that name). With several people on one item it takes each one's latest label, then the most common value; a tie, or an item every person marked abstained, is left out, and so is an item the judge abstained on. When the sample is stratified by the judge's label (review create --stratify), each item counts for the judge's sessions in its category.",
+      "judge extract sends the same redacted text as judge label and stores each answer as a judge score on the session or the turn's opening prompt event. An answer the model abstains on, a number outside --min and --max, or a reply that can't be read stores no score and removes that item's earlier answer. A score config of another type, a config whose bounds the field's --min or --max passes, or judge scores of another type already stored under the name (such as judge label's) exit 2. Answers are cached by field name, type, prompt, bounds, model and input text; the value and the comment are redacted before they are stored. It exits 1 when --max-usd stopped the run.",
       "judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.",
     ],
     load: () => import("./commands/judge.ts"),

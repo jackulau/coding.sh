@@ -2005,6 +2005,7 @@ username (falling back to `"local"`). A value outside its config's `min`/`max` o
 - The viewer's Comment button stores a `text` score named `comment` on the session or the step's
   event, with an id starting `comment-`. `coding.sh show` prints these under their step, and
   `show --json` lists them as `comments`.
+- `coding.sh judge label` and `coding.sh judge extract` store their scores with source `judge`, `by` `judge`, the model's redacted reason as `comment`, and `label:<name>@<hash>` or `extract:<name>@<hash>` as `judgeVersion`. See [Evals](../guides/evals.md#extracting-a-field-with-a-model).
 - Monitors (`coding.sh monitor`) store their scores with source `monitor`, `by` `monitor`, the monitor's name as `name`, the rationale as `comment`, and a hash of the rubric or command as `judgeVersion`. See [Concepts](../concepts.md#monitor).
 - Invariants (`coding.sh invariants`) store boolean scores (`id` `inv_...`) with source `monitor`, `by` `invariant`, target `session` or `run`, and a redacted `comment` while failing. See [Concepts](../concepts.md#invariant).
 - The MCP tool `score_add_batch` takes `{"scores": [...]}`: 1 to 100 bodies in the `score_add` shape, each checked as here.
