@@ -415,11 +415,17 @@ store that history the way `coding.sh proxy` stores request messages
   that rebuild matches the text, and a store written before reads as it did.
 - Ingest remembers the blocks it has stored, within a request and across requests, and skips them
   without asking the store.
-- `gc` and `purge` set a delete mark in the index before they delete blobs, and renew it while
-  they run. Ingest reads the mark once per request.
-- A new mark makes ingest forget the blocks it remembers. For 5 minutes after it first sees the
-  mark, one lookup per request checks the blocks it skips. An index store without a key-value
-  table gets that lookup on every request.
+- `gc` and `purge` set a delete mark in the index before their first delete. Before a later
+  delete they set it again when their last write is over 30 s old.
+- Ingest reads the mark on its first request, and at the end of each request that skipped a
+  block. A new mark makes ingest forget the blocks it remembers.
+- For 5 minutes after ingest first sees a mark, one lookup per request checks the blocks it skips.
+  An index store without a key-value table gets that lookup on every request. So does a request
+  that cannot read the mark.
+- On ClickHouse, key-value writes are ordered by each writer's clock. A `gc` on a machine whose
+  clock trails by more than 5 minutes can have its mark hidden behind an earlier one.
+- On replicated ClickHouse, ingest can read an old mark from a lagging replica.
+  `?select_sequential_consistency=1` in the store URL avoids that.
 
 This covers `gen_ai.input.messages`, `gen_ai.prompt` and `ai.prompt.messages`, as JSON text or an
 array, on a model call's span and on a `gen_ai.client.inference.operation.details` log record.
