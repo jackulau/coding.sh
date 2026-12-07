@@ -167,6 +167,14 @@ interface Sink {                                          // write-only mirror (
   stored once. They are compressed with zstd (`node:zlib`) at level 3. An ingest that writes more
   than 256 small blobs has one worker thread compress the rest, so it goes on reading while they
   compress; the frames are the same bytes.
+- A conversation's history grows by a few messages a call, and each call sends all of it. The
+  messages of a request logged by the proxy, and the message history of a model call's span that
+  OTLP ingest keeps, are split into blocks of 16 messages. A block is a blob, so a block of older
+  messages is stored once and every later call points at it. The raw span keeps the history's
+  place and is put back together, byte for byte, on read. The proxy and ingest remember the blocks
+  they put and skip putting them again. `gc` and `purge` set a delete mark in the index before
+  they delete blobs. A new mark makes the proxy and ingest forget those blocks and, for 5 minutes,
+  check the ones they skip.
 - A blob whose compressed form is under 4 KiB, such as a hook line's raw payload, is a row of
   `blobs/pack.db` (SQLite, WAL, `synchronous=FULL`); a larger one is a file of its own. A file costs
   a whole disk block, a temp file, a rename and two fsyncs, and most blobs are a few hundred bytes.

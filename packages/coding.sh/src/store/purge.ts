@@ -31,6 +31,8 @@ import { constants as zlibConstants, gunzipSync, gzipSync, inflateSync } from "n
 import { run as runGit } from "../core/git.ts";
 import type { BlobStore } from "../core/types.ts";
 import { markerLive, recordingMarkers } from "../llmcache/store.ts";
+import { storedBlobs } from "../otel/raw.ts";
+import { markDeletes } from "../proxy/blocks.ts";
 import type { AgentEvent } from "../schema/index.ts";
 import { errorText, searchableText } from "./common.ts";
 import { loadSqlite, searchIndexOk } from "./sqlite.ts";
@@ -674,6 +676,9 @@ async function repointNested(blobs: BlobStore, refs: readonly string[], repoint:
 }
 
 export async function purgeLiterals(o: PurgeOptions): Promise<PurgeResult> {
+  // Blobs as stored: a paged OTel span document and its message blocks are scrubbed and repointed
+  // like a proxied request's (otel/raw.ts), not the whole document a reader gets back.
+  o = { ...o, blobs: storedBlobs(o.blobs) };
   for (const l of o.literals) if (l.length < MIN_LITERAL_LENGTH) throw new Error(`a literal is shorter than ${MIN_LITERAL_LENGTH} characters; it would rewrite ordinary text`);
   const scrub = new Scrubber(o.literals);
   const needles = scrub.searchNeedles;
@@ -703,7 +708,7 @@ export async function purgeLiterals(o: PurgeOptions): Promise<PurgeResult> {
       const next = await o.blobs.put(clean);
       if (next !== ref) repoint.set(ref, next), oldRefs.push(ref);
     }
-    // Blobs that point at a rewritten blob (a proxied request's message pages
+    // Blobs that point at a rewritten blob (a proxied request's or an OTel span's message pages
     // and document, proxy/blocks.ts) are rewritten to its new ref, level by level.
     if (!dry) await repointNested(o.blobs, refs, repoint, oldRefs);
 
@@ -810,8 +815,15 @@ export async function purgeLiterals(o: PurgeOptions): Promise<PurgeResult> {
         db.exec("ROLLBACK");
         throw e;
       }
-      // The rows point at the new blobs now; the old ones go.
-      for (const ref of oldRefs) await o.blobs.delete(ref);
+      // The rows point at the new blobs now; the old ones go. The delete mark has a proxy or serve
+      // that remembers putting one of them check the blobs it skipped putting (proxy/blocks.ts).
+      const setKv = db.prepare(`INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`);
+      const mark = markDeletes((key, value) => setKv.run(key, value, Date.now()));
+      for (const ref of oldRefs) {
+        await mark();
+        await o.blobs.delete(ref);
+      }
     }
 
     // ---- raw files: hook payloads not yet (or already) ingested, cached judge prompts, eval run dirs.
@@ -893,6 +905,7 @@ function eachString(v: unknown, f: (s: string) => void, depth = 0): void {
  * Read-only.
  */
 export async function findRuleMatches(o: RuleScanOptions): Promise<RuleScan> {
+  o = { ...o, blobs: storedBlobs(o.blobs) };
   const rules = o.rules.map((r) => new RegExp(r.source, r.flags.includes("g") ? r.flags : `${r.flags}g`));
   const values = new Set<string>();
   const short = new Set<string>();

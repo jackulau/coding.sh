@@ -354,6 +354,26 @@ A span is rejected when its trace id or span id is missing, all zero, or the wro
 id is 16 bytes and a span id 8, sent as hex or base64 in JSON. A parent span id or a log record's
 id like that is read as not set, and the span or record is kept.
 
+Outside metadata mode, serve also keeps each span and log record as a blob on its event: the source
+span that `GET /api/blobs/{sha256}` returns. Every reader gets it back as it was sent, each string
+byte for byte.
+
+A model call's span, or a `gen_ai.client.inference.operation.details` log record, repeats the whole
+conversation in its message history (`gen_ai.input.messages`, `gen_ai.prompt` or
+`ai.prompt.messages`, as JSON text or an array). Serve and `coding.sh collector --keep-raw` store
+that history in blocks of 16 messages shared with the calls before it, so a block of older messages
+is stored once.
+
+One event marks such a blob with `payload.rawPaged: true`: the first `llm.call` mapped from the
+span, or the log record's `assistant.message`. Other events can hold the same blob without the mark,
+such as the `user.message` of a prompt held for that call. A span that maps to no `llm.call`, such
+as a gateway drain's attempt span, keeps its history whole.
+
+An older coding.sh, from before these blocks, returns such a blob as stored, with a list of blocks
+in place of the history. Its `gc` deletes those blocks, and after that no version can read the
+history back. Once serve or the collector has stored blocks, run `gc` only with that coding.sh or a
+newer one.
+
 | Status | When | Body (JSON requests) |
 |---|---|---|
 | 200 | committed | `{}` or `{"partialSuccess":{…}}` |
@@ -1597,7 +1617,8 @@ Both POSTs must come from the viewer's own origin and take bodies up to 8 MB.
 
 The raw content behind a ref in an event's `blobs` array (full tool output, diffs, the source span).
 Always `text/plain` with `X-Blob-Size` (full size) and `X-Truncated` (`1` when cut at 2 MiB). Add
-`?full=1` for the whole blob.
+`?full=1` for the whole blob. A source span whose message history is stored in blocks is put back
+together first, so the text, `X-Blob-Size` and ranges are those of the span as it was sent.
 
 A read key scoped to one project must name a session with `?session={id}`:
 

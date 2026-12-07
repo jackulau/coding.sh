@@ -21,8 +21,11 @@
 // gc keeps the blocks and message blobs of every stored request (core/gc.ts,
 // via requestBlobRefs); purge rewrites the blocks and documents that point at a
 // message blob it rewrote (store/purge.ts).
+//
+// OTel model-call spans store their input history the same way (otel/raw.ts).
+import { randomUUID } from "node:crypto";
 import { sha256Hex } from "../core/ids.ts";
-import type { BlobStore } from "../core/types.ts";
+import type { BlobStore, IndexStore } from "../core/types.ts";
 
 /** Entries (or child blocks) per block. */
 export const FANOUT = 16;
@@ -58,32 +61,178 @@ export function messagesKey(api: string, body: Record<string, unknown>): "messag
   return undefined;
 }
 
+/** The index kv key gc and purge set while they delete blobs (markDeletes); its value is a random id. */
+export const BLOB_DELETES_KEY = "blobs:deleting";
+/** A deleter sets a new mark at least this often while it deletes. */
+const MARK_EVERY_MS = 30_000;
+/** How long after a process first reads a mark it takes a deleter to be still deleting. */
+export const MARK_LASTS_MS = 5 * 60_000;
+
+/**
+ * For a blob deleter (gc, purge): call the function it returns before each delete. It sets a
+ * new mark (BLOB_DELETES_KEY) when the last one is 30 s old, so a process that skips puts of
+ * refs it remembers (RecentBlobs) checks them against the store again. Does nothing without
+ * `kvSet` (an index with no kv).
+ */
+export function markDeletes(kvSet: ((key: string, value: string) => unknown) | undefined): () => Promise<void> {
+  let at = -Infinity;
+  return async () => {
+    const now = Date.now();
+    if (!kvSet || now - at < MARK_EVERY_MS) return;
+    at = now;
+    await kvSet(BLOB_DELETES_KEY, randomUUID());
+  };
+}
+
+/** Reads the delete mark from an index; undefined when it has no kv (Skips then checks every skipped put). */
+export function blobDeletesOf(index: Pick<IndexStore, "kvGet">): (() => Promise<string | undefined>) | undefined {
+  const kvGet = index.kvGet;
+  return kvGet ? () => kvGet.call(index, BLOB_DELETES_KEY) : undefined;
+}
+
 /**
  * Refs this process put recently, so a call does not re-put (and re-read, to
  * verify) the blocks it shares with the call before it. An entry lasts `ttlMs`,
  * well under gc's minimum blob age, so a blob gc could have swept since is put again.
+ * Another process may delete a ref it remembers (gc, purge): Skips reads the delete
+ * mark, and sync() forgets every ref when the mark changed.
  */
 export class RecentBlobs {
   private readonly at = new Map<string, number>();
   private readonly ttlMs: number;
   private readonly max: number;
+  private epoch = 0;
+  /** The delete mark last read ("" for none), when this process first read it, and whether it was quiet then. */
+  private mark: { key: string; since: number; quiet: boolean } | undefined;
   constructor(ttlMs = 10 * 60_000, max = 100_000) {
     this.ttlMs = ttlMs;
     this.max = max;
+  }
+  /** Goes up each time every ref is forgotten. */
+  get era(): number {
+    return this.epoch;
+  }
+  /** Whether sync() has read a delete mark yet. */
+  get synced(): boolean {
+    return this.mark !== undefined;
   }
   has(ref: string, now = Date.now()): boolean {
     const t = this.at.get(ref);
     return t !== undefined && now - t < this.ttlMs;
   }
-  add(ref: string, now = Date.now()): void {
+  /** Remembers a ref as stored. A call that began before the refs were last forgotten passes its `era` and adds nothing. */
+  add(ref: string, era = this.epoch, now = Date.now()): void {
+    if (era !== this.epoch) return;
     this.at.delete(ref);
     this.at.set(ref, now);
     if (this.at.size > this.max) this.at.delete(this.at.keys().next().value!);
   }
+  /**
+   * Takes the delete mark just read from the index (undefined: never set). Returns false while a
+   * deleter may still be deleting: for MARK_LASTS_MS after this process first read the mark. When
+   * the mark differs from the last one read, or it turns quiet, every ref is forgotten: one may
+   * have been deleted since it was put.
+   */
+  sync(value: string | undefined, now = Date.now()): boolean {
+    const key = value ?? "";
+    const since = this.mark?.key === key ? this.mark.since : now;
+    const quiet = value === undefined || now - since >= MARK_LASTS_MS;
+    if (this.mark?.key !== key || this.mark.quiet !== quiet) {
+      this.at.clear();
+      this.epoch++;
+      this.mark = { key, since, quiet };
+    }
+    return quiet;
+  }
 }
 
-/** What putMessages asks of RecentBlobs: whether a ref is known stored, and that one now is. */
-export type Seen = Pick<RecentBlobs, "has" | "add">;
+/**
+ * Reads the delete mark; undefined when the read failed (a store error). The call then checks the
+ * puts it skipped, as with no mark to read, instead of failing.
+ */
+async function readMark(deletes: () => Promise<string | undefined>): Promise<{ value: string | undefined } | undefined> {
+  try {
+    return { value: await deletes() };
+  } catch {
+    return undefined;
+  }
+}
+
+/** What putMessages asks of a call's Skips: whether a ref is known stored, that one now is, and a put it skipped. */
+export interface Seen {
+  has(ref: string): boolean;
+  add(ref: string): void;
+  skip?(ref: string, text: string): void;
+}
+
+/**
+ * One call's puts skipped because RecentBlobs remembers their refs, checked once at the end of the
+ * call (confirm). `pending` holds refs put through a batch not yet flushed: a put of one of those is
+ * skipped without a check, and the call's puts go there until flushed() (or the caller's own
+ * commit) adds them to RecentBlobs.
+ */
+export class Skips implements Seen {
+  private readonly recent: RecentBlobs;
+  private readonly deletes: (() => Promise<string | undefined>) | undefined;
+  private readonly pending: Set<string> | undefined;
+  private readonly skipped = new Map<string, string>();
+  /** The RecentBlobs era the call's refs belong to. */
+  era: number;
+  private constructor(recent: RecentBlobs, deletes: (() => Promise<string | undefined>) | undefined, pending: Set<string> | undefined) {
+    this.recent = recent;
+    this.deletes = deletes;
+    this.pending = pending;
+    this.era = recent.era;
+  }
+  /**
+   * Starts a call. `deletes` reads the index's delete mark (blobDeletesOf); without it every
+   * skipped put is checked. The first call of a process reads the mark before it puts anything.
+   */
+  static async begin(recent: RecentBlobs, deletes?: () => Promise<string | undefined>, pending?: Set<string>): Promise<Skips> {
+    if (deletes && !recent.synced) {
+      const mark = await readMark(deletes);
+      if (mark) recent.sync(mark.value);
+    }
+    return new Skips(recent, deletes, pending);
+  }
+  has(ref: string): boolean {
+    return this.recent.has(ref) || !!this.pending?.has(ref);
+  }
+  add(ref: string): void {
+    if (this.pending) this.pending.add(ref);
+    else this.recent.add(ref, this.era);
+  }
+  skip(ref: string, text: string): void {
+    if (!this.pending?.has(ref)) this.skipped.set(ref, text);
+  }
+  /**
+   * Call once the call has put everything, before its batch is flushed. With the delete mark
+   * unchanged and quiet since the call began, the skipped puts stand. Otherwise, with no mark to
+   * read, or when reading it failed, one has() covers every skipped ref and each one the store no
+   * longer has is put again.
+   */
+  async confirm(blobs: Pick<BlobStore, "put" | "has">): Promise<void> {
+    if (!this.skipped.size) return;
+    const mark = this.deletes && (await readMark(this.deletes));
+    if (mark) {
+      const quiet = this.recent.sync(mark.value);
+      const trusted = quiet && this.era === this.recent.era;
+      // What the call puts from here on is put after the mark was read.
+      this.era = this.recent.era;
+      if (trusted) return;
+    }
+    const refs = [...this.skipped.keys()];
+    const there = await blobs.has(refs);
+    await pool(refs.filter((_, i) => !there[i]), async (ref) => {
+      await blobs.put(this.skipped.get(ref)!);
+      this.add(ref);
+    });
+  }
+  /** Adds the refs put through the batch to RecentBlobs, once it is flushed. */
+  flushed(): void {
+    if (this.pending) for (const ref of this.pending) this.recent.add(ref, this.era);
+  }
+}
 
 /** Runs `fn` over `xs` with at most PARALLEL in flight, results in order. */
 async function pool<T, R>(xs: readonly T[], fn: (x: T, i: number) => Promise<R>): Promise<R[]> {
@@ -99,18 +248,25 @@ async function pool<T, R>(xs: readonly T[], fn: (x: T, i: number) => Promise<R>)
   return out;
 }
 
-async function putText(blobs: BlobStore, text: string, recent: Seen | undefined): Promise<string> {
+/** Puts a text unless `recent` knows its ref stored; a skipped put is noted (Seen.skip). */
+async function putText(blobs: Pick<BlobStore, "put">, text: string, recent: Seen | undefined): Promise<string> {
   if (recent) {
     const ref = sha256Hex(text);
-    if (recent.has(ref)) return ref;
+    if (recent.has(ref)) {
+      recent.skip?.(ref, text);
+      return ref;
+    }
   }
   const ref = await blobs.put(text);
   recent?.add(ref);
   return ref;
 }
 
-/** Stores a conversation (already redacted) as blocks and a tail. */
-export async function putMessages(blobs: BlobStore, items: readonly unknown[], recent?: Seen): Promise<StoredMessages> {
+/**
+ * Stores a conversation (already redacted) as blocks and a tail. Only `put` is called. A put
+ * `recent` knows stored is skipped and noted, for the call to confirm (Skips.confirm).
+ */
+export async function putMessages(blobs: Pick<BlobStore, "put">, items: readonly unknown[], recent?: Seen): Promise<StoredMessages> {
   const sealed = Math.max(0, items.length - HOLD_BACK);
   const full = sealed - (sealed % FANOUT);
   const entry = async (m: unknown): Promise<unknown> => {
@@ -134,7 +290,7 @@ export async function putMessages(blobs: BlobStore, items: readonly unknown[], r
   return { $blocks: loose.reverse().flat(), $tail: tail };
 }
 
-async function json(blobs: BlobStore, ref: string): Promise<{ ok: true; value: unknown } | { ok: false }> {
+async function json(blobs: Pick<BlobStore, "getText">, ref: string): Promise<{ ok: true; value: unknown } | { ok: false }> {
   const text = await blobs.getText(ref).catch(() => undefined);
   if (text === undefined) return { ok: false };
   try {
@@ -145,7 +301,7 @@ async function json(blobs: BlobStore, ref: string): Promise<{ ok: true; value: u
 }
 
 /** The entries under some blocks, in order; undefined when one is gone. */
-async function entriesOf(blobs: BlobStore, refs: readonly string[]): Promise<unknown[] | undefined> {
+async function entriesOf(blobs: Pick<BlobStore, "getText">, refs: readonly string[]): Promise<unknown[] | undefined> {
   const blocks = await pool(refs, (r) => json(blobs, r));
   const out: unknown[] = [];
   for (const b of blocks) {
@@ -162,7 +318,7 @@ async function entriesOf(blobs: BlobStore, refs: readonly string[]): Promise<unk
 }
 
 /** The conversation back, exactly as stored; undefined when a block or message blob is gone. */
-export async function getMessages(blobs: BlobStore, stored: StoredMessages): Promise<unknown[] | undefined> {
+export async function getMessages(blobs: Pick<BlobStore, "getText">, stored: StoredMessages): Promise<unknown[] | undefined> {
   const head = await entriesOf(blobs, stored.$blocks);
   if (!head) return undefined;
   let missing = false;
@@ -184,6 +340,15 @@ export async function getMessages(blobs: BlobStore, stored: StoredMessages): Pro
 export async function requestBlobRefs(blobs: BlobStore, docRef: string, seen: Set<string>): Promise<string[]> {
   const doc = await json(blobs, docRef);
   if (!doc.ok || !isObj(doc.value) || doc.value.v !== 2 || !isObj(doc.value.body)) return [];
+  return messagesBlobRefs(blobs, Object.values(doc.value.body).filter(isStoredMessages), seen);
+}
+
+/**
+ * Every blob some stored conversations point at (their blocks and message
+ * blobs), for gc: requestBlobRefs for a proxied request, otel/raw.ts for a
+ * source span. `seen` works as there.
+ */
+export async function messagesBlobRefs(blobs: BlobStore, stored: readonly StoredMessages[], seen: Set<string>): Promise<string[]> {
   const out: string[] = [];
   const walk = async (refs: readonly string[]): Promise<void> => {
     const fresh = refs.filter((r) => !seen.has(r));
@@ -199,8 +364,7 @@ export async function requestBlobRefs(blobs: BlobStore, docRef: string, seen: Se
       }
     }
   };
-  for (const v of Object.values(doc.value.body)) {
-    if (!isStoredMessages(v)) continue;
+  for (const v of stored) {
     out.push(...v.$blocks);
     for (const e of v.$tail) if (typeof e === "string") out.push(e);
     await walk(v.$blocks);

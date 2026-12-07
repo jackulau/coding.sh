@@ -398,6 +398,70 @@ Long sessions are not faster. Every write rebuilds each session it touched from 
 so a request costs more as its session grows, and peak RSS in that mode reached about 250 MB in
 both builds.
 
+### Message history in blocks
+
+A GenAI instrumentation sends a model call's whole input history in `gen_ai.input.messages`, so a
+conversation of n calls sends its first message n times. Kept whole, the source spans of a long
+conversation cost the square of its length. `coding.sh serve` and `coding.sh collector --keep-raw`
+store that history the way `coding.sh proxy` stores request messages
+([src/proxy/blocks.ts](https://github.com/jackulau/coding.sh/blob/main/packages/coding.sh/src/proxy/blocks.ts)):
+
+- The history is split into blocks of 16 messages. A block is a content-addressed blob, so a block
+  of older messages is written once and every later call points at it. The newest messages, and a
+  block not yet full, stay in the span's own blob.
+- A message over 2 KB, such as a large tool result, is a blob of its own and is stored once.
+- The span's blob (`"v":1`) keeps the history's place and lists its blocks. Every reader gets the
+  span back as it was sent, each string byte for byte. The history is stored this way only when
+  that rebuild matches the text, and a store written before reads as it did.
+- Ingest remembers the blocks it has stored, within a request and across requests, and skips them
+  without asking the store.
+- `gc` and `purge` set a delete mark in the index before their first delete. Before a later
+  delete they set it again when their last write is over 30 s old.
+- Ingest reads the mark on its first request, and at the end of each request that skipped a
+  block. A new mark makes ingest forget the blocks it remembers.
+- For 5 minutes after ingest first sees a mark, one lookup per request checks the blocks it skips.
+  An index store without a key-value table gets that lookup on every request. So does a request
+  that cannot read the mark.
+- On ClickHouse, key-value writes are ordered by each writer's clock. A `gc` on a machine whose
+  clock trails by more than 5 minutes can have its mark hidden behind an earlier one.
+- On replicated ClickHouse, ingest can read an old mark from a lagging replica.
+  `?select_sequential_consistency=1` in the store URL avoids that.
+
+This covers `gen_ai.input.messages`, `gen_ai.prompt` and `ai.prompt.messages`, as JSON text or an
+array, on a model call's span and on a `gen_ai.client.inference.operation.details` log record.
+Other spans and log records, such as tool calls and `invoke_agent`, are kept whole.
+
+An older coding.sh, from before these blocks, does not read them, and its `gc` deletes them. After
+that no version can read that history back, so once blocks are stored, run `gc` only with that
+coding.sh or a newer one.
+
+[scripts/dogfood/bench-otel-history.mjs](https://github.com/jackulau/coding.sh/blob/main/scripts/dogfood/bench-otel-history.mjs)
+starts the built collector with `--keep-raw` in a temp home and sends one seeded conversation of
+200 model calls, a request per call with its chat span and its tool span, one at a time. Tool
+results run from 300 bytes to 9 KB, and at call 120 a summary replaces the history, which then
+grows again (240 messages at most). It measures the blob folder after folding `blobs/pack.db`'s log
+in, as a clean close does, and the time from the first request to the last answer. Then it reads
+both stores back through the source tree's stores and checks that every event and blob matches.
+
+```sh
+node scripts/dogfood/bench.mjs otel-history --baseline <origin/main dist> --pairs 8
+```
+
+Paired on a Windows machine that was running other work, on Dec 6, 2026, 8 interleaved pairs
+against origin/main. The 200 requests sent 33.5 MB; the largest was 365 KB.
+
+| | origin/main | blocks | |
+| --- | --- | --- | --- |
+| Blob folder | 5.41 MB in 187 files | 0.96 MB in one file | 5.6 times smaller, same bytes every run |
+| Compressed blobs alone | 5.30 MB | 0.70 MB | 7.6 times smaller |
+| Ingest, 200 requests | 8,311 ms | 6,526 ms | -1,785 ms, 95% CI [-2,260, -1,226] |
+| Request p50, p95 | 37.6 ms, 79.2 ms | 29.1 ms, 62.1 ms | |
+
+Most of origin/main's span blobs compress to 4 KiB or more, so each is a file of its own: a temp
+file, a flush and a rename. The blocks and the shorter span documents fit in `blobs/pack.db`,
+where a batch of rows commits with one flush. The load makes the times higher than an idle
+machine's, so only the paired difference is a result. The size does not depend on load.
+
 ## Read commands
 
 Before it reads, a command such as `sessions` or `usage` ingests what hooks left in the spool and

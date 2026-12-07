@@ -7,6 +7,7 @@ import { defaultConfig } from "../../src/core/config.ts";
 import { gc } from "../../src/core/gc.ts";
 import { ingest, sinkCursorKey, spoolInFlightKeys } from "../../src/core/ingest.ts";
 import type { Adapter, BlobStore } from "../../src/core/types.ts";
+import { BLOB_DELETES_KEY } from "../../src/proxy/blocks.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
 import { ageBlob, closeBlobs, fsBlobs, track } from "../store/_blobs.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
@@ -103,7 +104,7 @@ describe("gc", () => {
     const sqlite = await SqliteIndexStore.open(join(t.root, "index.db"));
     const memory = new MemoryIndexStore();
     const cutoff = Date.now() - 30 * DAY;
-    const ev = (id: string, sessionId: string, kind: "tool.end" | "file.change" | "llm.call", ts: number, refs: string[], payload: Record<string, unknown> = {}) =>
+    const ev = (id: string, sessionId: string, kind: "tool.end" | "file.change" | "llm.call" | "assistant.message", ts: number, refs: string[], payload: Record<string, unknown> = {}) =>
       ({ id, v: 0 as const, sessionId, ts, agent: "a", kind, payload, blobs: refs });
     const events = [
       ev("old", "s", "tool.end", cutoff - DAY, ["sha256:old", "sha256:shared", "sha256:twice"]),
@@ -114,9 +115,15 @@ describe("gc", () => {
       ev("paged", "s", "llm.call", cutoff + DAY, [], { requestPaged: true, requestRef: "sha256:doc" }),
       ev("unpaged", "s", "llm.call", cutoff + DAY, [], { requestPaged: false, requestRef: "sha256:flat" }),
       ev("text", "s", "llm.call", cutoff + DAY, [], { requestPaged: "true", requestRef: "sha256:str" }),
+      // A source span document whose input history is in blocks: a blob of a marked model call or reply.
+      ev("raw", "s", "llm.call", cutoff + DAY, ["sha256:raw-doc", "sha256:other"], { rawPaged: true }),
+      ev("raw-reply", "s", "assistant.message", cutoff + DAY, ["sha256:raw-log"], { rawPaged: true }),
+      ev("raw-text", "s", "llm.call", cutoff + DAY, ["sha256:raw-str"], { rawPaged: "true" }),
+      ev("raw-tool", "s", "tool.end", cutoff + DAY, ["sha256:raw-tool"], { rawPaged: true }),
       // Events of a session with no row (not folded yet) count for neither path.
       ev("orphan", "gone", "tool.end", cutoff - DAY, ["sha256:orphan"]),
       ev("orphan-call", "gone", "llm.call", cutoff + DAY, [], { requestPaged: true, requestRef: "sha256:orphan-doc" }),
+      ev("orphan-raw", "gone", "llm.call", cutoff + DAY, ["sha256:orphan-raw"], { rawPaged: true }),
     ];
     const session = { id: "s", agent: "a", startedAt: 0, stats: { events: 8, turns: 0, toolCalls: 4, toolErrors: 0, filesChanged: 1 }, flags: [] };
     for (const index of [sqlite, memory]) {
@@ -125,9 +132,10 @@ describe("gc", () => {
     }
     try {
       assert.ok(!("gcEventBlobs" in memory), "the memory store reads every event; SQLite queries");
-      const sorted = (r: { expired: string[]; pagedRequests: string[] }) => ({ expired: [...r.expired].sort(), pagedRequests: [...r.pagedRequests].sort() });
-      assert.deepEqual(sorted(await sqlite.gcEventBlobs(cutoff)), { expired: ["sha256:old", "sha256:twice"], pagedRequests: ["sha256:doc"] });
-      assert.deepEqual(sorted(await sqlite.gcEventBlobs(undefined)), { expired: [], pagedRequests: ["sha256:doc"] });
+      const sorted = (r: { expired: string[]; pagedRequests: string[]; pagedRaw: string[] }) => ({ expired: [...r.expired].sort(), pagedRequests: [...r.pagedRequests].sort(), pagedRaw: [...r.pagedRaw].sort() });
+      const pagedRaw = ["sha256:other", "sha256:raw-doc", "sha256:raw-log"];
+      assert.deepEqual(sorted(await sqlite.gcEventBlobs(cutoff)), { expired: ["sha256:old", "sha256:twice"], pagedRequests: ["sha256:doc"], pagedRaw });
+      assert.deepEqual(sorted(await sqlite.gcEventBlobs(undefined)), { expired: [], pagedRequests: ["sha256:doc"], pagedRaw });
       t.config.retention.toolOutputDays = 30;
       const blobs = new MemoryBlobStore();
       // gc's own cutoff is a few ms later than this test's, so "edge" expires too.
@@ -376,5 +384,38 @@ describe("gc", () => {
     assert.deepEqual([once.dry, once.real, once.left], [walked.dry, walked.real, walked.left]);
     assert.deepEqual([once.dry.tmpFiles, once.dry.tmpBytes, once.real.deleted], [2, 4, 2]);
     assert.deepEqual(once.left, [false, true, false]);
+  });
+
+  it("sets the blob delete mark before its first delete, and a new one before a delete once its last is over 30 s old", async (c) => {
+    let clock = 1_800_000_000_000;
+    c.mock.method(Date, "now", () => clock);
+    /** The delete marks gc writes when each delete takes `gapMs`. */
+    const marks = async (gapMs: number) => {
+      const t = setup();
+      const written: string[] = [];
+      class Marks extends MemoryIndexStore {
+        override async kvSet(key: string, value: string | undefined): Promise<void> {
+          if (key === BLOB_DELETES_KEY && value !== undefined) written.push(value);
+          return super.kvSet(key, value);
+        }
+      }
+      class Slow extends MemoryBlobStore {
+        override async delete(ref: string): Promise<void> {
+          await super.delete(ref);
+          clock += gapMs;
+        }
+      }
+      const blobs = new Slow();
+      await blobs.put("stale one");
+      await blobs.put("stale two");
+      clock += 2 * DAY;
+      const r = await gc({ index: new Marks(), blobs, config: t.config, env: t.env, judgeCacheDir: false, llmCacheDir: false, lock: false });
+      assert.equal(r.blobs.deleted, 2);
+      return written;
+    };
+    const apart = await marks(31_000);
+    assert.equal(apart.length, 2, "two deletes 31 s apart: a mark before each");
+    assert.notEqual(apart[0], apart[1]);
+    assert.equal((await marks(10_000)).length, 1, "two deletes 10 s apart: one mark");
   });
 });

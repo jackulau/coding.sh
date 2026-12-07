@@ -621,6 +621,7 @@ export async function importClickHouse(o: ImportClickHouseOptions): Promise<Impo
       if (o.dryRun) for (const e of events) touched.add(e.sessionId);
       else {
         await batch?.flush();
+        if (batch) pipeline.committed(batch);
         const inserted = events.length ? (await o.store.putEvents(events)).inserted : 0;
         result.inserted += inserted;
         // The cursor moves past a page only once the page's sessions are rebuilt, so every row at or

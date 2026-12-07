@@ -2,13 +2,13 @@
 // Performance budgets (docs/design/dogfood.md §3.5). Every benchmark runs in a temp
 // HOME / CODING_SH_HOME, never against the live home.
 //
-//   node scripts/dogfood/bench.mjs [hook|ingest|store|help|viewer|replay|proxy|proxy-session|collector|harness-audit]... [--baseline <dist dir>] [--calls N] [--json] [--check [--tolerance <percent>]]
+//   node scripts/dogfood/bench.mjs [hook|ingest|store|help|viewer|replay|proxy|proxy-session|collector|otel-history|harness-audit]... [--baseline <dist dir>] [--calls N] [--json] [--check [--tolerance <percent>]]
 //
 // `viewer` also runs `replay` (session replay through the viewer API).
 // --check exits 1 when a result misses its budget in TARGETS (CI runs it for the proxy).
 // --tolerance <percent> widens every budget for --check (CI's hook step uses 20).
 //
-// With --baseline, the hook, help and proxy-session benchmarks interleave the
+// With --baseline, the hook, help, proxy-session and otel-history benchmarks interleave the
 // baseline build with the candidate (A B A B ...) and report a bootstrap CI on
 // the median difference, so machine noise is paired. So does harness-audit, which
 // needs the 3.6 GB store of bench-where.mjs: `--store <index.db>` reuses one
@@ -21,6 +21,7 @@ import http from "node:http";
 import net from "node:net";
 import { join, resolve } from "node:path";
 import { benchCollector } from "./bench-collector.mjs";
+import { benchOtelHistory } from "./bench-otel-history.mjs";
 import { bootstrapMedianDiff, browserEnv, CLI, DIST, findLighthouse, firstErrorLine, isolatedEnv, LIGHTHOUSE_HINT, lighthouseReport, log, median, nearestRank, parseArgs, prng, quantile, REPO, round, runLighthouse, sh, shAsync, tempDir } from "./lib/util.mjs";
 import { isMain } from "./lib/main.mjs";
 
@@ -979,6 +980,7 @@ export async function runBenches(which = ["hook", "ingest", "help", "viewer"], o
   if (which.includes("proxy")) await step("proxy", () => benchProxy(opts));
   if (which.includes("proxy-session")) await step("proxy-session", () => benchProxySession(opts));
   if (which.includes("collector")) await step("collector", () => benchCollector({ ...(opts.clients ? { clients: opts.clients } : {}), ...(opts.seconds ? { seconds: opts.seconds } : {}), ...(opts.dist ? { dist: opts.dist } : {}), ...(opts.sessions ? { sessions: opts.sessions } : {}) }));
+  if (which.includes("otel-history")) await step("otel-history", () => benchOtelHistory({ dist: opts.dist ?? DIST, baseline: opts.baseline, pairs: opts.pairs, calls: opts.calls }));
   if (which.includes("harness-audit")) await step("harness-audit", () => benchHarnessAudit({ baseline: opts.baseline || undefined, store: opts.store || undefined, n: opts.runs || undefined, events: opts.events || undefined, sessions: opts.sessions || undefined }));
   return { results: out, errors };
 }
