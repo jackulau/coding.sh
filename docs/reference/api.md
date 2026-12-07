@@ -1852,6 +1852,7 @@ own clauses, so a picked value does not hide the others.
 | `keys` | `agent,model,repo,flag` | Comma-separated, at most 12, from `agent`, `model`, `provider`, `repo`, `branch`, `flag`, `skill`, `kind`, `tool` and `mcp`, or `score.<name>[@<source>]` ([Count by a score](query.md#count-by-a-score)) |
 | `limit` | 20 | Values per key, 1 to 200 |
 | `prefix` | | Keeps only values that start with it, ignoring case, for autocomplete (up to 200 characters) |
+| `scores` | 0 | 0 to 8. Also counts the most scored categorical and boolean scores, up to this many, each keyed `score.<name>@<source>` and counted like a key in `keys`. A score that no session under the query, filters and project has is left out. A store that keeps no scores adds none. |
 | `where`, `project`, `scope`, `since`, `until` | | As on `/api/sessions` |
 
 ```sh

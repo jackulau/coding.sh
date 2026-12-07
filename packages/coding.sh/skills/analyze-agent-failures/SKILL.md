@@ -72,15 +72,31 @@ coding.sh judge label failure --where 'tool.errors>0 since:30d' --categories-fil
   replaces each label, and an unchanged session is cached.
 - A turn label goes on the prompt event that opens the turn, and counts for the turn's session.
 - It prints the count per category and the commands to run next.
-- On many sessions, add `--escalate-to <MODEL>`, a stronger model than `--model`: only the labels
-  the first model is unsure of go to it, and `--max-usd` caps both passes.
+- `--escalate-to <MODEL>` sends only the labels the first model is unsure of to a stronger model.
 
 To label a handful of sessions yourself instead, read each with `session_get` with `sessionId`,
 then store the labels with `score_add_batch` with `scores`: one `score_add` input per session,
 with `target: session`, `targetId`, `name`, `value`, `dataType: categorical` and a `comment`.
 These labels have source api.
 
-## 4. Count and cost each category
+## 4. Check the labels against your own
+
+Before you report counts, ask the user to label a sample by hand, the same number from each
+category, then compare. judge label prints these steps too:
+
+```sh
+coding.sh review create failure-check --where has:score.failure@judge --config failure --sample 30 --stratify failure
+coding.sh review next failure-check
+coding.sh judge agreement failure
+```
+
+- review create needs a categorical score config named failure; judge label prints the
+  `score config` command when there is none.
+- judge agreement exits 0 only when kappa is at least 0.6 on 20 or more sessions. Otherwise give
+  the counts as unchecked, and offer the pairs it says are confused: merge them, or sharpen their
+  definitions in categories.json and label again.
+
+## 5. Count and cost each category
 
 - `sessions_list` with `facets: ["score.failure@judge"]` and the same `where` returns `facets`
   with sessions per category: `[{"value": "timeout", "count": 21}, ...]`. A session with labels on
@@ -108,7 +124,7 @@ GROUP BY l.category
 ORDER BY cost_usd DESC
 ```
 
-## 5. Look inside a category
+## 6. Look inside a category
 
 - `sessions_list` with `where: "score.failure@judge:timeout"` lists one category's sessions.
   In `where`, `score.failure:auth,timeout` matches either value, `-has:score.failure` the sessions
@@ -144,7 +160,6 @@ LIMIT 20
 
 - Give each category with its sessions, share and cost, largest first, one example session each,
   and the command or query behind each number.
-- Before you trust a count, open two or three sessions per category with `session_get` and check
-  the label.
+- Open two or three sessions per category with `session_get` to check the labels.
 - Then offer the next step: the improve-agent-setup skill finds the AGENTS.md line for the top
   category, and build-agent-evals turns its sessions into eval cases.

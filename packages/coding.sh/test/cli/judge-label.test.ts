@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import { turnSampleSql } from "../../src/cli/commands/judge-agreement.ts";
 import { byModelSql, label } from "../../src/cli/commands/judge-label.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { LABEL_CONFIDENCE_SYSTEM, LABEL_SYSTEM } from "../../src/judge/label.ts";
@@ -99,12 +100,17 @@ describe("judge label", () => {
     assert.deepEqual(r.json.counts, { bug: 3, feature: 0, question: 0, abstained: 0 });
     assert.equal(r.json.spentUsd, 0);
     assert.match(r.json.next[0], /JOIN sessions/);
-    assert.match(r.json.next[1], /score list --name kind/);
-    // The third step slices by the most common label, and that query finds the labelled sessions.
-    assert.match(r.json.next[2], /sessions --where .?score\.kind@judge:bug.?$/);
+    // Then the check against a person's labels: a config for them (there is none yet), a review
+    // queue of judged sessions stratified by the label, the review itself, and the comparison.
+    assert.match(r.json.next[1], /score config kind --type categorical --categories .?bug,feature,question,abstained.?$/);
+    assert.match(r.json.next[2], /review create kind-check --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/);
+    assert.match(r.json.next[3], /review next kind-check$/);
+    assert.match(r.json.next[4], /judge agreement kind$/);
+    // The next step slices by the most common label, and that query finds the labelled sessions.
+    assert.match(r.json.next[5], /sessions --where .?score\.kind@judge:bug.?$/);
     // The last step splits sessions, failures and cost by the label.
-    assert.match(r.json.next[3], /stats --by .?score:kind@judge.?$/);
-    assert.equal(r.json.next.length, 4);
+    assert.match(r.json.next[6], /stats --by .?score:kind@judge.?$/);
+    assert.equal(r.json.next.length, 7);
     assert.deepEqual(await matching(sb, "score.kind@judge:bug"), ["s1", "s2", "s3"]);
     assert.deepEqual(await matching(sb, "score.kind:feature"), []);
 
@@ -172,6 +178,16 @@ describe("judge label", () => {
     assert.deepEqual(await matching(sb, "score.kind@judge:bug"), ["s1", "s2"]);
     assert.deepEqual(await matching(sb, "-score.kind:feature"), ["s2"]);
     assert.deepEqual(await matching(sb, "has:score.kind -score.kind@human:bug"), ["s1", "s2"]);
+
+    // The check for turns: a SQL sample of the judged turns (the same number from each category,
+    // label hidden), score add on each, then judge agreement --grain turn.
+    assert.ok(r.json.next.some((x: string) => / sql .*PARTITION BY string_value/.test(x)), r.json.next.join("\n"));
+    assert.ok(r.json.next.some((x: string) => /score add event:<EVENT> kind <VALUE>$/.test(x)));
+    assert.ok(r.json.next.some((x: string) => /judge agreement kind --grain turn$/.test(x)));
+    const sample = await sql(sb, turnSampleSql("kind", 1));
+    assert.equal(sample.length, 2, "one turn from each of bug and feature");
+    assert.deepEqual(new Set(sample.map((x) => x[3])).size, 2);
+    assert.ok(sample.every((x) => ["s1-e1", "s1-e4", "s2-e1"].includes(String(x[3]))));
 
     // The text output names the third step, which for turns lists the sessions with such a turn.
     const text = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), grain: "turn", "max-usd": 1 } });

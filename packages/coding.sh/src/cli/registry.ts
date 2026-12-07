@@ -1822,10 +1822,12 @@ export const COMMANDS: CommandSpec[] = [
           { name: "where", type: "string", dashValue: true, value: "<QUERY>", desc: "The sessions to review, in the --where language (keys: coding.sh sessions --help). A query that does not parse is refused (exit 2)" },
           { name: "config", type: "list", commas: true, value: "<NAMES>", desc: "Score config(s) every item is scored with (repeatable or comma list, e.g. correct,stars; coding.sh score configs); each must exist" },
           { name: "sample", type: "number", value: "<N>", desc: "Pick N of the matching sessions at random (default: all of them)" },
+          { name: "stratify", type: "string", value: "<LABEL>", desc: "With --sample: split the N evenly across the categories of this judge label (judge label), so rare ones get sessions too; sessions without it, or that the judge abstained on, are left out" },
           { name: "assign", type: "string", value: "<NAME>", desc: "Every item is for this person or serve read key name: on serve, only the key with that name sees it, while the CLI sees every item" },
         ],
         examples: [
           "coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20",
+          "coding.sh review create task-type-check --where 'has:score.task-type@judge' --config task-type --sample 30 --stratify task-type",
           "coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice",
         ],
       },
@@ -1991,7 +1993,7 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "judge",
     group: "Evaluate",
-    summary: "Grade one output or the slop in captured diffs, find and apply labels on sessions with a model, or check an LLM judge or a test verifier against human labels",
+    summary: "Grade one output or the slop in captured diffs, find and apply labels on sessions with a model and check them against yours, or check an LLM judge or a test verifier against human labels",
     actions: [
       {
         name: "grade",
@@ -2105,6 +2107,18 @@ export const COMMANDS: CommandSpec[] = [
         ],
       },
       {
+        name: "agreement",
+        summary: "Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted)",
+        args: [{ name: "name", desc: "The label's score name, as judge label stored it", required: true }],
+        flags: [
+          WHERE("sessions"),
+          { name: "grain", type: "string", value: "<GRAIN>", choices: ["session", "turn"], desc: "Compare labels on sessions, or on turns (default: the grain the judge's labels have, session when it has both)" },
+          { name: "threshold", type: "number", value: "<KAPPA>", desc: "Minimum kappa", default: "0.6" },
+          { name: "min-n", type: "number", value: "<N>", desc: "Minimum items with both labels", default: "20" },
+        ],
+        examples: ["coding.sh judge agreement task-type", "coding.sh judge agreement outcome --grain turn --json", "coding.sh judge agreement task-type --where 'agent:codex' --threshold 0.7"],
+      },
+      {
         name: "discover",
         summary: "Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns, then groups the notes into categories with definitions, counts and examples",
         args: [{ name: "name", desc: "The score name judge label will store the labels under, e.g. failure", required: true }],
@@ -2134,6 +2148,7 @@ export const COMMANDS: CommandSpec[] = [
       "judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.",
       "judge label caches verdicts by label name, categories and their definitions, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.",
       "judge label --escalate-to asks both models for a confidence (unless --escalate-below is 0), and --max-usd caps both passes together. Each model's labels get a judge version of their own, so the stored score says which model gave it; the dry run assumes a quarter of the uncached first labels go on.",
+      "judge agreement reads the labels people gave under the same name (score add, or review done on a queue scored with that name). With several people on one item it takes each one's latest label, then the most common value; a tie, or an item every person marked abstained, is left out, and so is an item the judge abstained on. When the sample is stratified by the judge's label (review create --stratify), each item counts for the judge's sessions in its category.",
       "judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.",
     ],
     load: () => import("./commands/judge.ts"),
