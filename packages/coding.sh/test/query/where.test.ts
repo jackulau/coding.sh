@@ -77,6 +77,10 @@ describe("parseWhere", () => {
     ["ok:maybe", "bad_value", 3],
     ["agent:", "bad_value", 6],
     ["()", "empty_group", 0],
+    ["tests.failed=0", "bad_operator", 12],
+    ["agent:codex cost!=1", "bad_operator", 16],
+    ["agent==codex", "bad_operator", 5],
+    ["limit=5", "bad_operator", 5],
   ];
   for (const [q, reason, offset] of bad) {
     test(`rejects ${q}`, () => {
@@ -87,6 +91,14 @@ describe("parseWhere", () => {
   test("an unknown key suggests the closest one", () => {
     assert.throws(() => p("modle:x"), (e: QueryError) => e.next.some((n) => n.includes("model:")));
     assert.throws(() => p("https://example.com"), (e: QueryError) => e.next.some((n) => n.includes("quote it")));
+  });
+
+  test("a known key with = names the clause to write, and any other word with = is text", () => {
+    assert.throws(() => p("tests.failed=0 tool.errors=0"), (e: QueryError) => e.next[0] === "write tests.failed:0");
+    assert.throws(() => p("cost!=1"), (e: QueryError) => e.next[0] === "write -cost:1");
+    assert.equal(p('"tests.failed=0"').root?.t, "text");
+    assert.equal(p("a=b").root?.t, "text");
+    assert.equal(p("x=1").root?.t, "text");
   });
 
   test("fuzz: random strings either parse and round-trip or throw QueryError", () => {

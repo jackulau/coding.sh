@@ -474,7 +474,7 @@ with `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet shows it instead 
 `export trajectories` writes one trajectory per selected session, one JSON object per line:
 
 ```sh
-coding.sh export trajectories --where 'tests.failed=0 tool.errors=0' > trajectories.jsonl
+coding.sh export trajectories --where 'tests.failed:0 tool.errors:0' > trajectories.jsonl
 coding.sh export trajectories --format openai --sample 200 --seed 1 --out train/
 ```
 
