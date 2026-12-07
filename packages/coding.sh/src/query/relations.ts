@@ -130,9 +130,10 @@ const turnOf = (ts = "ts"): string => `max(1, sum(prompt) OVER (PARTITION BY ses
 /**
  * The rows of `rows` with `prompt` and `turn` added. `rows` reads events e with id, session_id, ts and
  * PROMPT_FACTS; a view that needs the turn reads its own kinds and user.message, then drops the prompts.
- * A window function cannot nest in another, so the prompt and the turn take a level each.
+ * A window function cannot nest in another, so the prompt and the turn take a level each. `more`
+ * adds columns to the prompt's level: window functions partitioned by session_id there share its sort.
  */
-const withTurn = (rows: string): string => `SELECT *, ${turnOf()} AS turn FROM (SELECT *, ${PROMPT} AS prompt FROM (${rows}))`;
+const withTurn = (rows: string, more = ""): string => `SELECT *, ${turnOf()} AS turn FROM (SELECT *, ${PROMPT} AS prompt${more} FROM (${rows}))`;
 
 /** A time in whole milliseconds: a start or end worked out from a duration (events.duration_ms is REAL) can have a fraction. */
 const wholeMs = (x: string): string => `CAST(round(${x}) AS INTEGER)`;
@@ -171,10 +172,11 @@ function pairColumns(): string {
 // window of that subquery has the same PARTITION BY, so n and the prompt flag are computed a level
 // apart. One read of the three kinds, not a read per kind, lets that filter pick events_session_ts
 // over events_kind_ts. `at` is the time the turn and the step are taken at: the start, else the end.
-const TOOL_ROWS = `SELECT session_id, turn, use_id AS tool_use_id, call_tool AS tool, call_mcp AS mcp,
+const PAIRED = `use_id AS tool_use_id, call_tool AS tool, call_mcp AS mcp,
   coalesce(s_ts, ${wholeMs("e_ts - dur")}) AS started_at, e_ts AS ended_at, coalesce(dur, e_ts - s_ts) AS duration_ms,
   call_ok AS ok, call_error AS error, call_subagent AS subagent_id, call_parent AS parent_id, s_id AS start_event_id, e_id AS end_event_id,
-  coalesce(s_ts, e_ts) AS at
+  coalesce(s_ts, e_ts) AS at`;
+const TOOL_ROWS = `SELECT session_id, turn, ${PAIRED}
 FROM (SELECT *, ${turnOf("coalesce(s_ts, e_ts)")} AS turn
   FROM (SELECT session_id, use_id, max(prompt) OVER p AS prompt, max(kind = 'user.message') OVER p AS message,
       ${pairColumns()}, row_number() OVER p AS row
@@ -188,6 +190,18 @@ FROM (SELECT *, ${turnOf("coalesce(s_ts, e_ts)")} AS turn
       CASE WHEN kind = 'user.message' THEN id END))
   WHERE row = 1)
 WHERE NOT message`;
+
+// The tool calls the steps read: TOOL_ROWS' pairing over tool.start and tool.end alone, with no turn.
+// A prompt is a partition of its own there, so leaving the prompts out changes no call; the steps
+// count the prompts beside the calls instead.
+const TOOL_PAIRS = `SELECT session_id, ${PAIRED}
+FROM (SELECT session_id, use_id, ${pairColumns()}, row_number() OVER p AS row
+  FROM (SELECT *, row_number() OVER (PARTITION BY session_id, tool, kind, use_id IS NULL ORDER BY ts, id) AS n
+    FROM (SELECT e.id, e.session_id, e.ts, e.kind, e.tool, e.mcp, e.ok, e.error, e.duration_ms, e.subagent_id, e.parent_id, ${USE_ID} AS use_id
+      FROM events e
+      WHERE e.kind IN ('tool.start', 'tool.end') AND ${NOT_WRAPPER}))
+  WINDOW p AS (PARTITION BY session_id, use_id, CASE WHEN use_id IS NULL THEN tool END, CASE WHEN use_id IS NULL THEN n END))
+WHERE row = 1`;
 
 /** A response id; an empty one is no id. */
 const RESPONSE_ID = "nullif(json_extract(e.payload, '$.responseId'), '')";
@@ -205,37 +219,39 @@ const CARRIES_USAGE = "(input_tokens > 0 OR output_tokens > 0 OR cache_read_toke
 // recorded history (a transcript, backfill or store). Then a replay is left out, and of the calls
 // that share a response id, the first that carries usage is kept (the first, when none does). A
 // call with no response id is a partition of its own. The paths a session has are window aggregates
-// over session_id, so a filter on it still reaches the events index.
-//
-// With `resets`, the rows the steps read: the same calls, each with `kind` and an `advisor` flag
-// (Claude Code's advisor, payload.advisor), and beside them the rows that end a step: a prompt that
-// opens a turn and a context.compact. A reset is a partition of its own in `copy`, so it is kept.
-const llmRows = (resets: boolean): string => `SELECT session_id, turn, id, ts, model, provider, duration_ms, ttft_ms,
-  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, ok, error, subagent_id, source${resets ? ", kind, advisor" : ""}
-FROM (SELECT *, row_number() OVER (PARTITION BY session_id, response ORDER BY ${CARRIES_USAGE} IS NOT 1, ts, id) AS copy
-  FROM (SELECT *,
-      max(kind = 'llm.call' AND source IS NOT 'proxy') OVER s AS other_calls,
-      max(kind = 'llm.call' AND source IN (${HISTORY_SOURCES})) OVER s AS history_calls
-    FROM (${withTurn(`SELECT e.id, e.session_id, e.ts, e.kind, e.model, e.duration_ms, e.ok, e.error, e.subagent_id, e.source,
-        json_extract(e.payload, '$.provider') AS provider,
-        json_extract(e.payload, '$.ttftMs') AS ttft_ms,
+// over session_id on the prompt's level, so a filter on session_id still reaches the events index and
+// they cost no sort of their own.
+const CALL_PATHS = `,
+      max(kind = 'llm.call' AND source IS NOT 'proxy') OVER (PARTITION BY session_id) AS other_calls,
+      max(kind = 'llm.call' AND source IN (${HISTORY_SOURCES})) OVER (PARTITION BY session_id) AS history_calls`;
+/** The calls a session counts, of rows that carry `kind`, `source`, `replay` and `prompt`, with `other_calls` and `history_calls`. */
+const COUNTED_CALL = `kind = 'llm.call' AND NOT replay AND NOT (source IS 'proxy' AND other_calls IS 1)
+    AND NOT (source IS 'otel-log' AND history_calls IS 1)`;
+/** The copy number of a call among those that share its response id: 1 is the one kept. */
+const COPY = `row_number() OVER (PARTITION BY session_id, response ORDER BY ${CARRIES_USAGE} IS NOT 1, ts, id) AS copy`;
+/** Columns of an llm.call event `e` the steps read too. */
+const CALL_COLUMNS = `e.id, e.session_id, e.ts, e.kind, e.model, e.duration_ms, e.source,
         json_extract(e.usage, '$.inputTokens') AS input_tokens,
         json_extract(e.usage, '$.outputTokens') AS output_tokens,
         json_extract(e.usage, '$.cacheReadTokens') AS cache_read_tokens,
         json_extract(e.usage, '$.cacheWriteTokens') AS cache_write_tokens,
         json_extract(e.usage, '$.costUsd') AS cost_usd,
-        e.kind = 'llm.call' AND instr(e.payload, '"replay"') > 0 AND json_extract(e.payload, '$.replay') IS 1 AS replay,${
-          resets ? `\n        e.kind = 'llm.call' AND instr(e.payload, '"advisor"') > 0 AND json_extract(e.payload, '$.advisor') IS 1 AS advisor,` : ""
-        }
-        coalesce(${RESPONSE_ID}, e.id) AS response, ${PROMPT_FACTS}
-      FROM events e
-      WHERE e.kind IN ('user.message', 'llm.call'${resets ? ", 'context.compact'" : ""})`)})
-    WINDOW s AS (PARTITION BY session_id))
-  WHERE (kind = 'llm.call' AND NOT replay AND NOT (source IS 'proxy' AND other_calls IS 1)
-    AND NOT (source IS 'otel-log' AND history_calls IS 1))${resets ? "\n    OR (kind = 'user.message' AND prompt = 1) OR kind = 'context.compact'" : ""})
-WHERE copy = 1`;
+        e.kind = 'llm.call' AND instr(e.payload, '"replay"') > 0 AND json_extract(e.payload, '$.replay') IS 1 AS replay,
+        coalesce(${RESPONSE_ID}, e.id) AS response`;
 
-const LLM_CALLS = llmRows(false);
+const LLM_CALLS = `SELECT session_id, turn, id, ts, model, provider, duration_ms, ttft_ms,
+  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, ok, error, subagent_id, source
+FROM (SELECT *, ${COPY}
+  FROM (${withTurn(
+    `SELECT ${CALL_COLUMNS}, e.ok, e.error, e.subagent_id,
+        json_extract(e.payload, '$.provider') AS provider,
+        json_extract(e.payload, '$.ttftMs') AS ttft_ms, ${PROMPT_FACTS}
+      FROM events e
+      WHERE e.kind IN ('user.message', 'llm.call')`,
+    CALL_PATHS,
+  )})
+  WHERE ${COUNTED_CALL})
+WHERE copy = 1`;
 
 // Steps. A step is one model call and the tool calls it asked for: each llm_calls row opens one, and
 // a tool call joins the step of the latest call at or before its time, in the session's events in
@@ -246,32 +262,66 @@ const LLM_CALLS = llmRows(false);
 // first, then a call, then an advisor call, then a tool call; then the event id.
 //
 // MARKS is the calls, resets and tool calls in one list, by rank: 0 a reset, 1 a call, 2 an advisor
-// call, 3 a tool call. Each arm of the UNION ALL reads its own view's rows and has no window of its
-// own, so a filter on session_id reaches both. `opens` is 1 on a row that opens a step: a call, or a
-// tool or advisor call right after a reset or first in the session. `step` is the running count of
-// openers; a reset has none. Every window is partitioned by session_id, the last level's by
-// (session_id, step), so the filter still reaches events_session_ts.
+// call, 3 a tool call. Each arm of the UNION ALL partitions its windows by session_id, so a filter on
+// session_id reaches both. The calls arm is llm_calls' rule over the calls and the resets, with no
+// turn of its own; a prompt the copy rule drops (another row shares its response id) stays as a rank 0
+// row with `live` 0, which the turns count and the steps do not.
+//
+// STEP_ROWS reads MARKS in step order (STEP_ORDER), with every window partitioned by session_id, the
+// steps' last level by (session_id, step), so the filter still reaches events_session_ts. A level
+// adds:
+// - `turn`: the prompts up to the row, at least 1. A prompt sorts first in its millisecond, so this is
+//   turnOf's count, the turn TOOL_ROWS and llm_calls give the same row.
+// - `prior_ts`: the latest time of a call or tool call before the row, and `reset_ts`, of a live reset
+//   up to it. A row after the reset in step order has a time at or after the reset's, so a tool or
+//   advisor call follows a reset, or opens the session, exactly when prior_ts is NULL or below reset_ts.
+// The next level adds `step`, the running count of the rows that open one: each call, and a tool or
+// advisor call that follows a reset or opens the session. A reset has no step.
 const STEP_ORDER = "ORDER BY ts, rank, id";
-const MARKS = `SELECT session_id, turn, ts, CASE WHEN kind <> 'llm.call' THEN 0 WHEN advisor THEN 2 ELSE 1 END AS rank, id,
-    model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
-    CASE WHEN kind = 'llm.call' THEN ${wholeMs("ts + coalesce(duration_ms, 0)")} END AS last_ts,
-    NULL AS tool_use_id, NULL AS tool, NULL AS mcp, NULL AS started_at, NULL AS ended_at, NULL AS duration_ms, NULL AS ok, NULL AS error,
-    NULL AS subagent_id, NULL AS parent_id, NULL AS start_event_id, NULL AS end_event_id
-  FROM (${llmRows(true)})
+const MARKS = `SELECT session_id, ts, rank, id, live, prompt, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
+    last_ts, NULL AS tool_use_id, NULL AS tool, NULL AS mcp, NULL AS started_at, NULL AS ended_at, NULL AS duration_ms, NULL AS ok,
+    NULL AS error, NULL AS subagent_id, NULL AS parent_id, NULL AS start_event_id, NULL AS end_event_id
+  FROM (SELECT session_id, ts, CASE WHEN kind <> 'llm.call' THEN 0 WHEN advisor THEN 2 ELSE 1 END AS rank, id, copy = 1 AS live, prompt,
+      model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd,
+      CASE WHEN kind = 'llm.call' THEN ${wholeMs("ts + coalesce(duration_ms, 0)")} END AS last_ts
+    FROM (SELECT *, ${COPY}
+      FROM (SELECT *, ${PROMPT} AS prompt${CALL_PATHS}
+        FROM (SELECT ${CALL_COLUMNS},
+            e.kind = 'llm.call' AND instr(e.payload, '"advisor"') > 0 AND json_extract(e.payload, '$.advisor') IS 1 AS advisor, ${PROMPT_FACTS}
+          FROM events e
+          WHERE e.kind IN ('user.message', 'llm.call', 'context.compact')))
+      WHERE (${COUNTED_CALL}) OR (kind = 'user.message' AND prompt = 1) OR kind = 'context.compact')
+    WHERE copy = 1 OR kind = 'user.message')
   UNION ALL
-  SELECT session_id, turn, at, 3, coalesce(start_event_id, end_event_id),
-    NULL, NULL, NULL, NULL, NULL, NULL, coalesce(ended_at, at),
+  SELECT session_id, at, 3, coalesce(start_event_id, end_event_id), 1, 0, NULL, NULL, NULL, NULL, NULL, NULL, coalesce(ended_at, at),
     tool_use_id, tool, mcp, started_at, ended_at, duration_ms, ok, error, subagent_id, parent_id, start_event_id, end_event_id
-  FROM (${TOOL_ROWS})`;
+  FROM (${TOOL_PAIRS})`;
 
-const STEP_ROWS = `SELECT *, CASE WHEN rank > 0 THEN sum(opens) OVER (PARTITION BY session_id ${STEP_ORDER} ROWS UNBOUNDED PRECEDING) END AS step
-FROM (SELECT *, CASE WHEN rank = 1 THEN 1 WHEN rank = 0 THEN 0 WHEN coalesce(lag(rank) OVER (PARTITION BY session_id ${STEP_ORDER}), 0) = 0 THEN 1 ELSE 0 END AS opens
-  FROM (${MARKS}))`;
+/** Opens a step: a call, or a tool or advisor call that follows a reset or opens the session. */
+const OPENS = "CASE WHEN rank = 1 THEN 1 WHEN rank = 0 THEN 0 WHEN prior_ts IS NULL OR prior_ts < reset_ts THEN 1 ELSE 0 END";
 
-// The tool calls with the step each one joined and that step's call.
+/**
+ * MARKS with `turn` and `step`. With `call`, also `last_call`: the latest call up to the row, as its
+ * number in the session (fixed width, so the text order is the number order) and its id; with
+ * `call_ts`, its time.
+ */
+const stepRows = (call: boolean): string => `SELECT *, CASE WHEN rank > 0 THEN sum(${OPENS}) OVER upto END AS step${
+  call ? ",\n    max(CASE WHEN rank = 1 THEN printf('%020d', calls) || id END) OVER upto AS last_call" : ""
+}
+FROM (SELECT *, max(1, count(CASE WHEN prompt THEN 1 END) OVER upto) AS turn,
+    max(CASE WHEN rank > 0 THEN ts END) OVER (PARTITION BY session_id ${STEP_ORDER} ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior_ts,
+    max(CASE WHEN rank = 0 AND live THEN ts END) OVER upto AS reset_ts${
+      call ? ",\n    count(CASE WHEN rank = 1 THEN 1 END) OVER upto AS calls, max(CASE WHEN rank = 1 THEN ts END) OVER upto AS call_ts" : ""
+    }
+  FROM (${MARKS})
+  WINDOW upto AS (PARTITION BY session_id ${STEP_ORDER} ROWS UNBOUNDED PRECEDING))
+WINDOW upto AS (PARTITION BY session_id ${STEP_ORDER} ROWS UNBOUNDED PRECEDING)`;
+
+// The tool calls with the step each one joined and that step's call: the latest call, when no live
+// reset came after it (at the same time a reset sorts before the call, so after it means a later time).
 const TOOL_CALLS = `SELECT session_id, turn, tool_use_id, tool, mcp, started_at, ended_at, duration_ms, ok, error, subagent_id, parent_id,
-  start_event_id, end_event_id, step, llm_event_id
-FROM (SELECT *, max(CASE WHEN rank = 1 THEN id END) OVER (PARTITION BY session_id, step) AS llm_event_id FROM (${STEP_ROWS}))
+  start_event_id, end_event_id, step, CASE WHEN call_ts >= coalesce(reset_ts, call_ts) THEN substr(last_call, 21) END
+FROM (${stepRows(true)})
 WHERE rank = 3`;
 
 // One row per step: window aggregates over (session_id, step) with one row kept, not a GROUP BY.
@@ -285,7 +335,7 @@ FROM (SELECT session_id, step, first_value(turn) OVER w AS turn,
     sum(input_tokens) OVER w AS input_tokens, sum(output_tokens) OVER w AS output_tokens,
     sum(cache_read_tokens) OVER w AS cache_read_tokens, sum(cache_write_tokens) OVER w AS cache_write_tokens,
     sum(cost_usd) OVER w AS cost_usd, min(ts) OVER w AS first_ts, max(last_ts) OVER w AS last_ts, row_number() OVER w AS row
-  FROM (${STEP_ROWS})
+  FROM (${stepRows(false)})
   WHERE rank > 0
   WINDOW w AS (PARTITION BY session_id, step ${STEP_ORDER} ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING))
 WHERE row = 1`;
