@@ -822,6 +822,24 @@ describe("cli zero setup", () => {
     assert.equal(second.spool.lines, 0, "and are ingested exactly once");
   });
 
+  it("ingest --background first removes the store copies a killed ingest left in the temp directory", () => {
+    // A killed 0.1.x ingest left an 8 GB copy of T3 Code's store in %TEMP% for every run, and only a later
+    // read of a SQLite store removed it. Every ingest now sweeps them first, busy or not.
+    const h = tmpHome();
+    const tmp = h.env.TMPDIR!;
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    const orphan = join(tmp, "csh-sqlite-orphan");
+    mkdirSync(orphan);
+    writeFileSync(join(orphan, "statev2.sqlite"), "x".repeat(1024));
+    writeFileSync(join(orphan, "owner.pid"), String(dead));
+    const making = join(tmp, "csh-sqlite-making");
+    mkdirSync(making); // no owner file yet and new: a copy being made right now
+    const r = cli(h, ["ingest", "--background", "--json"], { CODING_SH_NO_AUTO_INGEST: "1", TEMP: tmp, TMP: tmp });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(existsSync(orphan), false, "the dead ingest's copy is removed");
+    assert.equal(existsSync(making), true, "a copy being made stays");
+  });
+
   it("a read during a re-parse doesn't wait for the ingest lock and leaves the wake marker for it", async () => {
     const h = tmpHome();
     assert.equal(cli(h, ["init", "--agent", "claude-code", "--yes"]).status, 0);

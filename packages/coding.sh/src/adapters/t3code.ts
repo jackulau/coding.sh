@@ -12,6 +12,8 @@
 //                   same id, so v1 is read only for threads v2 lacks.
 // Both are read in place, read-only, while T3 Code has them open in WAL mode, and otherwise from
 // copies (more/_util.ts openSqliteInPlace); a thread's rows are read in one short read transaction.
+// One process at a time reads the store (its `read` source lock): another import that finds it held
+// reads nothing and records nothing, so the next import reads what changed.
 //
 // Sessions: one per provider thread, keyed by the provider's native id, so a
 // T3-run Codex rollout or Claude transcript is the same session the codex and
@@ -55,7 +57,7 @@ import { CLAUDE_AGENT, TRANSCRIPT_IDLE_MS, claudeConfigDir } from "./claude-code
 import { ROLLOUT_IDLE_MS, codeModeCellOk, codexHome, convertRollout } from "./codex.ts";
 import { cursorConfigDir } from "./cursor.ts";
 import { openSqliteCopy, openSqliteInPlace, readSnapshot, sqliteShapeError, type FreeSpace } from "./more/_util.ts";
-import { reapSqliteCopies } from "./_shared/sqlite-copies.ts";
+import { lockSource, reapSqliteCopies } from "./_shared/sqlite-copies.ts";
 import { piSessionsDir } from "./more/pi.ts";
 import { opencodeDataDir } from "./opencode.ts";
 
@@ -1032,6 +1034,19 @@ export async function* backfillT3(ctx: NormalizeContext, opts: BackfillOpts = {}
   const v2Path = join(dir, "statev2.sqlite");
   const v1Path = join(dir, "state.sqlite");
   if (!existsSync(v2Path) && !existsSync(v1Path)) return;
+  // Another process reads the store now (several agents ended their sessions together, and each started an
+  // ingest): this one reads nothing. Taken before `changed`, so the store's fingerprint is not recorded and the
+  // next import reads what the other one missed.
+  const lock = await lockSource(v2Path, "read", 0);
+  if (!lock) return;
+  try {
+    yield* readT3Store(ctx, opts, dir, v2Path, v1Path, env, room);
+  } finally {
+    lock.release();
+  }
+}
+
+async function* readT3Store(ctx: NormalizeContext, opts: BackfillOpts, dir: string, v2Path: string, v1Path: string, env: NodeJS.ProcessEnv, room: FreeSpace | undefined): AsyncIterable<AgentEvent> {
   if (opts.changed && !(await opts.changed(storeFingerprint(dir, [v2Path, v1Path])))) {
     // Copies a killed import left (a read's tail child, killed at its deadline mid-copy) go even when
     // the store is unchanged; opening the store removes them otherwise.

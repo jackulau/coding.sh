@@ -1,6 +1,7 @@
 // A writer in another process, as an agent's app is, for tests that read a live SQLite database.
 // It runs in WAL mode with busy_timeout 0, so any lock a reader takes that gets in its way is an
 // SQLITE_BUSY it counts rather than waits out.
+// Also a process that holds a source lock (holdSourceLock), for tests of one read or copy at a time.
 import { spawn } from "node:child_process";
 
 export interface WriterOpts {
@@ -99,6 +100,36 @@ export async function startWriter(path: string, o: WriterOpts): Promise<Writer> 
     async kill() {
       if (running()) child.kill();
       await closed;
+    },
+  };
+}
+
+const COPIES = new URL("../../src/adapters/_shared/sqlite-copies.ts", import.meta.url).href;
+
+/**
+ * Another process that holds a source lock (lockSource) until its stdin ends, then releases it and exits.
+ * `kill` stops it with no cleanup, as Windows stops a process, so its lock file stays behind.
+ */
+export async function holdSourceLock(dbPath: string, kind: "copy" | "read"): Promise<{ release: () => Promise<void>; kill: () => Promise<void> }> {
+  const script = `const { lockSource } = await import(${JSON.stringify(COPIES)}); const l = await lockSource(${JSON.stringify(dbPath)}, ${JSON.stringify(kind)}, 0); if (!l) process.exit(3); process.stdout.write("held\\n"); process.stdin.resume(); process.stdin.on("end", () => { l.release(); process.exit(0); });`;
+  const child = spawn(process.execPath, ["--no-warnings", "--input-type=module", "-e", script], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env } });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  await new Promise<void>((resolve, reject) => {
+    let out = "";
+    child.stdout!.setEncoding("utf8").on("data", (d: string) => {
+      out += d;
+      if (out.includes("held")) resolve();
+    });
+    child.once("exit", (code) => reject(new Error(`the lock holder exited (${code}) before it held the lock`)));
+  });
+  return {
+    async release() {
+      child.stdin!.end();
+      await exited;
+    },
+    async kill() {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exited;
     },
   };
 }

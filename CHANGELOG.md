@@ -95,6 +95,7 @@ grouped by area, with links to the docs for the details.
 - **Export.** `eval export --format atif` now redacts every string it writes, including a model call's provider, stop reason and error, an MCP tool's server, and the repo root, head and branch. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#session-to-eval))
 - **Query.** `coding.sh sql` stopped by `--timeout` now prints the same query and flags with a longer timeout, quoted for your shell, so the next step runs as printed. Before, it printed a placeholder query. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#codingsh-sql))
 - **Datasets.** `dataset mine` now redacts each case's prompt, reply and title before storing it, as `dataset add` does: your `[capture]` rules with secrets always on. Before, it stored them as captured. `mine --proof-steps` now applies your `[capture]` rules too, not only the built-in secret rules. A mined case from a session that held a secret gets a new id. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#mining-and-curating-datasets))
+- **Capture.** One process at a time reads T3 Code's store, and one at a time copies a SQLite store; a run that finds one busy reads nothing and the next import catches up. Every `ingest` first removes store copies that killed runs left in the temp directory, so concurrent session-end ingests no longer pile up GB-sized copies. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/ADAPTERS.md#host-apps-t3-code))
 
 ## [0.1.8] - 2026-11-28
 
