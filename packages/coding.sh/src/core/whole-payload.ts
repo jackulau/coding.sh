@@ -17,8 +17,6 @@ const str = (v: unknown): string | undefined => (typeof v === "string" ? v : und
 const CUT_MARK = /…(?:\[truncated \d+ bytes\])?$/;
 /** The mark only a clip leaves. Text can end in "…" whole; text that ends in this was cut. */
 const BYTES_MARK = /…\[truncated \d+ bytes\]$/;
-/** The same mark at the end of a string inside an object's JSON. */
-const BYTES_MARK_IN_JSON = /…\[truncated \d+ bytes\]"/;
 
 /** What a cut preview keeps of the text, without its mark; undefined when `s` ends in no mark. */
 export function keptOf(s: string): string | undefined {
@@ -79,21 +77,28 @@ async function payloadRead(e: AgentEvent, blobs: BlobStore, skip: readonly strin
   const shared = [...(e.blobs ?? [])].reverse();
   const next: Record<string, unknown> = { ...p };
   const cut: string[] = [];
+  let read = 0;
   for (const k of own) {
-    const { full } = await readText(p[k] as string, [p[`${k}Blob`] as string, ...shared], blobs);
-    if (full === undefined) cut.push(k);
-    else {
+    const { full, missing } = await readText(p[k] as string, [p[`${k}Blob`] as string, ...shared], blobs);
+    if (full === undefined) {
+      if (missing) cut.push(k);
+    } else {
       next[k] = full;
       delete next[`${k}Blob`];
+      read++;
     }
   }
   for (const k of clipped) {
-    const { full } = await readText(p[k] as string, shared, blobs);
-    if (full === undefined) cut.push(k);
-    else next[k] = full;
+    const { full, missing } = await readText(p[k] as string, shared, blobs);
+    if (full === undefined) {
+      if (missing) cut.push(k);
+    } else {
+      next[k] = full;
+      read++;
+    }
   }
-  if (cut.length === own.length + clipped.length) return { event: e, cut };
-  if (!cut.length) delete next.truncated;
+  if (!read) return { event: e, cut };
+  if (read === own.length + clipped.length) delete next.truncated;
   return { event: { ...e, payload: next }, cut };
 }
 
@@ -121,15 +126,14 @@ function findString(v: unknown, prefix: string, depth = 0): string | undefined {
 
 /**
  * A tool output string read back: the blob (or string inside a JSON blob) it
- * was cut from. `cut` when it stays a preview for sure: it ends in the clip's
- * own mark, or a listed blob is gone. Text that ends in "…" with every blob
- * there and none fitting is whole text that ends that way.
+ * was cut from. `cut` when it stays a preview because a listed blob is gone
+ * (gc removed it). A clip always lists the blob with the whole text, so text
+ * that ends in a mark with every blob there and none fitting is whole text that
+ * ends that way.
  */
 async function outputRead(blobs: BlobStore | undefined, refs: readonly string[] | undefined, text: string): Promise<{ full?: string; cut: boolean }> {
   const prefix = keptOf(text);
-  if (prefix === undefined) return { cut: false };
-  const sure = BYTES_MARK.test(text);
-  if (!prefix || !refs?.length) return { cut: sure };
+  if (prefix === undefined || !refs?.length) return { cut: false };
   let missing = false;
   for (const ref of refs) {
     const b = await blobText(blobs, ref);
@@ -137,6 +141,7 @@ async function outputRead(blobs: BlobStore | undefined, refs: readonly string[] 
       missing = true;
       continue;
     }
+    if (!prefix) continue;
     if (b.startsWith(prefix)) return { full: b, cut: false };
     try {
       const hit = findString(JSON.parse(b), prefix);
@@ -145,7 +150,7 @@ async function outputRead(blobs: BlobStore | undefined, refs: readonly string[] 
       // not JSON
     }
   }
-  return { cut: sure || missing };
+  return { cut: missing };
 }
 
 /** A tool output whole: the stored text, or the blob it was cut from. */
@@ -167,8 +172,7 @@ async function inputRead(blobs: BlobStore | undefined, start: AgentEvent | undef
   const json = typeof input === "object" ? JSON.stringify(input) : undefined;
   const kept = typeof input === "string" ? keptOf(input) : undefined;
   if (kept === undefined && !json?.includes("…")) return { value: input, cut: false };
-  const sure = typeof input === "string" ? BYTES_MARK.test(input) : BYTES_MARK_IN_JSON.test(json!);
-  if (!start?.blobs?.length) return { value: input, cut: sure };
+  if (!start?.blobs?.length) return { value: input, cut: false };
   const keys = (v: object) => Object.keys(v).sort().join("\u0000");
   let missing = false;
   for (const ref of start.blobs) {
@@ -192,7 +196,7 @@ async function inputRead(blobs: BlobStore | undefined, start: AgentEvent | undef
       // not JSON
     }
   }
-  return { value: input, cut: sure || missing };
+  return { value: input, cut: missing };
 }
 
 /** A tool input whole: the stored value, or the blob it was cut from (inputRead). */

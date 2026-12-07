@@ -14,6 +14,7 @@ import type { CliError } from "../../src/cli/output.ts";
 import type { AtifTrajectory } from "../../src/eval/atif.ts";
 import type { OpenAIExample } from "../../src/eval/openai.ts";
 import { SKIP } from "../../src/query/trajectories.ts";
+import { FsBlobStore } from "../../src/store/fs-blobs.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { CLI } from "../_cli.ts";
 import { FIXTURES } from "../adapters/_helpers.ts";
@@ -370,6 +371,45 @@ describe("sessions without their text", () => {
     } finally {
       meta.cleanup();
     }
+  });
+});
+
+describe("a text whose blob gc removed", () => {
+  // A store of its own: the demo session's whole tool output goes, as gc removes old tool outputs.
+  let own: Sandbox;
+  before(async () => {
+    own = sandbox();
+    seedTranscripts(own);
+    await ingest(own);
+    const index = await SqliteIndexStore.open(join(own.env.CODING_SH_HOME!, "index.db"));
+    const blobs = new FsBlobStore(join(own.env.CODING_SH_HOME!, "blobs"));
+    try {
+      let gone = 0;
+      for (const e of await index.listEvents(SID)) {
+        for (const ref of e.blobs ?? []) {
+          if (e.kind === "tool.end" && (await blobs.getText(ref))?.includes(OUTPUT_END)) {
+            await blobs.delete(ref);
+            gone++;
+          }
+        }
+      }
+      assert.ok(gone > 0, "the tool output had a blob");
+    } finally {
+      await blobs.close?.();
+      await index.close();
+    }
+  });
+  after(() => own.cleanup());
+
+  test("is counted in --json and named in the summary", async () => {
+    const dir = join(own.root, "cut");
+    const r = await runCmd(exportCmd, own, { positionals: ["trajectories"], flags: { out: `${dir}/`, where: "agent:claude-code" }, json: true });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.cut_fields, 1);
+    assert.equal(manifestOf(dir).counts.cut_fields, 1);
+    const p = spawnSync(process.execPath, ["--no-warnings", CLI, "export", "trajectories", "--where", "agent:claude-code"], { cwd: own.root, env: own.env, encoding: "utf8" });
+    assert.equal(p.status, 0, p.stderr);
+    assert.match(p.stderr, /; 1 text still cut \(gc removed the blobs with the whole text\)/);
   });
 });
 

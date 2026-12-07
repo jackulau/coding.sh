@@ -88,6 +88,20 @@ describe("wholeEventRead", () => {
     assert.deepEqual((await wholeEventRead(msg, blobs)).cut, []);
   });
 
+  it("takes text that ends in the clip's own mark as whole when no listed blob is gone", async () => {
+    // A clip always lists the blob with the whole text: with none gone, the mark is part of the text.
+    const blobs = new MemBlobs();
+    const said = "coding.sh printed: abc…[truncated 5 bytes]";
+    const raw = await blobs.put(JSON.stringify({ type: "message", note: "another line" }));
+    for (const refs of [undefined, [raw]]) {
+      const msg = ev("user.message", { text: said }, refs);
+      const start = ev("tool.start", { tool: "shell", toolUseId: "c1", input: said }, refs);
+      const wide = ev("tool.start", { tool: "note", toolUseId: "c2", input: { text: said } }, refs);
+      const end = ev("tool.end", { tool: "shell", toolUseId: "c1", ok: true, output: said }, refs);
+      for (const e of [msg, start, wide, end]) assert.deepEqual(await wholeEventRead(e, blobs), { event: e, cut: [] });
+    }
+  });
+
   it("counts a serve-offloaded field and a cut prompt of a truncated event whose blob is gone", async () => {
     const blobs = new MemBlobs();
     const offloaded = ev("tool.end", { tool: "Bash", ok: true, output: "line 1\nline 2", outputBlob: "0".repeat(64), truncated: true });
