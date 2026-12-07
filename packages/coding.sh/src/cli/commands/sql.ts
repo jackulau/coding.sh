@@ -101,7 +101,7 @@ interface Relation {
 }
 
 /** Where a relation is listed: the join chain first (session, turn, call, change), then the rest by name. */
-const FIRST = ["sessions", "turns", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"];
+const FIRST = ["sessions", "session_state", "turns", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"];
 
 /** The relations: the index's tables and views from SCHEMA_SQL's rows, and the derived views. */
 function schemaOf(r: SqlResult): Relation[] {

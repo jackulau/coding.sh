@@ -90,8 +90,13 @@ and the Python SDK is on PyPI as `coding-sh`.
 - Snapshot = `GIT_INDEX_FILE=<tmp> git add -A` + `write-tree` + `commit-tree -p HEAD`, written to the
   shadow repo. This captures staged, unstaged and untracked (non-ignored) files. The user's refs, index
   and stash are never touched.
-- Snapshots are taken at session start, at each turn end, and at session end. Agents without hooks get
-  the same through `coding.sh run -- <cmd>`.
+- `coding.sh run -- <cmd>` snapshots at session start and at session end, writes `file.change`
+  events from the diff between the two, and puts the repo state on `session.start` and `session.end`.
+- Hooks and backfill do no git work. Ingest gives their sessions a start state with HEAD and branch
+  only, no snapshot.
+- When ingest reads a live `turn.end` or `session.end` less than 10 minutes old, it snapshots the
+  working tree and keeps the commit as the session's end snapshot, replacing the one before. It
+  skips eval trials and sessions with a run id. No snapshot is kept per turn.
 - Large-repo guard: if the tree is over N files or the snapshot takes more than 2s, fall back to
   HEAD plus a diff of tracked files only, and mark the snapshot `partial`.
 
