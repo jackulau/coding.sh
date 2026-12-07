@@ -531,6 +531,26 @@ Would add 4 cases to failures (4 cases)
   secrets always on. `--session` does the same.
 - **JSON.** `--json` adds a `where` object with the counts and cases per label value.
 
+With `--grain turn`, each turn of the matching sessions is a case: its prompt is the input and its
+last reply before the next prompt is `metadata.output`. `metadata.turn` and
+`metadata.inputEventId` name the turn. The case id comes from the session and the prompt event, so
+a rerun skips the turn. The labels are the turn's own, the scores on its prompt event that
+[`judge label --grain turn`](#labelling-sessions-with-a-model) writes.
+
+```sh
+$ coding.sh dataset add stuck-turns --where 'score.outcome:stuck' --grain turn --dry-run
+Matched 3 sessions, 9 turns: 5 whose labels do not match; 4 new cases
+  outcome@judge (4 of 4 cases): stuck 4
+Would add 4 cases to stuck-turns (4 cases)
+  Dry run: nothing written
+```
+
+- **Turn labels.** A `score.<name>` term is checked against each turn's labels:
+  `score.outcome:stuck` keeps the stuck turns, `-score.outcome:stuck` the rest. The other terms
+  pick the sessions. A `score.<name>` term in an `OR` or `-` group with another key exits 2.
+- **Counts.** Left out, sampling and the cap count turns. `where` in `--json` adds `grain`,
+  `turns` and `labelMismatch`. It needs the SQLite store, as `judge label --grain turn` does.
+
 `exp run` copies each case's labels onto its runs (`labels` on each run) and adds a `label` line
 per label with the pass rate for each value (`summary.labels` in `--json`):
 

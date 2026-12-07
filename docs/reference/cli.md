@@ -1976,8 +1976,9 @@ coding.sh dataset add <NAME> [options]
 | `--case <JSON|FILE>` |  | Case as JSON or a JSON file: {"input":…,"expected":…} (repeatable) |
 | `--session <ID>` |  | Case from a captured session (repeatable) Takes a comma list too (a,b). |
 | `--where <QUERY>` |  | A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions and sessions already in the dataset are skipped; at most 1000 new sessions per add. |
-| `--sample <N>` |  | With --where: add a seeded random N of the matching sessions instead of all. |
+| `--sample <N>` |  | With --where: add a seeded random N of the matching sessions (or turns) instead of all. |
 | `--seed <N>` | `0` | With --sample: sample seed. |
+| `--grain <GRAIN>` | `session` | With --where: a case per session, or per turn (its prompt and last reply). With turn, the query's score.&lt;name&gt; terms are checked against each turn's own labels; needs the SQLite store. One of: `session`, `turn`. |
 | `--split <SPLIT>` |  | Split for the added cases (default: stable hash of the case id, 60/20/20) One of: `train`, `dev`, `test`. |
 | `--kind <KIND>` |  | Kind for the added cases: bad fails before the fix, guard and control pass before and after. One of: `bad`, `guard`, `control`. |
 | `--note <TEXT>` |  | Version note. |
@@ -1988,6 +1989,7 @@ coding.sh dataset add <NAME> [options]
 coding.sh dataset add smoke --case '{"input":"2+2","expected":"4"}'
 coding.sh dataset add labelled --session <ID> --split test
 coding.sh dataset add failures --where 'has:score.failure' --sample 50 --dry-run
+coding.sh dataset add stuck-turns --where 'score.outcome:stuck' --grain turn
 coding.sh dataset add prompt-fix --kind control --case '{"input":"What is 2+2?","expected":"4"}'
 ```
 

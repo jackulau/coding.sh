@@ -6,7 +6,7 @@ import { scoreNumber } from "../../alerts/measure.ts";
 import { isProofLang, PROOF_LANGS, type ProofLang } from "../../core/proof.ts";
 import { createRedactor, type Redactor } from "../../core/redact.ts";
 import { isEmptySession } from "../../core/sessions.ts";
-import type { IndexStore, Session, SessionFilter } from "../../core/types.ts";
+import type { IndexStore, Score, Session, SessionFilter } from "../../core/types.ts";
 import {
   computeDatasetStats,
   DEDUPE_METHODS,
@@ -20,7 +20,7 @@ import {
   type Difficulty,
   type MinScoreFilter,
 } from "../../datasets/curate.ts";
-import { addCases, assignSplits, caseFromSession, createDataset, DatasetError, loadDatasetFile, redactSessionText, slugify } from "../../datasets/dataset.ts";
+import { addCases, assignSplits, caseFromSession, caseFromTurn, createDataset, DatasetError, loadDatasetFile, redactSessionText, slugify, turnCaseId, type TurnRef } from "../../datasets/dataset.ts";
 import { DEFAULT_PAIR_SIMILARITY, minePreferencePairs, pairsToJsonl } from "../../datasets/pairs.ts";
 import { isProofStepOutcomeFilter, mineProofSteps, PROOF_STEP_OUTCOMES, type ProofStepOutcomeFilter } from "../../datasets/proof-mine.ts";
 import { caseLabels, countLabels } from "../../datasets/labels.ts";
@@ -28,8 +28,9 @@ import { isDedupeMethod } from "../../datasets/similarity.ts";
 import { FileEvalStore } from "../../datasets/store.ts";
 import type { Case, CaseKind, Dataset, Split } from "../../datasets/types.ts";
 import { sampleItems } from "../../judge/label.ts";
+import { matchesSession } from "../../query/match.ts";
 import { findSessions } from "../../query/run.ts";
-import { scopesSubagents, type Query } from "../../query/where.ts";
+import { scopesSubagents, scoreNames, splitTurnTerms, type Node, type Query } from "../../query/where.ts";
 import type { AgentEvent } from "../../schema/index.ts";
 import { DatasetConflict } from "../../store/common.ts";
 import { parseSinceWhen, positiveInt, UsageError, type FlagValue } from "../args.ts";
@@ -46,23 +47,31 @@ const MINE_SCAN_CAP = 10_000;
 /** Most cases one `dataset add --where` adds; past it the query must be narrowed or sampled. */
 const ADD_WHERE_CAP = 1000;
 
-/** What `dataset add --where` did with the sessions its query matched. */
+/**
+ * What `dataset add --where` did with the sessions its query matched. With --grain turn, grain,
+ * turns and labelMismatch are set, and alreadyIn, noPrompt and unsampled count turns.
+ */
 interface WhereReport {
   /** Sessions the query matched. */
   matched: number;
   /** Matched sessions with no turns, tool calls or model calls. */
   empty: number;
-  /** Sessions already in the dataset (a case's sourceSessionId). */
+  /** Sessions already in the dataset (a case's sourceSessionId), or turns (a case's id). */
   alreadyIn: number;
-  /** Sessions with no user message to use as input. */
+  /** Sessions with no user message to use as input, or turns whose prompt has no text. */
   noPrompt: number;
   /** Cases made from the rest. */
   cases: number;
   /** Of those, cases per value of each label (`name@source` → value → cases). */
   labels: Record<string, Record<string, number>>;
-  /** --sample: the seed, and the non-empty sessions the sample left out. */
+  /** --sample: the seed, and the non-empty sessions (or turns) the sample left out. */
   seed?: number;
   unsampled?: number;
+  grain?: "turn";
+  /** The turns that open with a prompt in the non-empty matched sessions. */
+  turns?: number;
+  /** Of those, the turns whose own labels do not match the query's label terms. */
+  labelMismatch?: number;
 }
 
 /** Capture's redaction, with secrets always on, so a case's text is redacted at least as its session was. */
@@ -82,6 +91,100 @@ async function sessionCase(index: IndexStore, s: Session, redact: Redactor, opts
   if (labels.length) c.metadata = { ...harvested.metadata, labels: redact.value(labels) };
   if (opts.kind) c.kind = opts.kind;
   return c;
+}
+
+/**
+ * A case from one turn: its prompt and its last reply before the next prompt, and the
+ * categorical and boolean scores on its prompt event in `metadata.labels`, all redacted.
+ * `events` are the session's messages, already redacted. Throws DatasetError for a prompt with no text.
+ */
+async function turnCase(index: IndexStore, s: Session, events: readonly AgentEvent[], turn: TurnRef, redact: Redactor, opts: { split?: Split; kind?: CaseKind }): Promise<Case> {
+  const session = s.title ? { ...s, title: redact.string(s.title) } : s;
+  const harvested = caseFromTurn(session, events, turn, opts.split ? { split: opts.split } : {});
+  const labels = index.listScores ? caseLabels(await index.listScores({ target: "event", targetId: turn.promptId })) : [];
+  const c: Case = { ...harvested };
+  if (labels.length) c.metadata = { ...harvested.metadata, labels: redact.value(labels) };
+  if (opts.kind) c.kind = opts.kind;
+  return c;
+}
+
+/**
+ * The cases `dataset add --where --grain turn` makes: each turn that opens with a prompt in the
+ * non-empty matching sessions, less those whose own labels (the scores on the prompt event) miss
+ * the query's label terms (`labelTerms`, from splitTurnTerms), those outside --sample and those
+ * already in the dataset. Over ADD_WHERE_CAP turns is a usage error, as sessions are.
+ */
+async function turnWhereCases(
+  ctx: Context,
+  sessions: readonly Session[],
+  labelTerms: Node | undefined,
+  existing: Dataset | undefined,
+  redact: Redactor,
+  o: { sample?: number; seed: number; split?: Split; kind?: CaseKind },
+): Promise<{ report: WhereReport; cases: Case[] }> {
+  const index = ctx.index;
+  const nonEmpty = sessions.filter((s) => !isEmptySession(s));
+  // Loaded here, not at the top: judge-label.ts brings the model clients with it.
+  const { turnPrompts } = await import("./judge-label.ts");
+  const prompts = await turnPrompts(ctx, nonEmpty, "dataset add");
+  const turns = nonEmpty.flatMap((s) => {
+    const list = prompts.get(s.id) ?? [];
+    return list.map((t, i) => {
+      const ref: TurnRef = { turn: t.turn, promptId: t.promptId };
+      const next = list[i + 1];
+      if (next) ref.nextPromptId = next.promptId;
+      return { targetId: t.promptId, s, ref };
+    });
+  });
+  let matching = turns;
+  if (labelTerms) {
+    const byPrompt = new Map<string, Score[]>();
+    const scores = index.listScores ? await Promise.all(scoreNames(labelTerms).map((name) => index.listScores!({ name }))) : [];
+    for (const sc of scores.flat()) {
+      if (sc.target !== "event") continue;
+      const list = byPrompt.get(sc.targetId);
+      if (list) list.push(sc);
+      else byPrompt.set(sc.targetId, [sc]);
+    }
+    matching = turns.filter((t) => matchesSession(labelTerms, t.s, () => [], { sessionScores: () => byPrompt.get(t.ref.promptId) ?? [] }));
+  }
+  const sampled = o.sample === undefined ? matching : sampleItems(matching, o.sample, o.seed);
+  const have = new Set((existing?.cases ?? []).map((c) => c.id));
+  const fresh = sampled.filter((t) => !have.has(turnCaseId(t.s.id, t.ref.promptId)));
+  if (fresh.length > ADD_WHERE_CAP) {
+    throw new UsageError(`--where matches ${fresh.length} turns to add, more than the ${ADD_WHERE_CAP} one add takes: narrow the query or pass --sample <N>`, {
+      reason: "invalid_argument",
+    });
+  }
+  const cases: Case[] = [];
+  let noPrompt = 0;
+  // A session's messages, redacted, loaded once: its turns come one after another.
+  let loaded: { id: string; events: AgentEvent[] } | undefined;
+  for (const t of fresh) {
+    if (loaded?.id !== t.s.id) loaded = { id: t.s.id, events: (await index.listEvents(t.s.id, { kinds: ["user.message", "assistant.message"] })).map((e) => redact.event(e)) };
+    try {
+      cases.push(await turnCase(index, t.s, loaded.events, t.ref, redact, o));
+    } catch (e) {
+      if (!(e instanceof DatasetError)) throw e;
+      noPrompt++;
+    }
+  }
+  const report: WhereReport = {
+    matched: sessions.length,
+    empty: sessions.length - nonEmpty.length,
+    alreadyIn: sampled.length - fresh.length,
+    noPrompt,
+    cases: cases.length,
+    labels: countLabels(cases),
+  };
+  if (o.sample !== undefined) {
+    report.seed = o.seed;
+    report.unsampled = matching.length - sampled.length;
+  }
+  report.grain = "turn";
+  report.turns = turns.length;
+  report.labelMismatch = turns.length - matching.length;
+  return { report, cases };
 }
 
 /**
@@ -129,19 +232,31 @@ async function whereCases(
   return { report, cases };
 }
 
-/** What `dataset add --where` prints: where the matched sessions went, then cases per label value. */
+/** `--where` split for --grain turn (splitTurnTerms); a label term mixed with other keys is a usage error at its offset. */
+function turnTerms(c: CommandContext, q: Query): { session?: Node; turn?: Node } {
+  try {
+    return splitTurnTerms(q.root);
+  } catch (e) {
+    throw queryCliError(e, str(c.flags.where));
+  }
+}
+
+/** What `dataset add --where` prints: where the matched sessions (or their turns) went, then cases per label value. */
 function printWhere(out: Output, r: WhereReport, name: string, line: (s: string) => void): void {
+  const turns = r.grain === "turn";
   const parts = [
-    r.empty ? `${r.empty} empty` : "",
+    !turns && r.empty ? `${r.empty} empty` : "",
+    r.labelMismatch ? `${r.labelMismatch} whose labels do not match` : "",
     r.unsampled ? `${r.unsampled} left out of the sample (seed ${r.seed})` : "",
     r.alreadyIn ? `${r.alreadyIn} already in ${name}` : "",
     r.noPrompt ? `${r.noPrompt} with no prompt` : "",
   ].filter(Boolean);
-  line(`Matched ${plural(r.matched, "session")}${parts.length ? `: ${parts.join(", ")}` : ""}; ${plural(r.cases, "new case")}`);
+  const matched = turns ? `${plural(r.matched, "session")}${r.empty ? ` (${r.empty} empty)` : ""}, ${plural(r.turns ?? 0, "turn")}` : plural(r.matched, "session");
+  line(`Matched ${matched}${parts.length ? `: ${parts.join(", ")}` : ""}; ${plural(r.cases, "new case")}`);
   if (!r.cases) return;
   const keys = Object.keys(r.labels);
   if (!keys.length) {
-    out.note("No new case has a label: a session's categorical and boolean scores become its case's labels");
+    out.note(turns ? "No new case has a label: the categorical and boolean scores on a turn's prompt become its case's labels" : "No new case has a label: a session's categorical and boolean scores become its case's labels");
     return;
   }
   for (const key of keys) {
@@ -332,6 +447,8 @@ export async function run(c: CommandContext): Promise<number> {
     if (sample !== undefined && typed === undefined) throw new UsageError("--sample requires --where <QUERY>", { reason: "invalid_argument" });
     if (sample !== undefined && sample > ADD_WHERE_CAP) throw new UsageError(`--sample must be at most ${ADD_WHERE_CAP}, got ${sample}`, { reason: "invalid_argument" });
     nonNegativeInt(c.flags.seed, "seed");
+    if (c.flags.grain !== undefined && typed === undefined) throw new UsageError("--grain requires --where <QUERY>", { reason: "invalid_argument" });
+    if (str(c.flags.grain) === "turn" && typed !== undefined) turnTerms(c, typed);
   } else if (c.action === "stats") {
     safeSlug(c.positionals[0]!);
     thresholdFlag(c.flags["near-threshold"], "near-threshold");
@@ -421,9 +538,12 @@ export async function run(c: CommandContext): Promise<number> {
           const filter: SessionFilter = {};
           if (!scopesSubagents(typed.root)) filter.parentSessionId = null;
           if (!scopesRuns(typed.root)) filter.excludeTrials = true;
+          // --grain turn: the label terms are checked against each turn; the rest pick the sessions.
+          const split = str(c.flags.grain) === "turn" ? turnTerms(c, typed) : undefined;
+          const query: Query = split ? { ...typed, root: split.session } : typed;
           let found;
           try {
-            found = await findSessions(ctx.index, typed, { filter, limit: MINE_SCAN_CAP + 1 });
+            found = await findSessions(ctx.index, query, { filter, limit: MINE_SCAN_CAP + 1 });
           } catch (e) {
             throw queryCliError(e);
           }
@@ -434,7 +554,8 @@ export async function run(c: CommandContext): Promise<number> {
           const seed = nonNegativeInt(c.flags.seed, "seed") ?? 0;
           const whereOpts: Parameters<typeof whereCases>[4] = { ...caseOpts, seed };
           if (sample !== undefined) whereOpts.sample = sample;
-          const got = await whereCases(ctx.index, found.sessions, await store.getDataset(id), redact!, whereOpts);
+          const existing = await store.getDataset(id);
+          const got = split ? await turnWhereCases(ctx, found.sessions, split.turn, existing, redact!, whereOpts) : await whereCases(ctx.index, found.sessions, existing, redact!, whereOpts);
           where = got.report;
           raw.push(...got.cases);
         }

@@ -29,12 +29,12 @@ import { pricesFor } from "../../core/pricing.ts";
 import { isEmptySession } from "../../core/sessions.ts";
 import { readTextFile } from "../../core/text-file.ts";
 import type { AgentEvent, Session, SessionFilter } from "../../core/types.ts";
+import { turnEvents } from "../../datasets/dataset.ts";
 import { providerFromSpec, type LlmProviderSpec } from "../../graders/index.ts";
 import { mockProvider } from "../../graders/mock.ts";
 import { FileJudgeCache, type CachedVerdict } from "../../judge/cache.ts";
 import {
   ABSTAINED,
-  byTime,
   inputHash,
   isUnsure,
   LABEL_CONFIDENCE_SYSTEM,
@@ -283,8 +283,11 @@ interface Disagreement {
   second: string;
 }
 
-/** Each turn's opening prompt event, per session, from the turns view of the SQLite index. */
-async function turnPrompts(ctx: Context, sessions: readonly Session[], cmd: string): Promise<Map<string, { turn: number; promptId: string }[]>> {
+/**
+ * Each turn's opening prompt event, per session, from the turns view of the SQLite index. Another
+ * store is an unsupported_store error that names `cmd`.
+ */
+export async function turnPrompts(ctx: Context, sessions: readonly Session[], cmd: string): Promise<Map<string, { turn: number; promptId: string }[]>> {
   const { scheme, rest } = parseStoreUrl(ctx.config.store.index);
   if (scheme !== "sqlite" || rest === ":memory:") {
     throw new CliError(`--grain turn reads the turns view of the SQLite index; this store is ${scheme}`, { reason: "unsupported_store", next: ["Use whole sessions instead (leave out --grain turn):", `coding.sh ${cmd} --help`] });
@@ -369,10 +372,7 @@ export function itemOf(ref: ItemRef, events: readonly AgentEvent[]): LabelItem {
   let item: LabelItem;
   if (ref.target === "session") item = { target: ref.target, targetId: ref.targetId, sessionId: ref.session.id, events, endState: sessionEndState(ref.session) };
   else {
-    const sorted = byTime(events);
-    const from = sorted.findIndex((e) => e.id === ref.targetId);
-    const end = ref.nextPromptId === undefined ? -1 : sorted.findIndex((e) => e.id === ref.nextPromptId);
-    const slice = from < 0 ? [] : sorted.slice(from, end > from ? end : sorted.length);
+    const slice = turnEvents(events, ref.targetId, ref.nextPromptId);
     item = { target: ref.target, targetId: ref.targetId, sessionId: ref.session.id, events: slice, endState: turnEndState(slice) };
     if (ref.turn !== undefined) item.turn = ref.turn;
   }

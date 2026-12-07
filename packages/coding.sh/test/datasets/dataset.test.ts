@@ -7,6 +7,7 @@ import {
   addCases,
   assignSplits,
   caseFromSession,
+  caseFromTurn,
   casesFromCsv,
   createDataset,
   datasetToCsv,
@@ -20,6 +21,7 @@ import {
   parseJsonl,
   slugify,
   splitFor,
+  turnCaseId,
 } from "../../src/datasets/dataset.ts";
 import { canonicalJson } from "../../src/datasets/hash.ts";
 import { FileEvalStore } from "../../src/datasets/store.ts";
@@ -224,6 +226,43 @@ describe("caseFromSession", () => {
 
   it("refuses sessions without a user message", () => {
     assert.throws(() => caseFromSession(session, [ev("x", "assistant.message", 1, "hi")]), /no user message/);
+  });
+});
+
+describe("caseFromTurn", () => {
+  const session: Session = { id: "sess-1", agent: "claude-code", startedAt: 1000, stats: { events: 5, turns: 2, toolCalls: 0, toolErrors: 0, filesChanged: 0 }, flags: [] };
+  const ev = (id: string, kind: AgentEvent["kind"], ts: number, text?: string): AgentEvent => ({ id, v: 0, sessionId: "sess-1", ts, agent: "claude-code", kind, payload: text === undefined ? {} : { text } });
+  const events = [
+    ev("e4", "user.message", 40, "add a test"),
+    ev("e1", "user.message", 10, "fix the bug"),
+    ev("e2", "assistant.message", 20, "working on it"),
+    ev("e3", "assistant.message", 30, "fixed"),
+    ev("e5", "assistant.message", 50, "test added"),
+  ];
+
+  it("takes the turn's prompt as input and its last reply before the next prompt as output", () => {
+    const c = caseFromTurn(session, events, { turn: 1, promptId: "e1", nextPromptId: "e4" });
+    assert.equal(c.input, "fix the bug");
+    assert.equal(c.metadata?.output, "fixed");
+    assert.equal(c.metadata?.outputEventId, "e3");
+    assert.equal(c.metadata?.inputEventId, "e1");
+    assert.equal(c.metadata?.turn, 1);
+    assert.equal(c.id, turnCaseId("sess-1", "e1"));
+    assert.equal(c.sourceSessionId, "sess-1");
+  });
+
+  it("runs the last turn to the end of the session; the id does not depend on the text", () => {
+    const c = caseFromTurn(session, events, { turn: 2, promptId: "e4" });
+    assert.equal(c.input, "add a test");
+    assert.equal(c.metadata?.output, "test added");
+    const edited = caseFromTurn(session, events.map((e) => (e.id === "e4" ? { ...e, payload: { text: "add two tests" } } : e)), { turn: 2, promptId: "e4" });
+    assert.equal(edited.id, c.id);
+    assert.notEqual(c.id, caseFromSession(session, events).id);
+  });
+
+  it("refuses a turn whose prompt has no text or is missing", () => {
+    assert.throws(() => caseFromTurn(session, [ev("p", "user.message", 1)], { turn: 1, promptId: "p" }), (e) => e instanceof DatasetError && /turn 1 of session sess-1 has no prompt text/.test(e.message));
+    assert.throws(() => caseFromTurn(session, events, { turn: 3, promptId: "gone" }), DatasetError);
   });
 });
 
