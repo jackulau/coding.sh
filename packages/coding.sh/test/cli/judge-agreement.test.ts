@@ -5,11 +5,12 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import type { FlagValue } from "../../src/cli/args.ts";
+import { parseArgs, type FlagValue } from "../../src/cli/args.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { openQueue } from "../../src/cli/commands/judge-agreement.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
 import * as review from "../../src/cli/commands/review.ts";
+import { findCommand } from "../../src/cli/registry.ts";
 import type { AgentEvent, IndexStore, Session } from "../../src/core/types.ts";
 import type { ChatProvider } from "../../src/judge/providers.ts";
 import * as score from "../../src/scores/cli.ts";
@@ -96,7 +97,7 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.deepEqual(none.json.reasons, ["no sessions have a label from the judge and from a person (need 20)"]);
     assert.equal(none.json.next.length, 4);
     assert.match(none.json.next[0], /score config kind --type categorical --categories .?bug,feature,question,abstained.?$/);
-    assert.match(none.json.next[1], /review create kind-check --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/);
+    assert.match(none.json.next[1], /review create kind-check --where (['\"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
     assert.match(none.json.next[2], /review next kind-check$/);
     assert.match(none.json.next[3], /judge agreement kind$/);
     const noneText = await agreement(sb, ["kind"], {}, false);
@@ -222,7 +223,7 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.deepEqual([none.json.grain, none.json.judged, none.json.n, none.json.verdict], ["turn", 16, 0, "too-few"]);
     assert.equal(none.json.next.length, 4, none.json.next.join("\n"));
     assert.match(none.json.next[0], /score config kind --type categorical --categories .?bug,feature,question,abstained.?$/);
-    assert.match(none.json.next[1], /review create kind-check --grain turn --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/);
+    assert.match(none.json.next[1], /review create kind-check --grain turn --where (['\"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
     assert.match(none.json.next[2], /review next kind-check$/);
     assert.match(none.json.next[3], /judge agreement kind --grain turn$/);
     assert.doesNotMatch(none.json.next.join("\n"), /event:<EVENT>| sql /);
@@ -443,5 +444,122 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     } finally {
       store.cleanup();
     }
+  });
+});
+
+describe("judge agreement: a second check queue leaves out what a person labelled", () => {
+  /** Runs a printed `review create` step: its words, unquoted, parsed with the command's flags as the CLI parses them. */
+  async function runCreate(cmd: string) {
+    const words = (cmd.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((w) => w.replace(/^(['"])(.*)\1$/, "$2"));
+    const specs = findCommand("review")!.actions!.find((a) => a.name === "create")!.flags!;
+    const { flags, positionals } = parseArgs(words.slice(words.indexOf("create") + 1), specs);
+    const r = await runCmd(review, sb, { action: "create", positionals, flags });
+    assert.equal(r.error, undefined, String(r.error));
+    return { queue: positionals[0]!, out: r.stderr + r.stdout };
+  }
+
+  /** The printed `review create` step of a judge agreement report. */
+  async function printedCreate(flags: Record<string, string | number>): Promise<string> {
+    const r = await agreement(sb, ["kind"], flags);
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.verdict, "too-few");
+    const cmd = r.json.next.find((x: string) => / review create /.test(x));
+    assert.ok(cmd, r.json.next.join("\n"));
+    return cmd;
+  }
+
+  /** The target ids of a queue's items, from the store. */
+  async function queueTargets(queue: string): Promise<string[]> {
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      return (await index.listReviewItems!(queue)).map((it) => it.targetId).sort();
+    } finally {
+      await index.close();
+    }
+  }
+
+  async function config(): Promise<void> {
+    const cfg = await runCmd(score, sb, { action: "config", positionals: ["kind"], flags: { type: "categorical", categories: ["bug,feature,question,abstained"] } });
+    assert.equal(cfg.error, undefined, String(cfg.error));
+  }
+
+  test("sessions: the next queue holds only sessions no one labelled, and says it found fewer than --sample asked for", async () => {
+    // 24 bug, 12 feature and 6 question sessions.
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    for (const [prefix, count, prompt] of [["b", 24, "fix the crash in module"], ["f", 12, "build a widget for page"], ["q", 6, "how does the cache work in module"]] as const) {
+      for (let i = 1; i <= count; i++) {
+        const id = `${prefix}${String(i).padStart(2, "0")}`;
+        sessions.push(mkSession(id, T0 + sessions.length * 60_000));
+        events.push({ id: `${id}-e1`, v: 0, sessionId: id, ts: T0, agent: "claude-code", kind: "user.message", payload: { text: `${prompt} ${i}` } });
+      }
+    }
+    await sb.seed(sessions, events);
+    const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: ["bug", "feature", "question"], "max-usd": 1 }, json: true });
+    assert.equal(judged.error, undefined, String(judged.error));
+    assert.deepEqual(judged.json.counts, { bug: 24, feature: 12, question: 6, abstained: 0 });
+    await config();
+
+    // The first pass: 30 of the 42, 12 bug, 12 feature and every question session.
+    const first = await runCreate(await printedCreate({}));
+    assert.equal(first.queue, "kind-check");
+    assert.match(first.out, /Made review queue kind-check: 30 sessions \(of 42 matching\)/);
+    assert.equal(await labelByHand(sb, first.queue), 30);
+    const labelled = await queueTargets(first.queue);
+
+    // --min-n 100 keeps the verdict at too few, so the steps make a second queue.
+    const cmd = await printedCreate({ "min-n": 100 });
+    assert.match(cmd, /review create kind-check-2 --where (['"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
+    const second = await runCreate(cmd);
+    assert.equal(second.queue, "kind-check-2");
+    const picked = await queueTargets(second.queue);
+    assert.deepEqual(picked.filter((id) => labelled.includes(id)), [], "no session a person labelled comes back");
+    assert.deepEqual(picked, sessions.map((s) => s.id).filter((id) => !labelled.includes(id)).sort(), "every session no one labelled");
+    assert.match(second.out, /Made review queue kind-check-2: 12 sessions, scored with kind/);
+    assert.match(second.out, /Only 12 sessions of the 30 --sample asked for could be picked/);
+  });
+
+  test("turns: the next queue skips each turn a person labelled, not the whole session", async () => {
+    // 20 sessions of two turns: a crash (bug), then a widget (feature) or the cache (question).
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    const ev = (id: string, n: number, kind: AgentEvent["kind"], text: string): AgentEvent => ({ id: `${id}-e${n}`, v: 0, sessionId: id, ts: T0 + n * 1000, agent: "claude-code", kind, payload: { text } });
+    for (let i = 1; i <= 20; i++) {
+      const id = `t${String(i).padStart(2, "0")}`;
+      sessions.push(mkSession(id, T0 + i * 60_000));
+      events.push(ev(id, 1, "user.message", `fix the crash in module ${i}`), ev(id, 2, "assistant.message", "done"));
+      events.push(ev(id, 3, "user.message", i <= 10 ? `build a widget for page ${i}` : `how does the cache work in module ${i}`), ev(id, 4, "assistant.message", "done"));
+    }
+    await sb.seed(sessions, events);
+    const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: ["bug", "feature", "question"], grain: "turn", "max-usd": 1 }, json: true });
+    assert.equal(judged.error, undefined, String(judged.error));
+    assert.deepEqual(judged.json.counts, { bug: 20, feature: 10, question: 10, abstained: 0 });
+    await config();
+
+    // The first pass: 10 turns from each category, so every second turn and half the first turns.
+    const first = await runCreate(await printedCreate({ grain: "turn" }));
+    assert.equal(first.queue, "kind-check");
+    assert.match(first.out, /Made review queue kind-check: 30 turns \(of 40 matching\)/);
+    // A person labels every turn: the first (a crash) a bug, the second a feature.
+    const labelled = await queueTargets(first.queue);
+    assert.equal(labelled.length, 30);
+    for (const id of labelled) {
+      const d = await runCmd(review, sb, { action: "done", positionals: [first.queue, id, id.endsWith("-e1") ? "bug" : "feature"], json: true });
+      assert.equal(d.error, undefined, String(d.error));
+    }
+
+    const cmd = await printedCreate({ grain: "turn", "min-n": 100 });
+    assert.match(cmd, /review create kind-check-2 --grain turn --where (['"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
+    const second = await runCreate(cmd);
+    const picked = await queueTargets(second.queue);
+    assert.deepEqual(picked.filter((id) => labelled.includes(id)), [], "no turn a person labelled comes back");
+    // The 10 first turns no one labelled, each in a session whose second turn a person did label.
+    assert.equal(picked.length, 10);
+    for (const id of picked) {
+      assert.match(id, /^t\d\d-e1$/);
+      assert.ok(labelled.includes(id.replace(/-e1$/, "-e3")), id);
+    }
+    assert.match(second.out, /Made review queue kind-check-2: 10 turns, scored with kind/);
+    assert.match(second.out, /Only 10 turns of the 30 --sample asked for could be picked/);
   });
 });

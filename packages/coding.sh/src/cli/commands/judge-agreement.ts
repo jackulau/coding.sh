@@ -49,7 +49,9 @@ export interface CheckPlan {
 /**
  * The commands that get a person's labels on a sample of the judged items, the same number from
  * each of the judge's categories, and then compare: the score config (when there is none), then
- * a stratified review queue of sessions, or of turns (--grain turn), then judge agreement.
+ * a stratified review queue of sessions, or of turns (--grain turn), then judge agreement. The
+ * queue leaves out the items a person labelled already (a queue of turns checks each turn's own
+ * labels), so a second pass adds pairs instead of replacing the first labels.
  */
 export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
   const out: string[] = [];
@@ -59,7 +61,8 @@ export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
   if (p.open !== undefined) {
     out.push(cliCommand(env, ["review", "next", p.open]));
   } else {
-    out.push(cliCommand(env, ["review", "create", p.queue, ...turn, "--where", `has:${printScoreRef({ name: p.name, source: "judge" })}`, "--config", p.name, "--sample", String(n), "--stratify", p.name]));
+    const where = `has:${printScoreRef({ name: p.name, source: "judge" })} -has:${printScoreRef({ name: p.name, source: "human" })}`;
+    out.push(cliCommand(env, ["review", "create", p.queue, ...turn, "--where", where, "--config", p.name, "--sample", String(n), "--stratify", p.name]));
     out.push(cliCommand(env, ["review", "next", p.queue]));
   }
   out.push(cliCommand(env, ["judge", "agreement", p.name, ...turn]));

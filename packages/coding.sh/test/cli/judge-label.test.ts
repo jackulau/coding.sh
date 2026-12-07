@@ -102,7 +102,7 @@ describe("judge label", () => {
     // Then the check against a person's labels: a config for them (there is none yet), a review
     // queue of judged sessions stratified by the label, the review itself, and the comparison.
     assert.match(r.json.next[1], /score config kind --type categorical --categories .?bug,feature,question,abstained.?$/);
-    assert.match(r.json.next[2], /review create kind-check --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/);
+    assert.match(r.json.next[2], /review create kind-check --where (['\"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
     assert.match(r.json.next[3], /review next kind-check$/);
     assert.match(r.json.next[4], /judge agreement kind$/);
     // The next step slices by the most common label, and that query finds the labelled sessions.
@@ -180,7 +180,7 @@ describe("judge label", () => {
 
     // The check for turns: a review queue of the judged turns, the same number from each category,
     // then judge agreement --grain turn.
-    assert.ok(r.json.next.some((x: string) => /review create kind-check --grain turn --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/.test(x)), r.json.next.join("\n"));
+    assert.ok(r.json.next.some((x: string) => /review create kind-check --grain turn --where (['\"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/.test(x)), r.json.next.join("\n"));
     assert.ok(r.json.next.some((x: string) => /judge agreement kind --grain turn$/.test(x)));
     assert.ok(!r.json.next.some((x: string) => /event:<EVENT>/.test(x)));
 
