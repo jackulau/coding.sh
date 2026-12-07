@@ -6,11 +6,17 @@ import { cpSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:f
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { INTERRUPT_PROMPT } from "../../src/adapters/_shared/claude-transcript.ts";
+import { devinAdapter } from "../../src/adapters/more/devin.ts";
 import { buildSession, DELEGATED_NOTICE, isSyntheticPrompt } from "../../src/core/sessions.ts";
+import { generationEvent } from "../../src/integrations/gateway/enrich.ts";
+import { decodeLogsJson } from "../../src/otel/json.ts";
+import { mapLogs, TraceSessionMap } from "../../src/otel/map.ts";
 import { BASE_RELATIONS, DERIVED, NOT_PERSON_GLOBS } from "../../src/query/relations.ts";
 import { runSql, runUnchecked, SqlFailed } from "../../src/query/sql.ts";
 import type { AgentEvent, Session } from "../../src/schema/index.ts";
-import { FIXTURES, local, PKG_ROOT, tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
+import { FIXTURES, loadSpool, local, PKG_ROOT, testCtx, tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
+import { fixture as otelFixture } from "../otel/_encode.ts";
+import { MemBlobs } from "../otel/_memstore.ts";
 import { cli, event, ok, seed, session, T0 } from "./_seed.ts";
 
 type Row = Record<string, unknown>;
@@ -390,11 +396,20 @@ describe("derived views: one session per counting rule", () => {
   const BARE = "bare";
   const TIDS = "turn-ids";
   const FRAC = "fractions";
+  const OTLP = "otlp-only";
+  const COPY = "prompt-copy";
+  const TWO = "two-copies";
+  const EDGE = "copy-5s-before";
+  const LATE = "copy-late";
   const built: Session[] = [];
   const at = (ms: number) => T0 + ms;
   const ev = (sid: string, name: string, ms: number, kind: AgentEvent["kind"], payload: Record<string, unknown> = {}, over: Partial<AgentEvent> = {}): AgentEvent =>
     event(sid, 0, { id: `${sid}-${name}`, ts: at(ms), kind, payload, ...over });
   const use = (inputTokens: number, outputTokens: number, costUsd: number) => ({ inputTokens, outputTokens, costUsd });
+  // An interactive launch, so the session's stats count its turns (stats.turnsByModel).
+  const start = (sid: string) => ev(sid, "0", 0, "session.start", { entrypoint: "cli" });
+  const otlp = { source: "otel-log" } as const;
+  const gatewayCall = ev(ONLY, "x1", 100, "llm.call", {}, { source: "proxy", model: "m", usage: use(50, 5, 0.005) });
 
   before(async () => {
     env = tmpEnv();
@@ -418,11 +433,56 @@ describe("derived views: one session per counting rule", () => {
         ev(PROXY, "t2", 200, "llm.call", { messageId: "m2" }, { source: "transcript", model: "m", usage: use(200, 20, 0.02) }),
         ev(PROXY, "x2", 210, "llm.call", { messageId: "m2" }, { source: "proxy", model: "m", usage: use(200, 20, 0.02) }),
       ],
-      // A gateway's record is not another capture of the call: the proxy's call counts.
+      // A gateway's bill (`coding.sh gateway enrich`) is a span, not another capture of the call: the proxy's call counts.
       [ONLY]: [
         ev(ONLY, "p", 0, "user.message", { text: "go" }),
-        ev(ONLY, "x1", 100, "llm.call", {}, { source: "proxy", model: "m", usage: use(50, 5, 0.005) }),
-        ev(ONLY, "g1", 150, "llm.call", {}, { source: "gateway", model: "m", usage: use(0, 0, 0.001) }),
+        gatewayCall,
+        generationEvent(gatewayCall, { id: "gen_1", totalCostUsd: 0.006 }, "generation-id"),
+      ],
+      // The agent's OTLP logs are the session's only capture: their prompts open turns and their calls count.
+      [OTLP]: [
+        start(OTLP),
+        ev(OTLP, "p1", 10, "user.message", { text: "one" }, otlp),
+        ev(OTLP, "c1", 100, "llm.call", {}, { ...otlp, model: "m", usage: use(10, 1, 0.001) }),
+        ev(OTLP, "p2", 1000, "user.message", { text: "two" }, otlp),
+        ev(OTLP, "c2", 1100, "llm.call", {}, { ...otlp, model: "m", usage: use(20, 2, 0.002) }),
+      ],
+      // A hook's prompts, each copied by the agent's OTLP logs a few milliseconds later, then work in each view.
+      [COPY]: [
+        start(COPY),
+        ev(COPY, "p1", 10, "user.message", { text: "one" }, { source: "hook" }),
+        ev(COPY, "q1", 13, "user.message", { text: "one" }, otlp),
+        ev(COPY, "c1", 100, "llm.call", {}, { source: "hook", model: "m", usage: use(10, 1, 0.001) }),
+        ev(COPY, "p2", 1000, "user.message", { text: "two" }, { source: "hook" }),
+        ev(COPY, "q2", 1004, "user.message", { text: "two" }, otlp),
+        ev(COPY, "c2", 1100, "llm.call", {}, { source: "hook", model: "m", usage: use(20, 2, 0.002) }),
+        ev(COPY, "t1", 1200, "tool.start", { tool: "Bash", toolUseId: "u" }),
+        ev(COPY, "f", 1250, "file.change", { path: "a.ts", op: "modify", toolUseId: "u" }),
+        ev(COPY, "t2", 1300, "tool.end", { tool: "Bash", toolUseId: "u", ok: true }),
+        ev(COPY, "r", 1300, "test.result", { runner: "vitest", passed: 1, failed: 0, toolUseId: "u" }),
+        ev(COPY, "s1", 1400, "subagent.start", { subagentId: "s" }),
+        ev(COPY, "s2", 1500, "subagent.end", { subagentId: "s", ok: true }),
+      ],
+      // Two copies before the hook's first prompt: the second is the prompt's copy, the first opens a turn.
+      [TWO]: [
+        start(TWO),
+        ev(TWO, "q1", 10, "user.message", { text: "one" }, otlp),
+        ev(TWO, "q2", 1000, "user.message", { text: "two" }, otlp),
+        ev(TWO, "p2", 1500, "user.message", { text: "two" }, { source: "hook" }),
+        ev(TWO, "c2", 1600, "llm.call", {}, { model: "m" }),
+      ],
+      // A copy 5 s before the hook's prompt is its copy; 5 s and 1 ms before, it opens a turn of its own.
+      [EDGE]: [
+        start(EDGE),
+        ev(EDGE, "q1", 10, "user.message", { text: "one" }, otlp),
+        ev(EDGE, "p1", 5010, "user.message", { text: "one" }, { source: "hook" }),
+        ev(EDGE, "c1", 5100, "llm.call", {}, { model: "m" }),
+      ],
+      [LATE]: [
+        start(LATE),
+        ev(LATE, "q1", 10, "user.message", { text: "one" }, otlp),
+        ev(LATE, "p1", 5011, "user.message", { text: "one" }, { source: "hook" }),
+        ev(LATE, "c1", 5100, "llm.call", {}, { model: "m" }),
       ],
       // Of the calls that share a response id, the first with usage counts.
       [USAGE]: [
@@ -493,6 +553,8 @@ describe("derived views: one session per counting rule", () => {
       const [calls] = await rows(db, `SELECT count(*) AS n, ${sums} FROM llm_calls WHERE session_id = '${s.id}'`);
       const [turns] = await rows(db, `SELECT sum(llm_calls) AS n, ${sums} FROM turns WHERE session_id = '${s.id}'`);
       const u = s.stats.usage ?? {};
+      // The stats add the gateway's bill (its span's cost: what it billed less what the call reported); the views give each call's own cost.
+      const bill = s.id === ONLY ? 0.001 : 0;
       for (const [what, r] of [["llm_calls", calls!], ["turns", turns!]] as const) {
         // The stats count each call of a repeated response id; the view keeps one.
         if (s.id !== USAGE) assert.equal(r.n, s.stats.latency?.llmCalls, `${s.id} ${what} calls`);
@@ -500,7 +562,7 @@ describe("derived views: one session per counting rule", () => {
         assert.equal(r.output ?? 0, u.outputTokens ?? 0, `${s.id} ${what} output`);
         assert.equal(r.cache_read ?? 0, u.cacheReadTokens ?? 0, `${s.id} ${what} cache read`);
         assert.equal(r.cache_write ?? 0, u.cacheWriteTokens ?? 0, `${s.id} ${what} cache write`);
-        near(r.cost ?? 0, u.costUsd ?? 0, `${s.id} ${what} cost`);
+        near(r.cost ?? 0, (u.costUsd ?? 0) - bill, `${s.id} ${what} cost`);
       }
     }
   });
@@ -514,13 +576,61 @@ describe("derived views: one session per counting rule", () => {
       [OTEL, "transcript", 100],
       [OTEL, "transcript", 200],
       [ONLY, "proxy", 50],
-      [ONLY, "gateway", 0],
       [PROXY, "transcript", 100],
       [PROXY, "transcript", 200],
       [USAGE, null, 70],
       [USAGE, null, 0],
     ]);
     assert.deepEqual(got.filter((r) => r.session_id === USAGE).map((r) => r.event_id), [`${USAGE}-b`, `${USAGE}-c`]);
+  });
+
+  test("llm_calls keeps the OTLP logs' calls of a session they alone captured", async () => {
+    assert.deepEqual(await rows(db, `SELECT turn, event_id, source FROM llm_calls WHERE session_id = '${OTLP}' ORDER BY ts`), [
+      { turn: 1, event_id: `${OTLP}-c1`, source: "otel-log" },
+      { turn: 2, event_id: `${OTLP}-c2`, source: "otel-log" },
+    ]);
+  });
+
+  test("turns counts a person's prompt once when the agent's OTLP logs copy it, as the session's turn stats do", async () => {
+    let compared = 0;
+    for (const s of built) {
+      if (!s.stats.turnsByModel) continue;
+      const fold = Object.values(s.stats.turnsByModel).reduce((n, t) => n + t.turns, 0);
+      const [r] = await rows(db, `SELECT count(*) AS n FROM turns WHERE session_id = '${s.id}'`);
+      assert.equal(r!.n, fold, `${s.id} turns`);
+      compared++;
+    }
+    assert.equal(compared, 5, "the sessions with an interactive launch");
+    const got = await rows(db, `SELECT session_id, turn, started_at, prompt_event_id FROM turns
+      WHERE session_id IN ('${OTLP}', '${COPY}', '${TWO}', '${EDGE}', '${LATE}') ORDER BY session_id, turn`);
+    // A copy that opens no turn moves no turn's start: the turn its prompt took over starts at the prompt.
+    assert.deepEqual(got.map((r) => [r.session_id, r.turn, Number(r.started_at) - T0, r.prompt_event_id]), [
+      [EDGE, 1, 5010, `${EDGE}-p1`],
+      [LATE, 1, 10, `${LATE}-q1`],
+      [LATE, 2, 5011, `${LATE}-p1`],
+      [OTLP, 1, 10, `${OTLP}-p1`],
+      [OTLP, 2, 1000, `${OTLP}-p2`],
+      [COPY, 1, 10, `${COPY}-p1`],
+      [COPY, 2, 1000, `${COPY}-p2`],
+      [TWO, 1, 10, `${TWO}-q1`],
+      [TWO, 2, 1500, `${TWO}-p2`],
+    ]);
+    for (const view of ["llm_calls", "tool_calls", "file_changes", "tests", "subagents"]) {
+      const [r] = await rows(db, `SELECT max(turn) AS turn FROM ${view} WHERE session_id = '${COPY}'`);
+      assert.equal(r!.turn, 2, `${view}: the work after the second prompt`);
+    }
+  });
+
+  test("under a filter on session_id, every read of events in every view goes through events_session_ts", async () => {
+    // SQLite pushes the filter into a subquery only when all its windows share one PARTITION BY.
+    for (const filter of [`= '${COPY}'`, `IN ('${COPY}', '${TWO}')`]) {
+      for (const d of DERIVED) {
+        const plan = await runUnchecked(db, `EXPLAIN QUERY PLAN SELECT * FROM ${d.name} WHERE session_id ${filter}`, OPTS);
+        const reads = plan.rows.map((r) => String(r[plan.columns.indexOf("detail")])).filter((s) => /\b(SCAN|SEARCH) e\b/.test(s));
+        assert.ok(reads.length > 0, `${d.name} reads events`);
+        for (const s of reads) assert.match(s, /^SEARCH e USING (COVERING )?INDEX events_session_ts \(session_id=\?/, `${d.name} ${filter}: ${s}`);
+      }
+    }
   });
 
   test("an event in the millisecond of a prompt belongs to the prompt's turn, even when stored before it", async () => {
@@ -573,6 +683,46 @@ describe("derived views: one session per counting rule", () => {
       const types = await rows(db, `SELECT DISTINCT ${cols} FROM ${d.name}`);
       assert.ok(types.length > 0, `${d.name} has rows`);
       for (const r of types) for (const c of d.columns) assert.ok(allowed[c.type]!.includes(r[c.name] as string), `${d.name}.${c.name} is ${r[c.name]}, not ${c.type}`);
+    }
+  });
+});
+
+describe("derived views over Devin's hooks and OTLP logs", () => {
+  // The real Devin capture: each prompt arrives from the hook and, a few milliseconds later, from the
+  // agent's OTLP logs.
+  let env: TmpEnv;
+  let db = "";
+  const folds = new Map<string, number>();
+
+  before(async () => {
+    env = tmpEnv();
+    const { ctx } = testCtx();
+    const events: AgentEvent[] = [];
+    for (const line of loadSpool("devin/real/hooks.spool.jsonl")) events.push(...(await devinAdapter.normalize(line, ctx)));
+    const blobs = new MemBlobs();
+    const logs = await mapLogs(decodeLogsJson(otelFixture("devin-logs.json")), { maxInlineBytes: 4096, blob: (d) => blobs.put(d), traceSessions: new TraceSessionMap() });
+    events.push(...logs.events);
+    const sessions: Session[] = [];
+    for (const sid of new Set(events.map((e) => e.sessionId))) {
+      const own = events.filter((e) => e.sessionId === sid).sort((a, b) => a.ts - b.ts);
+      sessions.push(buildSession(own));
+      // Devin's start names no launch: marked interactive here, the session's stats count its turns.
+      const marked = own.map((e) => (e.kind === "session.start" ? { ...e, payload: { ...e.payload, launch: "cli" } } : e));
+      const turns = buildSession(marked).stats.turnsByModel;
+      if (turns) folds.set(sid, Object.values(turns).reduce((n, t) => n + t.turns, 0));
+    }
+    db = await seed(env.dataHome, { sessions, events });
+  });
+  after(() => env.restore());
+
+  test("turns has one row per prompt, the hook's, as the session's turn stats count", async () => {
+    assert.deepEqual([...folds.keys()].sort(), ["free-sole", "succinct-keeper"]);
+    for (const [sid, fold] of folds) {
+      const got = await rows(db, `SELECT t.turn, e.source FROM turns t JOIN events e ON e.id = t.prompt_event_id WHERE t.session_id = '${sid}'`);
+      const copies = await rows(db, `SELECT count(*) AS n FROM events WHERE session_id = '${sid}' AND kind = 'user.message' AND source = 'otel-log'`);
+      assert.equal(copies[0]!.n, 1, `${sid}: the OTLP logs copied the prompt`);
+      assert.equal(fold, 1, sid);
+      assert.deepEqual(got, [{ turn: 1, source: null }], sid);
     }
   });
 });

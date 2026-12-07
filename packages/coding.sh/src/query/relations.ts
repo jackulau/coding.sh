@@ -3,12 +3,13 @@
 // creates before it turns query_only on, so nothing is written to the index and no migration
 // is needed. The views live in the connection's temp schema and go away with it.
 //
-// Turns are numbered by the person's prompts, as the stats count waits (wait-stats.ts
+// Turns are numbered by the person's prompts, as core/turn-stats.ts counts them (wait-stats.ts
 // promptBy "person"): a user.message on the session's own thread (not a subagent's prompt
 // inside it), not marked as an agent's (`from: "agent"`), and not harness markup (isSyntheticPrompt,
-// a task notice, an interrupt). Events before the first prompt belong to turn 1. Most captures
-// store no turn id on tool, file and test events, so the number, not the stored turn_id, is the
-// join key: (session_id, turn).
+// a task notice, an interrupt). A copy of a prompt from the agent's OTLP export opens a turn only
+// while the session has no prompt from its own capture (PROMPT). Events before the first prompt
+// belong to turn 1. Most captures store no turn id on tool, file and test events, so the number,
+// not the stored turn_id, is the join key: (session_id, turn).
 //
 // A row's turn is a running count: the session's prompts up to its time, read in the same pass as
 // the rows themselves, so the cost grows with the events read, not with turns times events. Every
@@ -66,28 +67,71 @@ export const NOT_PERSON_GLOBS: readonly string[] = [
 const OWN = "(SELECT json_extract(s.parent, '$.subagentId') FROM sessions s WHERE s.id = e.session_id)";
 
 /**
- * True when event `e` is a person's prompt: a user.message on the session's own thread (not a
- * subagent's prompt inside it), not marked as an agent's, and not harness markup.
+ * NOT_PERSON_GLOBS less an agent's notices and the person's interrupt: harness markup, a prompt no
+ * one sent (wait-stats.ts promptBy undefined).
  */
-const IS_PROMPT = `(e.kind = 'user.message'
-  AND e.subagent_id IS ${OWN}
-  AND json_extract(e.payload, '$.from') IS NOT 'agent'
-  AND NOT EXISTS (SELECT 1 FROM (SELECT ltrim(coalesce(json_extract(e.payload, '$.text'), ''), ${WS}) AS t)
-    WHERE ${NOT_PERSON_GLOBS.map((g) => `t GLOB '${g}'`).join(" OR ")}))`;
+const MARKUP_GLOBS = NOT_PERSON_GLOBS.filter((g) => !["<task-notification>*", "Delegated task node:*", "[[]Request interrupted by user*"].includes(g));
+
+/** True when the text of event `e`, with leading whitespace trimmed, matches one of `globs`. */
+const textMatches = (globs: readonly string[]): string =>
+  `EXISTS (SELECT 1 FROM (SELECT ltrim(coalesce(json_extract(e.payload, '$.text'), ''), ${WS}) AS t)
+    WHERE ${globs.map((g) => `t GLOB '${g}'`).join(" OR ")})`;
+
+/** A user.message on the session's own thread, not a subagent's prompt inside it. */
+const MAIN_MESSAGE = `e.kind = 'user.message' AND e.subagent_id IS ${OWN}`;
+
+/** From the agent's OTLP export (turn-stats.ts exported): a prompt there copies one its own capture records, under another id. */
+const EXPORTED = "(e.source IS 'otel-log' OR e.source IS 'otel-span')";
+
+/**
+ * What event `e` is as a prompt, as columns PROMPT reads, each 0 or 1:
+ * - by_person: a person's prompt on the session's own thread: not an agent's (`from: "agent"`, a
+ *   task notice, a delegated result), not an interrupt and not harness markup.
+ * - exported: such a prompt from the agent's OTLP export.
+ * - own_prompt: a prompt on the session's own thread from its own capture, not from the OTLP
+ *   export: the person's, an agent's or an interrupt, not harness markup.
+ */
+const PROMPT_FACTS = `CASE WHEN ${MAIN_MESSAGE}
+    THEN json_extract(e.payload, '$.from') IS NOT 'agent' AND NOT ${textMatches(NOT_PERSON_GLOBS)} ELSE 0 END AS by_person,
+  CASE WHEN ${MAIN_MESSAGE} THEN ${EXPORTED} ELSE 0 END AS exported,
+  CASE WHEN ${MAIN_MESSAGE} AND NOT ${EXPORTED}
+    THEN json_extract(e.payload, '$.from') IS 'agent' OR NOT ${textMatches(MARKUP_GLOBS)} ELSE 0 END AS own_prompt`;
+
+/** How long after a prompt's OTLP copy the same prompt from the session's own capture may come (turn-stats.ts COPY_SLACK_MS). */
+const COPY_SLACK_MS = 5000;
+
+/**
+ * 1 on a row whose prompt opens a turn, as core/turn-stats.ts opens one; reads PROMPT_FACTS, `ts`
+ * and `id`:
+ * - A person's prompt from the session's own capture opens a turn.
+ * - A copy from the OTLP export opens one while the session has no own prompt yet: one from then on
+ *   opens none, and a session with only copies keeps them all.
+ * - When the session's first own person's prompt comes within COPY_SLACK_MS after the last copy
+ *   before its first own prompt, it takes that copy's turn: the copy opens none.
+ * Every window is partitioned by session_id. Rows in one millisecond are taken in id order.
+ */
+const PROMPT = ((): string => {
+  const s = "PARTITION BY session_id";
+  const firstOwn = `min(CASE WHEN own_prompt THEN ts END) OVER (${s})`;
+  const firstPerson = `min(CASE WHEN by_person AND NOT exported THEN ts END) OVER (${s})`;
+  const nextCopy = `min(CASE WHEN by_person AND exported THEN ts END) OVER (${s} ORDER BY ts, id ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)`;
+  return `CASE WHEN NOT by_person THEN 0 WHEN NOT exported THEN 1 WHEN ${firstOwn} <= ts THEN 0
+    WHEN ${firstPerson} - ts <= ${COPY_SLACK_MS} AND coalesce(${nextCopy} >= ${firstOwn}, 1) THEN 0 ELSE 1 END`;
+})();
 
 /**
  * The turn of a row: how many of the person's prompts the session has up to its time, at least 1.
- * `prompt` is 1 on a prompt's row. The default frame takes in the rows with the same time, so a
- * prompt opens its turn even when another event shares its millisecond.
+ * `prompt` is 1 on a row that opens a turn. The default frame takes in the rows with the same time,
+ * so a prompt opens its turn even when another event shares its millisecond.
  */
-const turnOf = (prompt: string, session = "e.session_id", ts = "e.ts"): string =>
-  `max(1, sum(${prompt}) OVER (PARTITION BY ${session} ORDER BY ${ts}))`;
+const turnOf = (ts = "ts"): string => `max(1, sum(prompt) OVER (PARTITION BY session_id ORDER BY ${ts}))`;
 
 /**
- * The turn of event `e`. A view that needs it reads its own kinds and user.message, numbers the
- * turns, then drops the prompts.
+ * The rows of `rows` with `prompt` and `turn` added. `rows` reads events e with id, session_id, ts and
+ * PROMPT_FACTS; a view that needs the turn reads its own kinds and user.message, then drops the prompts.
+ * A window function cannot nest in another, so the prompt and the turn take a level each.
  */
-const E_TURN = turnOf(IS_PROMPT);
+const withTurn = (rows: string): string => `SELECT *, ${turnOf()} AS turn FROM (SELECT *, ${PROMPT} AS prompt FROM (${rows}))`;
 
 /** A time in whole milliseconds: a start or end worked out from a duration (events.duration_ms is REAL) can have a fraction. */
 const wholeMs = (x: string): string => `CAST(round(${x}) AS INTEGER)`;
@@ -98,9 +142,9 @@ const USE_ID = "nullif(json_extract(e.payload, '$.toolUseId'), '')";
 /** Leaves out a wrapper (a Codex code-mode cell), as the session stats do: the calls it runs are the ones counted. */
 const NOT_WRAPPER = `(instr(e.payload, '"wrapper"') = 0 OR json_extract(e.payload, '$.wrapper') IS NOT 1)`;
 
-/** Folds a call's start and end rows into one, by window functions over `p`. */
+/** Folds a call's start and end rows into one, by window functions over `p`. A prompt's row is a start. */
 function pairColumns(): string {
-  const start = (x: string): string => `CASE WHEN kind = 'tool.start' THEN ${x} END`;
+  const start = (x: string): string => `CASE WHEN kind <> 'tool.end' THEN ${x} END`;
   const end = (x: string): string => `CASE WHEN kind = 'tool.end' THEN ${x} END`;
   return [
     `max(tool) OVER p AS call_tool`,
@@ -117,36 +161,30 @@ function pairColumns(): string {
   ].join(",\n    ");
 }
 
-/** A session's tool.start and tool.end rows, with or without a tool use id. */
-const toolRows = (withId: boolean): string => `SELECT e.id, e.session_id, e.ts, e.kind, e.tool, e.mcp, e.ok, e.error, e.duration_ms,
-    e.subagent_id, e.parent_id, ${USE_ID} AS use_id
-  FROM events e
-  WHERE e.kind IN ('tool.start', 'tool.end') AND ${NOT_WRAPPER} AND ${USE_ID} IS ${withId ? "NOT " : ""}NULL`;
-
-/** One row per call: the first row of each partition of `p`. */
-const paired = (rows: string, partition: string): string => `SELECT session_id, 'call' AS kind, 0 AS prompt, use_id,
-    call_tool, call_mcp, s_ts, e_ts, dur, call_ok, call_error, call_subagent, call_parent, s_id, e_id
-  FROM (SELECT session_id, use_id, ${pairColumns()}, row_number() OVER p AS row
-    FROM (${rows})
-    WINDOW p AS (PARTITION BY ${partition}))
-  WHERE row = 1`;
-
-// A call's rows are paired first: on its tool use id, or for calls with none (Devin, Gemini CLI) on
-// the tool and n, so the n-th start of a tool in a session pairs with its n-th end. Then each call
+// One read of the session's tool.start, tool.end and user.message rows. A call's rows are paired: on
+// its tool use id, or for calls with none (Devin, Gemini CLI) on the tool and n, so the n-th start of
+// a tool in a session pairs with its n-th end. A prompt is a partition of its own. Then each call
 // takes the turn at its start (its end when it has no start), counted with the session's prompts.
 // Window functions, not GROUP BY, keep a filter on session_id reaching the events index: SQLite
-// pushes it into a subquery partitioned by session_id, not under a GROUP BY.
+// pushes it into a subquery partitioned by session_id, not under a GROUP BY, and only when every
+// window of that subquery has the same PARTITION BY, so n and the prompt flag are computed a level
+// apart. One read of the three kinds, not a read per kind, lets that filter pick events_session_ts
+// over events_kind_ts.
 const TOOL_CALLS = `SELECT session_id, turn, use_id, call_tool, call_mcp, coalesce(s_ts, ${wholeMs("e_ts - dur")}), e_ts,
   coalesce(dur, e_ts - s_ts), call_ok, call_error, call_subagent, call_parent, s_id, e_id
-FROM (SELECT *, ${turnOf("prompt", "session_id", "coalesce(s_ts, e_ts)")} AS turn
-  FROM (${paired(toolRows(true), "session_id, use_id")}
-    UNION ALL
-    ${paired(`SELECT *, row_number() OVER (PARTITION BY session_id, tool, kind ORDER BY ts, id) AS n FROM (${toolRows(false)})`, "session_id, tool, n")}
-    UNION ALL
-    SELECT e.session_id, e.kind, ${IS_PROMPT}, NULL, NULL, NULL, e.ts, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
-    FROM events e
-    WHERE e.kind = 'user.message'))
-WHERE kind = 'call'`;
+FROM (SELECT *, ${turnOf("coalesce(s_ts, e_ts)")} AS turn
+  FROM (SELECT session_id, use_id, max(prompt) OVER p AS prompt, max(kind = 'user.message') OVER p AS message,
+      ${pairColumns()}, row_number() OVER p AS row
+    FROM (SELECT *, row_number() OVER (PARTITION BY session_id, tool, kind, use_id IS NULL ORDER BY ts, id) AS n
+      FROM (SELECT *, ${PROMPT} AS prompt
+        FROM (SELECT e.id, e.session_id, e.ts, e.kind, e.tool, e.mcp, e.ok, e.error, e.duration_ms, e.subagent_id, e.parent_id,
+            CASE WHEN e.kind <> 'user.message' THEN ${USE_ID} END AS use_id, ${PROMPT_FACTS}
+          FROM events e
+          WHERE e.kind IN ('tool.start', 'tool.end', 'user.message') AND (e.kind = 'user.message' OR ${NOT_WRAPPER}))))
+    WINDOW p AS (PARTITION BY session_id, use_id, CASE WHEN use_id IS NULL THEN tool END, CASE WHEN use_id IS NULL THEN n END,
+      CASE WHEN kind = 'user.message' THEN id END))
+  WHERE row = 1)
+WHERE NOT message`;
 
 /** A response id; an empty one is no id. */
 const RESPONSE_ID = "nullif(json_extract(e.payload, '$.responseId'), '')";
@@ -159,19 +197,19 @@ const CARRIES_USAGE = "(input_tokens > 0 OR output_tokens > 0 OR cache_read_toke
 
 // A call is counted once, as the session's usage counts it (sessions.ts foldSession, sansProxy and
 // sansOtel). The proxy's copy is left out when the session has a model call from another capture
-// path (a gateway's record is not one). The copy an agent's OTLP logs carry (otel-log) is left out
-// when the session has a call from a recorded history (a transcript, backfill or store). Then a
-// replay is left out, and of the calls that share a response id, the first that carries usage is
-// kept (the first, when none does). A call with no response id is a partition of its own. The
-// paths a session has are window aggregates over session_id, so a filter on it still reaches the
-// events index.
+// path. A gateway's billing record is a span, not a call: it is no row and leaves the proxy's calls
+// in. The copy an agent's OTLP logs carry (otel-log) is left out when the session has a call from a
+// recorded history (a transcript, backfill or store). Then a replay is left out, and of the calls
+// that share a response id, the first that carries usage is kept (the first, when none does). A
+// call with no response id is a partition of its own. The paths a session has are window aggregates
+// over session_id, so a filter on it still reaches the events index.
 const LLM_CALLS = `SELECT session_id, turn, id, ts, model, provider, duration_ms, ttft_ms,
   input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, ok, error, subagent_id, source
 FROM (SELECT *, row_number() OVER (PARTITION BY session_id, response ORDER BY ${CARRIES_USAGE} IS NOT 1, ts, id) AS copy
   FROM (SELECT *,
-      max(kind = 'llm.call' AND source IS NOT 'proxy' AND source IS NOT 'gateway') OVER s AS other_calls,
+      max(kind = 'llm.call' AND source IS NOT 'proxy') OVER s AS other_calls,
       max(kind = 'llm.call' AND source IN (${HISTORY_SOURCES})) OVER s AS history_calls
-    FROM (SELECT e.id, e.session_id, e.ts, e.kind, e.model, e.duration_ms, e.ok, e.error, e.subagent_id, e.source,
+    FROM (${withTurn(`SELECT e.id, e.session_id, e.ts, e.kind, e.model, e.duration_ms, e.ok, e.error, e.subagent_id, e.source,
         json_extract(e.payload, '$.provider') AS provider,
         json_extract(e.payload, '$.ttftMs') AS ttft_ms,
         json_extract(e.usage, '$.inputTokens') AS input_tokens,
@@ -180,9 +218,9 @@ FROM (SELECT *, row_number() OVER (PARTITION BY session_id, response ORDER BY ${
         json_extract(e.usage, '$.cacheWriteTokens') AS cache_write_tokens,
         json_extract(e.usage, '$.costUsd') AS cost_usd,
         e.kind = 'llm.call' AND instr(e.payload, '"replay"') > 0 AND json_extract(e.payload, '$.replay') IS 1 AS replay,
-        coalesce(${RESPONSE_ID}, e.id) AS response, ${E_TURN} AS turn
+        coalesce(${RESPONSE_ID}, e.id) AS response, ${PROMPT_FACTS}
       FROM events e
-      WHERE e.kind IN ('user.message', 'llm.call'))
+      WHERE e.kind IN ('user.message', 'llm.call')`)})
     WINDOW s AS (PARTITION BY session_id))
   WHERE kind = 'llm.call' AND NOT replay AND NOT (source IS 'proxy' AND other_calls IS 1)
     AND NOT (source IS 'otel-log' AND history_calls IS 1))
@@ -195,7 +233,8 @@ const END_KINDS = "'turn.end', 'tool.end', 'subagent.end'";
 // llm_calls and tool_calls, so they agree with those views. The sums are window aggregates over
 // (session_id, turn) with one row kept per turn, not a GROUP BY, so a filter on session_id reaches
 // each source. The turn id is the first one by time on the session's own thread: `w` orders the
-// rows that have one first, by time, and its frame is the whole turn, so the sums stay whole.
+// rows that have one first, by time, and its frame is the whole turn, so the sums stay whole. A
+// copy of a person's prompt that opens no turn is left out, so it moves no turn's start or end.
 const TURNS = `SELECT t.session_id, t.turn, t.turn_id, t.started_at, ${wholeMs("t.ended_at")},
   (SELECT substr(trim(json_extract(p.payload, '$.text'), ${WS}), 1, 100) FROM events p WHERE p.id = t.prompt_id),
   t.prompt_id, t.llm_calls, t.tool_calls, t.tool_errors,
@@ -207,15 +246,15 @@ FROM (SELECT session_id, turn, first_value(turn_id) OVER w AS turn_id, min(start
     sum(cache_read_tokens) OVER w AS cache_read_tokens, sum(cache_write_tokens) OVER w AS cache_write_tokens,
     sum(cost_usd) OVER w AS cost_usd, row_number() OVER w AS row
   FROM (
-    SELECT session_id, turn, prompt_id, turn_id, started_at, ended_at, NULL AS llm, NULL AS tool, NULL AS tool_ok,
+    SELECT session_id, turn, CASE WHEN prompt THEN id END AS prompt_id, turn_id, ts AS started_at, ended_at,
+      NULL AS llm, NULL AS tool, NULL AS tool_ok,
       NULL AS input_tokens, NULL AS output_tokens, NULL AS cache_read_tokens, NULL AS cache_write_tokens, NULL AS cost_usd
-    FROM (SELECT session_id, ${turnOf("prompt", "session_id", "started_at")} AS turn, CASE WHEN prompt THEN id END AS prompt_id,
-        turn_id, started_at, ended_at
-      FROM (SELECT e.id, e.session_id, e.ts AS started_at, ${IS_PROMPT} AS prompt,
-          CASE WHEN e.kind IN (${END_KINDS}) THEN e.ts ELSE e.ts + coalesce(e.duration_ms, 0) END AS ended_at,
-          CASE WHEN e.turn_id IS NOT NULL AND e.subagent_id IS ${OWN} THEN e.turn_id END AS turn_id
-        FROM events e
-        WHERE e.kind NOT IN ('session.start', 'session.end')))
+    FROM (${withTurn(`SELECT e.id, e.session_id, e.ts, ${PROMPT_FACTS},
+        CASE WHEN e.kind IN (${END_KINDS}) THEN e.ts ELSE e.ts + coalesce(e.duration_ms, 0) END AS ended_at,
+        CASE WHEN e.turn_id IS NOT NULL AND e.subagent_id IS ${OWN} THEN e.turn_id END AS turn_id
+      FROM events e
+      WHERE e.kind NOT IN ('session.start', 'session.end')`)})
+    WHERE prompt OR NOT (by_person AND exported)
     UNION ALL
     SELECT session_id, turn, NULL, NULL, NULL, NULL, 1, NULL, NULL,
       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd
@@ -229,21 +268,21 @@ FROM (SELECT session_id, turn, first_value(turn_id) OVER w AS turn_id, min(start
 WHERE t.row = 1`;
 
 const FILE_CHANGES = `SELECT session_id, turn, id, ts, path, op, additions, deletions, tool, use_id, subagent_id
-FROM (SELECT e.id, e.session_id, e.ts, e.kind, e.tool, e.subagent_id,
+FROM (${withTurn(`SELECT e.id, e.session_id, e.ts, e.kind, e.tool, e.subagent_id,
     json_extract(e.payload, '$.path') AS path, json_extract(e.payload, '$.op') AS op,
     json_extract(e.payload, '$.additions') AS additions, json_extract(e.payload, '$.deletions') AS deletions,
-    ${USE_ID} AS use_id, ${E_TURN} AS turn
+    ${USE_ID} AS use_id, ${PROMPT_FACTS}
   FROM events e
-  WHERE e.kind IN ('file.change', 'user.message'))
+  WHERE e.kind IN ('file.change', 'user.message')`)})
 WHERE kind = 'file.change'`;
 
 const TESTS = `SELECT session_id, turn, id, ts, runner, passed, failed, skipped, use_id, subagent_id
-FROM (SELECT e.id, e.session_id, e.ts, e.kind, e.subagent_id,
+FROM (${withTurn(`SELECT e.id, e.session_id, e.ts, e.kind, e.subagent_id,
     json_extract(e.payload, '$.runner') AS runner, json_extract(e.payload, '$.passed') AS passed,
     json_extract(e.payload, '$.failed') AS failed, json_extract(e.payload, '$.skipped') AS skipped,
-    ${USE_ID} AS use_id, ${E_TURN} AS turn
+    ${USE_ID} AS use_id, ${PROMPT_FACTS}
   FROM events e
-  WHERE e.kind IN ('test.result', 'user.message'))
+  WHERE e.kind IN ('test.result', 'user.message')`)})
 WHERE kind = 'test.result'`;
 
 // A subagent's start and end share a partition of `p` on the subagent id; one row per partition is
@@ -264,16 +303,16 @@ FROM (SELECT session_id, sid,
     min(CASE WHEN kind = 'subagent.start' THEN id END) OVER p AS s_id,
     min(CASE WHEN kind = 'subagent.end' THEN id END) OVER p AS e_id,
     row_number() OVER p AS row
-  FROM (SELECT e.id, e.session_id, e.ts, e.kind, e.ok, e.duration_ms,
+  FROM (${withTurn(`SELECT e.id, e.session_id, e.ts, e.kind, e.ok, e.duration_ms,
       json_extract(e.payload, '$.subagentId') AS sid,
       json_extract(e.payload, '$.type') AS type,
       json_extract(e.payload, '$.description') AS description,
       ${USE_ID} AS use_id,
       json_extract(e.payload, '$.childSessionId') AS child,
       json_extract(e.payload, '$.status') AS status,
-      ${E_TURN} AS turn
+      ${PROMPT_FACTS}
     FROM events e
-    WHERE e.kind IN ('subagent.start', 'subagent.end', 'user.message'))
+    WHERE e.kind IN ('subagent.start', 'subagent.end', 'user.message')`)})
   WHERE kind <> 'user.message' AND sid IS NOT NULL
   WINDOW p AS (PARTITION BY session_id, sid)) x
 WHERE row = 1`;

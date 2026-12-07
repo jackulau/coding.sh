@@ -611,6 +611,10 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
 
 - A turn starts at a person's prompt: a `user.message` on the session's own thread, not sent by an
   agent, and not harness text such as a task notice, a command's output or an interrupt.
+- A copy of a prompt from the agent's OTLP logs or spans starts a turn only until the session's
+  own capture records a prompt.
+- When that first prompt comes within 5 seconds of the copy that started the turn, the turn is the
+  prompt's and starts at it.
 - Events before the first prompt belong to turn 1. An event in the same millisecond as a prompt
   belongs to the prompt's turn.
 - `turns` counts prompts, so it can differ from `stats.turns`, which counts the agent's `turn.end`
@@ -631,7 +635,7 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
 - A Codex code-mode cell is not a row: the calls it ran are, with `parent_id` set to the cell's
   `tool.start`.
 - `llm_calls` counts each call once, as `stats.usage` does. It leaves out the proxy's copy when
-  the session also has calls from a capture path other than the proxy or a gateway.
+  the session also has calls from another capture path. A gateway's bill is a span, not a call.
 - It leaves out the `otel-log` copy when the session also has calls from a transcript, backfill
   or store, and it leaves out replays.
 - Of the calls that share a response id, `llm_calls` keeps the first that carries tokens or a
