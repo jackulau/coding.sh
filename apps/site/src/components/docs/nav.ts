@@ -154,6 +154,12 @@ export const DOC_GROUPS: DocGroup[] = [
         title: "See which agent session wrote each commit",
         summary: "Match the lines each commit added to the session that wrote them, see it per line with coding.sh blame, and export Agent Trace records.",
       },
+      {
+        path: "/docs/how-to/trace-analytics-by-workload",
+        label: "Analytics by workload",
+        title: "Trace analytics by workload",
+        summary: "Pick the unit a question needs, from session to test run, and query the same traces for training data, evals, quality review, cost, latency and audits.",
+      },
       // Listed once src/pages/docs/mcp.astro exists (another workflow writes it).
       ...(HAS_MCP_PAGE
         ? [

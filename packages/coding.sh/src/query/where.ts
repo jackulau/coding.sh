@@ -756,6 +756,8 @@ function tokenize(q: string): Tok[] {
 // ------------------------------------------------------------ parser
 
 const CLAUSE = /^([A-Za-z][A-Za-z0-9._-]*)(>=|<=|>|<|:)/;
+/** A key, then `=`, `==` or `!=` (`tests.failed=0`). With a known key it is a slip for `:`, not text to search. */
+const EQUALS = /^([A-Za-z][A-Za-z0-9._-]*)(!=|==|=)/;
 
 export interface ParseOptions {
   /** For relative times (`since:7d`). */
@@ -914,6 +916,14 @@ export function parseWhere(q: string, opts: ParseOptions = {}): Query {
 
   const leaf = (t: Extract<Tok, { k: "word" }>, top: boolean): Node | undefined => {
     const m = t.quoted ? null : CLAUSE.exec(t.text);
+    const eq = t.quoted || m ? null : EQUALS.exec(t.text);
+    if (eq && (KEYS.has(eq[1]!) || ["sort", "limit", "has", "is"].includes(eq[1]!))) {
+      // Searched as text, `tests.failed=0` would match nothing and say nothing.
+      const [, key, sign] = eq;
+      const value = t.text.slice(eq[0].length);
+      const fix = sign === "!=" ? `-${key}:${value}` : `${key}:${value}`;
+      throw new QueryError(`${t.text}: a key takes ':' to match a value, not '${sign}'`, t.at + key!.length, { reason: "bad_operator", next: [`write ${fix}`, `to search for the text itself, quote it: "${t.text.replace(/"/g, '\\"')}"`] });
+    }
     // `quoted` records how the word prints: a word that would not read back as text is quoted.
     if (!m) return { t: "text", words: [t.text], quoted: [t.quoted || needsQuotes(t.text) || CLAUSE.test(t.text)], at: t.at };
     const name = m[1]!;

@@ -474,7 +474,7 @@ with `=`, `+`, `-` or `@` gets a leading `'`, so a spreadsheet shows it instead 
 `export trajectories` writes one trajectory per selected session, one JSON object per line:
 
 ```sh
-coding.sh export trajectories --where 'tests.failed=0 tool.errors=0' > trajectories.jsonl
+coding.sh export trajectories --where 'tests.failed:0 tool.errors:0' > trajectories.jsonl
 coding.sh export trajectories --format openai --sample 200 --seed 1 --out train/
 ```
 
@@ -968,6 +968,9 @@ store:
 ```sh
 coding.sh sql --timeout 60 "SELECT session_id, turn, prompt, cost_usd FROM turns ORDER BY cost_usd DESC LIMIT 10"
 ```
+
+[Trace analytics by workload](../how-to/trace-analytics-by-workload.md) has more queries, grouped by
+what they are for: training data, evals, quality review, cost and latency, and audits.
 
 Tool error rate by tool, per week. Weeks start on Monday. `ok` is NULL for a call with no end, so
 `count(ok)` counts the calls that ended.

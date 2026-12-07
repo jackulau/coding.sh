@@ -1428,7 +1428,7 @@ coding.sh export events --where 'agent:codex tool.errors>0' > events.jsonl
 coding.sh export labels --format csv
 coding.sh export scores --name helpfulness --source judge --format csv --out scores.csv
 coding.sh export --evidence traces/ --where 'flag:repeated-tool-failure' --limit 20
-coding.sh export trajectories --where 'tests.failed=0 tool.errors=0' > trajectories.jsonl
+coding.sh export trajectories --where 'tests.failed:0 tool.errors:0' > trajectories.jsonl
 coding.sh export trajectories --format openai --sample 200 --seed 1 --out train/
 ```
 
