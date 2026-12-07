@@ -500,6 +500,48 @@ coding.sh dataset mine stuck-proofs --proof-steps --proof-outcome stuck --dry-ru
 - **Stuck goals** (`outcome: "stuck"`): a failing proof check that repeats or remains unresolved at session end, giving eval suites a benchmark of real unresolved proof goals.
 - **Filtering and safety**: pass `--proof-lang` to limit languages and `--proof-outcome solved|stuck|all` to pick outcomes. Every error, goal snippet, command, path, and winning diff is redacted and deduplicated before storage.
 
+### Datasets from a query, with labels
+
+`coding.sh dataset add <name> --where <QUERY>` adds a case for each session the query matches,
+as `--session` does for one: the first prompt is the input and the last reply is
+`metadata.output`. Each case keeps the session's labels: its newest categorical or boolean
+score per name and source (from `score add`, `judge label` or a review queue), in
+`metadata.labels` as `{"name","source","value"}`. Numeric and text scores are not labels.
+
+```sh
+$ coding.sh dataset add failures --where 'has:score.failure' --dry-run
+Matched 4 sessions; 4 new cases
+  failure@judge (4 of 4 cases): tool-error 2, outage 1, wrong-file 1
+  resolved@human (1 of 4 cases): false 1
+Would add 4 cases to failures (4 cases)
+  Dry run: nothing written
+```
+
+- **Which sessions.** Top-level sessions only, unless the query names subagents (`is:child`,
+  `parent:`, `id:`). Eval run sessions only when it names a run.
+- **Left out.** Empty sessions, sessions already in the dataset (by `sourceSessionId`) and
+  sessions with no prompt, each counted on the first line. A rerun adds only new sessions.
+- **Sampling.** `--sample N` adds a seeded random N of the matching sessions; `--seed` (default
+  `0`) picks the same ones each time.
+- **Cap.** One add takes at most 1000 sessions. Past that it exits 2 and asks for a narrower
+  query or `--sample`.
+- **Privacy.** The prompt, reply, title and labels are redacted as capture redacts them, with
+  secrets always on. `--session` does the same.
+- **JSON.** `--json` adds a `where` object with the counts and cases per label value.
+
+`exp run` copies each case's labels onto its runs (`labels` on each run) and adds a `label` line
+per label with the pass rate for each value (`summary.labels` in `--json`):
+
+```text
+pass    25.0% [4.6%, 69.9%] (1/4, 95% Wilson)
+label   failure@judge: tool-error 50.0% (1/2)  outage 0.0% (0/1)  wrong-file 0.0% (0/1)
+label   resolved@human: false 0.0% (0/1)
+```
+
+`exp compare` does not split by label yet. There is no `--expected` either: the last reply is
+not a valid `expected` for every grader (`next-action` needs a call spec, `numeric` a number).
+Set `expected` on the cases you keep instead.
+
 ### Case kinds: bad, guard, control
 
 When a dataset tests a change (a new prompt, new tool text, a new model), give its cases a `kind`.

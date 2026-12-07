@@ -4,8 +4,9 @@ import { dirname, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { scoreNumber } from "../../alerts/measure.ts";
 import { isProofLang, PROOF_LANGS, type ProofLang } from "../../core/proof.ts";
-import { createRedactor } from "../../core/redact.ts";
-import type { IndexStore, SessionFilter } from "../../core/types.ts";
+import { createRedactor, type Redactor } from "../../core/redact.ts";
+import { isEmptySession } from "../../core/sessions.ts";
+import type { IndexStore, Session, SessionFilter } from "../../core/types.ts";
 import {
   computeDatasetStats,
   DEDUPE_METHODS,
@@ -22,16 +23,19 @@ import {
 import { addCases, assignSplits, caseFromSession, createDataset, DatasetError, loadDatasetFile, slugify } from "../../datasets/dataset.ts";
 import { DEFAULT_PAIR_SIMILARITY, minePreferencePairs, pairsToJsonl } from "../../datasets/pairs.ts";
 import { isProofStepOutcomeFilter, mineProofSteps, PROOF_STEP_OUTCOMES, type ProofStepOutcomeFilter } from "../../datasets/proof-mine.ts";
+import { caseLabels, countLabels } from "../../datasets/labels.ts";
 import { isDedupeMethod } from "../../datasets/similarity.ts";
 import { FileEvalStore } from "../../datasets/store.ts";
-import type { CaseKind, Dataset, Split } from "../../datasets/types.ts";
+import type { Case, CaseKind, Dataset, Split } from "../../datasets/types.ts";
+import { sampleItems } from "../../judge/label.ts";
 import { findSessions } from "../../query/run.ts";
-import { scopesSubagents } from "../../query/where.ts";
+import { scopesSubagents, type Query } from "../../query/where.ts";
 import type { AgentEvent } from "../../schema/index.ts";
 import { DatasetConflict } from "../../store/common.ts";
 import { parseSinceWhen, positiveInt, UsageError, type FlagValue } from "../args.ts";
 import { agentScope, agentsFlag, autoIngest, jsonArg, list, num, queryCliError, readIngest, resolveSession, str, whereFlag, withContext } from "../common.ts";
-import { CliError, plural } from "../output.ts";
+import { CliError, plural, type Output } from "../output.ts";
+import type { Context } from "../../core/context.ts";
 import type { CommandContext } from "../types.ts";
 import { scopesRuns, withRepo } from "./sessions.ts";
 
@@ -39,6 +43,114 @@ import { scopesRuns, withRepo } from "./sessions.ts";
 const SAVE_ATTEMPTS = 20;
 /** Maximum sessions fetched per `dataset mine` query. */
 const MINE_SCAN_CAP = 10_000;
+/** Most cases one `dataset add --where` adds; past it the query must be narrowed or sampled. */
+const ADD_WHERE_CAP = 1000;
+
+/** What `dataset add --where` did with the sessions its query matched. */
+interface WhereReport {
+  /** Sessions the query matched. */
+  matched: number;
+  /** Matched sessions with no turns, tool calls or model calls. */
+  empty: number;
+  /** Sessions already in the dataset (a case's sourceSessionId). */
+  alreadyIn: number;
+  /** Sessions with no user message to use as input. */
+  noPrompt: number;
+  /** Cases made from the rest. */
+  cases: number;
+  /** Of those, cases per value of each label (`name@source` → value → cases). */
+  labels: Record<string, Record<string, number>>;
+  /** --sample: the seed, and the non-empty sessions the sample left out. */
+  seed?: number;
+  unsampled?: number;
+}
+
+/** Capture's redaction, with secrets always on, so a case's text is redacted at least as its session was. */
+function caseRedactor(ctx: Context): Redactor {
+  return createRedactor({ redact: [...new Set(["secrets", ...ctx.config.capture.redact])], patterns: ctx.config.capture.redactPatterns, env: ctx.env });
+}
+
+/**
+ * A case from one session: its first prompt and last reply, redacted, and the session's
+ * categorical and boolean scores in `metadata.labels`. Throws DatasetError for a session with no prompt.
+ */
+async function sessionCase(index: IndexStore, s: Session, redact: Redactor, opts: { split?: Split; kind?: CaseKind }): Promise<Case> {
+  const events = (await index.listEvents(s.id, { kinds: ["user.message", "assistant.message"] })).map((e) => redact.event(e));
+  const session = s.title ? { ...s, title: redact.string(s.title) } : s;
+  const harvested = caseFromSession(session, events, opts.split ? { split: opts.split } : {});
+  const labels = index.listScores ? caseLabels(await index.listScores({ target: "session", targetId: s.id })) : [];
+  const c: Case = { ...harvested };
+  if (labels.length) c.metadata = { ...harvested.metadata, labels: redact.value(labels) };
+  if (opts.kind) c.kind = opts.kind;
+  return c;
+}
+
+/**
+ * The cases `dataset add --where` makes: every matching session, less empty ones, those outside
+ * --sample and those already in the dataset. Over ADD_WHERE_CAP is a usage error, not a cut.
+ */
+async function whereCases(
+  index: IndexStore,
+  sessions: readonly Session[],
+  existing: Dataset | undefined,
+  redact: Redactor,
+  o: { sample?: number; seed: number; split?: Split; kind?: CaseKind },
+): Promise<{ report: WhereReport; cases: Case[] }> {
+  const nonEmpty = sessions.filter((s) => !isEmptySession(s));
+  const sampled = o.sample === undefined ? nonEmpty : sampleItems(nonEmpty.map((s) => ({ targetId: s.id, s })), o.sample, o.seed).map((x) => x.s);
+  const have = new Set((existing?.cases ?? []).flatMap((c) => (c.sourceSessionId ? [c.sourceSessionId] : [])));
+  const fresh = sampled.filter((s) => !have.has(s.id));
+  if (fresh.length > ADD_WHERE_CAP) {
+    throw new UsageError(`--where matches ${fresh.length} sessions to add, more than the ${ADD_WHERE_CAP} one add takes: narrow the query or pass --sample <N>`, {
+      reason: "invalid_argument",
+    });
+  }
+  const cases: Case[] = [];
+  let noPrompt = 0;
+  for (const s of fresh) {
+    try {
+      cases.push(await sessionCase(index, s, redact, o));
+    } catch (e) {
+      if (!(e instanceof DatasetError)) throw e;
+      noPrompt++;
+    }
+  }
+  const report: WhereReport = {
+    matched: sessions.length,
+    empty: sessions.length - nonEmpty.length,
+    alreadyIn: sampled.length - fresh.length,
+    noPrompt,
+    cases: cases.length,
+    labels: countLabels(cases),
+  };
+  if (o.sample !== undefined) {
+    report.seed = o.seed;
+    report.unsampled = nonEmpty.length - sampled.length;
+  }
+  return { report, cases };
+}
+
+/** What `dataset add --where` prints: where the matched sessions went, then cases per label value. */
+function printWhere(out: Output, r: WhereReport, name: string, line: (s: string) => void): void {
+  const parts = [
+    r.empty ? `${r.empty} empty` : "",
+    r.unsampled ? `${r.unsampled} left out of the sample (seed ${r.seed})` : "",
+    r.alreadyIn ? `${r.alreadyIn} already in ${name}` : "",
+    r.noPrompt ? `${r.noPrompt} with no prompt` : "",
+  ].filter(Boolean);
+  line(`Matched ${plural(r.matched, "session")}${parts.length ? `: ${parts.join(", ")}` : ""}; ${plural(r.cases, "new case")}`);
+  if (!r.cases) return;
+  const keys = Object.keys(r.labels);
+  if (!keys.length) {
+    out.note("No new case has a label: a session's categorical and boolean scores become its case's labels");
+    return;
+  }
+  for (const key of keys) {
+    const values = Object.entries(r.labels[key]!);
+    const n = values.reduce((a, [, x]) => a + x, 0);
+    line(`  ${key} (${n} of ${plural(r.cases, "case")}): ${values.map(([v, x]) => `${v} ${x}`).join(", ")}`);
+  }
+}
 
 function summary(ds: Dataset) {
   const kinds: Partial<Record<CaseKind, number>> = {};
@@ -215,6 +327,12 @@ export async function run(c: CommandContext): Promise<number> {
     if (scoreName !== undefined && !scoreName.trim()) {
       throw new UsageError("--score needs a non-empty score name", { reason: "invalid_argument" });
     }
+  } else if (c.action === "add") {
+    const typed = whereFlag(c);
+    const sample = positiveInt(c.flags.sample, "sample");
+    if (sample !== undefined && typed === undefined) throw new UsageError("--sample requires --where <QUERY>", { reason: "invalid_argument" });
+    if (sample !== undefined && sample > ADD_WHERE_CAP) throw new UsageError(`--sample must be at most ${ADD_WHERE_CAP}, got ${sample}`, { reason: "invalid_argument" });
+    nonNegativeInt(c.flags.seed, "seed");
   } else if (c.action === "stats") {
     safeSlug(c.positionals[0]!);
     thresholdFlag(c.flags["near-threshold"], "near-threshold");
@@ -239,7 +357,11 @@ export async function run(c: CommandContext): Promise<number> {
     const store = new FileEvalStore({ env, index: ctx.index });
     // Read, merge and write with the version read as the parent: a writer that lost a
     // race (DatasetConflict) reads the new latest and merges again, so no case is lost.
-    const save = async (id: string, build: (existing: Dataset | undefined) => Dataset & { duplicates: unknown[] }) => {
+    const save = async (
+      id: string,
+      build: (existing: Dataset | undefined) => Dataset & { duplicates: unknown[] },
+      extra?: { json: Record<string, unknown>; print(): void },
+    ) => {
       const note = str(c.flags.note);
       for (let attempt = 1; ; attempt++) {
         const existing = await store.getDataset(id);
@@ -260,8 +382,9 @@ export async function run(c: CommandContext): Promise<number> {
           continue;
         }
         const { version, created } = put;
-        if (out.json) out.data({ outcome: created ? "created" : "unchanged", dataset: { ...summary(ds), version }, duplicates: ds.duplicates.length });
+        if (out.json) out.data({ outcome: created ? "created" : "unchanged", dataset: { ...summary(ds), version }, duplicates: ds.duplicates.length, ...extra?.json });
         else {
+          extra?.print();
           if (ds.duplicates.length) out.warn(`${plural(ds.duplicates.length, "duplicate case")} dropped`);
           out.ok(created ? `${ds.name}: ${plural(ds.cases.length, "case")}` : `${ds.name} is unchanged`);
           out.print(`${ds.id}@${version}`);
@@ -272,9 +395,12 @@ export async function run(c: CommandContext): Promise<number> {
     switch (c.action) {
       case "add": {
         const name = c.positionals[0]!;
+        const id = slugify(name);
         // Registry `choices` validates the value.
         const split = str(c.flags.split) as Split | undefined;
         const kind = str(c.flags.kind) as CaseKind | undefined;
+        const typed = whereFlag(c);
+        const dryRun = c.flags["dry-run"] === true;
         const raw: unknown[] = [];
         for (const j of list(c.flags.case)) {
           let v = await jsonArg(j, "--case");
@@ -282,19 +408,71 @@ export async function run(c: CommandContext): Promise<number> {
           if (kind) v = withDefault(v, "kind", kind);
           raw.push(v);
         }
-        for (const id of list(c.flags.session)) {
-          const s = await resolveSession(ctx, id);
-          const harvested = caseFromSession(s, await ctx.index.listEvents(s.id), split ? { split } : {});
-          raw.push(kind ? { ...harvested, kind } : harvested);
+        const sessionIds = list(c.flags.session);
+        // Session text is redacted as capture redacts it before it is written to a dataset.
+        const redact = sessionIds.length || typed !== undefined ? caseRedactor(ctx) : undefined;
+        const caseOpts: { split?: Split; kind?: CaseKind } = {};
+        if (split) caseOpts.split = split;
+        if (kind) caseOpts.kind = kind;
+        for (const sid of sessionIds) raw.push(await sessionCase(ctx.index, await resolveSession(ctx, sid), redact!, caseOpts));
+        let where: WhereReport | undefined;
+        if (typed !== undefined) {
+          await autoIngest(ctx, readIngest(c));
+          // Top-level sessions and no eval runs, unless the query names them (as `dataset mine`).
+          const filter: SessionFilter = {};
+          if (!scopesSubagents(typed.root)) filter.parentSessionId = null;
+          if (!scopesRuns(typed.root)) filter.excludeTrials = true;
+          let found;
+          try {
+            found = await findSessions(ctx.index, typed, { filter, limit: MINE_SCAN_CAP + 1 });
+          } catch (e) {
+            throw queryCliError(e);
+          }
+          if (found.sessions.length > MINE_SCAN_CAP) {
+            throw new UsageError(`--where matches more than ${MINE_SCAN_CAP} sessions: narrow the query`, { reason: "invalid_argument" });
+          }
+          const sample = positiveInt(c.flags.sample, "sample");
+          const seed = nonNegativeInt(c.flags.seed, "seed") ?? 0;
+          const whereOpts: Parameters<typeof whereCases>[4] = { ...caseOpts, seed };
+          if (sample !== undefined) whereOpts.sample = sample;
+          const got = await whereCases(ctx.index, found.sessions, await store.getDataset(id), redact!, whereOpts);
+          where = got.report;
+          raw.push(...got.cases);
         }
-        if (!raw.length) throw new UsageError("Nothing to add. Pass --case <JSON|FILE> or --session <ID>", { reason: "missing_argument" });
-        return save(slugify(name), (existing) => {
+        if (!raw.length && !where) throw new UsageError("Nothing to add. Pass --case <JSON|FILE>, --session <ID> or --where <QUERY>", { reason: "missing_argument" });
+        const build = (existing: Dataset | undefined) => {
           try {
             return existing ? addCases(existing, raw) : createDataset({ name, cases: raw });
           } catch (e) {
             throw new UsageError(e instanceof Error ? e.message : String(e), { reason: "invalid_case" });
           }
-        });
+        };
+        if (dryRun || !raw.length) {
+          // A dry run, or a query that left nothing new: report and write nothing.
+          const existing = await store.getDataset(id);
+          const built = raw.length ? build(existing) : undefined;
+          const before = existing?.cases.length ?? 0;
+          const added = built ? built.cases.length - before : 0;
+          const duplicates = built?.duplicates.length ?? 0;
+          if (out.json) {
+            const outcome = dryRun ? "dry-run" : existing ? "unchanged" : "empty";
+            const dataset = dryRun ? { id, name: existing?.name ?? name, cases: built?.cases.length ?? before } : existing ? summary(existing) : null;
+            const doc: Record<string, unknown> = { outcome, dataset, duplicates };
+            if (where) doc.where = where;
+            out.data(doc);
+            return 0;
+          }
+          if (where) printWhere(out, where, existing?.name ?? name, dryRun ? (l) => out.print(l) : (l) => out.note(l));
+          if (dryRun) {
+            if (duplicates) out.note(`${plural(duplicates, "duplicate case")} would be dropped`);
+            out.print(`Would add ${plural(added, "case")} to ${existing?.name ?? name} (${plural(before + added, "case")})`);
+            out.note("Dry run: nothing written");
+          } else if (existing) out.ok(`${existing.name} is unchanged`);
+          else out.note(`Nothing to add, so ${name} was not created`);
+          return 0;
+        }
+        const report = where;
+        return save(id, build, report ? { json: { where: report }, print: () => printWhere(out, report, name, (l) => out.note(l)) } : undefined);
       }
       case "import": {
         const file = resolve(c.cwd, c.positionals[0]!);

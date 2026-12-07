@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 import { sortableId } from "../core/ids.ts";
 import type { FileEvalStore } from "../datasets/store.ts";
 import { stampKinds, summarizeKinds } from "../datasets/kinds.ts";
+import { stampLabels, summarizeLabels } from "../datasets/labels.ts";
 import type {
   Case,
   CaseRun,
@@ -509,7 +510,7 @@ export function experimentResult(o: {
   regression?: ExperimentResult["regression"];
   infraStop?: ExperimentResult["infraStop"];
 }): ExperimentResult {
-  const runs = stampKinds(o.runs, o.dataset.cases);
+  const runs = stampLabels(stampKinds(o.runs, o.dataset.cases), o.dataset.cases);
   const result: ExperimentResult = {
     id: o.id,
     name: o.name,
@@ -836,7 +837,8 @@ export function summarizeRuns(
   const lat = summarize(runs.map((r) => r.latencyMs));
   const seq = summarizeSeq(runs, trials, boot);
   const kinds = summarizeKinds(runs, trials, boot);
-  return {
+  const labels = summarizeLabels(runs, trials, boot);
+  const summary: ExperimentSummary = {
     n,
     cases: new Set(runs.map((r) => r.caseId)).size,
     passed,
@@ -850,4 +852,6 @@ export function summarizeRuns(
     ...(seq ? { seq } : {}),
     ...(kinds ? { kinds } : {}),
   };
+  if (labels) summary.labels = labels;
+  return summary;
 }

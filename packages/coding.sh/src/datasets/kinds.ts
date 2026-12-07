@@ -57,22 +57,29 @@ export function summarizeKinds(runs: readonly KindRun[], trials: number, boot: {
   const out: Partial<Record<CaseKind, KindSummary>> = {};
   for (const kind of CASE_KINDS) {
     const mine = runs.filter((r) => r.kind === kind);
-    if (!mine.length) continue;
-    const graded = mine.filter((r) => !r.ungraded);
-    const passed = graded.filter((r) => r.pass).length;
-    const ungraded = mine.length - graded.length;
-    let passRate = wilson(passed, graded.length);
-    if (trials > 1 && graded.length) {
-      const rates = [...perCase(graded).values()].map((x) => x.passes / x.trials);
-      const b = pairedBootstrap(rates, boot);
-      passRate = { p: passed / graded.length, lo: Number.isNaN(b.lo) ? 0 : b.lo, hi: Number.isNaN(b.hi) ? 1 : b.hi };
-    }
-    out[kind] = { cases: new Set(mine.map((r) => r.caseId)).size, n: mine.length, passed, ...(ungraded ? { ungraded } : {}), passRate };
+    if (mine.length) out[kind] = groupSummary(mine, trials, boot);
   }
   return out;
 }
 
-function perCase(runs: readonly KindRun[]): Map<string, { passes: number; trials: number }> {
+/**
+ * The pass rate of one group of runs (a kind, or a label's value), over graded runs. One trial
+ * per case gets a Wilson interval; several get a bootstrap over per-case rates.
+ */
+export function groupSummary(mine: readonly Omit<KindRun, "kind">[], trials: number, boot: { iters: number; seed: number }): KindSummary {
+  const graded = mine.filter((r) => !r.ungraded);
+  const passed = graded.filter((r) => r.pass).length;
+  const ungraded = mine.length - graded.length;
+  let passRate = wilson(passed, graded.length);
+  if (trials > 1 && graded.length) {
+    const rates = [...perCase(graded).values()].map((x) => x.passes / x.trials);
+    const b = pairedBootstrap(rates, boot);
+    passRate = { p: passed / graded.length, lo: Number.isNaN(b.lo) ? 0 : b.lo, hi: Number.isNaN(b.hi) ? 1 : b.hi };
+  }
+  return { cases: new Set(mine.map((r) => r.caseId)).size, n: mine.length, passed, ...(ungraded ? { ungraded } : {}), passRate };
+}
+
+function perCase(runs: readonly Omit<KindRun, "kind">[]): Map<string, { passes: number; trials: number }> {
   const m = new Map<string, { passes: number; trials: number }>();
   for (const r of runs) {
     const a = m.get(r.caseId) ?? { passes: 0, trials: 0 };
