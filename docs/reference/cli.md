@@ -76,7 +76,7 @@ Every command accepts these.
 | [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
 | [`monitor`](#codingsh-monitor) | Evaluate | Score new sessions automatically with an LLM judge rubric, a command or an HTTP evaluator |
 | [`invariants`](#codingsh-invariants) | Evaluate | Check, test, list, validate and prune compiled runtime invariants from invariants.toml |
-| [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, find and apply labels on sessions with a model and check them against yours, or check an LLM judge or a test verifier against human labels |
+| [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, find and apply labels or fill a typed field on sessions with a model and check labels against yours, or check an LLM judge or a test verifier against human labels |
 | [`toolevals`](#codingsh-toolevals) | Evaluate | Measure how well agents use a CLI, MCP server or API |
 | [`workflows`](#codingsh-workflows) | Evaluate | Capture, measure and A/B-test multi-agent workflow runs |
 | [`bench`](#codingsh-bench) | Evaluate | Dynamic benchmarks: fresh cases every run, same set for every contender |
@@ -3229,7 +3229,7 @@ coding.sh invariants prune --json
 
 ## `coding.sh judge`
 
-Grade one output or the slop in captured diffs, find and apply labels on sessions with a model and check them against yours, or check an LLM judge or a test verifier against human labels.
+Grade one output or the slop in captured diffs, find and apply labels or fill a typed field on sessions with a model and check labels against yours, or check an LLM judge or a test verifier against human labels.
 
 ```text
 coding.sh judge <action>
@@ -3242,6 +3242,7 @@ coding.sh judge <action>
 | [`calibrate`](#codingsh-judge-calibrate) | Measure judge-human agreement (Cohen's kappa) on a held-out split, or a verifier's precision |
 | [`sample`](#codingsh-judge-sample) | Plan which cases to label next: a seeded random sample stratified by judge verdict and confidence |
 | [`label`](#codingsh-judge-label) | Label each session a query matches, or each of its turns, with one of your categories, picked by a model and stored as a categorical score |
+| [`extract`](#codingsh-judge-extract) | Fill one typed field (text, number or yes/no) on each session a query matches, or each of its turns, with a model, stored as a judge score that --where, stats --by and sql can read |
 | [`agreement`](#codingsh-judge-agreement) | Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted) |
 | [`discover`](#codingsh-judge-discover) | Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns (or --notes takes the notes people wrote while reviewing), then groups the notes into categories with definitions, counts and examples |
 
@@ -3250,6 +3251,7 @@ coding.sh judge <action>
 - judge label caches verdicts by label name, categories and their definitions, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.
 - judge label --escalate-to asks both models for a confidence (unless --escalate-below is 0), and --max-usd caps both passes together. Each model's labels get a judge version of their own, so the stored score says which model gave it; the dry run assumes a quarter of the uncached first labels go on.
 - judge agreement reads the labels people gave under the same name (score add, or review done on a queue scored with that name). With several people on one item it takes each one's latest label, then the most common value; a tie, or an item every person marked abstained, is left out, and so is an item the judge abstained on. When the sample is stratified by the judge's label (review create --stratify), each item counts for the judge's sessions in its category.
+- judge extract sends the same redacted text as judge label and stores each answer as a judge score on the session or the turn's opening prompt event. An answer the model abstains on, a number outside --min and --max, or a reply that can't be read stores no score and removes that item's earlier answer. A score config of another type, a config whose bounds the field's --min or --max passes, or judge scores of another type already stored under the name (such as judge label's) exit 2. Answers are cached by field name, type, prompt, bounds, model and input text; the value and the comment are redacted before they are stored. It exits 1 when --max-usd stopped the run.
 - judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.
 - judge discover --notes reads the notes people wrote while reviewing (review done on a queue scored with that name, or score add): a text score's value, and any human score's comment, on the sessions (or with --grain turn, the turns' opening prompt events) the query matches. Each note is redacted and cut to 300 characters, and only the grouping call is made. It exits 1 when the matched items have no notes.
 
@@ -3407,6 +3409,42 @@ coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refa
 coding.sh judge label outcome --where 'agent:codex' --grain turn --categories done,partial,stuck --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1
 coding.sh judge label failure --where 'since:7d' --categories-file categories.json --max-usd 2
 coding.sh judge label task-type --where 'since:7d' --categories bug,feature,question --model claude-haiku-5-5 --escalate-to claude-opus-5-5 --agreement-sample 50 --max-usd 5
+```
+
+### `coding.sh judge extract`
+
+Fill one typed field (text, number or yes/no) on each session a query matches, or each of its turns, with a model, stored as a judge score that --where, stats --by and sql can read.
+
+```text
+coding.sh judge extract <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | The score name the answers are stored under, e.g. ran-tests. |
+
+| Option | Default | Description |
+|---|---|---|
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--type <TYPE>` |  | What the field holds (required): text is stored as a text score, number as numeric, yes-no as boolean. One of: `text`, `number`, `yes-no`. |
+| `--prompt <TEXT>` |  | The question the field answers (required), e.g. 'Did the agent run the tests?'. |
+| `--min <N>` |  | With --type number: smallest answer kept; a smaller one is abstained (default: the score config's minimum) |
+| `--max <N>` |  | With --type number: largest answer kept; a larger one is abstained (default: the score config's maximum) |
+| `--max-chars <N>` | `500` | With --type text: a longer answer is cut to this many characters (at most 4000) |
+| `--grain <GRAIN>` | `session` | Fill the field on whole sessions, or on each turn (the score targets the turn's opening prompt event) One of: `session`, `turn`. |
+| `--sample <N>` |  | Fill it on a seeded random N of the items instead of all. |
+| `--seed <N>` | `0` | With --sample: sample seed. |
+| `--max-usd <USD>` |  | The most the model calls may cost (required unless --dry-run); the run stops before a call that would pass it. |
+| `--dry-run` |  | Print the item count and the estimated cost, and call no model. |
+| `--provider <PROVIDER>` |  | The model provider (default: the first of ANTHROPIC_API_KEY, OPENAI_API_KEY, AI_GATEWAY_API_KEY, GEMINI_API_KEY that is set); mock answers yes, the low end of the range, or the text mock value, offline. One of: `anthropic`, `openai`, `gateway`, `gemini`, `mock`. |
+| `--model <MODEL>` |  | The model (default: the provider's default) |
+| `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
+
+```sh
+coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests before it finished?" --dry-run
+coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests before it finished?" --max-usd 2
+coding.sh judge extract files-touched --where 'agent:codex' --type number --min 0 --prompt "How many files did the agent change?" --max-usd 1
+coding.sh judge extract ask --where 'since:7d' --grain turn --type text --max-chars 80 --prompt "What did the user ask for, in a few words?" --sample 200 --max-usd 1
 ```
 
 ### `coding.sh judge agreement`
