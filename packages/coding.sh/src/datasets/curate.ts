@@ -1,9 +1,10 @@
 // Magpie-style dataset curation: batch session mining with quality and near-duplicate
 // filtering, deterministic complexity metadata, dataset statistics, and child dataset filtering.
 import { isFailureFlag } from "../core/failure-flags.ts";
+import { createRedactor, type Redactor } from "../core/redact.ts";
 import { jaccardSets, shingles } from "../refine/mine.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
-import { caseContentHash, caseFromSession, DatasetError, type CaseFromSessionOpts } from "./dataset.ts";
+import { caseContentHash, caseFromSession, DatasetError, redactSessionText, type CaseFromSessionOpts } from "./dataset.ts";
 import { canonicalJson } from "./hash.ts";
 import {
   DEDUPE_METHODS,
@@ -336,6 +337,8 @@ export interface MineSessionsOpts {
   limit?: number;
   existing?: readonly Case[];
   shingleSize?: number;
+  /** Redacts each session's prompt, reply and title before its case is made (default: the built-in secret rules). */
+  redact?: Redactor;
 }
 
 export interface MineSessionsReport {
@@ -365,6 +368,7 @@ export async function mineDatasetSessions(opts: MineSessionsOpts): Promise<MineS
   }
 
   const deduper = new CaseDeduper(opts.dedupeNear, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, opts.existing, opts.dedupeMethod ?? DEFAULT_DEDUPE_METHOD);
+  const redact = opts.redact ?? createRedactor();
   const droppedBy: Partial<Record<MineDropReason, number>> = {};
   const duplicates: NearDedupeDrop[] = [];
   let kept = 0;
@@ -394,13 +398,14 @@ export async function mineDatasetSessions(opts: MineSessionsOpts): Promise<MineS
         continue;
       }
     }
-    const events = await opts.getEvents(s.id);
+    // Redacted before the case is made, so its id, content hash and dedupe see the stored text.
+    const text = redactSessionText(s, await opts.getEvents(s.id), redact);
     const harvestOpts: CaseFromSessionOpts = {};
     if (opts.split) harvestOpts.split = opts.split;
     if (opts.tags?.length) harvestOpts.tags = opts.tags;
     let harvested: Case;
     try {
-      harvested = minedCaseFromSession(s, events, harvestOpts);
+      harvested = minedCaseFromSession(text.session, text.events, harvestOpts);
     } catch (e) {
       if (e instanceof DatasetError && e.message.includes("no user message")) {
         bumpReason(droppedBy, "no-user-message");

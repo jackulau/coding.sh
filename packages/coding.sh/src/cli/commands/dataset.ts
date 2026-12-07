@@ -20,7 +20,7 @@ import {
   type Difficulty,
   type MinScoreFilter,
 } from "../../datasets/curate.ts";
-import { addCases, assignSplits, caseFromSession, caseFromTurn, createDataset, DatasetError, loadDatasetFile, slugify, turnCaseId, type TurnRef } from "../../datasets/dataset.ts";
+import { addCases, assignSplits, caseFromSession, caseFromTurn, createDataset, DatasetError, loadDatasetFile, redactSessionText, slugify, turnCaseId, type TurnRef } from "../../datasets/dataset.ts";
 import { DEFAULT_PAIR_SIMILARITY, minePreferencePairs, pairsToJsonl } from "../../datasets/pairs.ts";
 import { isProofStepOutcomeFilter, mineProofSteps, PROOF_STEP_OUTCOMES, type ProofStepOutcomeFilter } from "../../datasets/proof-mine.ts";
 import { caseLabels, countLabels } from "../../datasets/labels.ts";
@@ -84,9 +84,8 @@ function caseRedactor(ctx: Context): Redactor {
  * categorical and boolean scores in `metadata.labels`. Throws DatasetError for a session with no prompt.
  */
 async function sessionCase(index: IndexStore, s: Session, redact: Redactor, opts: { split?: Split; kind?: CaseKind }): Promise<Case> {
-  const events = (await index.listEvents(s.id, { kinds: ["user.message", "assistant.message"] })).map((e) => redact.event(e));
-  const session = s.title ? { ...s, title: redact.string(s.title) } : s;
-  const harvested = caseFromSession(session, events, opts.split ? { split: opts.split } : {});
+  const text = redactSessionText(s, await index.listEvents(s.id, { kinds: ["user.message", "assistant.message"] }), redact);
+  const harvested = caseFromSession(text.session, text.events, opts.split ? { split: opts.split } : {});
   const labels = index.listScores ? caseLabels(await index.listScores({ target: "session", targetId: s.id })) : [];
   const c: Case = { ...harvested };
   if (labels.length) c.metadata = { ...harvested.metadata, labels: redact.value(labels) };
@@ -670,6 +669,8 @@ export async function run(c: CommandContext): Promise<number> {
           }
           return evs;
         };
+        // Session text is redacted as capture redacts it before it is written to a dataset.
+        const redact = caseRedactor(ctx);
 
         const runMine = (existing: Dataset | undefined) => {
           if (proofSteps) {
@@ -679,6 +680,7 @@ export async function run(c: CommandContext): Promise<number> {
               scores,
               minScores,
               excludeFlagged,
+              redact,
             };
             if (minTurns !== undefined) proofOpts.minTurns = minTurns;
             if (dedupeNear !== undefined) proofOpts.dedupeNear = dedupeNear;
@@ -697,6 +699,7 @@ export async function run(c: CommandContext): Promise<number> {
             scores,
             minScores,
             excludeFlagged,
+            redact,
           };
           if (minTurns !== undefined) mineOpts.minTurns = minTurns;
           if (dedupeNear !== undefined) mineOpts.dedupeNear = dedupeNear;
@@ -864,10 +867,7 @@ export async function run(c: CommandContext): Promise<number> {
           }
           return evs;
         };
-        const redact = createRedactor({
-          redact: [...new Set(["secrets", ...ctx.config.capture.redact])],
-          patterns: ctx.config.capture.redactPatterns,
-        });
+        const redact = caseRedactor(ctx);
 
         const runPairs = (existing: Dataset | undefined) => {
           const pairOpts: Parameters<typeof minePreferencePairs>[0] = {

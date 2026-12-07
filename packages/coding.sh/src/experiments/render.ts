@@ -5,7 +5,7 @@ import { isoMs } from "../core/dates.ts";
 import type { CalibrationStatus, Case, ExperimentResult, SeqSummary } from "../datasets/types.ts";
 import { CASE_KINDS } from "../datasets/types.ts";
 import type { KindComparisonReport } from "../datasets/kinds.ts";
-import { byCount } from "../datasets/labels.ts";
+import { byCount, type LabelComparison } from "../datasets/labels.ts";
 import { infraKinds, infraKindsText, infraStopText, voidText } from "../jobs/retry.ts";
 import { calibrationBadge } from "../judge/render.ts";
 import { llmLine, llmTotals, renderLlmReplay } from "../llmcache/report.ts";
@@ -15,7 +15,7 @@ import type { SequentialOutcome } from "../stats/sequential.ts";
 import type { AaResult } from "./aa.ts";
 import type { MatrixResult } from "./matrix-run.ts";
 import { gateDetail, gateHeadline, idList } from "../stats/gate.ts";
-import type { ArmAttrition, Comparison, ComparisonGate, ComparisonNonInferiority, ComparisonTurnover } from "./compare.ts";
+import type { ArmAttrition, ClusterInfo, Comparison, ComparisonGate, ComparisonNonInferiority, ComparisonTurnover } from "./compare.ts";
 import type { PairwiseSummary } from "./pairwise.ts";
 import type { PairwiseReplication } from "./replicate.ts";
 import { selectionOf, type CaseSelection } from "./select.ts";
@@ -465,6 +465,7 @@ export function renderComparison(c: Comparison, opts: RenderOpts & { a?: Experim
     if (rows.length > limit) out.push(paint(`… ${rows.length - limit} more (use --json for all)`, "dim", color));
   };
   if (c.kinds) out.push("", ...renderKinds(c.kinds, color));
+  for (const [key, values] of Object.entries(c.labels ?? {})) out.push("", ...renderLabel(key, values, c.cluster, color));
   if (opts.matrix && c.turnover.matrix) out.push("", ...renderMatrix(c.turnover, color));
   if (multi && c.turnover.lost.length) {
     const lost = new Set(c.turnover.lost);
@@ -485,6 +486,19 @@ function renderKinds(k: KindComparisonReport, color: boolean): string[] {
   const out = [`kinds   ${cells.join("  ")}`];
   for (const n of k.notes) out.push(paint(`! ${n}`, /^(regression|overcorrection)/.test(n) ? "red" : "yellow", color));
   return out;
+}
+
+/** One case label: A, B and B − A for each value over its paired cases, the values with the most cases first. */
+function renderLabel(key: string, values: Record<string, LabelComparison>, cluster: ClusterInfo | undefined, color: boolean): string[] {
+  const method = cluster ? `95% cluster bootstrap over ${cluster.key}` : "95% paired bootstrap";
+  return [
+    `label   ${key} ${paint(`(paired cases per value, ${method})`, "dim", color)}`,
+    table(
+      [{ header: "value" }, { header: "cases", align: "right" }, { header: "A", align: "right" }, { header: "B", align: "right" }, { header: "B − A", align: "right" }, { header: "95% CI" }],
+      byCount(values, (x) => x.paired).map(([v, x]) => [v, String(x.paired), pct(x.a), pct(x.b), signedPct(x.diff.mean), `[${signedPct(x.diff.lo)}, ${signedPct(x.diff.hi)}]`]),
+      { color },
+    ),
+  ];
 }
 
 const pp = (x: number) => signedPct(x);

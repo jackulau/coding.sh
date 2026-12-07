@@ -483,6 +483,8 @@ than agents working alone. Each part maps onto what coding.sh already has:
 
 Mined cases carry deterministic `difficulty` (`easy`, `medium`, or `hard`), `turns`, `toolCalls`, and `filesChanged` metadata derived from session stats, plus a `difficulty:<level>` tag. `--exclude-flagged` drops failure flags while keeping colon tags and context notes (`compaction`, `step-retried`, `resumed`).
 
+`dataset mine` (with or without `--proof-steps`) and `dataset pairs` redact session text as capture redacts it, with secrets always on: the prompt, reply and title of a mined case, and the prompt, chosen and rejected text of a pair. They redact before a case is made, so its id and the duplicate checks see the redacted text.
+
 `coding.sh dataset stats <name>` reports version, case counts by split, kind, tag, and difficulty, input length min/median/max, and near-duplicate pair count at `--near-threshold` (default `0.8`, selectable `--dedupe-method`). `coding.sh dataset filter <src> --out <dst>` writes a new immutable child dataset filtered by `--split`, `--tag`, `--difficulty`, `--min-chars`, `--max-chars`, `--dedupe-near`, `--dedupe-method`, and `--limit`.
 
 `coding.sh dataset pairs <name>` mines redacted DPO/RLHF preference pairs (`prompt`, `chosen`, `rejected`) from sessions sharing a similar prompt (`--similarity`, `--dedupe-method`). Pairs rank by `--score <name>` (with optional `--min-margin`) or objective session outcomes (passing tests and clean finishes over failing or flagged runs), saving into a versioned dataset and optionally exporting JSONL with `--out <file>`.
@@ -558,9 +560,27 @@ label   failure@judge: tool-error 50.0% (1/2)  outage 0.0% (0/1)  wrong-file 0.0
 label   resolved@human: false 0.0% (0/1)
 ```
 
-`exp compare` does not split by label yet. There is no `--expected` either: the last reply is
-not a valid `expected` for every grader (`next-action` needs a call spec, `numeric` a number).
-Set `expected` on the cases you keep instead.
+`exp compare A B` adds a block per label: for each value, its cases graded on both sides, the pass
+rate on A and on B, and B − A with the paired bootstrap interval the whole comparison uses
+(`labels` in `--json`). Values with the most cases come first.
+
+```text
+label   failure@judge (paired cases per value, 95% paired bootstrap)
+value       cases     A      B    B − A  95% CI
+----------  -----  ----  -----  -------  -----------------
+tool-error      2  0.0%  50.0%  +50.0pp  [0.0pp, +100.0pp]
+outage          1  0.0%   0.0%    0.0pp  [0.0pp, 0.0pp]
+wrong-file      1  0.0%   0.0%    0.0pp  [0.0pp, 0.0pp]
+```
+
+A case takes its labels from its runs on either side, so an experiment run before `exp run`
+copied labels still splits against a newer one. A case whose sides disagree on a label is left out
+of that label. With no labels on either side, there is no block. Each value's interval is not
+adjusted for the number of values.
+
+`dataset add --where` has no `--expected`: the last reply is not a valid `expected` for every
+grader (`next-action` needs a call spec, `numeric` a number). Set `expected` on the cases you keep
+instead.
 
 ### Case kinds: bad, guard, control
 

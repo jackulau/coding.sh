@@ -2,8 +2,9 @@
 // and boolean scores kept as labels. Real Claude Code captures (test/fixtures/adapters/claude-code:
 // edge, fallback, outage, real, unapproved and subagents) are ingested into a throwaway store and
 // scored here; a few synthetic sessions cover empty sessions, a session with no prompt and a secret.
+// Two experiments on the labelled cases check that exp compare splits them by label.
 import assert from "node:assert/strict";
-import { cpSync } from "node:fs";
+import { cpSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -111,6 +112,33 @@ describe("dataset add --where", () => {
     const text = ok(["dataset", "add", "failures", "--where", "has:score.failure -agent:synthetic"]);
     assert.match(text.stderr, /Matched 3 sessions: 3 already in failures; 0 new cases/);
     assert.match(text.stderr, /failures is unchanged/);
+  });
+
+  test("exp compare splits the cases it made by label", () => {
+    // The new version fixes the tool errors and nothing else; the old one fixes nothing. The task
+    // gets the case metadata (envelope), so it can read each case's failure label.
+    const fix = join(env.root, "fix.mjs");
+    writeFileSync(
+      fix,
+      `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const e=JSON.parse(s);const f=(e.metadata?.labels??[]).find(l=>l.name==="failure");
+process.stdout.write(JSON.stringify({fixed:process.env.MODEL==="new"&&f?.value==="tool-error"}))});\n`,
+    );
+    const task = (model: string) => JSON.stringify({ kind: "command", command: process.execPath, args: [fix], envelope: true, env: { MODEL: model } });
+    const grader = '{"kind":"json-path","name":"fixed","path":"$.fixed","equals":true}';
+    for (const model of ["old", "new"]) ok(["exp", "run", "-d", "failures", "--task", task(model), "-g", grader, "--name", model]);
+    const c = JSON.parse(ok(["exp", "compare", "old", "new", "--json"]).stdout).comparison;
+    assert.equal(c.paired, 3);
+    const none = { mean: 0, lo: 0, hi: 0 };
+    const all = { mean: 1, lo: 1, hi: 1 };
+    assert.deepEqual(c.labels, {
+      "failure@judge": { outage: { paired: 1, a: 0, b: 0, diff: none }, "tool-error": { paired: 2, a: 0, b: 1, diff: all } },
+      "resolved@human": { false: { paired: 1, a: 0, b: 1, diff: all } },
+    });
+    const text = ok(["exp", "compare", "old", "new"]).stdout;
+    assert.match(text, /^label {3}failure@judge \(paired cases per value, 95% paired bootstrap\)$/m);
+    // tool-error has more cases, so it comes first.
+    assert.match(text, /^tool-error +2 +0\.0% +100\.0% +\+100\.0pp +\[\+100\.0pp, \+100\.0pp\]\noutage +1 +0\.0% +0\.0% +0\.0pp +\[0\.0pp, 0\.0pp\]$/m);
+    assert.match(text, /^label {3}resolved@human /m);
   });
 
   test("subagent sessions come in when the query names them", async () => {
