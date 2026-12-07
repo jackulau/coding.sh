@@ -129,6 +129,8 @@ expect = "cost<=$2.50 tokens<=500k tool.errors<10 sessions<=8 files.shared:0 fai
     const cases: [string, RegExp][] = [
       ['[[invariant]]\nname = "bad-applies"\napplies = "boguskey:1"\nexpect = "is:ended"', /invalid applies query/i],
       ['[[invariant]]\nname = "sort-applies"\napplies = "sort:cost"\nexpect = "is:ended"', /cannot use sort: or limit:/i],
+      ['[[invariant]]\nname = "score-applies"\napplies = "has:score.helpful"\nexpect = "is:ended"', /applies cannot use score\.<name>/i],
+      ['[[invariant]]\nname = "score-expect"\nexpect = "-score.kind@judge:bug"', /expect cannot use score\.<name>/i],
       ['[[invariant]]\nname = "bad-expect"\nexpect = "boguskey:1"', /invalid expect query/i],
       ['[[invariant]]\nname = "unk-pred"\nexpect = "does-not-exist"', /unknown predicate "does-not-exist"/i],
       ['[[invariant]]\nname = "bad-args"\nexpect = "ran-command"\nargs = {}', /invalid args for predicate "ran-command"/i],

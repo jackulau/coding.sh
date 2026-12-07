@@ -101,7 +101,7 @@ describe("tool evals against the coding.sh MCP server", () => {
     // output schema's required list and shorter session_current, replay, failures, latency, subagents, eval and
     // experiment text paid for it.
     // sessions_list's where (`invariant`, `is:violating`) and score_list's `by` add 84 bytes; shorter usage baseline, benchmarks metric/anchor and eval_from_session verifier text paid for them.
-    // sessions_list's where event keys file and file.read add 14 bytes.
+    // sessions_list's where event keys file and file.read add 14 bytes; score.<name> and has:score.<name> add 26.
     assert.ok(s.surfaceBytes < 45_050, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);

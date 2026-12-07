@@ -9,15 +9,17 @@ import type { Score } from "../core/types.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { isTrialSession, type TrialSets } from "../core/trials.ts";
 import { searchableText, searchTerms, termMatches } from "../store/common.ts";
-import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, pathPattern, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
+import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, pathPattern, QueryUnsupported, scoreBool, type Cmp, type KeyDef, type Leaf, type Node, type Query, type Value } from "./where.ts";
 
 /** Scores applicable to a session, read only when a query names `invariant:` or `is:violating`. */
 export type ScoresOf = (s: Session) => readonly Score[];
 
-/** Extra store context needed for clauses that cross-check other tables (`is:trial`, `invariant:`, `is:violating`). */
+/** Extra store context needed for clauses that cross-check other tables (`is:trial`, `invariant:`, `is:violating`, `score.<name>`). */
 export interface MatchContext {
   trial?: TrialSets;
   scoresOf?: ScoresOf;
+  /** The scores with a session id of s.id, for the names the query's score.<name> clauses read (query/run.ts loads them). */
+  sessionScores?: ScoresOf;
 }
 
 function resolveCtx(ctx?: MatchContext | ScoresOf): MatchContext | undefined {
@@ -102,6 +104,26 @@ function textValueMatches(def: KeyDef, v: Value, x: unknown): boolean {
   return x === p + v.raw;
 }
 
+/**
+ * One score against a score.<name> clause, as compile.ts scoreCmp: the name, the source when the
+ * clause names one, a session or event target, then any value. Text matches categorical and text
+ * scores, a number numeric ones, true or false boolean ones.
+ */
+export function scoreMatches(c: Cmp, sc: Score): boolean {
+  const ref = c.score!;
+  if (sc.name !== ref.name || (ref.source !== undefined && sc.source !== ref.source)) return false;
+  if (sc.sessionId === undefined || (sc.target !== "session" && sc.target !== "event")) return false;
+  if (!c.values.length) return true;
+  const x = sc.value;
+  return c.values.some((v) => {
+    if (sc.dataType === "numeric") return (c.op !== ":" || v.kind === "range" || v.n !== undefined) && numberMatches(c, v, x);
+    if (c.op !== ":" || v.kind === "range") return false;
+    if (sc.dataType === "boolean") return typeof x === "boolean" && scoreBool(v) === x;
+    if (typeof x !== "string") return false;
+    return v.kind === "glob" ? matchWildcard(x, globParts(v), false) : x === v.raw;
+  });
+}
+
 function numberMatches(c: Cmp, v: Value, x: unknown): boolean {
   if (typeof x !== "number" || !Number.isFinite(x)) return false;
   if (v.kind === "range") return x >= v.lo! && x <= v.hi!;
@@ -134,6 +156,12 @@ export function leafMatches(n: Leaf, row: Session | AgentEvent, ctx?: MatchConte
   if (n.t === "text") {
     assertTextHasTerms(n);
     return textMatches(n.words, row as AgentEvent);
+  }
+  if (n.key === "score") {
+    // Never a silent "no match": a caller that reads score.<name> loads the scores (query/run.ts).
+    const of = resolved?.sessionScores;
+    if (!of) throw new QueryUnsupported("score.<name> clauses need the store's scores, and they were not loaded here.");
+    return of(row as Session).some((sc) => scoreMatches(n, sc));
   }
   const def = KEYS.get(n.key)!;
   if (n.key === "invariant") {
@@ -187,7 +215,7 @@ export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | un
 /**
  * The query on one session. `events` is called only when a clause needs them
  * (and at most once per session by the caller's cache); `scoresOf` is called
- * only when a clause names `invariant:` or `is:violating`.
+ * only when a clause names `invariant:` or `is:violating`, `sessionScores` only for `score.<name>`.
  */
 export function matchesSession(n: Node | undefined, s: Session, events: () => AgentEvent[], ctx?: MatchContext | ScoresOf): boolean {
   if (!n) return true;

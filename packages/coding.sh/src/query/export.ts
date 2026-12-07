@@ -10,7 +10,7 @@ import type { IndexStore, Label, Score, ScoreFilter, ScoreSource, SessionFilter 
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { ScoreError } from "../scores/scores.ts";
 import { csvRow } from "./csv.ts";
-import { findSessions, sessionMatcher } from "./run.ts";
+import { assertScoresKept, findSessions, sessionMatcher } from "./run.ts";
 import type { Query } from "./where.ts";
 
 export const EXPORT_KINDS = ["sessions", "events", "labels", "scores"] as const;
@@ -104,6 +104,7 @@ function redactScore(s: Score, redactor: Redactor | undefined): Score {
 export async function* sessionsOf(index: IndexStore, o: Pick<ExportOptions, "filter" | "maxSessions" | "query" | "pageSize">): AsyncGenerator<Session> {
   const page = o.pageSize ?? 500;
   const q = o.query?.root || o.query?.sort ? o.query : undefined;
+  assertScoresKept(index, q?.root);
   const native = q && index.querySessions ? index.querySessions.bind(index) : undefined;
   if (q?.sort && !native) {
     // Sorting by a stat needs every match first: the scan fallback collects and sorts them.

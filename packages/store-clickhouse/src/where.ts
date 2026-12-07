@@ -189,6 +189,10 @@ const OPS: Record<string, string> = { ">": ">", ">=": ">=", "<": "<", "<=": "<="
 const unknown = (what: string) =>
   new QueryUnsupported(`this coding.sh-store-clickhouse can't filter on ${what}: upgrade coding.sh-store-clickhouse to match coding.sh, or drop that clause`);
 
+/** Score filters read the scores table, which this plugin does not keep. */
+const noScores = (what: string) =>
+  new QueryUnsupported(`this coding.sh-store-clickhouse does not keep scores, so it can't filter on ${what}: drop that clause or use the SQLite store`);
+
 /** Throws QueryUnsupported when the query names a key or has:/is: value this plugin has no SQL for. */
 export function assertSupported(n: Node): void {
   switch (n.t) {
@@ -198,10 +202,13 @@ export function assertSupported(n: Node): void {
     case "not":
       return assertSupported(n.item);
     case "cmp":
+      if (n.key === "score") throw noScores(n.values.length ? "score.<name>" : "has:score.<name>");
+      if (n.key === "invariant") throw noScores("invariant:");
       if (!KEYS.has(n.key) || !KEY_SQL[n.key]) throw unknown(n.key);
       return;
     case "has":
     case "is":
+      if (n.t === "is" && n.name === "violating") throw noScores("is:violating");
       if (!(n.t === "has" ? HAS : IS)[n.name] || !(n.t === "has" ? HAS_SQL : IS_SQL)[n.name]) throw unknown(`${n.t}:${n.name}`);
       return;
   }
