@@ -1449,7 +1449,7 @@ To filter sessions by a score, `--where` takes `score.<name>`: `score.helpfulnes
 
 Saving a config again replaces it. Stored scores keep their values. A categorical config that drops
 a category leaves the labels in it, so `score config` counts them per category and source. It
-also prints a `review create` command for the sessions they are on:
+also prints the commands that move them or relabel them:
 
 ```sh
 coding.sh score config failure-mode --type categorical --categories timeout,other
@@ -1458,14 +1458,52 @@ coding.sh score config failure-mode --type categorical --categories timeout,othe
 ```
 ! 12 labels named failure-mode are in categories this config no longer has: flaky (12 from people). Relabel them in the config's categories, or add the category back.
 
-  Review the sessions they are on and relabel them:
+  Merged into another category? Move the 12 labels from people there in place, with one of timeout, other for <CATEGORY>:
+    coding.sh score recode failure-mode --map 'flaky=<CATEGORY>'
+
+  Or review the sessions they are on and relabel them:
     coding.sh review create failure-mode-relabel --where score.failure-mode:flaky --config failure-mode
 ```
+
+The recode step moves people's labels, so it shows only when some are left. When the config also
+adds one category, the step names it. A rename (one dropped category with labels, one new category)
+prints only the recode. A config that adds two or more categories prints only the review queue,
+since a person picks each label's new category.
 
 Relabel them in the queue, or add the category back. A person's new label on a session replaces
 their old one, and `judge label` run again replaces the judge's. `--json` and
 `POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged or wider
 config says nothing new.
+
+#### Merging categories with recode
+
+Open coding often ends with categories that turn out to be one. Here `flaky` and `timeout` become
+`infra`. Save the new config, check the counts with `--dry-run`, then move the labels:
+
+```sh
+coding.sh score config failure-mode --type categorical --categories infra,other
+coding.sh score recode failure-mode --map flaky=infra,timeout=infra --dry-run
+coding.sh score recode failure-mode --map flaky=infra,timeout=infra
+```
+
+```
+✓ Moved 12 labels named failure-mode from flaky to infra
+✓ Moved 5 labels named failure-mode from timeout to infra
+! Left 6 labels named failure-mode where they are: flaky (4 from the judge), timeout (2 from the judge). Only labels from people move unless --source names others.
+
+  The judge chose among the old categories: label those again with the new ones:
+    coding.sh judge label failure-mode --where 'score.failure-mode@judge:flaky OR score.failure-mode@judge:timeout' --categories infra,other --dry-run
+```
+
+`score recode` changes only the value. Each label keeps its id, who gave it, its comment and its
+time, so `score list` and `judge agreement` see the new category. `--map` is repeatable, or takes a
+comma list. Each new category must be in the config, or the command exits 2 and lists the
+categories. An old category that no label is in is reported, not refused.
+
+Only labels from people move by default. The judge chose among the old categories, so its labels
+stay, and the command says how many. Label those sessions again with `judge label`, or move them
+too with `--source judge`. `--dry-run` writes nothing. `--json` prints `outcome` (`planned` or
+`recoded`), `moved` with a count for each pair, and `left` when labels stay.
 
 ### Monitors
 
@@ -2095,8 +2133,9 @@ Some labels are left out, and the report says which:
 
 A compared label can also be outside the score config: a [changed config](#changing-a-score-config)
 keeps the labels in the categories it drops. They still count. The command warns and names each
-value, with how many came from people and from the judge. Relabel them, or add the category back
-with `score config`.
+value, with how many came from people and from the judge. Relabel them, move them with
+[`score recode`](#merging-categories-with-recode) after a merge, or add the category back with
+`score config`.
 
 `--where` compares only the sessions a [query](../reference/query.md) matches, for example one
 agent. `--grain turn` compares turn labels, which target each turn's prompt event. For turns the
