@@ -73,6 +73,10 @@ session, linked to its parent.
 - Agents of one workflow run share `parent.workflowId`;
   [`coding.sh work`](reference/cli.md#codingsh-work) shows the run as one item with its phases.
 
+### Grains
+
+A [grain](reference/query.md#derived-views) is what one SQL row stands for, such as a turn.
+
 ### Flag
 
 A failure pattern coding.sh found in a session, such as

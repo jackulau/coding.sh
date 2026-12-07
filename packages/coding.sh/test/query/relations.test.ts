@@ -1,0 +1,437 @@
+// The derived views every `coding.sh sql` query can read (src/query/relations.ts): their rows on
+// real captures and on hand-written edge cases, that neither the CLI nor the connection lets a
+// query write through them, `--schema` in text and JSON, and the worked queries in the docs.
+import assert from "node:assert/strict";
+import { cpSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { after, before, describe, test } from "node:test";
+import { INTERRUPT_PROMPT } from "../../src/adapters/_shared/claude-transcript.ts";
+import { DELEGATED_NOTICE, isSyntheticPrompt } from "../../src/core/sessions.ts";
+import { BASE_RELATIONS, DERIVED, NOT_PERSON_GLOBS } from "../../src/query/relations.ts";
+import { runSql, runUnchecked, SqlFailed } from "../../src/query/sql.ts";
+import type { AgentEvent } from "../../src/schema/index.ts";
+import { FIXTURES, local, PKG_ROOT, tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
+import { cli, event, ok, seed, session, T0 } from "./_seed.ts";
+
+type Row = Record<string, unknown>;
+const OPTS = { limit: 100_000, timeoutMs: 60_000 };
+
+/** The rows of a query as objects keyed by column. */
+async function rows(db: string, sql: string): Promise<Row[]> {
+  const r = await runSql(db, sql, OPTS);
+  return r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i] ?? null])));
+}
+
+const near = (a: unknown, b: unknown, what: string) => assert.ok(Math.abs(Number(a) - Number(b)) < 1e-9, `${what}: ${a} vs ${b}`);
+
+describe("derived views over real captures", () => {
+  // Claude Code and Codex hook spools, a Codex code-mode rollout and Claude Code nested subagent
+  // transcripts: 8 sessions, ingested by the CLI into a throwaway store.
+  let env: TmpEnv;
+  let db = "";
+  const AAAA = "0193aaaa-1111-7222-8333-444455556666";
+  const BBBB = "0193bbbb-1111-7222-8333-444455556666";
+  const DDDD = "0193dddd-1111-7222-8333-444455556666";
+  const CC = "11111111-2222-4333-8444-555555555555";
+  const NEST = "36d2966a-1c53-47f1-891d-aae1827d0e95";
+  const MID = `${NEST}:sub:a33e97aae0b87e2b4`;
+  const LEAF = `${NEST}:sub:afa77c104e92d121e`;
+
+  before(() => {
+    env = tmpEnv();
+    const codex = join(env.root, "codex");
+    const claude = join(env.root, "claude");
+    const rollout = "rollout-2026-11-01T10-00-00-0193dddd-1111-7222-8333-444455556666.jsonl";
+    mkdirSync(join(codex, "sessions", "2026", "11", "01"), { recursive: true });
+    cpSync(join(FIXTURES, "codex", "code-mode", rollout), join(codex, "sessions", "2026", "11", "01", rollout));
+    cpSync(join(FIXTURES, "claude-code", "subagents", "config"), claude, { recursive: true });
+    for (const agent of ["claude-code", "codex"]) {
+      const dir = join(env.dataHome, "spool", agent);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "2026-11-01.jsonl"), local(readFileSync(join(FIXTURES, agent, "hooks.spool.jsonl"), "utf8")));
+    }
+    ok(["ingest", "--backfill", "--since", "3650d"], { CODEX_HOME: codex, CLAUDE_CONFIG_DIR: claude });
+    db = join(env.dataHome, "index.db");
+  });
+  after(() => env.restore());
+
+  test("tool_calls has one row per call the session stats count, and the same failures", async () => {
+    const got = await rows(db, `SELECT s.id, json_extract(s.stats, '$.toolCalls') AS calls, json_extract(s.stats, '$.toolErrors') AS errors,
+        (SELECT count(*) FROM tool_calls t WHERE t.session_id = s.id) AS view_calls,
+        (SELECT count(*) FROM tool_calls t WHERE t.session_id = s.id AND t.ok = 0) AS view_errors
+      FROM sessions s ORDER BY s.id`);
+    assert.deepEqual(got.map((r) => r.id), [AAAA, BBBB, DDDD, CC, `${CC}:sub:abc123`, NEST, MID, LEAF]);
+    for (const r of got) {
+      assert.equal(r.view_calls, r.calls, `${r.id} calls`);
+      assert.equal(r.view_errors, r.errors ?? 0, `${r.id} errors`);
+    }
+  });
+
+  test("a tool.start with no end: ok, ended_at, duration_ms and end_event_id are NULL", async () => {
+    const [r] = await rows(db, `SELECT * FROM tool_calls WHERE session_id = '${BBBB}'`);
+    assert.ok(r);
+    assert.equal(r.tool_use_id, "call_s1");
+    assert.equal(r.tool, "Bash");
+    assert.equal(r.ok, null);
+    assert.equal(r.ended_at, null);
+    assert.equal(r.duration_ms, null);
+    assert.equal(r.end_event_id, null);
+    assert.equal(typeof r.started_at, "number");
+    assert.equal(typeof r.start_event_id, "string");
+    assert.equal(r.subagent_id, BBBB);
+  });
+
+  test("Codex code-mode: the calls a cell ran, with the cell as parent_id, and not the cell itself", async () => {
+    const [wrappers] = await rows(db, `SELECT count(*) AS n FROM events WHERE session_id = '${DDDD}' AND tool = 'exec'`);
+    assert.ok(Number(wrappers!.n) > 0, "the fixture has cell events");
+    const got = await rows(db, `SELECT tool_use_id, tool, mcp, ok, parent_id IS NOT NULL AS in_cell FROM tool_calls WHERE session_id = '${DDDD}' ORDER BY started_at`);
+    assert.deepEqual(got, [
+      { tool_use_id: "exec-0a0a0a0a-0000-4000-8000-000000000001", tool: "Bash", mcp: null, ok: 1, in_cell: 1 },
+      { tool_use_id: "exec-0b0b0b0b-0000-4000-8000-000000000002", tool: "Bash", mcp: null, ok: 0, in_cell: 1 },
+      { tool_use_id: "exec-0c0c0c0c-0000-4000-8000-000000000003", tool: "Bash", mcp: null, ok: 1, in_cell: 1 },
+      { tool_use_id: "call_w1", tool: "wait", mcp: null, ok: 1, in_cell: 0 },
+      { tool_use_id: "exec-0d0d0d0d-0000-4000-8000-000000000004", tool: "mcp__docs__search", mcp: "docs", ok: 0, in_cell: 1 },
+    ]);
+  });
+
+  test("file_changes and tests, joined to the tool call that made them", async () => {
+    assert.deepEqual(
+      await rows(db, `SELECT f.session_id, f.turn, f.path, f.op, f.additions, f.deletions, f.tool, t.tool AS call_tool, t.ok
+        FROM file_changes f JOIN tool_calls t USING (session_id, tool_use_id) ORDER BY f.session_id, f.ts`),
+      [
+        { session_id: AAAA, turn: 1, path: "src/math.ts", op: "modify", additions: 1, deletions: 1, tool: "apply_patch", call_tool: "apply_patch", ok: 1 },
+        { session_id: CC, turn: 1, path: "sum.js", op: "add", additions: 3, deletions: 0, tool: "Write", call_tool: "Write", ok: 1 },
+        { session_id: CC, turn: 1, path: "sum.js", op: "modify", additions: 1, deletions: 1, tool: "Edit", call_tool: "Edit", ok: 1 },
+      ],
+    );
+    assert.deepEqual(
+      await rows(db, `SELECT x.session_id, x.turn, x.runner, x.passed, x.failed, x.skipped, x.tool_use_id, t.tool AS call_tool
+        FROM tests x JOIN tool_calls t USING (session_id, tool_use_id) ORDER BY x.session_id`),
+      [
+        { session_id: AAAA, turn: 1, runner: "vitest", passed: 5, failed: 1, skipped: null, tool_use_id: "call_1", call_tool: "Bash" },
+        { session_id: CC, turn: 1, runner: "vitest", passed: 3, failed: 1, skipped: null, tool_use_id: "toolu_02", call_tool: "Bash" },
+      ],
+    );
+  });
+
+  test("subagents pair start and end and find the child's own session, nested ones too", async () => {
+    const got = await rows(db, `SELECT a.session_id, a.turn, a.subagent_id, a.type, a.description, a.tool_use_id, a.child_session_id,
+        a.duration_ms, a.ok, c.parent_session_id AS child_parent
+      FROM subagents a LEFT JOIN sessions c ON c.id = a.child_session_id ORDER BY a.session_id`);
+    assert.deepEqual(got, [
+      { session_id: AAAA, turn: 1, subagent_id: BBBB, type: "explorer", description: null, tool_use_id: null, child_session_id: BBBB, duration_ms: 1060, ok: 1, child_parent: AAAA },
+      { session_id: CC, turn: 1, subagent_id: "abc123", type: "Explore", description: "Find callers", tool_use_id: null, child_session_id: `${CC}:sub:abc123`, duration_ms: 2850, ok: 1, child_parent: CC },
+      { session_id: NEST, turn: 1, subagent_id: "a33e97aae0b87e2b4", type: "general-purpose", description: "Delegate c.txt", tool_use_id: "toolu_mw8qww854", child_session_id: MID, duration_ms: 180, ok: 1, child_parent: NEST },
+      { session_id: MID, turn: 1, subagent_id: "afa77c104e92d121e", type: "general-purpose", description: "Read c.txt", tool_use_id: "toolu_mw8qww966", child_session_id: LEAF, duration_ms: 72, ok: 1, child_parent: MID },
+    ]);
+  });
+
+  test("turns: the person's prompt, and the calls, tokens and cost of the turn's rows", async () => {
+    const got = await rows(db, `SELECT t.session_id, t.turn, t.prompt, t.llm_calls, t.tool_calls, t.tool_errors,
+        t.input_tokens, json_extract(s.stats, '$.usage.inputTokens') AS stats_input,
+        t.output_tokens, json_extract(s.stats, '$.usage.outputTokens') AS stats_output,
+        t.cost_usd, json_extract(s.stats, '$.usage.costUsd') AS stats_cost,
+        (SELECT count(*) FROM llm_calls l WHERE l.session_id = t.session_id) AS llm_rows
+      FROM turns t JOIN sessions s ON s.id = t.session_id ORDER BY t.session_id, t.turn`);
+    assert.deepEqual(
+      got.map((r) => [r.session_id, r.turn, r.prompt, r.llm_calls, r.tool_calls, r.tool_errors]),
+      [
+        [AAAA, 1, "Fix the failing test", 3, 2, 0],
+        [BBBB, 1, null, 2, 1, 0],
+        [DDDD, 1, "Run lint and tests", 3, 5, 2],
+        [CC, 1, "Add a sum function in sum.js and run the tests", 5, 4, 1],
+        [`${CC}:sub:abc123`, 1, "List files that import sum.js", 2, 1, 0],
+        [NEST, 1, "Read a.txt and b.txt, then have a helper read c.txt.", 4, 3, 0],
+        [MID, 1, "MID-AGENT: ask a nested helper to read c.txt and report back.", 2, 1, 0],
+        [LEAF, 1, "LEAF-AGENT: read c.txt and say what it holds.", 2, 1, 0],
+      ],
+    );
+    for (const r of got) {
+      assert.equal(r.llm_calls, r.llm_rows, `${r.session_id} llm_calls`);
+      assert.equal(r.input_tokens, r.stats_input, `${r.session_id} input tokens`);
+      assert.equal(r.output_tokens, r.stats_output, `${r.session_id} output tokens`);
+      near(r.cost_usd, r.stats_cost, `${r.session_id} cost`);
+    }
+  });
+
+  test("the worked queries in docs/reference/query.md run", async () => {
+    const doc = readFileSync(join(PKG_ROOT, "..", "..", "docs", "reference", "query.md"), "utf8").replace(/\r\n/g, "\n");
+    const start = doc.indexOf("\n### Worked queries\n");
+    assert.ok(start > 0, "query.md has a Worked queries heading");
+    const end = doc.indexOf("\n## ", start + 1);
+    const section = doc.slice(start, end < 0 ? undefined : end);
+    const blocks = [...section.matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]!);
+    assert.ok(blocks.length >= 3 && blocks.length <= 4, `3 or 4 worked queries, found ${blocks.length}`);
+    const results = [];
+    for (const q of blocks) results.push(await rows(db, q));
+    // The real captures have failing tool calls and failing tests, so those two queries find rows.
+    assert.ok(results[0]!.length > 0, "tool error rate");
+    assert.ok(results[1]!.length > 0, "turns that ended with failing tests");
+  });
+});
+
+describe("derived views on hand-written edge cases", () => {
+  let env: TmpEnv;
+  let db = "";
+  const S = "seq";
+  const SUB = "seq:sub:sa";
+  let n = 0;
+  /** An event of `sid` at T0 + ms. */
+  const ev = (sid: string, ms: number, kind: AgentEvent["kind"], payload: Record<string, unknown> = {}, over: Partial<AgentEvent> = {}): AgentEvent =>
+    event(sid, ++n, { ts: T0 + ms, kind, payload, ...over });
+
+  before(async () => {
+    env = tmpEnv();
+    const usage = (inputTokens: number, costUsd: number) => ({ inputTokens, costUsd });
+    const events: AgentEvent[] = [
+      // Before the first prompt: turn 1.
+      ev(S, 0, "tool.start", { tool: "Read", toolUseId: "u0" }),
+      ev(S, 10, "tool.end", { tool: "Read", toolUseId: "u0", ok: true }),
+      ev(S, 1000, "user.message", { text: "first prompt" }, { turnId: "T1" }),
+      ev(S, 2000, "tool.start", { tool: "Bash", toolUseId: "u1", command: "npm test" }, { turnId: "T1" }),
+      ev(S, 3000, "tool.end", { tool: "Bash", toolUseId: "u1", ok: false, error: "exit 1" }, { turnId: "T1", durationMs: 1000 }),
+      ev(S, 3000, "test.result", { runner: "vitest", passed: 3, failed: 2, toolUseId: "u1" }),
+      ev(S, 3400, "tool.start", { tool: "Edit", toolUseId: "u2" }),
+      ev(S, 3500, "tool.end", { tool: "Edit", toolUseId: "u2", ok: true }),
+      ev(S, 3500, "file.change", { path: "a.ts", op: "modify", additions: 2, deletions: 1, tool: "Edit", toolUseId: "u2" }),
+      // Not the person's prompts: a task notice, an agent's message, an interrupt, a subagent's prompt.
+      ev(S, 4000, "user.message", { text: "<task-notification>done</task-notification>" }),
+      ev(S, 4100, "user.message", { text: "carry on", from: "agent" }),
+      ev(S, 4200, "user.message", { text: "  [Request interrupted by user]" }),
+      ev(S, 4300, "user.message", { text: "look around" }, { subagentId: "sa", turnId: "SUB" }),
+      // A model call in the prompt's millisecond belongs to the new turn.
+      ev(S, 5000, "user.message", { text: "second prompt" }),
+      ev(S, 5000, "llm.call", { responseId: "r1", provider: "anthropic" }, { model: "m", usage: usage(100, 0.01) }),
+      ev(S, 5500, "llm.call", { responseId: "r1" }, { model: "m", usage: usage(100, 0.01) }),
+      ev(S, 5600, "llm.call", { responseId: "r0", replay: true }, { model: "m", usage: usage(999, 9) }),
+      ev(S, 5700, "llm.call", {}, { model: "m", usage: usage(50, 0.005) }),
+      // Calls with no tool use id pair in order; one seen only by its end.
+      ev(S, 6000, "tool.start", { tool: "Grep" }),
+      ev(S, 6100, "tool.start", { tool: "Grep" }),
+      ev(S, 6200, "tool.end", { tool: "Grep", ok: true }),
+      ev(S, 6300, "tool.end", { tool: "Grep", ok: false, error: "bad pattern" }),
+      ev(S, 6400, "tool.end", { tool: "Glob", ok: true }, { durationMs: 50 }),
+      // A wrapper cell and the call it ran, which never ends.
+      ev(S, 7000, "tool.start", { tool: "exec", toolUseId: "w1", wrapper: true }),
+      ev(S, 7100, "tool.start", { tool: "Bash", toolUseId: "c1" }, { parentId: `${S}-e${n}` }),
+      ev(S, 7200, "tool.end", { tool: "exec", toolUseId: "w1", wrapper: true, ok: true }),
+      ev(S, 7300, "tool.start", { tool: "Agent", toolUseId: "u3" }),
+      ev(S, 7310, "subagent.start", { subagentId: "sa", type: "Explore", description: "look", toolUseId: "u3" }),
+      ev(S, 7900, "subagent.end", { subagentId: "sa", ok: true, status: "completed" }),
+      ev(S, 7950, "tool.end", { tool: "Agent", toolUseId: "u3", ok: true }),
+      ev(S, 9000, "user.message", { text: "third prompt" }),
+      ev(S, 9500, "turn.end", {}),
+      // The subagent's own session: its prompt carries its subagent id.
+      ev(SUB, 7400, "user.message", { text: "look around" }, { subagentId: "sa" }),
+      ev(SUB, 7500, "tool.start", { tool: "Grep", toolUseId: "g1" }, { subagentId: "sa" }),
+      ev(SUB, 7600, "tool.end", { tool: "Grep", toolUseId: "g1", ok: true }, { subagentId: "sa" }),
+    ];
+    db = await seed(env.dataHome, {
+      sessions: [session(S), session(SUB, { parent: { sessionId: S, subagentId: "sa", type: "Explore" } })],
+      events,
+    });
+  });
+  after(() => env.restore());
+
+  test("turns: numbered by the person's prompts, with events before the first in turn 1", async () => {
+    const got = await rows(db, `SELECT * FROM turns ORDER BY session_id, turn`);
+    const at = (ms: number) => T0 + ms;
+    assert.deepEqual(
+      got.map((r) => [r.session_id, r.turn, r.turn_id, r.started_at, r.ended_at, r.prompt, r.prompt_event_id, r.llm_calls, r.tool_calls, r.tool_errors, r.input_tokens]),
+      [
+        [S, 1, "T1", at(0), at(4300), "first prompt", `${S}-e3`, 0, 3, 1, null],
+        [S, 2, null, at(5000), at(7950), "second prompt", `${S}-e14`, 2, 5, 1, 150],
+        [S, 3, null, at(9000), at(9500), "third prompt", `${S}-e31`, 0, 0, 0, null],
+        [SUB, 1, null, at(7400), at(7600), "look around", `${SUB}-e33`, 0, 1, 0, null],
+      ],
+    );
+    near(got[1]!.cost_usd, 0.015, "turn 2 cost");
+  });
+
+  test("llm_calls: a replay and a repeated response id are left out", async () => {
+    const got = await rows(db, `SELECT event_id, turn, provider, input_tokens, cost_usd FROM llm_calls ORDER BY ts`);
+    assert.deepEqual(got, [
+      { event_id: `${S}-e15`, turn: 2, provider: "anthropic", input_tokens: 100, cost_usd: 0.01 },
+      { event_id: `${S}-e18`, turn: 2, provider: null, input_tokens: 50, cost_usd: 0.005 },
+    ]);
+  });
+
+  test("tool_calls: pairs by id, pairs idless calls in order, keeps an end-only call, drops the wrapper", async () => {
+    const got = await rows(db, `SELECT turn, tool_use_id, tool, started_at, ended_at, duration_ms, ok, error, parent_id, start_event_id, end_event_id
+      FROM tool_calls WHERE session_id = '${S}' ORDER BY coalesce(started_at, ended_at), tool`);
+    const at = (ms: number) => T0 + ms;
+    assert.deepEqual(got, [
+      { turn: 1, tool_use_id: "u0", tool: "Read", started_at: at(0), ended_at: at(10), duration_ms: 10, ok: 1, error: null, parent_id: null, start_event_id: `${S}-e1`, end_event_id: `${S}-e2` },
+      { turn: 1, tool_use_id: "u1", tool: "Bash", started_at: at(2000), ended_at: at(3000), duration_ms: 1000, ok: 0, error: "exit 1", parent_id: null, start_event_id: `${S}-e4`, end_event_id: `${S}-e5` },
+      { turn: 1, tool_use_id: "u2", tool: "Edit", started_at: at(3400), ended_at: at(3500), duration_ms: 100, ok: 1, error: null, parent_id: null, start_event_id: `${S}-e7`, end_event_id: `${S}-e8` },
+      { turn: 2, tool_use_id: null, tool: "Grep", started_at: at(6000), ended_at: at(6200), duration_ms: 200, ok: 1, error: null, parent_id: null, start_event_id: `${S}-e19`, end_event_id: `${S}-e21` },
+      { turn: 2, tool_use_id: null, tool: "Grep", started_at: at(6100), ended_at: at(6300), duration_ms: 200, ok: 0, error: "bad pattern", parent_id: null, start_event_id: `${S}-e20`, end_event_id: `${S}-e22` },
+      { turn: 2, tool_use_id: null, tool: "Glob", started_at: at(6350), ended_at: at(6400), duration_ms: 50, ok: 1, error: null, parent_id: null, start_event_id: null, end_event_id: `${S}-e23` },
+      { turn: 2, tool_use_id: "c1", tool: "Bash", started_at: at(7100), ended_at: null, duration_ms: null, ok: null, error: null, parent_id: `${S}-e24`, start_event_id: `${S}-e25`, end_event_id: null },
+      { turn: 2, tool_use_id: "u3", tool: "Agent", started_at: at(7300), ended_at: at(7950), duration_ms: 650, ok: 1, error: null, parent_id: null, start_event_id: `${S}-e27`, end_event_id: `${S}-e30` },
+    ]);
+  });
+
+  test("file_changes, tests and subagents take the turn of their event", async () => {
+    assert.deepEqual(await rows(db, `SELECT turn, event_id, path, op, additions, deletions, tool, tool_use_id FROM file_changes`), [
+      { turn: 1, event_id: `${S}-e9`, path: "a.ts", op: "modify", additions: 2, deletions: 1, tool: "Edit", tool_use_id: "u2" },
+    ]);
+    assert.deepEqual(await rows(db, `SELECT turn, event_id, runner, passed, failed, skipped, tool_use_id FROM tests`), [
+      { turn: 1, event_id: `${S}-e6`, runner: "vitest", passed: 3, failed: 2, skipped: null, tool_use_id: "u1" },
+    ]);
+    assert.deepEqual(await rows(db, `SELECT session_id, turn, subagent_id, type, description, tool_use_id, child_session_id, started_at, duration_ms, ok, status, start_event_id, end_event_id FROM subagents`), [
+      { session_id: S, turn: 2, subagent_id: "sa", type: "Explore", description: "look", tool_use_id: "u3", child_session_id: SUB, started_at: T0 + 7310, duration_ms: 590, ok: 1, status: "completed", start_event_id: `${S}-e28`, end_event_id: `${S}-e29` },
+    ]);
+  });
+
+  test("each view's columns are the ones DERIVED lists, and no view shadows a table", async () => {
+    for (const d of DERIVED) {
+      const r = await runSql(db, `SELECT * FROM ${d.name} WHERE 0`, OPTS);
+      assert.deepEqual(r.columns, d.columns.map((c) => c.name), d.name);
+    }
+    const tables = (await rows(db, `SELECT name FROM sqlite_schema`)).map((r) => r.name);
+    for (const d of DERIVED) assert.ok(!tables.includes(d.name), `${d.name} is a table or index of the store`);
+  });
+
+  test("the CLI refuses writes to the views and leaves the index as it was", () => {
+    const before = readFileSync(db);
+    const mtime = statSync(db).mtimeMs;
+    for (const q of [
+      "create view v as select 1",
+      "drop view tool_calls",
+      "insert into tool_calls (session_id) values ('x')",
+      "update turns set prompt = 'x'",
+      "delete from llm_calls",
+      "with x as (select 1) delete from file_changes",
+    ]) {
+      const r = cli(["sql", q]);
+      assert.equal(r.status, 2, `${q}: ${r.stderr}`);
+      assert.match(r.stderr, /only SELECT and WITH|not allowed: coding\.sh sql is read-only/, q);
+    }
+    assert.equal(statSync(db).mtimeMs, mtime);
+    assert.ok(readFileSync(db).equals(before));
+  });
+
+  test("past the lexical check, the connection refuses writes through the views", async () => {
+    for (const q of ["insert into tool_calls (session_id) values ('x')", "update turns set prompt = 'x'", "delete from llm_calls"]) {
+      await assert.rejects(runUnchecked(db, q, OPTS), (e: unknown) => e instanceof SqlFailed && /because it is a view/.test(e.message), q);
+    }
+    for (const q of [
+      "drop view tool_calls",
+      "create temp view v as select 1",
+      "create temp trigger t instead of insert on tool_calls begin select 1; end",
+      "create temp table t (a)",
+    ]) {
+      await assert.rejects(runUnchecked(db, q, OPTS), (e: unknown) => e instanceof SqlFailed && /readonly/.test(e.message), q);
+    }
+    const [r] = await rows(db, `SELECT count(*) AS n FROM tool_calls`);
+    assert.equal(r!.n, 9, "the views are as they were");
+  });
+
+  test("--schema --json lists every table and view, with grain and keys, and the derived views' columns", () => {
+    const { relations } = JSON.parse(ok(["sql", "--schema", "--json"]).stdout) as {
+      relations: { name: string; type: string; derived: boolean; grain?: string; keys?: string[]; joins?: string[]; columns: { name: string; type: string; desc?: string }[] }[];
+    };
+    const names = relations.map((r) => r.name);
+    assert.deepEqual(names.slice(0, 8), ["sessions", "turns", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"]);
+    for (const r of relations) {
+      assert.ok(r.grain, `${r.name} has a grain`);
+      assert.ok(r.keys?.length, `${r.name} has keys`);
+      assert.ok(r.columns.length, `${r.name} has columns`);
+    }
+    for (const name of Object.keys(BASE_RELATIONS)) assert.ok(names.includes(name), `${name} is listed`);
+    for (const d of DERIVED) {
+      const r = relations.find((x) => x.name === d.name)!;
+      assert.equal(r.type, "view");
+      assert.equal(r.derived, true);
+      assert.deepEqual(r.keys, d.keys);
+      assert.deepEqual(r.columns, d.columns);
+    }
+    const events = relations.find((r) => r.name === "events")!;
+    assert.equal(events.derived, false);
+    for (const c of ["parent_id", "trace_id", "span_id", "parent_span_id", "run_id", "source", "cwd_id", "error"]) assert.ok(events.columns.some((x) => x.name === c), c);
+  });
+
+  test("--schema prints each relation, its grain and keys, and its columns", () => {
+    const out = ok(["sql", "--schema"]).stdout;
+    assert.match(out, /^tool_calls {2}derived view$/m);
+    assert.match(out, /^ {2}One row per tool call: .*Keys: session_id, tool_use_id\.$/m);
+    assert.match(out, /^ {2}Joins: turns on \(session_id, turn\); /m);
+    assert.match(out, /^ {4}ok +INTEGER +1 or 0 from the end; NULL when the call has no end/m);
+    assert.match(out, /^sessions {2}table$/m);
+    assert.match(out, /^ {2}One row per session.*Keys: id\.$/m);
+  });
+
+  test("--schema usage errors", () => {
+    for (const args of [["sql", "--schema", "select 1"], ["sql", "--schema", "--csv"]]) {
+      const r = cli(args);
+      assert.equal(r.status, 2, `${args.join(" ")}: ${r.stderr}`);
+    }
+    const r = cli(["sql"]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /coding\.sh sql --schema/);
+  });
+});
+
+describe("NOT_PERSON_GLOBS", () => {
+  // The globs mirror isSyntheticPrompt, the task notice, the delegated-task notice and the
+  // interrupt marker (wait-stats.ts promptBy): each sample is tested both ways, in SQLite.
+  const notPerson = [
+    "<task-notification>\n<task-id>1</task-id>",
+    "<local-command-stdout>ok</local-command-stdout>",
+    "<local-command-stderr>x",
+    "<local-command-caveat>Caveat",
+    "<system-reminder>hi",
+    "<bash-input>ls</bash-input>",
+    "<bash-stdout>a</bash-stdout>",
+    "<bash-stderr>b",
+    "<user-prompt-submit-hook>x",
+    "<command-name>/clear</command-name>",
+    "<command-message>review</command-message>",
+    "<command-args>1</command-args>",
+    "Delegated task node:abc [done]: result",
+    "[Request interrupted by user]",
+    "[Request interrupted by user for tool use]",
+    "  \n<system-reminder>indented",
+  ];
+  const person = ["fix the test", "  please <system-reminder> later", "Request interrupted by user", "<task>do it</task>", "[Request] something", ""];
+
+  test("the JS patterns agree with the samples", () => {
+    const js = (t: string) => isSyntheticPrompt(t) || /^\s*<task-notification>/.test(t) || DELEGATED_NOTICE.test(t) || INTERRUPT_PROMPT.test(t);
+    for (const t of notPerson) assert.ok(js(t), JSON.stringify(t));
+    for (const t of person) assert.ok(!js(t), JSON.stringify(t));
+  });
+
+  test("the globs agree with the samples", async () => {
+    const env = tmpEnv();
+    try {
+      const db = await seed(env.dataHome, {});
+      const ws = "' ' || char(9, 10, 11, 12, 13)";
+      const lit = (s: string) => `'${s.replace(/'/g, "''")}'`;
+      const sql = [...notPerson, ...person]
+        .map((t) => `SELECT ${lit(t)} AS t, (${NOT_PERSON_GLOBS.map((g) => `ltrim(${lit(t)}, ${ws}) GLOB '${g}'`).join(" OR ")}) AS hit`)
+        .join(" UNION ALL ");
+      const got = await rows(db, sql);
+      for (const r of got) assert.equal(r.hit, notPerson.includes(r.t as string) ? 1 : 0, JSON.stringify(r.t));
+    } finally {
+      env.restore();
+    }
+  });
+});
+
+describe("docs/reference/query.md", () => {
+  const doc = readFileSync(join(PKG_ROOT, "..", "..", "docs", "reference", "query.md"), "utf8").replace(/\r\n/g, "\n");
+
+  test("each derived view has a section listing its columns, types and keys", () => {
+    for (const d of DERIVED) {
+      const start = doc.indexOf(`\n### \`${d.name}\`\n`);
+      assert.ok(start > 0, `a section for ${d.name}`);
+      const next = doc.indexOf("\n#", start + 1);
+      const section = doc.slice(start, next < 0 ? undefined : next);
+      const listed = [...section.matchAll(/^\| `([a-z_]+)` \| (TEXT|INTEGER|REAL) \|/gm)].map((m) => `${m[1]} ${m[2]}`);
+      assert.deepEqual(listed, d.columns.map((c) => `${c.name} ${c.type}`), d.name);
+      assert.ok(section.includes(`Keys: ${d.keys.map((k) => `\`${k}\``).join(", ")}.`), `${d.name} keys`);
+      assert.ok(doc.includes(`| \`${d.name}\` |`), `${d.name} in the grain table`);
+    }
+  });
+});

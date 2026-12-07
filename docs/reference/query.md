@@ -378,8 +378,9 @@ One read-only SQL query against the SQLite index.
 
 ```sh
 coding.sh sql "select agent, count(*) as n from sessions group by agent"
-coding.sh sql "select tool, count(*) from events where kind = 'tool.end' and ok = 0 group by tool order by 2 desc" --csv
+coding.sh sql "select tool, count(*) as calls, sum(ok = 0) as errors from tool_calls group by tool order by errors desc" --csv
 coding.sh sql "select id, json_extract(stats, '$.usage.costUsd') as cost from sessions order by cost desc limit 10" --json
+coding.sh sql --schema
 ```
 
 | Flag | Default | What it does |
@@ -388,10 +389,15 @@ coding.sh sql "select id, json_extract(stats, '$.usage.costUsd') as cost from se
 | `--json` | | One document: `{columns, rows, rowCount, truncated}`. |
 | `--limit` | 1000 | Rows returned. A note on stderr says when rows were cut. |
 | `--timeout` | 10 | Seconds before the query is stopped. |
+| `--schema` | | List every table and view a query can read, with its columns, what one row is and its keys. With `--json`: `{relations: [{name, type, derived, grain, keys, joins, columns}]}`. |
 
 Only one statement that starts with `SELECT` or `WITH` is accepted; anything that writes exits 2.
 The index is opened read-only, with `PRAGMA query_only` on. `sql` reads only the SQLite index:
 with a Postgres or ClickHouse store, use `coding.sh export` or the database's own client.
+
+Besides the [tables](#tables), every query can read the [derived views](#derived-views):
+`turns`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents`. They are built from
+`events` for each query and are not stored in the index.
 
 ## `coding.sh export`
 
@@ -453,7 +459,7 @@ JSON are text: read them with `json_extract(col, '$.path')` or `json_each(col)`.
 | `agent_version` | Agent version, when known |
 | `model` | Main model |
 | `cwd` | Working directory |
-| `repo` | Repo JSON: `root`, `head` (the HEAD commit), `branch`, and `main` (the main checkout's root) when `root` is a linked worktree. A worktree of a bare repo has no `main`. `snapshot` and `partial` appear when a working-tree snapshot was taken |
+| `repo` | Repo JSON: the first repo state of the session with a working-tree snapshot (the state evals replay from), else the last one an event carried. `root`, `head` (the HEAD commit, `""` on an unborn branch), `branch`, and `main` (the main checkout's root) when `root` is a linked worktree; a worktree of a bare repo has no `main`. `snapshot` is the snapshot commit, and `partial` is true when it holds tracked files only |
 | `repo_root` | The repo root, for filtering |
 | `title` | First prompt or the agent's title. It skips a workflow harness's frame line, a `Project:` line in a prompt with a frame line, and pasted blocks; a prompt that is only a paste gives its first line. A subagent takes the first line left. A workflow agent whose prompt is only a frame is titled by its phase and label ("build · titles") |
 | `started_at` | Start time |
@@ -461,8 +467,12 @@ JSON are text: read them with `json_extract(col, '$.path')` or `json_each(col)`.
 | `stats` | Stats JSON: `events`, `turns`, `toolCalls`, `toolErrors`, `usage`, `latency`, … |
 | `flags` | JSON array of flags and tags (`looping`, `skill:pdf`, …) |
 | `run_id` | Eval run id, for sessions an eval started |
+| `end_snapshot` | Working-tree snapshot commit at the session's end, for diffs |
+| `parent` | For a subagent or workflow agent session, JSON: `sessionId`, and when known `eventId`, `subagentId`, `type`, `workflowId`, `workflowName`, `phase` and `label` |
 | `parent_session_id` | Parent session, for a subagent session |
+| `trace_ids` | JSON array of the OpenTelemetry trace ids in the session, first seen first, at most 256 |
 | `project_id` | Serve project (`default` when none) |
+| `parse_version` | Parse version of the adapter that first wrote the session; an older one than the adapter's is parsed again. NULL for OpenTelemetry and SDK sessions |
 
 ### `events`
 
@@ -470,20 +480,32 @@ JSON are text: read them with `json_extract(col, '$.path')` or `json_each(col)`.
 |---|---|
 | `id` | Event id |
 | `session_id` | Session it belongs to |
-| `turn_id` | Turn id |
+| `turn_id` | Turn id, when the capture stores one |
+| `parent_id` | Event that ran this one, such as the Codex code-mode cell that made a tool call |
 | `ts` | Time |
 | `duration_ms` | Duration, for events that have one |
+| `trace_id` | OpenTelemetry trace id, for events from a trace |
+| `span_id` | OpenTelemetry span id |
+| `parent_span_id` | OpenTelemetry parent span id |
 | `subagent_id` | Subagent that produced it |
 | `agent` | Agent id |
+| `agent_version` | Agent version, when known |
 | `model` | Model, for model calls |
 | `kind` | `user.message`, `assistant.message`, `tool.start`, `tool.end`, `llm.call`, … |
 | `tool` | Tool name, for tool events |
 | `ok` | 1 or 0 when the event says whether it succeeded |
-| `mcp` | MCP server, for a tool call to an MCP tool |
+| `run_id` | Eval run id, for events of a session an eval started |
+| `repo` | Repo JSON the event carried, as in `sessions.repo` |
 | `payload` | Payload JSON (`text`, `command`, `input`, `output`, …) |
 | `blobs` | JSON array of blob hashes the payload points at |
-| `usage` | Usage JSON: `inputTokens`, `outputTokens`, `cacheReadTokens`, `costUsd` |
+| `usage` | Usage JSON: `inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `costUsd` |
+| `source` | Capture path that produced it: `hook`, `transcript`, `otel-span`, … |
 | `project_id` | Serve project |
+| `mcp` | MCP server, for a tool call to an MCP tool |
+| `cwd_id` | Working directory, as an id in the `cwds` table (`cwds.path`) |
+| `error` | Error text of a failed event (`payload.error`) |
+
+`cwd` and `search_extra` are kept for rows written by older versions; new rows leave them NULL.
 
 ### `scores`
 
@@ -548,9 +570,241 @@ A view over `scores`: a person's boolean scores (`pass` or `fail`) and categoric
 
 `session_facets` holds each session's distinct `kind`, `tool` and `mcp` values. Other tables
 (`tasks`, `bundles`, `datasets`, `experiments`, `judges`, `kv`, `cursors`) hold eval and bookkeeping
-state as JSON in a `doc` column. `events_fts` is the full-text index behind `coding.sh search`.
-List every table with:
+state as JSON in a `doc` column. `events_fts` is the full-text index behind `coding.sh search`, and
+`cwds` holds the working directories `events.cwd_id` points at. List every table and view, with its
+columns:
 
 ```sh
-coding.sh sql "select name, sql from sqlite_schema where type = 'table'"
+coding.sh sql --schema
+```
+
+## Derived views
+
+Every `coding.sh sql` query can also read six views built from `events`. Each is a temporary view
+on the query's own connection: nothing is written to the index, and they are read-only like the
+tables. `coding.sh sql --schema` lists them with their columns.
+
+They join in a chain, from a session down to what one tool call did:
+
+```text
+sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
+```
+
+- `turns.session_id` is `sessions.id`.
+- `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents` join `turns` on
+  `(session_id, turn)`.
+- `file_changes`, `tests` and `subagents` join the call that made them on
+  `(session_id, tool_use_id)` in `tool_calls`.
+- `subagents.child_session_id` is the subagent's own session, when it has one.
+- `event_id`, `start_event_id`, `end_event_id` and `prompt_event_id` are `events.id`.
+
+| View | One row per | Keys |
+|---|---|---|
+| `turns` | Turn: a person's prompt and everything until the next one | `session_id`, `turn` |
+| `llm_calls` | Model call: an `llm.call` event, without replays and repeated response ids | `event_id` |
+| `tool_calls` | Tool call: its `tool.start` and `tool.end` paired on the tool use id | `session_id`, `tool_use_id` |
+| `file_changes` | `file.change` event: one file one edit touched | `event_id` |
+| `tests` | `test.result` event: one test run a tool call made | `event_id` |
+| `subagents` | Subagent a session launched: its `subagent.start` and `subagent.end` paired on the subagent id | `session_id`, `subagent_id` |
+
+### How rows are counted
+
+- A turn starts at a person's prompt: a `user.message` on the session's own thread, not sent by an
+  agent, and not harness text such as a task notice, a command's output or an interrupt.
+- Events before the first prompt belong to turn 1. An event in the same millisecond as a prompt
+  belongs to the prompt's turn.
+- `turns` counts prompts, so it can differ from `stats.turns`, which counts the agent's `turn.end`
+  events.
+- Each row takes the turn of its time. A tool call takes the turn of its start, or of its end when
+  only the end was captured.
+- `tool_calls.ok` is 0 for every call that failed. `stats.toolErrors` counts real failures only:
+  it leaves out benign failures (`stats.benignToolErrors`) and interrupted calls
+  (`stats.interruptedToolCalls`).
+- A call with no end has `ok`, `ended_at` and `end_event_id` NULL. A call seen only by its end has
+  `start_event_id` NULL and starts at its end minus its duration.
+- Calls with no tool use id pair in order: the n-th start of a tool in a session with its n-th end.
+  Their `tool_use_id` is NULL, so `start_event_id` or `end_event_id` names such a call.
+- A Codex code-mode cell is not a row: the calls it ran are, with `parent_id` set to the cell's
+  `tool.start`.
+- `llm_calls` leaves out replays and a second call with a response id the session already had.
+  `stats.usage` also folds gateway bills, nested calls and usage snapshots, so its totals can
+  differ from a sum over `llm_calls`.
+- `file_changes.path` is the path as the capture recorded it. The view does not resolve it
+  against the working directory.
+
+A filter on `session_id`, with `=` or an `IN` list of ids, reads only those sessions' events
+through `events_session_ts`. A query over the whole store reads every event of the kinds a view
+needs through `events_kind_ts`, and `turns` reads every event. On a large store, give such a
+query more time with `--timeout`.
+
+### `turns`
+
+One row per turn: a person's prompt and everything until the next one. Keys: `session_id`, `turn`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `session_id` | TEXT | The session (sessions.id) |
+| `turn` | INTEGER | Turn number, from 1. Events before the first prompt belong to turn 1 |
+| `turn_id` | TEXT | The turn id the capture stored on the turn's events, when it stores one |
+| `started_at` | INTEGER | Time of the turn's first event |
+| `ended_at` | INTEGER | When the turn's last event ended |
+| `prompt` | TEXT | First 100 characters of the prompt; NULL for a turn 1 with no prompt or a prompt captured without its text |
+| `prompt_event_id` | TEXT | The prompt's user.message event (events.id); NULL for a turn 1 with no prompt |
+| `llm_calls` | INTEGER | Model calls in the turn (rows of llm_calls) |
+| `tool_calls` | INTEGER | Tool calls in the turn (rows of tool_calls) |
+| `tool_errors` | INTEGER | Tool calls that ended with ok = 0 |
+| `input_tokens` | INTEGER | Sum of llm_calls.input_tokens; NULL when no call recorded any |
+| `output_tokens` | INTEGER | Sum of llm_calls.output_tokens |
+| `cache_read_tokens` | INTEGER | Sum of llm_calls.cache_read_tokens |
+| `cache_write_tokens` | INTEGER | Sum of llm_calls.cache_write_tokens |
+| `cost_usd` | REAL | Sum of llm_calls.cost_usd |
+
+### `llm_calls`
+
+One row per model call (an llm.call event; a replay or a repeated response id is left out). Keys: `event_id`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `session_id` | TEXT | The session (sessions.id) |
+| `turn` | INTEGER | Turn number in the session, from 1 (turns.turn) |
+| `event_id` | TEXT | The llm.call event (events.id) |
+| `ts` | INTEGER | Time of the call |
+| `model` | TEXT | Model |
+| `provider` | TEXT | Provider, when the capture names it |
+| `duration_ms` | INTEGER | How long the call took |
+| `ttft_ms` | INTEGER | Time to the first token, when recorded |
+| `input_tokens` | INTEGER | Input tokens |
+| `output_tokens` | INTEGER | Output tokens |
+| `cache_read_tokens` | INTEGER | Tokens read from the prompt cache |
+| `cache_write_tokens` | INTEGER | Tokens written to the prompt cache |
+| `cost_usd` | REAL | Cost in US dollars, when stored |
+| `ok` | INTEGER | 1 or 0 when the capture says whether the call succeeded |
+| `error` | TEXT | Error text of a failed call |
+| `subagent_id` | TEXT | Subagent that made it (events.subagent_id); NULL for the main agent's events in a top-level session |
+| `source` | TEXT | Capture path that produced the event, such as hook, transcript or otel-span |
+
+### `tool_calls`
+
+One row per tool call: its tool.start and tool.end paired on the tool use id (calls with no id: the n-th start of a tool with its n-th end). Keys: `session_id`, `tool_use_id`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `session_id` | TEXT | The session (sessions.id) |
+| `turn` | INTEGER | Turn of the start (of the end, for a call seen only by its end) |
+| `tool_use_id` | TEXT | Tool use id the agent gave the call; NULL where the capture has none |
+| `tool` | TEXT | Tool name |
+| `mcp` | TEXT | MCP server, for a call to an MCP tool |
+| `started_at` | INTEGER | Time of the start |
+| `ended_at` | INTEGER | Time of the end; NULL when the call has no end |
+| `duration_ms` | INTEGER | Duration the end records, else ended_at - started_at |
+| `ok` | INTEGER | 1 or 0 from the end; NULL when the call has no end (still running, or the capture stopped) |
+| `error` | TEXT | Error text from the end, for a failed call |
+| `subagent_id` | TEXT | Subagent that made it (events.subagent_id); NULL for the main agent's events in a top-level session |
+| `parent_id` | TEXT | Event that ran this call, such as a Codex code-mode cell's tool.start |
+| `start_event_id` | TEXT | The tool.start event; NULL when only the end was captured |
+| `end_event_id` | TEXT | The tool.end event; NULL when the call has no end |
+
+### `file_changes`
+
+One row per file.change event: one file one edit touched. Keys: `event_id`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `session_id` | TEXT | The session (sessions.id) |
+| `turn` | INTEGER | Turn number in the session, from 1 (turns.turn) |
+| `event_id` | TEXT | The file.change event (events.id) |
+| `ts` | INTEGER | Time of the change |
+| `path` | TEXT | File path as the agent gave it |
+| `op` | TEXT | add, modify or delete |
+| `additions` | INTEGER | Lines added, when known |
+| `deletions` | INTEGER | Lines removed, when known |
+| `tool` | TEXT | Tool that made the change |
+| `tool_use_id` | TEXT | The tool call that made it (tool_calls.tool_use_id) |
+| `subagent_id` | TEXT | Subagent that made it (events.subagent_id); NULL for the main agent's events in a top-level session |
+
+### `tests`
+
+One row per test.result event: one test run a tool call made. Keys: `event_id`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `session_id` | TEXT | The session (sessions.id) |
+| `turn` | INTEGER | Turn number in the session, from 1 (turns.turn) |
+| `event_id` | TEXT | The test.result event (events.id) |
+| `ts` | INTEGER | Time of the result |
+| `runner` | TEXT | Test runner, such as vitest or pytest, when known |
+| `passed` | INTEGER | Tests passed |
+| `failed` | INTEGER | Tests failed |
+| `skipped` | INTEGER | Tests skipped, when the runner reports it |
+| `tool_use_id` | TEXT | The tool call that ran the tests (tool_calls.tool_use_id) |
+| `subagent_id` | TEXT | Subagent that made it (events.subagent_id); NULL for the main agent's events in a top-level session |
+
+### `subagents`
+
+One row per subagent a session launched: its subagent.start and subagent.end paired on the subagent id. Keys: `session_id`, `subagent_id`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `session_id` | TEXT | The session (sessions.id) |
+| `turn` | INTEGER | Turn number in the session, from 1 (turns.turn) |
+| `subagent_id` | TEXT | Subagent id |
+| `type` | TEXT | Subagent type, such as Explore |
+| `description` | TEXT | What the parent asked it to do, in short |
+| `tool_use_id` | TEXT | The tool call that launched it (tool_calls.tool_use_id) |
+| `child_session_id` | TEXT | The subagent's own session, when it has one (sessions.id) |
+| `started_at` | INTEGER | Time of the start |
+| `ended_at` | INTEGER | Time of the end; NULL when it has no end |
+| `duration_ms` | INTEGER | Duration the end records, else ended_at - started_at |
+| `ok` | INTEGER | 1 or 0 from the end; NULL when it has no end |
+| `status` | TEXT | Status the end reports, such as completed |
+| `start_event_id` | TEXT | The subagent.start event |
+| `end_event_id` | TEXT | The subagent.end event |
+
+### Worked queries
+
+Tool error rate by tool, per week. Weeks start on Monday. `ok` is NULL for a call with no end, so
+`count(ok)` counts the calls that ended.
+
+```sql
+SELECT strftime('%Y-%W', coalesce(started_at, ended_at) / 1000, 'unixepoch') AS week, tool,
+  count(*) AS calls, sum(ok = 0) AS errors, round(100.0 * sum(ok = 0) / count(ok), 1) AS error_pct
+FROM tool_calls
+GROUP BY week, tool
+ORDER BY week DESC, errors DESC
+```
+
+Turns that ended with failing tests: the last test run of the turn had failures.
+
+```sql
+SELECT t.session_id, t.turn, t.prompt, x.failed, x.passed
+FROM (SELECT session_id, turn, failed, passed,
+    row_number() OVER (PARTITION BY session_id, turn ORDER BY ts DESC) AS r
+  FROM tests) x
+JOIN turns t USING (session_id, turn)
+WHERE x.r = 1 AND x.failed > 0
+ORDER BY t.started_at DESC
+```
+
+The most expensive turns, with the prompt that started each.
+
+```sql
+SELECT session_id, turn, prompt, llm_calls, tool_calls, round(cost_usd, 4) AS cost_usd
+FROM turns
+WHERE cost_usd IS NOT NULL
+ORDER BY cost_usd DESC
+LIMIT 10
+```
+
+The files changed most by sessions that failed. Here a failed session is one with a failure flag
+(a flag with no colon, such as `looping`); to use your labels instead, join `labels` on
+`session_id` with `value = 'fail'`.
+
+```sql
+SELECT f.path, count(DISTINCT f.session_id) AS sessions, count(*) AS changes
+FROM file_changes f
+JOIN sessions s ON s.id = f.session_id
+WHERE EXISTS (SELECT 1 FROM json_each(s.flags) WHERE instr(value, ':') = 0)
+GROUP BY f.path
+ORDER BY sessions DESC, changes DESC
+LIMIT 20
 ```

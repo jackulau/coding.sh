@@ -5,7 +5,11 @@
 // opened with SQLITE_OPEN_READONLY, and `PRAGMA query_only`. The query runs in a
 // child process so a runaway join can be killed at the timeout: node:sqlite has no
 // progress handler or interrupt.
+//
+// Before query_only goes on, the child creates the derived views (relations.ts) in the
+// connection's temp schema. The index file is not written; the views go with the connection.
 import { spawn } from "node:child_process";
+import { viewStatements } from "./relations.ts";
 
 /** Keywords that start a write, schema change or connection change. REPLACE is allowed as the replace() function. */
 const FORBIDDEN = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE", "DROP", "CREATE", "ALTER", "ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX"]);
@@ -129,6 +133,9 @@ process.stdin.on("end", () => {
     const job = JSON.parse(input);
     const db = new DatabaseSync(job.path, { readOnly: true });
     db.exec("PRAGMA busy_timeout = 2000");
+    db.exec("PRAGMA cache_size = -16000");
+    db.exec("PRAGMA temp_store = MEMORY");
+    for (const v of job.views) db.exec(v);
     db.exec("PRAGMA query_only = ON");
     const st = db.prepare(job.sql);
     const arrays = typeof st.setReturnArrays === "function";
@@ -150,6 +157,9 @@ process.stdin.on("end", () => {
 });
 `;
 
+/** The statements that create the derived views, for the child to run. */
+const VIEWS = viewStatements().map((v) => v.sql);
+
 /**
  * Runs a checked query against the SQLite file at `path`, read-only, in a child
  * process that is killed at the timeout (a worker thread stuck in one long native
@@ -157,6 +167,14 @@ process.stdin.on("end", () => {
  */
 export async function runSql(path: string, sql: string, o: SqlOptions): Promise<SqlResult> {
   checkReadOnlySql(sql);
+  return runUnchecked(path, sql, o);
+}
+
+/**
+ * runSql without the lexical check: the read-only connection and query_only still refuse writes.
+ * Tests use it to show those guards on their own.
+ */
+export function runUnchecked(path: string, sql: string, o: SqlOptions): Promise<SqlResult> {
   const child = spawn(process.execPath, ["--no-warnings", "--input-type=commonjs", "-e", CHILD], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   return new Promise<SqlResult>((resolve, reject) => {
     let out = "";
@@ -188,6 +206,6 @@ export async function runSql(path: string, sql: string, o: SqlOptions): Promise<
       }),
     );
     child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify({ path, sql, limit: o.limit }));
+    child.stdin.end(JSON.stringify({ path, sql, limit: o.limit, views: VIEWS }));
   });
 }
