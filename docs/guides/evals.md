@@ -1736,12 +1736,13 @@ costs nothing; changed text is labelled again.
 
 Each label carries a judge version: a hash of the label name, the categories and their definitions,
 the prompt, the system prompt, the provider, model and params. A run stores all its labels with the
-time it started, cached ones too. After the run, it counts the items in scope that still have a label from another
-version. In scope means the items `--where` matches at the grain, before `--sample`. When there are
-any, it says how many and prints the command that labels them again with this version: the same
-`--where`, categories, prompt, models and `--max-usd`, without `--sample`. `--json` adds
-`olderVersion` with `items` and `command`.
-[`judge agreement`](#labels-from-more-than-one-judge-version) counts only this run's labels until then.
+time it started, cached ones too. After the run, it counts the items in scope that still have a
+label from another version. In scope means the items `--where` matches at the grain, before
+`--sample`. When there are any, it says how many and prints the command that labels them again
+with this version: the same `--where`, categories, prompt, models and `--max-usd`, without
+`--sample`. `--json` adds `olderVersion` with `items` and `command`.
+[`judge agreement`](#labels-from-more-than-one-judge-version) counts only this run's labels until
+then.
 
 `--provider` picks `anthropic`, `openai`, `gateway`, `gemini` or `mock`. Without it, the first of
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AI_GATEWAY_API_KEY` and `GEMINI_API_KEY` that is set picks
