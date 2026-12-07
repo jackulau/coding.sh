@@ -578,6 +578,11 @@ copied labels still splits against a newer one. A case whose sides disagree on a
 of that label. With no labels on either side, there is no block. Each value's interval is not
 adjusted for the number of values.
 
+The MCP tool `experiment_compare` returns the same split as `labels`: one entry per label key, with
+each value's `paired`, `baseline`, `candidate`, `diff`, `lo` and `hi`, values with the most cases
+first. A label keeps at most `limit` values (default 10), and `moreValues` counts the rest. There is
+no `labels` when no case graded on both sides has a label.
+
 `dataset add --where` has no `--expected`: the last reply is not a valid `expected` for every
 grader (`next-action` needs a call spec, `numeric` a number). Set `expected` on the cases you keep
 instead.
@@ -603,6 +608,11 @@ and B, the bad cases fixed and the guards and controls that broke (`kinds` in `-
 passes on a side when more than half its graded trials pass. It warns, by name, about bad cases
 that still fail on B or already passed on A (they don't show the fix), guards that broke
 (regression) and controls that broke (overcorrection). Run the old version as A.
+
+The MCP tool `experiment_compare` returns the split as `kinds`: each kind's `paired`, `baseline`
+and `candidate`, and a count for each case list (`fixed`, `stillFailing` and `passedBefore` on bad,
+`broken` on guard and control), with at most `limit` of its ids (`fixedCases`, `brokenCases`, …).
+Those warnings are in its `warnings`. There is no `kinds` when no case graded on both sides has a kind.
 
 For tool evals, `coding.sh toolevals validate <target> --against <variant>` checks that each bad
 task fails on the variant it was written against ([Task kinds](../TOOL-EVALS.md#31-task-kinds-bad-guard-control)).

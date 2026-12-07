@@ -107,7 +107,9 @@ describe("tool evals against the coding.sh MCP server", () => {
     // sessions_list's facets taking score.<name>[@source] (an anyOf with a pattern) adds 64 bytes, 28 of it description.
     // judge_agreement and review_queues (the 29th and 30th: judge agreement --json, and review list with what is left, so an
     // agent can say whether a judge label holds up and how far the hand-labelling got) add about 2.3 KB, 0.55 KB of it descriptions.
-    assert.ok(s.surfaceBytes < 48_550, `surface is ${s.surfaceBytes} bytes`);
+    // experiment_compare's kinds and labels (exp compare's split by case kind and by label, so an agent sees which failure
+    // category a change fixed) add about 0.42 KB, 31 bytes of it description.
+    assert.ok(s.surfaceBytes < 48_970, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);
   });
