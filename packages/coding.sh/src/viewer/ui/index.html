@@ -1283,6 +1283,21 @@ a.wfg-bar:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
   .mx-controls { gap: 0.5rem 0.75rem; }
   .mx-table th, .mx-table td { padding: 0.45rem 0.6rem; }
 }
+/* compare: the split by case kind and by label. No total row, so the last row stays plain. */
+.cmp-split tbody tr:last-child > * { color: var(--text-2); }
+.cmp-split tbody td.up { color: var(--pass-ink); }
+.cmp-split tbody td.down, .cmp-split tbody td.fail { color: var(--fail-ink); }
+.cmp-split tbody td.warn { color: var(--warn-ink); }
+.cmp-split .cmp-ci { display: block; margin-top: 0.15rem; font-size: 11px; color: var(--text-muted); }
+.cmp-split .cmp-ci > span { white-space: nowrap; }
+.cmp-split-h { min-width: 0; overflow-wrap: anywhere; }
+.cmp-notes { display: grid; gap: 0.5rem; margin-top: 0.6rem; }
+/* A phone fits all five columns: a long value ends in an ellipsis (its title has the whole text) and the interval may take two lines. */
+@media (max-width: 640px) {
+  .cmp-split th, .cmp-split td { padding: 0.45rem 0.4rem; }
+  .cmp-split .mx-key { max-width: 6rem; }
+  .cmp-split .cmp-ci { white-space: normal; }
+}
 /* ---------- playground ---------- */
 .pg-slot:empty { display: none; }
 .pg-body { display: grid; gap: 1.1rem; min-width: 0; }
@@ -8379,6 +8394,76 @@ function powerText(w, c) {
   return m.charAt(0).toUpperCase() + m.slice(1) + (/[.!?]$/.test(m) ? "" : ".");
 }
 
+// ---- the comparison split by case kind and by case label (`kinds` and `labels` of /api/compare)
+/** A pass rate in tenths, or a dash for none. */
+function splitRate(x) { return Number.isFinite(x) ? pct1(x) : "—"; }
+/** B − A in points, or a dash for none. */
+function splitPts(x) { return Number.isFinite(x) ? signedPts(x) : "—"; }
+/** Values with the most paired cases first, then by value (byCount in src/datasets/labels.ts). */
+function byCount(values) {
+  return Object.entries(values || {}).sort((x, y) => y[1].paired - x[1].paired || (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+}
+function splitTable(caption, cols, rows) {
+  return h("div", { class: "panel mx-table-wrap" }, h("table", { class: "mx-table cmp-split" },
+    h("caption", { class: "sr-only" }, caption),
+    h("thead", null, h("tr", null, cols.map((c) => h("th", { scope: "col" }, c)))),
+    h("tbody", null, rows)));
+}
+/** What `exp compare` prints after the graders: the kinds line, then one block per label key. [] when the comparison has neither. */
+function compareSplits(c) {
+  const out = [];
+  if (c.kinds && Array.isArray(c.kinds.kinds) && c.kinds.kinds.length) out.push(...kindSplit(c.kinds));
+  for (const [key, values] of Object.entries(c.labels || {})) if (values && Object.keys(values).length) out.push(...labelSplit(key, values, c.cluster));
+  return out;
+}
+/** Each case kind's pass rate on both sides, the bad cases fixed and the guards and controls that broke, then the warnings. */
+function kindSplit(k) {
+  const rows = k.kinds.map((x) => {
+    const bad = x.kind === "bad";
+    const moved = bad ? (x.fixed || []).length : (x.broken || []).length;
+    const tone = bad ? ((x.stillFailing || []).length ? "warn" : undefined) : moved ? "fail" : undefined;
+    return h("tr", null,
+      h("th", { scope: "row" }, h("span", { class: "mx-key" }, x.kind)),
+      h("td", null, fmtNum(x.paired)),
+      h("td", null, splitRate(x.a)),
+      h("td", null, splitRate(x.b)),
+      h("td", { class: tone }, moved + "/" + x.paired + (bad ? " fixed" : " broke")));
+  });
+  // Broken guards and controls in red, the rest in amber, as the CLI colours them.
+  const notes = Array.isArray(k.notes) ? k.notes : [];
+  const red = notes.filter((n) => /^(regression|overcorrection)/.test(n));
+  const amber = notes.filter((n) => !red.includes(n));
+  return [
+    h("div", { class: "section-head" }, h("h2", null, "Case kinds"), h("span", { class: "meta" }, "paired cases per kind · fixed: failed in the baseline, passes in the candidate · broke: the reverse")),
+    splitTable("Pass rate per case kind, baseline and candidate", ["kind", "cases", "baseline", "candidate", "outcome"], rows),
+    red.length || amber.length ? h("div", { class: "cmp-notes" },
+      red.length ? h("div", { class: "alert", role: "note" }, red.map((n) => h("span", null, n))) : null,
+      amber.length ? h("div", { class: "alert warn", role: "note" }, amber.map((n) => h("span", null, n))) : null) : null,
+  ].filter(Boolean);
+}
+/** One case label: each value's paired cases, pass rate on both sides, and B − A over its 95% interval (one cell, so it fits a phone). */
+function labelSplit(key, values, cluster) {
+  const method = cluster && cluster.key ? "95% cluster bootstrap over " + cluster.key : "95% paired bootstrap";
+  const rows = byCount(values).map(([v, x]) => {
+    const d = x.diff || {};
+    const tone = d.lo > 0 ? "up" : d.hi < 0 ? "down" : undefined;
+    // The interval may wrap after "to" on a narrow screen, never inside a number.
+    const ci = Number.isFinite(d.mean) && Number.isFinite(d.lo) && Number.isFinite(d.hi)
+      ? h("span", { class: "cmp-ci" }, h("span", null, signedPts(d.lo).replace(" pts", "") + " to"), " ", h("span", null, signedPts(d.hi)))
+      : null;
+    return h("tr", null,
+      h("th", { scope: "row" }, h("span", { class: "mx-key" }, v === "" ? h("span", { class: "meta" }, "(empty)") : h("span", { class: "truncate", title: v }, v))),
+      h("td", null, fmtNum(x.paired)),
+      h("td", null, splitRate(x.a)),
+      h("td", null, splitRate(x.b)),
+      h("td", { class: tone }, splitPts(d.mean), ci));
+  });
+  return [
+    h("div", { class: "section-head" }, h("h2", { class: "cmp-split-h" }, "Label", h("span", { class: "meta h-sub" }, key)), h("span", { class: "meta" }, "paired cases per value · " + method)),
+    splitTable("Pass rate per value of label " + key + ", baseline and candidate", ["value", "cases", "baseline", "candidate", ["change", h("span", { class: "cmp-ci" }, "95% CI")]], rows),
+  ];
+}
+
 async function showCompare(seq, aId, bId) {
   const view = h("section", { class: "wrap view", "aria-label": "Compare experiments" });
   const keys = { scope: "experiment", actions: { back: () => { location.hash = "#/experiments"; } }, palette: [] };
@@ -8448,6 +8533,7 @@ async function showCompare(seq, aId, bId) {
           h("span", { class: "meta arm-sub fact-line", title: "Pairs where both runs got a score; errored or ungraded runs drop out" }, h("span", null, plural(g.n, "scored pair")), h("span", null, signedPts(g.diff.mean)), h("span", null, "95% CI " + signedPts(g.diff.lo).replace(" pts", "") + " to " + signedPts(g.diff.hi))));
       }), h("div", { class: "arm arm-axis", "aria-hidden": "true" }, h("span"), h("div", { class: "ci-axis meta" }, h("span", null, signedPts(-gspan)), h("span", null, "0"), h("span", null, signedPts(gspan))), h("span")))));
   }
+  view.append(...compareSplits(c));
 
   // ---- per-case table: regressions first, then improvements, then unchanged.
   const byCase = (d) => {

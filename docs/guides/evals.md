@@ -584,6 +584,11 @@ passes on a side when more than half its graded trials pass. It warns, by name, 
 that still fail on B or already passed on A (they don't show the fix), guards that broke
 (regression) and controls that broke (overcorrection). Run the old version as A.
 
+In the viewer, the compare page shows the kind and label splits between the graders and the cases.
+The Case kinds table gives each kind's pass rate on the baseline and the candidate and how many
+were fixed or broke, with the warnings under it. Each label gets a table, values with the most
+cases first, and each value's B − A has its paired bootstrap interval below it.
+
 For tool evals, `coding.sh toolevals validate <target> --against <variant>` checks that each bad
 task fails on the variant it was written against ([Task kinds](../TOOL-EVALS.md#31-task-kinds-bad-guard-control)).
 

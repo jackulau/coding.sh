@@ -8,6 +8,7 @@ import { after, before, describe, test } from "node:test";
 import { runBench } from "../../src/bench/run.ts";
 import { runsDir } from "../../src/bench/store.ts";
 import type { AgentEvent, SessionFilter } from "../../src/core/types.ts";
+import type { CaseRun } from "../../src/datasets/types.ts";
 import { startViewer, type Viewer } from "../../src/viewer/server.ts";
 import { cleanup as benchCleanup, day, project } from "../bench/helpers.ts";
 import { findChrome, launchBrowser, type Browser, type Page } from "./browser.ts";
@@ -662,6 +663,17 @@ describe("viewer UI: timeline, inspector and compare", { skip: chrome ? false : 
   // Two checkpoints' SHA-256s: any 64 hex characters.
   const SHA_BASE = "ab12".repeat(16);
   const SHA_EDIT = "cd34".repeat(16);
+  // Case labels come from judge output: a value and a key with markup must render as text.
+  const XSS = `<img src=x onerror="window.__splitXss=1">`;
+  const RESOLVED = "resolved@<i>human</i>";
+  const SPLIT_KIND = ["bad", "bad", "guard", "control"] as const;
+  const SPLIT_LABELS: Record<string, string>[] = [
+    { "failure@judge": "tool-error", [RESOLVED]: "false" },
+    { "failure@judge": "tool-error" },
+    { "failure@judge": XSS },
+    { "failure@judge": "outage", [RESOLVED]: "true" },
+    { [RESOLVED]: "true" },
+  ];
   const STEPS = "document.querySelectorAll('#steps .st')";
   const selected = "document.querySelector('#steps .st[aria-selected=true]')";
   const stepWhere = (re: string) => `[...${STEPS}].find((t) => new RegExp(${JSON.stringify(re)}).test(t.querySelector('.lbl').textContent))`;
@@ -716,9 +728,23 @@ describe("viewer UI: timeline, inspector and compare", { skip: chrome ? false : 
       experimentResult("exp-w-edit", { name: "edited", metadata: { weights: { sha256: SHA_EDIT } } }),
       experimentResult("exp-w-twin", { name: "twin", metadata: { weights: { sha256: SHA_BASE } } }),
     ];
+    // Cases with a kind and labels (exp run copies them onto each run). Reached by id only.
+    const split = (id: string, pass: boolean[]) => {
+      const runs = pass.map((p, i) => {
+        const run: CaseRun = {
+          caseId: `c${i + 1}`, trial: 1, output: p ? "ok" : "no", latencyMs: 100, pass: p, startedAt: T0,
+          grades: [{ graderId: "exact", result: { score: p ? 1 : 0, pass: p } }],
+        };
+        if (SPLIT_KIND[i]) run.kind = SPLIT_KIND[i];
+        if (SPLIT_LABELS[i]) run.labels = SPLIT_LABELS[i];
+        return run;
+      });
+      return experimentResult(id, { name: id, runs });
+    };
+    const splits = [split("exp-l-base", [false, false, true, true, true]), split("exp-l-cand", [true, false, false, true, true])];
     v = await startViewer({
       index, blobs: new FakeBlobs(), port: 0, updateStatus: async () => ({ disabled: "test" }) as any,
-      experiments: { listExperiments: async () => exps, getExperiment: async (id) => [...exps, ...stamped].find((e) => e.id === id) },
+      experiments: { listExperiments: async () => exps, getExperiment: async (id) => [...exps, ...stamped, ...splits].find((e) => e.id === id) },
     });
     browser = await launchBrowser(chrome!);
   });
@@ -726,9 +752,9 @@ describe("viewer UI: timeline, inspector and compare", { skip: chrome ? false : 
     await browser?.close();
     await v?.close();
   });
-  async function open(hash: string, width = 1280) {
+  async function open(hash: string, width = 1280, mobile = false) {
     page = await browser.newPage();
-    await page.viewport(width, 900);
+    await page.viewport(width, mobile ? 844 : 900, mobile);
     await page.goto(v.url);
     await page.waitFor("document.querySelector('[role=listbox], .panel.empty:not([aria-busy])')", "sessions list");
     if (hash !== "#/") await page.eval(`location.hash = ${JSON.stringify(hash)}`);
@@ -945,6 +971,94 @@ describe("viewer UI: timeline, inspector and compare", { skip: chrome ? false : 
       await page.eval(`location.hash = "#/experiments/exp-base"`);
       await page.waitFor("document.querySelector('.exp-top h1')?.getAttribute('title') === 'exp-base'", "an unstamped experiment page");
       assert.equal(await page.eval("document.querySelector('.exp-top .fact-line .weights')"), null);
+    } finally {
+      await page.close();
+    }
+  });
+
+  // Each split table: its heading, the label key, the note on the interval, the columns, and per row its cells (as shown, so a
+  // change and its interval read as two lines) and the tone of the outcome or change cell.
+  const SPLITS = `[...document.querySelectorAll('.cmp-split')].map((t) => {
+    const head = t.closest('.panel').previousElementSibling;
+    return {
+      h2: head.querySelector('h2').firstChild.textContent,
+      key: head.querySelector('h2 .h-sub')?.textContent ?? null,
+      meta: head.querySelector(':scope > .meta').textContent,
+      cols: [...t.querySelectorAll('thead th')].map((e) => e.innerText),
+      rows: [...t.querySelectorAll('tbody tr')].map((r) => [...r.children].map((c) => c.innerText)),
+      tones: [...t.querySelectorAll('tbody tr')].map((r) => r.children[4].className),
+    };
+  })`;
+
+  test("compare: the split by case kind and one table per label, values with the most cases first; markup in a label renders as text", async () => {
+    await open("#/experiments/exp-l-base/vs/exp-l-cand");
+    try {
+      await page.waitFor("document.querySelectorAll('.cmp-split').length === 3 && document.querySelector('.cmp-table')", "kind and label tables");
+      const [kinds, failure, resolved] = await page.eval(SPLITS);
+      assert.deepEqual(kinds, {
+        h2: "Case kinds", key: null,
+        meta: "paired cases per kind · fixed: failed in the baseline, passes in the candidate · broke: the reverse",
+        cols: ["kind", "cases", "baseline", "candidate", "outcome"],
+        rows: [["bad", "2", "0.0%", "50.0%", "1/2 fixed"], ["guard", "1", "100.0%", "0.0%", "1/1 broke"], ["control", "1", "100.0%", "100.0%", "0/1 broke"]],
+        tones: ["warn", "fail", ""],
+      });
+      const notes = await page.eval("[...document.querySelectorAll('.cmp-notes .alert')].map((a) => [a.className, [...a.children].map((s) => s.textContent)])");
+      assert.deepEqual(notes, [
+        ["alert", ["regression: 1 guard case(s) passed on A and fail on B: c3"]],
+        ["alert warn", ["1 of 2 bad case(s) still fail on B: c2"]],
+      ]);
+      const cols = ["value", "cases", "baseline", "candidate", "change\n95% CI"];
+      // tool-error has two cases, so it leads although it sorts last; one-case values follow by value.
+      assert.deepEqual(failure, {
+        h2: "Label", key: "failure@judge", meta: "paired cases per value · 95% paired bootstrap", cols,
+        rows: [
+          ["tool-error", "2", "0.0%", "50.0%", "+50 pts\n0 to +100 pts"],
+          [XSS, "1", "100.0%", "0.0%", "−100 pts\n−100 to −100 pts"],
+          ["outage", "1", "100.0%", "100.0%", "0 pts\n0 to 0 pts"],
+        ],
+        tones: ["", "down", ""],
+      });
+      assert.deepEqual(resolved, {
+        h2: "Label", key: RESOLVED, meta: "paired cases per value · 95% paired bootstrap", cols,
+        rows: [["true", "2", "100.0%", "100.0%", "0 pts\n0 to 0 pts"], ["false", "1", "0.0%", "100.0%", "+100 pts\n+100 to +100 pts"]],
+        tones: ["", "up"],
+      });
+      assert.equal(await page.eval("document.querySelectorAll('main img, main h2 i').length"), 0, "no element made from a label");
+      assert.equal(await page.eval("window.__splitXss"), undefined);
+      assert.equal(await page.eval("document.querySelector('.cmp-split [title]')?.title"), "tool-error", "a value carries its whole text as a title");
+      // The splits sit between the verdict and the cases, as exp compare prints them before its case lists.
+      assert.ok(await page.eval("!!(document.querySelector('.verdict').compareDocumentPosition(document.querySelector('.cmp-split')) & Node.DOCUMENT_POSITION_FOLLOWING) && !!(document.querySelector('.cmp-split').compareDocumentPosition(document.querySelector('.cmp-table')) & Node.DOCUMENT_POSITION_FOLLOWING)"));
+
+      // A comparison clustered by a case field says so; an interval with no number is a dash.
+      const clustered: string = await page.eval(`compareSplits({ cluster: { key: "repo", clusters: 3, missing: 0 }, labels: { "k@s": { v: { paired: 1, a: 1, b: 1, diff: { mean: NaN, lo: NaN, hi: NaN } } } } }).map((e) => e.textContent).join(" | ")`);
+      assert.match(clustered, /paired cases per value · 95% cluster bootstrap over repo/);
+      assert.match(clustered, /v1100\.0%100\.0%—$/);
+
+      // Without kinds or labels there is no such section.
+      await page.eval(`location.hash = "#/experiments/exp-base/vs/exp-cand"`);
+      await page.waitFor("document.querySelector('.vs .side.a a.pct')?.getAttribute('href') === '#/experiments/exp-base' && document.querySelector('.cmp-table')", "a comparison without kinds or labels");
+      assert.deepEqual(await page.eval("[document.querySelectorAll('.cmp-split, .cmp-notes').length, [...document.querySelectorAll('main h2')].map((e) => e.textContent)]"), [0, ["Graders", "Cases"]]);
+      assert.deepEqual(await page.eval("compareSplits({ labels: {}, kinds: { kinds: [], notes: [] } })"), [], "empty splits add nothing");
+    } finally {
+      await page.close();
+    }
+  });
+
+  test("compare: at 390px the kind and label tables fit without scrolling sideways", async () => {
+    await open("#/experiments/exp-l-base/vs/exp-l-cand", 390, true);
+    try {
+      await page.waitFor("document.querySelectorAll('.cmp-split').length === 3 && document.querySelector('.cmp-table')", "kind and label tables");
+      const [sw, wraps] = await page.eval("[document.documentElement.scrollWidth, [...document.querySelectorAll('.cmp-split')].map((t) => { const w = t.parentElement; return [w.scrollWidth, w.clientWidth, w.getBoundingClientRect().right]; })]");
+      assert.ok(sw <= 390, `page is ${sw}px wide on a 390px screen`);
+      for (const [scroll, client, right] of wraps) {
+        assert.ok(scroll <= client + 1, `a split table needs ${scroll}px in ${client}px`);
+        assert.ok(right <= 391, `a split table ends at ${right}px`);
+      }
+      // The long value is cut to fit, and its title keeps the whole text.
+      const cut = `[...document.querySelectorAll('.cmp-split tbody th .truncate')].find((e) => e.title === ${JSON.stringify(XSS)})`;
+      assert.ok(await page.eval(`${cut}.scrollWidth > ${cut}.clientWidth`), "the long value ends in an ellipsis");
+      // The interval sits under its change and may wrap after "to", never inside a number.
+      assert.deepEqual(await page.eval("[...document.querySelectorAll('.cmp-split .cmp-ci > span')].map((s) => s.getClientRects().length).filter((n) => n !== 1)"), []);
     } finally {
       await page.close();
     }
