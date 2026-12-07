@@ -1,7 +1,8 @@
-// The derived relations every `coding.sh sql` query can read: tool_calls, llm_calls, turns,
-// file_changes, tests and subagents. Each is a TEMP VIEW over `events` that the query child
-// creates before it turns query_only on, so nothing is written to the index and no migration
-// is needed. The views live in the connection's temp schema and go away with it.
+// The derived relations every `coding.sh sql` query can read: session_state, tool_calls, llm_calls,
+// turns, file_changes, tests and subagents. Each is a TEMP VIEW over `events` (session_state reads
+// `sessions` too) that the query child creates before it turns query_only on, so nothing is written
+// to the index and no migration is needed. The views live in the connection's temp schema and go
+// away with it.
 //
 // Turns are numbered by the person's prompts, as core/turn-stats.ts counts them (wait-stats.ts
 // promptBy "person"): a user.message on the session's own thread (not a subagent's prompt
@@ -317,6 +318,35 @@ FROM (SELECT session_id, sid,
   WINDOW p AS (PARTITION BY session_id, sid)) x
 WHERE row = 1`;
 
+// One row per session: its sessions row and a few of its events, each a correlated subquery on
+// `sessions s`, so a filter on session_id looks up one sessions row. No window, no GROUP BY, no git:
+// a value the capture did not store is NULL. The start record is sessions.repo. The end record is
+// the repo state on the session's last session.end that carries one, which `coding.sh run` writes;
+// a hook session has none, and its end snapshot (sessions.end_snapshot, taken at ingest) is a
+// commit id with no head or partial flag.
+//
+// Each subquery reads one kind of the session's events. With one kind, events_kind_ts (kind, ts,
+// session_id) serves the filter and the order too, and SQLite can pick it, which walks that kind
+// across every session: INDEXED BY keeps each read to the session's own events.
+const OWN_EVENTS = "events e INDEXED BY events_session_ts WHERE e.session_id = s.id";
+/** A value of the end record of session `s`, read from event `e`; NULL when there is none. */
+const endRecord = (x: string): string =>
+  `(SELECT ${x} FROM ${OWN_EVENTS} AND e.kind = 'session.end' AND e.repo IS NOT NULL ORDER BY e.ts DESC, e.id DESC LIMIT 1)`;
+/** A value of the last test.result of session `s` (a row of tests), read from event `e`. */
+const lastTest = (x: string): string => `(SELECT ${x} FROM ${OWN_EVENTS} AND e.kind = 'test.result' ORDER BY e.ts DESC, e.id DESC LIMIT 1)`;
+const REPO_ROOT = `coalesce(s.repo_root, ${endRecord("json_extract(e.repo, '$.root')")})`;
+const SESSION_STATE = `SELECT s.id, s.agent, ${REPO_ROOT},
+  coalesce(json_extract(s.repo, '$.branch'), ${endRecord("json_extract(e.repo, '$.branch')")}),
+  nullif(json_extract(s.repo, '$.head'), ''), json_extract(s.repo, '$.snapshot'),
+  CASE WHEN s.repo IS NOT NULL THEN json_extract(s.repo, '$.snapshot') IS NULL OR json_extract(s.repo, '$.partial') IS 1 END,
+  nullif(${endRecord("json_extract(e.repo, '$.head')")}, ''), s.end_snapshot,
+  CASE WHEN s.end_snapshot IS NULL THEN CASE WHEN ${REPO_ROOT} IS NOT NULL THEN 1 END
+    ELSE ${endRecord("CASE WHEN json_extract(e.repo, '$.snapshot') IS s.end_snapshot THEN json_extract(e.repo, '$.partial') IS 1 END")} END,
+  ${lastTest("CASE WHEN json_extract(e.payload, '$.failed') > 0 THEN 'failed' WHEN json_extract(e.payload, '$.passed') > 0 THEN 'passed' END")},
+  ${lastTest("e.ts")},
+  (SELECT nullif(count(DISTINCT nullif(json_extract(e.payload, '$.path'), '')), 0) FROM ${OWN_EVENTS} AND e.kind = 'file.change')
+FROM sessions s`;
+
 const SESSION_ID: RelationColumn = { name: "session_id", type: "TEXT", desc: "The session (sessions.id)" };
 const TURN: RelationColumn = { name: "turn", type: "INTEGER", desc: "Turn number in the session, from 1 (turns.turn)" };
 const SUBAGENT_ID: RelationColumn = {
@@ -327,6 +357,28 @@ const SUBAGENT_ID: RelationColumn = {
 
 /** The derived relations, in the order `--schema` and the docs list them. */
 export const DERIVED: readonly DerivedRelation[] = [
+  {
+    name: "session_state",
+    grain: "One row per session: the repo state it started and ended on, its last test run and how many files it changed",
+    keys: ["session_id"],
+    joins: ["sessions on session_state.session_id = sessions.id", "turns, tests, file_changes on session_id"],
+    columns: [
+      SESSION_ID,
+      { name: "agent", type: "TEXT", desc: "Agent (sessions.agent)" },
+      { name: "repo_root", type: "TEXT", desc: "Repo root: sessions.repo_root, else the end record's root" },
+      { name: "branch", type: "TEXT", desc: "Branch in the start record, else in the end record" },
+      { name: "start_head", type: "TEXT", desc: "HEAD commit in the start record (sessions.repo); NULL when unknown or on an unborn branch" },
+      { name: "start_snapshot", type: "TEXT", desc: "Working-tree snapshot commit in the start record; NULL for a HEAD-only start (hooks, backfill)" },
+      { name: "start_partial", type: "INTEGER", desc: "1 when the start record has no snapshot or a partial one (tracked files only), else 0; NULL with no start record" },
+      { name: "end_head", type: "TEXT", desc: "HEAD commit in the end record (the last session.end that carries a repo state; coding.sh run writes it)" },
+      { name: "end_snapshot", type: "TEXT", desc: "Working-tree snapshot commit at the end (sessions.end_snapshot)" },
+      { name: "end_partial", type: "INTEGER", desc: "1 when end_snapshot is missing or partial, 0 when it is whole; NULL with no repo, or when ingest took the end snapshot" },
+      { name: "last_test_status", type: "TEXT", desc: "failed or passed, from the session's last row of tests; NULL with no test run, or one with no counts" },
+      { name: "last_test_ts", type: "INTEGER", desc: "Time of the session's last row of tests" },
+      { name: "files_changed", type: "INTEGER", desc: "Distinct non-empty paths in the session's rows of file_changes; NULL when there are none" },
+    ],
+    select: SESSION_STATE,
+  },
   {
     name: "turns",
     grain: "One row per turn: a person's prompt and everything until the next one",
@@ -466,7 +518,7 @@ export const DERIVED: readonly DerivedRelation[] = [
 
 /** The statements that create the derived views, in dependency order (turns reads llm_calls and tool_calls). */
 export function viewStatements(): { name: string; sql: string }[] {
-  const order = ["llm_calls", "tool_calls", "turns", "file_changes", "tests", "subagents"];
+  const order = ["session_state", "llm_calls", "tool_calls", "turns", "file_changes", "tests", "subagents"];
   return order.map((name) => {
     const r = DERIVED.find((d) => d.name === name)!;
     return { name, sql: `CREATE TEMP VIEW ${r.name}(${r.columns.map((c) => c.name).join(", ")}) AS ${r.select}` };

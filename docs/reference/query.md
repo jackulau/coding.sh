@@ -434,8 +434,8 @@ The index is opened read-only, with `PRAGMA query_only` on. `sql` reads only the
 with a Postgres or ClickHouse store, use `coding.sh export` or the database's own client.
 
 Besides the [tables](#tables), every query can read the [derived views](#derived-views):
-`turns`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents`. They are built from
-`events` for each query and are not stored in the index.
+`session_state`, `turns`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents`.
+They are built from `sessions` and `events` for each query and are not stored in the index.
 
 ## `coding.sh export`
 
@@ -723,9 +723,9 @@ coding.sh sql --schema
 
 ## Derived views
 
-Every `coding.sh sql` query can also read six views built from `events`. Each is a temporary view
-on the query's own connection: nothing is written to the index, and they are read-only like the
-tables. `coding.sh sql --schema` lists them with their columns.
+Every `coding.sh sql` query can also read seven views built from `sessions` and `events`. Each is
+a temporary view on the query's own connection: nothing is written to the index, and they are
+read-only like the tables. `coding.sh sql --schema` lists them with their columns.
 
 They join in a chain, from a session down to what one tool call did:
 
@@ -733,6 +733,7 @@ They join in a chain, from a session down to what one tool call did:
 sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
 ```
 
+- `session_state` has one row per session, and `session_state.session_id` is `sessions.id`.
 - `turns.session_id` is `sessions.id`.
 - `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents` join `turns` on
   `(session_id, turn)`.
@@ -743,6 +744,7 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
 
 | View | One row per | Keys |
 |---|---|---|
+| `session_state` | Session: the repo state it started and ended on, its last test run and how many files it changed | `session_id` |
 | `turns` | Turn: a person's prompt and everything until the next one | `session_id`, `turn` |
 | `llm_calls` | Model call: an `llm.call` event, each call once | `event_id` |
 | `tool_calls` | Tool call: its `tool.start` and `tool.end` paired on the tool use id | `session_id`, `tool_use_id` |
@@ -792,8 +794,48 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
 
 A filter on `session_id`, with `=` or an `IN` list of ids, reads only those sessions' events
 through `events_session_ts`. A query over the whole store reads every event of the kinds a view
-needs through `events_kind_ts`, and `turns` reads every event. On a large store, give such a
-query more time with `--timeout`.
+needs through `events_kind_ts`, and `turns` reads every event. `session_state` reads each
+session's own events through `events_session_ts` either way. On a large store, give such a query
+more time with `--timeout`.
+
+### `session_state`
+
+One row per session: the repo state it started and ended on, its last test run and how many files it changed. Keys: `session_id`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `session_id` | TEXT | The session (sessions.id) |
+| `agent` | TEXT | Agent (sessions.agent) |
+| `repo_root` | TEXT | Repo root: sessions.repo_root, else the end record's root |
+| `branch` | TEXT | Branch in the start record, else in the end record |
+| `start_head` | TEXT | HEAD commit in the start record (sessions.repo); NULL when unknown or on an unborn branch |
+| `start_snapshot` | TEXT | Working-tree snapshot commit in the start record; NULL for a HEAD-only start (hooks, backfill) |
+| `start_partial` | INTEGER | 1 when the start record has no snapshot or a partial one (tracked files only), else 0; NULL with no start record |
+| `end_head` | TEXT | HEAD commit in the end record (the last session.end that carries a repo state; coding.sh run writes it) |
+| `end_snapshot` | TEXT | Working-tree snapshot commit at the end (sessions.end_snapshot) |
+| `end_partial` | INTEGER | 1 when end_snapshot is missing or partial, 0 when it is whole; NULL with no repo, or when ingest took the end snapshot |
+| `last_test_status` | TEXT | failed or passed, from the session's last row of tests; NULL with no test run, or one with no counts |
+| `last_test_ts` | INTEGER | Time of the session's last row of tests |
+| `files_changed` | INTEGER | Distinct non-empty paths in the session's rows of file_changes; NULL when there are none |
+
+The view reads what the index stores and runs no git. A value the capture did not store is NULL,
+not 0 or an empty string.
+
+- The start record is `sessions.repo`. `coding.sh run` snapshots the working tree when the session
+  starts. Hook and backfill sessions get a start state at ingest with HEAD and branch only, so
+  `start_snapshot` is NULL and `start_partial` is 1.
+- The end record is the repo state on the session's last `session.end` that carries one. Only
+  `coding.sh run` writes it.
+- For a hook session, `end_snapshot` is the snapshot ingest took when it last read a live turn end
+  or session end. Ingest keeps only the commit, so `end_head` and `end_partial` are NULL.
+- `end_partial` is 1 when the session has a repo and no end snapshot: it is still running, the
+  snapshot failed, or ingest skipped it.
+- The index stores no dirty flag. `coding.sh show` lists what changed between the start state and
+  `end_snapshot`.
+- `last_test_status` is `failed` when the last run failed any test, and `passed` when it passed
+  some and failed none. The last run is the latest by time, then by event id.
+- `files_changed` counts paths as the capture recorded them. `stats.filesChanged` resolves them
+  against the working directory and also counts files a shell call wrote, so the two can differ.
 
 ### `turns`
 
