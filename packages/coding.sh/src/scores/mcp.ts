@@ -1,20 +1,24 @@
 // MCP tools for typed scores: score_list reads, score_add writes one score
 // through the same checks as the CLI and /api/scores, and score_add_batch
-// writes up to 100 with those checks, all or none.
+// writes up to 100 with those checks, all or none. review_queues reads the
+// review queues (coding.sh review list) with how many items are left in each.
 import type { Context } from "../core/context.ts";
 import { AmbiguousRef, findSessionRef } from "../core/session-ref.ts";
 import type { IndexStore, Score, ScoreFilter, Session } from "../core/types.ts";
 import { parseSince } from "../cli/args.ts";
 import { noSessionsHint } from "../cli/first-session.ts";
+import { cliCommand } from "../cli/next-steps.ts";
 import { clip, iso } from "../mcp/data.ts";
 import type { ToolCtx } from "../mcp/tools.ts";
 import { ToolError, type ToolDef } from "../mcp/protocol.ts";
+import { listQueues, ReviewError } from "./review.ts";
 import { addScore, listScores, SCORE_SOURCES, SCORE_TARGETS, ScoreError, whoami } from "./scores.ts";
 
 type Obj = Record<string, unknown>;
 
 const S = { type: "string" };
 const B = { type: "boolean" };
+const I = { type: "integer" };
 // Outputs name the fields worth knowing; scores carry the rest (comment, by, ts, ...).
 const SCORE_OUT = { type: "object", properties: { id: S, target: S, targetId: S, name: S, value: {}, source: S }, required: ["id", "name", "value"] };
 const TARGET = { type: "string", enum: SCORE_TARGETS, description: "Default session." };
@@ -40,6 +44,12 @@ const SCORE_ADD_OUT = { type: "object", properties: { score: SCORE_OUT, created:
 const MAX_BATCH = 100;
 
 const toolError = (e: unknown): unknown => (e instanceof ScoreError ? new ToolError(e.message) : e);
+
+const QUEUE_OUT = {
+  type: "object",
+  properties: { queue: S, config: S, configs: { type: "array", items: S }, where: S, createdAt: S, total: I, done: I, skipped: I, left: I, next: S },
+  required: ["queue", "config", "total", "done", "left"],
+};
 
 /**
  * A session reference as the CLI and the other MCP tools read it (core/session-ref.ts): an id, a
@@ -179,6 +189,40 @@ export function scoreTools(): ToolDef<ToolCtx>[] {
         else await write();
         // A later score in the batch with the same id replaced an earlier one: report what was stored.
         return { items: items.map((r) => ({ ...r, score: pending.get(r.score.id) ?? r.score })) };
+      },
+    },
+    {
+      name: "review_queues",
+      title: "Review queues",
+      description: "Review queues (review list) newest first, with total, done, skipped and left. A done item is a human score named after the queue's config, the labels judge_agreement compares a judge with.",
+      inputSchema: {
+        type: "object",
+        properties: { limit: { type: "integer", minimum: 1, maximum: 200, default: 50, description: "Max rows." } },
+        additionalProperties: false,
+      },
+      outputSchema: { type: "object", properties: { items: { type: "array", items: QUEUE_OUT }, more: I }, required: ["items"] },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      async run(a: Obj, c: ToolCtx) {
+        const ctx = await c.store();
+        const limit = typeof a.limit === "number" ? Math.min(200, Math.max(1, Math.floor(a.limit))) : 50;
+        let queues: Awaited<ReturnType<typeof listQueues>>;
+        try {
+          queues = await listQueues(ctx.index);
+        } catch (e) {
+          // The CLI's `review list` exits 1 with reason unsupported_store here.
+          if (e instanceof ReviewError && e.reason === "no_review") throw new ToolError(e.message, { reason: "unsupported_store" });
+          throw e;
+        }
+        queues.sort((x, y) => y.createdAt - x.createdAt || (x.queue < y.queue ? -1 : 1));
+        const items = queues.slice(0, limit).map((q) => {
+          const left = Math.max(0, q.total - q.done - q.skipped);
+          const row: Obj = { queue: q.queue, config: q.config };
+          if (q.configs) row.configs = q.configs;
+          Object.assign(row, { where: q.where, createdAt: iso(q.createdAt), total: q.total, done: q.done, skipped: q.skipped, left });
+          if (left) row.next = cliCommand(ctx.env, ["review", "next", q.queue]);
+          return row;
+        });
+        return queues.length > limit ? { items, more: queues.length - limit } : { items };
       },
     },
   ];
