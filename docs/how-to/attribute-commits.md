@@ -163,3 +163,5 @@ as code text.
 - [Find and read runs](https://coding.sh/docs/explore): read the session that wrote a commit.
 - [coding.sh blame](https://coding.sh/docs/cli/blame): every option.
 - [Track cost and tokens](https://coding.sh/docs/cost): what each session cost.
+- [Trace analytics by workload](trace-analytics-by-workload.md): which session changed each file,
+  and what redaction replaced.

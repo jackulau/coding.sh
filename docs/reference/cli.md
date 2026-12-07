@@ -1385,7 +1385,7 @@ coding.sh sql --schema
 ```
 
 - Read-only: the index is opened read-only with query_only on, and only one SELECT or WITH statement is accepted. INSERT, UPDATE, DELETE, ATTACH, PRAGMA statements and a second statement exit 2.
-- Derived views, built from events for each query: turns, steps, llm_calls, tool_calls, file_changes, tests and subagents. They join on (session_id, turn); a step is one model call and the tool calls it asked for. coding.sh sql --schema lists their columns and keys.
+- Derived views, built from sessions and events for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn), and a step is one model call and the tool calls it asked for. coding.sh sql --schema lists their columns and keys.
 - Postgres and ClickHouse stores are not supported here: use coding.sh export, or the database's own client.
 - Tables, views and worked queries: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').
 
@@ -1428,7 +1428,7 @@ coding.sh export events --where 'agent:codex tool.errors>0' > events.jsonl
 coding.sh export labels --format csv
 coding.sh export scores --name helpfulness --source judge --format csv --out scores.csv
 coding.sh export --evidence traces/ --where 'flag:repeated-tool-failure' --limit 20
-coding.sh export trajectories --where 'tests.failed=0 tool.errors=0' > trajectories.jsonl
+coding.sh export trajectories --where 'tests.failed:0 tool.errors:0' > trajectories.jsonl
 coding.sh export trajectories --format openai --sample 200 --seed 1 --out train/
 ```
 

@@ -6,6 +6,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, wri
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { INTERRUPT_PROMPT } from "../../src/adapters/_shared/claude-transcript.ts";
+import { aiderAdapter } from "../../src/adapters/more/aider.ts";
 import { devinAdapter } from "../../src/adapters/more/devin.ts";
 import { buildSession, DELEGATED_NOTICE, isSyntheticPrompt } from "../../src/core/sessions.ts";
 import { toAtif, type AtifTrajectory } from "../../src/eval/atif.ts";
@@ -472,7 +473,7 @@ describe("derived views on hand-written edge cases", () => {
       relations: { name: string; type: string; derived: boolean; grain?: string; keys?: string[]; joins?: string[]; columns: { name: string; type: string; desc?: string }[] }[];
     };
     const names = relations.map((r) => r.name);
-    assert.deepEqual(names.slice(0, 9), ["sessions", "turns", "steps", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"]);
+    assert.deepEqual(names.slice(0, 10), ["sessions", "session_state", "turns", "steps", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"]);
     for (const r of relations) {
       assert.ok(r.grain, `${r.name} has a grain`);
       assert.ok(r.keys?.length, `${r.name} has keys`);
@@ -938,6 +939,147 @@ describe("derived views over Devin's hooks and OTLP logs", () => {
       assert.equal(fold, 1, sid);
       assert.deepEqual(got, [{ turn: 1, source: null }], sid);
     }
+  });
+});
+
+describe("session_state", () => {
+  // The real `coding.sh run` capture of aider (an end record, no start record), and hand-written
+  // sessions for the other shapes. Sessions built from events take their repo, repo root and end
+  // snapshot from the fold, as ingest stores them.
+  let env: TmpEnv;
+  let db = "";
+  const AIDER = "dc414b34-35cb-4b6a-bda2-7f5c5fa79a9f";
+  const RUN = "run";
+  const BARE = "bare";
+  const HOOK = "hook";
+  const FAILED = "end-snapshot-failed";
+  const ENDS = "two-ends";
+  const TESTS = "tests";
+  const COUNTLESS = "countless";
+  const START = { root: "/work/demo", head: "aaa", branch: "main", snapshot: "s1" };
+  const nulls = { start_head: null, start_snapshot: null, start_partial: null, end_head: null, end_snapshot: null, end_partial: null, last_test_status: null, last_test_ts: null, files_changed: null };
+  const at = (ms: number) => T0 + ms;
+  /** An event of `sid` named `<sid>-<name>`, at T0 + ms: in one millisecond, ids order by name. */
+  const ev = (sid: string, name: string, ms: number, kind: AgentEvent["kind"], payload: Record<string, unknown> = {}, over: Partial<AgentEvent> = {}): AgentEvent =>
+    event(sid, 0, { id: `${sid}-${name}`, ts: at(ms), kind, payload, ...over });
+  const state = async (sid: string) => (await rows(db, `SELECT * FROM session_state WHERE session_id = '${sid}'`))[0];
+
+  before(async () => {
+    env = tmpEnv();
+    const { ctx } = testCtx();
+    const aider: AgentEvent[] = [];
+    for (const line of loadSpool("wrapper/real/aider.spool.jsonl")) aider.push(...(await aiderAdapter.normalize({ ...line, agent: "aider" }, ctx)));
+    const built: Record<string, AgentEvent[]> = {
+      [RUN]: [
+        ev(RUN, "a", 0, "session.start", {}, { repo: START }),
+        ev(RUN, "b", 100, "user.message", { text: "fix it" }),
+        ev(RUN, "c", 200, "test.result", { runner: "vitest", passed: 3, failed: 1 }),
+        ev(RUN, "d", 300, "file.change", { path: "a.ts", op: "modify" }),
+        ev(RUN, "e", 400, "file.change", { path: "a.ts", op: "modify" }),
+        ev(RUN, "f", 500, "file.change", { path: "b.ts", op: "add" }),
+        ev(RUN, "g", 600, "test.result", { runner: "vitest", passed: 4, failed: 0 }),
+        ev(RUN, "h", 700, "session.end", {}, { repo: { root: "/work/demo", head: "bbb", branch: "main", snapshot: "s2", partial: true } }),
+      ],
+      // The wrapper's end snapshot failed: its end record has a HEAD and no snapshot.
+      [FAILED]: [
+        ev(FAILED, "a", 0, "session.start", {}, { repo: START }),
+        ev(FAILED, "b", 900, "session.end", {}, { repo: { root: "/work/demo", head: "ccc", branch: "main" } }),
+      ],
+      // A resumed run: the last session.end that carries a repo state is the end record.
+      [ENDS]: [
+        ev(ENDS, "a", 0, "session.start", {}, { repo: START }),
+        ev(ENDS, "b", 100, "session.end", {}, { repo: { root: "/work/demo", head: "c1", branch: "main", snapshot: "x1", partial: true } }),
+        ev(ENDS, "c", 200, "session.end", {}, { repo: { root: "/work/demo", head: "c2", branch: "main", snapshot: "x2" } }),
+        ev(ENDS, "d", 300, "session.end"),
+      ],
+      [TESTS]: [
+        ev(TESTS, "a", 0, "user.message", { text: "go" }),
+        ev(TESTS, "b", 100, "test.result", { passed: 5, failed: 0 }),
+        // Two runs in one millisecond, stored out of order: the later id is the last run.
+        ev(TESTS, "d", 200, "test.result", { passed: 2, failed: 3 }),
+        ev(TESTS, "c", 200, "test.result", { passed: 5, failed: 0 }),
+      ],
+      [COUNTLESS]: [ev(COUNTLESS, "a", 0, "test.result", { runner: "pytest" }), ev(COUNTLESS, "b", 50, "file.change", { path: "", op: "modify" })],
+    };
+    const events = [...aider, ...Object.values(built).flat()];
+    const sessions = [buildSession(aider), ...Object.values(built).map((own) => buildSession(own))];
+    // A hook session: ingest gave it a HEAD-only start on an unborn branch, and took its end snapshot, a commit id alone.
+    sessions.push(session(HOOK, { repo: { root: "/work/demo", head: "", branch: "dev" }, endSnapshot: "s9" }), session(BARE));
+    events.push(ev(BARE, "a", 0, "user.message", { text: "hi" }));
+    db = await seed(env.dataHome, { sessions, events });
+  });
+  after(() => env.restore());
+
+  test("the real coding.sh run capture: its end record, and NULL for the start record it does not have", async () => {
+    assert.deepEqual(await state(AIDER), {
+      ...nulls,
+      session_id: AIDER,
+      agent: "aider",
+      repo_root: "/work/demo",
+      branch: "master",
+      end_head: "5113bbc8de2dac676485637a400dd6742b330e76",
+      end_snapshot: "13b326532d580ce739a965f70d476d037543984c",
+      end_partial: 0,
+    });
+  });
+
+  test("a session with a start record and an end record", async () => {
+    assert.deepEqual(await state(RUN), {
+      session_id: RUN,
+      agent: "claude-code",
+      repo_root: "/work/demo",
+      branch: "main",
+      start_head: "aaa",
+      start_snapshot: "s1",
+      start_partial: 0,
+      end_head: "bbb",
+      end_snapshot: "s2",
+      end_partial: 1,
+      last_test_status: "passed",
+      last_test_ts: at(600),
+      files_changed: 2,
+    });
+  });
+
+  test("a session with no repo state, no tests and no file changes is NULL after its agent", async () => {
+    assert.deepEqual(await state(BARE), { ...nulls, session_id: BARE, agent: "claude-code", repo_root: null, branch: null });
+  });
+
+  test("a hook session: a HEAD-only start is partial, and an end snapshot ingest took has no head or partial flag", async () => {
+    assert.deepEqual(await state(HOOK), { ...nulls, session_id: HOOK, agent: "claude-code", repo_root: "/work/demo", branch: "dev", start_partial: 1, end_snapshot: "s9" });
+  });
+
+  test("a repo with no end snapshot is partial at the end, and the end record still gives its head", async () => {
+    const r = await state(FAILED);
+    assert.deepEqual([r!.end_head, r!.end_snapshot, r!.end_partial, r!.start_partial], ["ccc", null, 1, 0]);
+  });
+
+  test("the end record is the last session.end that carries a repo state", async () => {
+    const r = await state(ENDS);
+    assert.deepEqual([r!.end_head, r!.end_snapshot, r!.end_partial], ["c2", "x2", 0]);
+  });
+
+  test("the last test status follows the last test run, by time and then by id", async () => {
+    assert.deepEqual(await rows(db, `SELECT last_test_status, last_test_ts FROM session_state WHERE session_id = '${TESTS}'`), [{ last_test_status: "failed", last_test_ts: at(200) }]);
+    assert.deepEqual(await rows(db, `SELECT last_test_status, last_test_ts, files_changed FROM session_state WHERE session_id = '${COUNTLESS}'`), [{ last_test_status: null, last_test_ts: at(0), files_changed: null }]);
+  });
+
+  test("files_changed and the last test agree with file_changes and tests, session by session", async () => {
+    const got = await rows(db, "SELECT session_id, files_changed, last_test_status, last_test_ts FROM session_state ORDER BY session_id");
+    const want = await rows(db, `SELECT s.id AS session_id,
+        (SELECT nullif(count(DISTINCT nullif(f.path, '')), 0) FROM file_changes f WHERE f.session_id = s.id) AS files_changed,
+        (SELECT CASE WHEN t.failed > 0 THEN 'failed' WHEN t.passed > 0 THEN 'passed' END FROM tests t WHERE t.session_id = s.id ORDER BY t.ts DESC, t.event_id DESC LIMIT 1) AS last_test_status,
+        (SELECT t.ts FROM tests t WHERE t.session_id = s.id ORDER BY t.ts DESC, t.event_id DESC LIMIT 1) AS last_test_ts
+      FROM sessions s ORDER BY s.id`);
+    assert.equal(got.length, 8);
+    assert.deepEqual(got, want);
+  });
+
+  test("a filter on session_id looks up one sessions row", async () => {
+    const plan = await runUnchecked(db, `EXPLAIN QUERY PLAN SELECT * FROM session_state WHERE session_id = '${RUN}'`, OPTS);
+    const reads = plan.rows.map((r) => String(r[plan.columns.indexOf("detail")])).filter((s) => /\b(SCAN|SEARCH) s\b/.test(s));
+    assert.equal(reads.length, 1);
+    assert.match(reads[0]!, /^SEARCH s USING (COVERING )?INDEX \S+ \(id=\?\)$/);
   });
 });
 

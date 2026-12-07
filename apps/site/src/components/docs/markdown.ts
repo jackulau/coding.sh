@@ -79,6 +79,7 @@ const SITE_PAGES: Record<string, string> = {
   "how-to/evaluate-a-skill.md": "/docs/how-to/evaluate-a-skill",
   "how-to/does-this-plugin-help.md": "/docs/how-to/does-this-plugin-help",
   "how-to/verify-agent-work.md": "/docs/how-to/verify-agent-work",
+  "how-to/trace-analytics-by-workload.md": "/docs/how-to/trace-analytics-by-workload",
   "production/deploy.md": "/docs/deploy",
   "use-cases/replay-agent-session.md": "/docs/use-cases/replay-agent-session",
   "compare/README.md": "/docs/compare",
