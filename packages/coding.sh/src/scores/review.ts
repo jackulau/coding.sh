@@ -169,7 +169,9 @@ async function stratified(index: IndexStore, found: readonly Session[], name: st
     else if (label.value === "abstained") abstained++;
     else {
       const v = String(label.value);
-      groups.set(v, [...(groups.get(v) ?? []), s]);
+      const group = groups.get(v);
+      if (group) group.push(s);
+      else groups.set(v, [s]);
     }
   }
   if (!groups.size) {
