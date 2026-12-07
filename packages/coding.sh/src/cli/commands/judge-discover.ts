@@ -114,10 +114,18 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     const groupChars = GROUP_SYSTEM.length + groupPrompt(q, [], redactor).length + refs.length * (MAX_NOTE + 8);
     const reserve = () => est.cost(groupChars, groupReplyTokens(refs.length));
 
+    const entries: { item: LabelItem; note?: string }[] = [];
+    // Ctrl-C, between calls or during one. main() prints an interrupted command's error only when it names a next step.
+    const canceled = () =>
+      new CliError(`Canceled after ${plural(entries.length, "note")}; notes already written are cached`, {
+        reason: "canceled",
+        exitCode: 130,
+        next: ["Run the same command again to finish (notes already written are cached and cost nothing)"],
+      });
     const call = async (req: ChatRequest, failed: string): Promise<ChatResponse> => {
       if (c.signal) req.signal = c.signal;
       return provider.complete(req).catch((e: unknown) => {
-        if (c.signal?.aborted) throw e;
+        if (c.signal?.aborted) throw canceled();
         throw new CliError(`${failed}: ${e instanceof Error ? e.message : String(e)}`, {
           reason: "judge_error",
           next: ["Check --provider, --model and the API key, then run again (notes already written are cached and cost nothing):", "coding.sh judge discover --help"],
@@ -130,7 +138,6 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     let estimated = 0;
     let left = 0;
     let stopped = false;
-    const entries: { item: LabelItem; note?: string }[] = [];
     // One session's events are read once, for all its turns.
     let eventsOf: { id: string; events: AgentEvent[] } | undefined;
     for (const ref of refs) {
@@ -165,7 +172,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
       }
       entries.push(note !== undefined ? { item, note } : { item });
     }
-    if (c.signal?.aborted) throw new CliError(`Canceled after ${plural(entries.length, "note")}; notes already written are cached`, { reason: "canceled", exitCode: 130 });
+    if (c.signal?.aborted) throw canceled();
 
     const written = entries.filter((e): e is { item: LabelItem; note: string } => e.note !== undefined);
     const abstained = entries.length - written.length;

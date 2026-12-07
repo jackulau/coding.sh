@@ -12,6 +12,7 @@ import { checkReadOnlySql, refusedWrite, runSql, SqlFailed, SqlRejected, SqlTime
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, oneLine, readIngest, withContext } from "../common.ts";
+import { cliCommand } from "../next-steps.ts";
 import { CliError, clean, forTerminal } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -56,7 +57,14 @@ export async function run(c: CommandContext): Promise<number> {
       return runSql(path, sql, { limit: schema ? Number.MAX_SAFE_INTEGER : limit, timeoutMs: timeout * 1000 });
     }, { create: false });
   } catch (e) {
-    if (e instanceof SqlTimeout) throw new CliError(e.message, { reason: "timeout", next: ["Narrow the query, or allow longer:", "coding.sh sql --timeout 60 \"…\""] });
+    if (e instanceof SqlTimeout) {
+      // The same query and flags with a longer timeout, quoted for the user's shell.
+      const again = ["sql", sql];
+      if (c.flags.csv === true) again.push("--csv");
+      if (c.flags.limit !== undefined) again.push("--limit", String(limit));
+      again.push("--timeout", String(Math.max(60, timeout * 2)));
+      throw new CliError(e.message, { reason: "timeout", next: ["Narrow the query, or allow longer:", cliCommand(c.env, again)] });
+    }
     if (e instanceof SqlFailed) {
       throw refusedWrite(e) ? new UsageError(`${e.message}: coding.sh sql is read-only`, { reason: "read_only" }) : new CliError(`SQLite: ${e.message}`, { reason: "sql_error", next: ["List the tables, views and columns:", "coding.sh sql --schema"] });
     }

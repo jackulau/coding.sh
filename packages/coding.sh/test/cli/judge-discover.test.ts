@@ -186,6 +186,30 @@ describe("judge discover", () => {
     assert.doesNotMatch(r2.stdout, /judge label/);
   });
 
+  test("Ctrl-C during a note or the grouping stops the run and says how to finish", async () => {
+    await seed(sb, [oneTurn("s1", "task one"), oneTurn("s2", "task two")]);
+    // Ctrl-C lands while the call `at` (0-based) is in flight, which rejects as fetch does.
+    const interrupted = async (at: number, name: string) => {
+      const ctl = new AbortController();
+      const model = fake();
+      const answer = model.complete.bind(model);
+      model.complete = async (req) => {
+        if (model.reqs.length < at) return answer(req);
+        ctl.abort();
+        throw new DOMException("This operation was aborted", "AbortError");
+      };
+      return runCmd({ run: (c) => discover(c, { provider: model }) }, sb, { action: "discover", positionals: [name], flags: { where: "agent:claude-code", "max-usd": 1 }, json: true, signal: ctl.signal });
+    };
+    for (const [at, name, notes] of [[1, "during-note", "1 note"], [2, "during-group", "2 notes"]] as const) {
+      const r = await interrupted(at, name);
+      assert.equal(r.error?.reason, "canceled", `${name}: ${String(r.error)}`);
+      assert.equal(r.error.exitCode, 130);
+      assert.equal(r.error.message, `Canceled after ${notes}; notes already written are cached`);
+      // main() prints the error of an interrupted command only when it names a next step.
+      assert.match(r.error.next.join("\n"), /again/);
+    }
+  });
+
   test("a configured redact pattern never reaches the model, in the notes or the grouping", async () => {
     const s1 = mkSession("s1", T0, { model: "model-a" });
     await sb.seed(

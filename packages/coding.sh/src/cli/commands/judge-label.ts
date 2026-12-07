@@ -341,6 +341,13 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     let left = 0;
     let stopped = false;
     const labelled: { target: string; targetId: string; sessionId: string; value: string }[] = [];
+    // Ctrl-C, between calls or during one. main() prints an interrupted command's error only when it names a next step.
+    const canceled = () =>
+      new CliError(`Canceled after ${plural(labelled.length, what)} ${labelled.length === 1 ? "was" : "were"} labelled; their scores are stored`, {
+        reason: "canceled",
+        exitCode: 130,
+        next: ["Run the same command again to label the rest (labels already made are cached and cost nothing)"],
+      });
     // One session's events are read once, for all its turns.
     let eventsOf: { id: string; events: AgentEvent[] } | undefined;
     for (const ref of refs) {
@@ -366,7 +373,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         const req: ChatRequest = { system: LABEL_SYSTEM, user, jsonSchema: schema };
         if (c.signal) req.signal = c.signal;
         const res = await provider.complete(req).catch((e: unknown) => {
-          if (c.signal?.aborted) throw e;
+          if (c.signal?.aborted) throw canceled();
           throw new CliError(`the label model failed after ${plural(labelled.length, what)} were labelled: ${e instanceof Error ? e.message : String(e)}`, {
             reason: "judge_error",
             next: ["Check --provider, --model and the API key, then run again (labels already made are cached and cost nothing):", "coding.sh judge label --help"],
@@ -386,7 +393,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       counts.set(parsed.value, (counts.get(parsed.value) ?? 0) + 1);
       labelled.push({ target: item.target, targetId: item.targetId, sessionId: item.sessionId, value: parsed.value });
     }
-    if (c.signal?.aborted) throw new CliError(`Canceled after ${plural(labelled.length, what)} ${labelled.length === 1 ? "was" : "were"} labelled; their scores are stored`, { reason: "canceled", exitCode: 130 });
+    if (c.signal?.aborted) throw canceled();
 
     const items = refs.length;
     const sampleNote = plan.sample !== undefined && items < matched ? ` (a seeded sample of ${matched}, seed ${plan.seed})` : "";
