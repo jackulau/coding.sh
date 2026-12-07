@@ -4,6 +4,7 @@
 // outcomes detect changes an unpaired comparison would miss.
 import type { Case, CaseKind, CaseRun, ExperimentResult } from "../datasets/types.ts";
 import { compareKinds, type KindComparisonReport } from "../datasets/kinds.ts";
+import { compareLabels, type LabelComparison } from "../datasets/labels.ts";
 import { infraKinds, infraKindsText, voidText, type InfraKind } from "../jobs/retry.ts";
 import { verifierCorrected, type VerifierAudit, type VerifierCorrection } from "../judge/verifier.ts";
 import { clusteredBootstrap } from "../stats/cluster.ts";
@@ -401,6 +402,11 @@ export interface Comparison {
   verdictOn?: "pass" | "seq";
   /** TB-12: the comparison split by case kind (bad fixed, guards and controls broken); absent when no paired case has a kind. */
   kinds?: KindComparisonReport;
+  /**
+   * The comparison split by case label (label key → value → A, B and B − A with its interval,
+   * over the value's paired cases; src/datasets/labels.ts). Absent when no paired case has a label.
+   */
+  labels?: Record<string, Record<string, LabelComparison>>;
   /** Present with the given option (`exp compare --given`): every number above is over the kept cases only. */
   given?: ComparisonGiven;
 }
@@ -852,6 +858,9 @@ export function compareExperiments(a: ExperimentResult, b: ExperimentResult, opt
   for (const r of [...a.runs, ...b.runs]) if (r.kind) kindOf.set(r.caseId, r.kind);
   const caseKinds = kindOf.size ? compareKinds(kindOf, ra, rb) : undefined;
   if (caseKinds) out.kinds = caseKinds;
+  // The same split by each case label's values, with B − A and its paired interval per value.
+  const labels = compareLabels([...a.runs, ...b.runs], ra, rb, (caseIds, diffs) => bootstrap(caseIds, diffs, boot));
+  if (labels) out.labels = labels;
   if (opts.gate) {
     const g = acceptanceGate({ wins: improve, losses: regress, solved }, opts.gate);
     out.gate = { ...g, verdict: gateVerdict(g), lostCases, wonCases };

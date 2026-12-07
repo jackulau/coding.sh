@@ -64,6 +64,7 @@ dᵢ = Bᵢ − Aᵢ: its pass rate, or score, in B minus the same in A.
 | Non-inferiority (`--margin D`) | B is at most D worse than A when a one-sided 97.5% empirical-Bernstein lower bound on B − A is above −D. It is valid at any number of cases, and with no change on any case it needs 195 cases at D = 0.05. Exits 1 otherwise. Use it for a cheaper or faster B. |
 | Regression to the mean | When B ran only on the cases A failed, B looks better even if it changes nothing. The verdict is forced to `inconclusive`. |
 | Interleaving | Runs that did not alternate A and B may differ because the model or the network changed between them. `compare` warns. |
+| Labels | For each value of each case label, the cases graded on both sides, the mean per-case pass rate on A and on B, and B − A with the same bootstrap (clustered under `--cluster`). A case takes its labels from its runs on either side and is left out of a label its sides disagree on. Intervals are not adjusted for the number of values. |
 | Timeouts by arm | A task error that says `trial timeout`, `agent timed out` or `timed out after N ms` counts in an arm's `attrition.timedOut`, not under infrastructure, and is not marked for a re-run. `ETIMEDOUT` and other network timeouts stay infrastructure. When the arms' timeout counts differ (Fisher p below 0.1, or 0 against 3 or more), `attrition.timeouts` names the cases each arm timed out on and notes that the verdict depends on the time limit: rerun with a larger `--trial-timeout`. |
 
 ## The ship-or-hold gate

@@ -540,9 +540,27 @@ label   failure@judge: tool-error 50.0% (1/2)  outage 0.0% (0/1)  wrong-file 0.0
 label   resolved@human: false 0.0% (0/1)
 ```
 
-`exp compare` does not split by label yet. There is no `--expected` either: the last reply is
-not a valid `expected` for every grader (`next-action` needs a call spec, `numeric` a number).
-Set `expected` on the cases you keep instead.
+`exp compare A B` adds a block per label: for each value, its cases graded on both sides, the pass
+rate on A and on B, and B − A with the paired bootstrap interval the whole comparison uses
+(`labels` in `--json`). Values with the most cases come first.
+
+```text
+label   failure@judge (paired cases per value, 95% paired bootstrap)
+value       cases     A      B    B − A  95% CI
+----------  -----  ----  -----  -------  -----------------
+tool-error      2  0.0%  50.0%  +50.0pp  [0.0pp, +100.0pp]
+outage          1  0.0%   0.0%    0.0pp  [0.0pp, 0.0pp]
+wrong-file      1  0.0%   0.0%    0.0pp  [0.0pp, 0.0pp]
+```
+
+A case takes its labels from its runs on either side, so an experiment run before `exp run`
+copied labels still splits against a newer one. A case whose sides disagree on a label is left out
+of that label. With no labels on either side, there is no block. Each value's interval is not
+adjusted for the number of values.
+
+`dataset add --where` has no `--expected`: the last reply is not a valid `expected` for every
+grader (`next-action` needs a call spec, `numeric` a number). Set `expected` on the cases you keep
+instead.
 
 ### Case kinds: bad, guard, control
 

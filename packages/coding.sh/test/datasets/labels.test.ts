@@ -4,12 +4,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { Score } from "../../src/core/types.ts";
 import { createDataset, datasetToCsv, casesFromCsv } from "../../src/datasets/dataset.ts";
-import type { Case } from "../../src/datasets/types.ts";
+import type { Case, ExperimentResult } from "../../src/datasets/types.ts";
 import { caseLabels, countLabels, labelsOf, stampLabels, summarizeLabels } from "../../src/datasets/labels.ts";
 import { exactGrader } from "../../src/graders/builtin.ts";
-import { renderExperiment } from "../../src/experiments/render.ts";
+import { compareExperiments } from "../../src/experiments/compare.ts";
+import { renderComparison, renderExperiment } from "../../src/experiments/render.ts";
 import { runExperiment } from "../../src/experiments/run.ts";
-import { wilson } from "../../src/stats/interval.ts";
+import { signedPct } from "../../src/experiments/text.ts";
+import { clusteredBootstrap } from "../../src/stats/cluster.ts";
+import { pairedBootstrap, wilson } from "../../src/stats/interval.ts";
 
 const score = (over: Partial<Score>): Score => ({ id: "s", target: "session", targetId: "x", name: "failure", dataType: "categorical", value: "tool-error", source: "judge", by: "t", ts: 1, ...over });
 
@@ -109,5 +112,108 @@ describe("an experiment over labelled cases", () => {
     const p = await runExperiment({ name: "p", dataset: plain, task, graders: [exactGrader()] });
     assert.equal("labels" in p.summary, false);
     assert.doesNotMatch(renderExperiment(p, { color: false }), /^label /m);
+  });
+});
+
+describe("exp compare split by label", () => {
+  // Three wrong-file cases, one tool-error case and an unlabelled one. The old version passes w1
+  // and "plain"; the new one also fixes w2 and w3, and still fails the tool-error case.
+  const labels = (failure: string, resolved?: boolean) => {
+    const list: { name: string; source: string; value: string | boolean }[] = [{ name: "failure", source: "judge", value: failure }];
+    if (resolved !== undefined) list.push({ name: "resolved", source: "human", value: resolved });
+    return { labels: list };
+  };
+  const ds = createDataset({
+    name: "failures",
+    cases: [
+      { id: "w1", input: "W1|W1", expected: "W1", metadata: labels("wrong-file") },
+      { id: "w2", input: "?|W2", expected: "W2", metadata: labels("wrong-file", false) },
+      { id: "w3", input: "?|W3", expected: "W3", metadata: labels("wrong-file") },
+      { id: "t1", input: "?|?", expected: "T1", metadata: labels("tool-error") },
+      { id: "plain", input: "P|P", expected: "P" },
+    ],
+  });
+  // Each input is "<old version's output>|<new version's output>".
+  const oldTask = async (input: unknown) => String(input).split("|")[0]!;
+  const newTask = async (input: unknown) => String(input).split("|")[1]!;
+  const boot = { iters: 200, seed: 0x5eed, alpha: 0.05 };
+  // A result as a version before case labels stored it: no labels on its runs.
+  const unlabelled = (r: ExperimentResult): ExperimentResult => ({ ...r, runs: r.runs.map(({ labels: _, ...run }) => run) });
+
+  it("gives A, B, B − A and its paired interval per value, and prints one block per label", async () => {
+    const A = await runExperiment({ name: "old", dataset: ds, task: oldTask, graders: [exactGrader()] });
+    const B = await runExperiment({ name: "new", dataset: ds, task: newTask, graders: [exactGrader()] });
+    const c = compareExperiments(A, B, { iters: boot.iters });
+    // Per-case B − A in case id order: w1 0, w2 +1, w3 +1.
+    const wrong = pairedBootstrap([0, 1, 1], boot);
+    assert.deepEqual(c.labels, {
+      "failure@judge": {
+        "tool-error": { paired: 1, a: 0, b: 0, diff: { mean: 0, lo: 0, hi: 0 } },
+        "wrong-file": { paired: 3, a: 1 / 3, b: 1, diff: { mean: wrong.mean, lo: wrong.lo, hi: wrong.hi } },
+      },
+      "resolved@human": { false: { paired: 1, a: 0, b: 1, diff: { mean: 1, lo: 1, hi: 1 } } },
+    });
+    assert.equal(c.labels!["failure@judge"]!["wrong-file"]!.diff.mean, 2 / 3);
+    const text = renderComparison(c, { color: false, a: A, b: B });
+    // The values with the most cases first: wrong-file (3) before tool-error (1).
+    const ci = `[${signedPct(wrong.lo)}, ${signedPct(wrong.hi)}]`;
+    const block = [
+      "label   failure@judge (paired cases per value, 95% paired bootstrap)",
+      "value       cases      A       B    B − A  95% CI",
+      `----------  -----  -----  ------  -------  ${"-".repeat(ci.length)}`,
+      `wrong-file      3  33.3%  100.0%  +66.7pp  ${ci}`,
+      "tool-error      1   0.0%    0.0%    0.0pp  [0.0pp, 0.0pp]",
+    ];
+    assert.ok(text.includes(`\n\n${block.join("\n")}\n`), text);
+    assert.match(text, /^label {3}resolved@human \(paired cases per value, 95% paired bootstrap\)$/m);
+    assert.match(text, /^false {6}1 {2}0\.0% {2}100\.0% {2}\+100\.0pp {2}\[\+100\.0pp, \+100\.0pp\]$/m);
+  });
+
+  it("resamples clusters within each value when the comparison is clustered, and says so", async () => {
+    const A = await runExperiment({ name: "old", dataset: ds, task: oldTask, graders: [exactGrader()] });
+    const B = await runExperiment({ name: "new", dataset: ds, task: newTask, graders: [exactGrader()] });
+    const of = new Map([
+      ["w1", "r1"],
+      ["w2", "r1"],
+      ["w3", "r2"],
+      ["t1", "r2"],
+      ["plain", "r3"],
+    ]);
+    const c = compareExperiments(A, B, { iters: boot.iters, cluster: { key: "repo", of } });
+    const wrong = clusteredBootstrap([0, 1, 1], ["r1", "r1", "r2"], boot);
+    assert.deepEqual(c.labels!["failure@judge"]!["wrong-file"]!.diff, { mean: wrong.mean, lo: wrong.lo, hi: wrong.hi });
+    assert.match(renderComparison(c, { color: false, a: A, b: B }), /^label {3}failure@judge \(paired cases per value, 95% cluster bootstrap over repo\)$/m);
+  });
+
+  it("takes labels from either side, and leaves a case out of a label its sides disagree on", async () => {
+    const A = await runExperiment({ name: "old", dataset: ds, task: oldTask, graders: [exactGrader()] });
+    const B = await runExperiment({ name: "new", dataset: ds, task: newTask, graders: [exactGrader()] });
+    const both = compareExperiments(A, B, { iters: boot.iters }).labels;
+    assert.deepEqual(compareExperiments(unlabelled(A), B, { iters: boot.iters }).labels, both);
+    assert.deepEqual(compareExperiments(A, unlabelled(B), { iters: boot.iters }).labels, both);
+    // B's dataset relabelled w2 as a tool error: neither value claims it.
+    const relabelled = { ...B, runs: B.runs.map((r) => (r.caseId === "w2" ? { ...r, labels: { "failure@judge": "tool-error" } } : r)) };
+    const split = compareExperiments(A, relabelled, { iters: boot.iters }).labels!;
+    assert.deepEqual(
+      Object.fromEntries(Object.entries(split["failure@judge"]!).map(([v, x]) => [v, x.paired])),
+      { "tool-error": 1, "wrong-file": 2 },
+    );
+    // resolved@human is on A's run of w2 only, so it is still there.
+    assert.equal(split["resolved@human"]!["false"]!.paired, 1);
+  });
+
+  it("says nothing about labels when neither side's runs have one", async () => {
+    const A = await runExperiment({ name: "old", dataset: ds, task: oldTask, graders: [exactGrader()] });
+    const B = await runExperiment({ name: "new", dataset: ds, task: newTask, graders: [exactGrader()] });
+    const c = compareExperiments(unlabelled(A), unlabelled(B), { iters: boot.iters });
+    assert.equal("labels" in c, false);
+    assert.equal(c.paired, 5);
+    assert.doesNotMatch(renderComparison(c, { color: false, a: A, b: B }), /^label /m);
+
+    const plain = createDataset({ name: "plain", cases: [{ id: "p", input: "x|x", expected: "x" }] });
+    const P = await runExperiment({ name: "p", dataset: plain, task: oldTask, graders: [exactGrader()] });
+    const cp = compareExperiments(P, P, { iters: 50 });
+    assert.equal("labels" in cp, false);
+    assert.doesNotMatch(renderComparison(cp, { color: false, a: P, b: P }), /^label /m);
   });
 });
