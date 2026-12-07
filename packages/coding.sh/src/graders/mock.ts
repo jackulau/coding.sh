@@ -11,6 +11,8 @@
 //  - judge panel member       → {"score": 10 or 1, "reason"} (a 1-10 score)
 //  - verifier cross-check     → {"valid", "reason"} (eval crosscheck)
 //  - label                    → {"category", "reason"}: the first category offered (judge label)
+//  - label with a confidence  → {"category", "reason", "confidence"}: confidence 0.5 when the prompt's
+//                               End state line counts a tool error or a failed call, or lists a flag, else 0.9
 //  - discover note            → {"note"}: the prompt's End state line, each count as "no" or "some" (judge discover)
 //  - discover grouping        → {"categories"}: mock-1, mock-2, … one per distinct note, largest first, up to the cap the prompt states
 //
@@ -38,6 +40,12 @@ function firstCategory(schema: Record<string, unknown> | undefined): string {
   const cat = props && typeof props === "object" ? (props as Record<string, unknown>).category : undefined;
   const values = cat && typeof cat === "object" ? (cat as Record<string, unknown>).enum : undefined;
   return Array.isArray(values) && typeof values[0] === "string" ? values[0] : "";
+}
+
+/** A label's confidence: 0.5 when the item's End state counts a tool error or a failed call, or lists a flag, else 0.9. */
+function mockConfidence(user: string): number {
+  const end = [...user.matchAll(/^End state: (.*)$/gm)].at(-1)?.[1] ?? "";
+  return /\b[1-9]\d* (tool errors?|failed)\b|\bflags /.test(end) ? 0.5 : 0.9;
 }
 
 /** Question ids from a batched checklist prompt (`- [id] question`). Unknown extras are ignored by the parser. */
@@ -78,7 +86,7 @@ export function mockProvider(opts: MockProviderOpts = {}): ChatProvider {
       else if (wants(req.jsonSchema, "winner")) body = { winner: "tie", reason: REASON };
       else if (wants(req.jsonSchema, "answer")) body = { answer, explanation: REASON, citations: [] };
       else if (wants(req.jsonSchema, "valid")) body = { valid: yes, reason: REASON };
-      else if (wants(req.jsonSchema, "category")) body = { category: firstCategory(req.jsonSchema), reason: REASON };
+      else if (wants(req.jsonSchema, "category")) body = wants(req.jsonSchema, "confidence") ? { category: firstCategory(req.jsonSchema), reason: REASON, confidence: mockConfidence(req.user) } : { category: firstCategory(req.jsonSchema), reason: REASON };
       else if (wants(req.jsonSchema, "note")) body = { note: mockNote(req.user) };
       else if (wants(req.jsonSchema, "categories")) body = { categories: mockGroups(req.user) };
       else if (wants(req.jsonSchema, "score") && !wants(req.jsonSchema, "pass")) body = { score: yes ? 10 : 1, reason: REASON };
