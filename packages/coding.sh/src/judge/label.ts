@@ -109,19 +109,39 @@ export interface LabelQuestion {
   categories: readonly string[];
   /** What to decide (--prompt). */
   prompt?: string;
+  /** A one-line definition of some of the categories (--categories-file). */
+  definitions?: Readonly<Record<string, string>>;
+}
+
+/** What an item is, in a prompt: "session", or "turn N of a session". */
+export function itemWhat(item: LabelItem): string {
+  return item.target === "session" ? "session" : `turn ${item.turn ?? "?"} of a session`;
+}
+
+/** The categories of a label prompt: one line, or with definitions, one line each. */
+function categoryLines(q: LabelQuestion): string {
+  const defs = q.definitions;
+  if (!defs || !Object.keys(defs).length) return `Categories (answer exactly one): ${q.categories.join(", ")}`;
+  return ["Categories (answer exactly one):", ...q.categories.map((c) => (defs[c] ? `- ${c}: ${defs[c]}` : `- ${c}`))].join("\n");
+}
+
+/** The user message for one item, redacted (see itemPrompt). */
+export function labelPrompt(q: LabelQuestion, item: LabelItem, redactor: Redactor): string {
+  const what = itemWhat(item);
+  const head = [`Label: ${q.name}`, q.prompt ? `Decide: ${q.prompt}` : `Decide which category fits this ${what} best.`, categoryLines(q)].join("\n");
+  return itemPrompt(head, item, redactor);
 }
 
 /**
- * The user message for one item, redacted: each part goes through the redactor before
- * it is rendered, and the rendered text once more, so a pattern that spans parts is caught.
+ * What the model reads about one item, under `head`: the item's material, redacted. Each
+ * part goes through the redactor before it is rendered, and the whole text once more, so a
+ * pattern that spans parts is caught. judge label and judge discover both send this.
  */
-export function labelPrompt(q: LabelQuestion, item: LabelItem, redactor: Redactor): string {
+export function itemPrompt(head: string, item: LabelItem, redactor: Redactor): string {
   const m = redactor.value(labelMaterial(item.events));
-  const what = item.target === "session" ? "session" : `turn ${item.turn ?? "?"} of a session`;
-  const head = [`Label: ${q.name}`, q.prompt ? `Decide: ${q.prompt}` : `Decide which category fits this ${what} best.`, `Categories (answer exactly one): ${q.categories.join(", ")}`].join("\n");
   const parts = [
     head,
-    `The material is one ${what}.`,
+    `The material is one ${itemWhat(item)}.`,
     block("input", m.input, LABEL_LIMITS.maxFieldChars),
     block("output", m.output, LABEL_LIMITS.maxFieldChars),
     m.trace.length ? `<trace>\n${renderTrace(m.trace, LABEL_LIMITS)}\n</trace>` : "",
@@ -150,11 +170,14 @@ export function parseLabel(raw: string, categories: readonly string[]): ParsedLa
 
 /**
  * The label's judge version: its name and a hash of everything that changes the answer
- * (categories in sorted order, the prompt, the system text, the provider, model and params).
- * The cache keys on it, so a new prompt or model labels again and the same ones cost nothing.
+ * (categories in sorted order, their definitions, the prompt, the system text, the provider,
+ * model and params). The cache keys on it, so a new prompt or model labels again and the
+ * same ones cost nothing.
  */
 export function labelVersion(q: LabelQuestion, provider: { name: string; model: string; params: Readonly<Record<string, unknown>> }): string {
-  const hash = shortHash({ kind: "label", name: q.name, categories: [...q.categories].sort(), prompt: q.prompt ?? "", system: LABEL_SYSTEM, provider: provider.name, model: provider.model, params: provider.params }, 12);
+  // Without definitions the member is undefined and left out of the hash, so labels made before they existed stay cached.
+  const definitions = q.definitions && Object.keys(q.definitions).length ? q.definitions : undefined;
+  const hash = shortHash({ kind: "label", name: q.name, categories: [...q.categories].sort(), definitions, prompt: q.prompt ?? "", system: LABEL_SYSTEM, provider: provider.name, model: provider.model, params: provider.params }, 12);
   return `label:${q.name}@${hash}`;
 }
 

@@ -334,6 +334,48 @@ describe("judge label", () => {
     assert.ok(others.some((x) => x !== a.join(",")), `seeds 2-4 all picked ${a.join(",")}`);
   });
 
+  test("--categories-file gives the model a definition for each category, and is another label version", async () => {
+    const a = oneTurn("s1", "fix the crash");
+    await sb.seed([a.session], a.events);
+    writeFileSync(join(sb.env.HOME!, "cats.json"), JSON.stringify([{ name: "bug", definition: "Something\n broke." }, "feature", { name: "question" }]));
+    const model = fake();
+    const r = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", "categories-file": "cats.json", "max-usd": 1 }, json: true });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual(r.json.counts, { bug: 1, feature: 0, question: 0, abstained: 0 });
+    assert.match(model.reqs[0]!.user, /\nCategories \(answer exactly one\):\n- bug: Something broke\.\n- feature\n- question\n/);
+
+    // The same categories without definitions: one line, as before, and another version.
+    const plain = fake();
+    const r2 = await run(sb, plain, { "max-usd": 1 });
+    assert.match(plain.reqs[0]!.user, /\nCategories \(answer exactly one\): bug, feature, question\n/);
+    assert.notEqual(r2.json.judgeVersion, r.json.judgeVersion);
+  });
+
+  test("--categories-file is checked: not with --categories, readable, JSON, a list, short definitions", async () => {
+    const home = sb.env.HOME!;
+    const r = (flags: Record<string, string | string[] | boolean>) => runCmd({ run: (c) => label(c) }, sb, { action: "label", positionals: ["kind"], flags: { where: "x", "dry-run": true, ...flags } });
+    writeFileSync(join(home, "ok.json"), '["a", "b"]');
+    writeFileSync(join(home, "bad.json"), "a, b");
+    writeFileSync(join(home, "obj.json"), '{"names": ["a", "b"]}');
+    writeFileSync(join(home, "num.json"), "[1, 2]");
+    writeFileSync(join(home, "long.json"), JSON.stringify([{ name: "a", definition: "x".repeat(501) }, "b"]));
+    writeFileSync(join(home, "one.json"), '{"categories": [{"name": "a"}]}');
+    const cases: [Record<string, string | string[] | boolean>, string, RegExp][] = [
+      [{ "categories-file": "ok.json", categories: ["a", "b"] }, "invalid_argument", /not both/],
+      [{ "categories-file": "missing.json" }, "invalid_argument", /--categories-file missing\.json: can't read it/],
+      [{ "categories-file": "bad.json" }, "invalid_argument", /not JSON/],
+      [{ "categories-file": "obj.json" }, "invalid_argument", /a JSON list of categories/],
+      [{ "categories-file": "num.json" }, "invalid_argument", /each category is a name/],
+      [{ "categories-file": "long.json" }, "invalid_argument", /at most 500 characters/],
+      [{ "categories-file": "one.json" }, "missing_argument", /--categories-file needs at least two categories/],
+    ];
+    for (const [flags, reason, message] of cases) {
+      const res = await r(flags);
+      assert.equal(res.error?.reason, reason, JSON.stringify(flags));
+      assert.match(res.error.message, message);
+    }
+  });
+
   test("checks its flags before it opens the store", async () => {
     const r1 = await runCmd({ run: (c) => label(c) }, sb, { action: "label", positionals: ["kind"], flags: { where: "x", categories: ["bug", "abstained"], "dry-run": true } });
     assert.equal(r1.error?.reason, "invalid_argument");

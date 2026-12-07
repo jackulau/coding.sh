@@ -8,12 +8,18 @@
 // Spend: --max-usd caps it (required unless --dry-run). Before each model call the
 // call's cost is estimated, and the run stops when it would pass the cap.
 // Verdicts are cached by label version and input hash, so a rerun on the same
-// text costs nothing and changed text is labelled again. This command is the
-// only place labelling calls a model; the hook never does.
+// text costs nothing and changed text is labelled again. This command and judge
+// discover (judge-discover.ts, which shares the flags, the provider choice and the
+// items below) are the only places labelling calls a model; the hook never does.
+//
+// --categories-file reads the categories with a one-line definition each, as
+// judge discover --json prints them; the definitions go in the prompt.
+import { resolve } from "node:path";
 import type { Context } from "../../core/context.ts";
 import { createRedactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
 import { isEmptySession } from "../../core/sessions.ts";
+import { readTextFile } from "../../core/text-file.ts";
 import type { AgentEvent, Session, SessionFilter } from "../../core/types.ts";
 import { providerFromSpec, type LlmProviderSpec } from "../../graders/index.ts";
 import { FileJudgeCache, type CachedVerdict } from "../../judge/cache.ts";
@@ -34,7 +40,7 @@ import {
   type LabelQuestion,
   type ParsedLabel,
 } from "../../judge/label.ts";
-import { callCost, KEY_ENV, metered, providerKind, textTokens } from "../../judge/meter.ts";
+import { estimator, KEY_ENV, metered, providerKind } from "../../judge/meter.ts";
 import type { ChatProvider, ChatRequest } from "../../judge/providers.ts";
 import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
@@ -53,6 +59,9 @@ export const LABEL_PROVIDERS = ["anthropic", "openai", "gateway", "gemini", "moc
 const MAX_CATEGORIES = 99;
 const MAX_CATEGORY = 200;
 const MAX_PROMPT = 2000;
+/** Longest category definition --categories-file takes, and the largest file. */
+const MAX_DEFINITION = 500;
+const MAX_CATEGORIES_FILE = 256 * 1024;
 /** Sessions per turns-view query. */
 const TURN_QUERY_CHUNK = 200;
 
@@ -62,9 +71,9 @@ export interface LabelDeps {
   now?: () => number;
 }
 
-interface Plan {
+/** The flags judge label and judge discover share. */
+export interface ItemsPlan {
   name: string;
-  categories: string[];
   grain: "session" | "turn";
   where: string;
   prompt?: string;
@@ -74,19 +83,18 @@ interface Plan {
   dryRun: boolean;
 }
 
-/** The flags, checked before the store opens. */
-function readPlan(c: CommandContext): Plan {
+interface Plan extends ItemsPlan {
+  categories: string[];
+  definitions?: Record<string, string>;
+}
+
+/** The flags judge label and judge discover share, checked before the store opens. */
+export function readItemsPlan(c: CommandContext): ItemsPlan {
   const name = c.positionals[0];
   if (!name) throw new UsageError("Missing <name>: the score name the labels are stored under", { reason: "missing_argument" });
   if (!NAME_RE.test(name)) throw new UsageError(`<name> must be 1-100 letters, digits, or . _ : / - characters, got ${JSON.stringify(name)}`, { reason: "invalid_argument" });
   const where = str(c.flags.where)?.trim();
-  if (!where) throw new UsageError("Missing --where <QUERY>: the sessions to label, e.g. --where 'agent:codex since:7d'", { reason: "missing_argument" });
-  const categories = [...new Set(list(c.flags.categories).map((s) => s.trim()).filter((s) => s !== ""))];
-  if (categories.length < 2) throw new UsageError("--categories needs at least two categories, e.g. --categories bug,feature,question", { reason: "missing_argument" });
-  if (categories.length > MAX_CATEGORIES) throw new UsageError(`--categories takes at most ${MAX_CATEGORIES} categories, got ${categories.length}`, { reason: "invalid_argument" });
-  const long = categories.find((x) => x.length > MAX_CATEGORY);
-  if (long) throw new UsageError(`each category is at most ${MAX_CATEGORY} characters; ${JSON.stringify(long.slice(0, 40))}... is ${long.length}`, { reason: "invalid_argument" });
-  if (categories.includes(ABSTAINED)) throw new UsageError(`"${ABSTAINED}" can't be a category: it is the value an answer off the list gets`, { reason: "invalid_argument" });
+  if (!where) throw new UsageError(`Missing --where <QUERY>: the sessions to ${c.action === "discover" ? "sample" : "label"}, e.g. --where 'agent:codex since:7d'`, { reason: "missing_argument" });
   const grain = str(c.flags.grain) ?? "session";
   if (grain !== "session" && grain !== "turn") throw new UsageError(`--grain must be session or turn, got ${JSON.stringify(grain)}`, { reason: "invalid_argument" });
   const prompt = str(c.flags.prompt)?.trim();
@@ -98,24 +106,81 @@ function readPlan(c: CommandContext): Plan {
   const maxUsd = num(c.flags["max-usd"]);
   if (maxUsd !== undefined && !(Number.isFinite(maxUsd) && maxUsd > 0)) throw new UsageError(`--max-usd must be a number of dollars above 0, got ${JSON.stringify(c.flags["max-usd"])}`, { reason: "invalid_argument" });
   if (maxUsd === undefined && !dryRun) throw new UsageError("Missing --max-usd <USD>: the most the model calls may cost. See the count and the estimate first with --dry-run", { reason: "missing_argument" });
-  const plan: Plan = { name, categories, grain, where, seed, dryRun };
+  const plan: ItemsPlan = { name, grain, where, seed, dryRun };
   if (prompt) plan.prompt = prompt;
   if (sample !== undefined) plan.sample = sample;
   if (maxUsd !== undefined) plan.maxUsd = maxUsd;
   return plan;
 }
 
-/** The model to call: the one tests pass, else --provider (or the first provider with a key set) and --model. */
-function pickProvider(c: CommandContext, deps: LabelDeps, dryRun: boolean): { provider: ChatProvider; keyless: boolean } {
+/** The flags of judge label, checked before the store opens. */
+async function readPlan(c: CommandContext): Promise<Plan> {
+  const items = readItemsPlan(c);
+  const file = str(c.flags["categories-file"]);
+  if (file !== undefined && c.flags.categories !== undefined) throw new UsageError("Pass --categories or --categories-file, not both", { reason: "invalid_argument" });
+  const read = file !== undefined ? await readCategoriesFile(resolve(c.cwd, file), file) : { categories: list(c.flags.categories), definitions: {} };
+  const flag = file !== undefined ? "--categories-file" : "--categories";
+  const categories = [...new Set(read.categories.map((s) => s.trim()).filter((s) => s !== ""))];
+  if (categories.length < 2) throw new UsageError(`${flag} needs at least two categories, e.g. --categories bug,feature,question`, { reason: "missing_argument" });
+  if (categories.length > MAX_CATEGORIES) throw new UsageError(`${flag} takes at most ${MAX_CATEGORIES} categories, got ${categories.length}`, { reason: "invalid_argument" });
+  const long = categories.find((x) => x.length > MAX_CATEGORY);
+  if (long) throw new UsageError(`each category is at most ${MAX_CATEGORY} characters; ${JSON.stringify(long.slice(0, 40))}... is ${long.length}`, { reason: "invalid_argument" });
+  if (categories.includes(ABSTAINED)) throw new UsageError(`"${ABSTAINED}" can't be a category: it is the value an answer off the list gets`, { reason: "invalid_argument" });
+  const plan: Plan = { ...items, categories };
+  if (Object.keys(read.definitions).length) plan.definitions = read.definitions;
+  return plan;
+}
+
+/**
+ * The categories in a --categories-file, with their definitions: the --json output of judge
+ * discover, or a JSON list of names or of {"name", "definition"} objects.
+ */
+async function readCategoriesFile(path: string, shown: string): Promise<{ categories: string[]; definitions: Record<string, string> }> {
+  const bad = (why: string) => new UsageError(`--categories-file ${shown}: ${why}`, { reason: "invalid_argument" });
+  let text: string;
+  try {
+    text = await readTextFile(path);
+  } catch (e) {
+    throw bad(`can't read it (${(e as NodeJS.ErrnoException).code ?? String(e)})`);
+  }
+  if (text.length > MAX_CATEGORIES_FILE) throw bad(`it is over ${MAX_CATEGORIES_FILE / 1024} KiB`);
+  let doc: unknown;
+  try {
+    doc = JSON.parse(text);
+  } catch (e) {
+    throw bad(`not JSON (${(e as Error).message})`);
+  }
+  const items = Array.isArray(doc) ? doc : doc && typeof doc === "object" && Array.isArray((doc as { categories?: unknown }).categories) ? ((doc as { categories: unknown[] }).categories as unknown[]) : undefined;
+  if (!items) throw bad(`it needs a JSON list of categories, or an object that has one as "categories" (the --json output of judge discover)`);
+  const categories: string[] = [];
+  const definitions: Record<string, string> = {};
+  for (const x of items) {
+    const o = x && typeof x === "object" ? (x as { name?: unknown; definition?: unknown }) : undefined;
+    const name = typeof x === "string" ? x : typeof o?.name === "string" ? o.name : undefined;
+    if (name === undefined) throw bad(`each category is a name, or an object with a "name"; got ${JSON.stringify(x)?.slice(0, 60)}`);
+    categories.push(name);
+    const def = typeof o?.definition === "string" ? o.definition.replace(/\s+/g, " ").trim() : "";
+    if (def.length > MAX_DEFINITION) throw bad(`each definition is at most ${MAX_DEFINITION} characters; the one of ${JSON.stringify(name.slice(0, 40))} is ${def.length}`);
+    if (def && !(name.trim() in definitions)) definitions[name.trim()] = def;
+  }
+  return { categories, definitions };
+}
+
+/**
+ * The model to call: the one tests pass, else --provider (or the first provider with a key set)
+ * and --model. `offline` is the hint the missing-key error ends with.
+ */
+export function pickProvider(c: CommandContext, deps: LabelDeps, dryRun: boolean, offline = "Or label offline with the mock provider (it answers the first category): --provider mock"): { provider: ChatProvider; keyless: boolean } {
   if (deps.provider) return { provider: deps.provider, keyless: false };
   const flag = str(c.flags.provider);
   const model = str(c.flags.model);
   const kind = providerKind(flag, c.env);
   if (!kind && !dryRun) {
     const keys = flag ? [KEY_ENV[flag]!] : Object.values(KEY_ENV);
-    throw new CliError(flag ? `judge label calls ${flag} with your own key, and ${envRef(c.env, keys[0]!)} is not set` : `judge label calls a model with your own key, and none of ${keys.map((k) => envRef(c.env, k)).join(", ")} is set`, {
+    const cmd = `judge ${c.action ?? "label"}`;
+    throw new CliError(flag ? `${cmd} calls ${flag} with your own key, and ${envRef(c.env, keys[0]!)} is not set` : `${cmd} calls a model with your own key, and none of ${keys.map((k) => envRef(c.env, k)).join(", ")} is set`, {
       reason: "missing_api_key",
-      next: [envLine(c.env, keys[0]!, "..."), "Or label offline with the mock provider (it answers the first category): --provider mock"],
+      next: [envLine(c.env, keys[0]!, "..."), offline],
     });
   }
   // A dry run with no key prices the calls for the provider named, else Anthropic's default model.
@@ -127,10 +192,10 @@ function pickProvider(c: CommandContext, deps: LabelDeps, dryRun: boolean): { pr
 }
 
 /** Each turn's opening prompt event, per session, from the turns view of the SQLite index. */
-async function turnPrompts(ctx: Context, sessions: readonly Session[]): Promise<Map<string, { turn: number; promptId: string }[]>> {
+async function turnPrompts(ctx: Context, sessions: readonly Session[], cmd: string): Promise<Map<string, { turn: number; promptId: string }[]>> {
   const { scheme, rest } = parseStoreUrl(ctx.config.store.index);
   if (scheme !== "sqlite" || rest === ":memory:") {
-    throw new CliError(`--grain turn reads the turns view of the SQLite index; this store is ${scheme}`, { reason: "unsupported_store", next: ["Label whole sessions instead (leave out --grain turn):", "coding.sh judge label --help"] });
+    throw new CliError(`--grain turn reads the turns view of the SQLite index; this store is ${scheme}`, { reason: "unsupported_store", next: ["Use whole sessions instead (leave out --grain turn):", `coding.sh ${cmd} --help`] });
   }
   const path = fileUrlPath(rest);
   const byId = new Map<string, { turn: number; promptId: string }[]>();
@@ -157,7 +222,7 @@ async function turnPrompts(ctx: Context, sessions: readonly Session[]): Promise<
   return byId;
 }
 
-interface ItemRef {
+export interface ItemRef {
   target: "session" | "event";
   targetId: string;
   session: Session;
@@ -166,8 +231,49 @@ interface ItemRef {
   nextPromptId?: string;
 }
 
+/**
+ * The items a query names: each top-level session it matches (subagents too when the query
+ * asks for them), or with --grain turn each turn of those that opens with a prompt. Throws
+ * not_found when there are none. `matched` counts them all; `refs` is the seeded sample of
+ * `sample` of them, or all of them without one.
+ */
+export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number }> {
+  const cmd = `judge ${c.action ?? "label"}`;
+  const verb = c.action === "discover" ? "sample" : "label";
+  let found: Session[];
+  try {
+    const q = parseWhere(plan.where, { now: now() });
+    const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
+    const findOpts: { filter: SessionFilter; limit?: number } = { filter };
+    if (q.limit !== undefined) findOpts.limit = q.limit;
+    found = (await findSessions(ctx.index, q, findOpts)).sessions.filter((s) => !isEmptySession(s));
+  } catch (e) {
+    throw queryCliError(e, plan.where);
+  }
+  if (!found.length) throw new CliError(`No sessions match ${JSON.stringify(plan.where)}: there is nothing to ${verb}`, { reason: "not_found", next: ["See what the query matches:", cliCommand(c.env, ["sessions", "--where", plan.where])] });
+
+  let refs: ItemRef[];
+  if (plan.grain === "session") refs = found.map((s) => ({ target: "session", targetId: s.id, session: s }));
+  else {
+    const prompts = await turnPrompts(ctx, found, cmd);
+    refs = found.flatMap((s) => {
+      const turns = prompts.get(s.id) ?? [];
+      return turns.map((t, i) => {
+        const r: ItemRef = { target: "event", targetId: t.promptId, session: s, turn: t.turn };
+        const next = turns[i + 1];
+        if (next) r.nextPromptId = next.promptId;
+        return r;
+      });
+    });
+    if (!refs.length) throw new CliError(`The ${plural(found.length, "session")} ${JSON.stringify(plan.where)} matches have no turn that opens with a prompt`, { reason: "not_found", next: ["Use whole sessions instead (leave out --grain turn)"] });
+  }
+  const matched = refs.length;
+  if (sample !== undefined) refs = sampleItems(refs, sample, plan.seed);
+  return { refs, matched };
+}
+
 /** The item with its events: the whole session, or the turn's slice from its prompt to the next turn's. */
-function itemOf(ref: ItemRef, events: readonly AgentEvent[]): LabelItem {
+export function itemOf(ref: ItemRef, events: readonly AgentEvent[]): LabelItem {
   let item: LabelItem;
   if (ref.target === "session") item = { target: ref.target, targetId: ref.targetId, sessionId: ref.session.id, events, endState: sessionEndState(ref.session) };
   else {
@@ -192,7 +298,7 @@ export function byModelSql(name: string, grain: "session" | "turn"): string {
 
 export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<number> {
   const { out, env } = c;
-  const plan = readPlan(c);
+  const plan = await readPlan(c);
   const now = deps.now ?? Date.now;
   const { provider: base, keyless } = pickProvider(c, deps, plan.dryRun);
   return withContext(c, async (ctx) => {
@@ -211,39 +317,12 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       }
     }
 
-    let found: Session[];
-    try {
-      const q = parseWhere(plan.where, { now: now() });
-      const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
-      const findOpts: { filter: SessionFilter; limit?: number } = { filter };
-      if (q.limit !== undefined) findOpts.limit = q.limit;
-      found = (await findSessions(ctx.index, q, findOpts)).sessions.filter((s) => !isEmptySession(s));
-    } catch (e) {
-      throw queryCliError(e, plan.where);
-    }
     const what = plan.grain === "session" ? "session" : "turn";
-    if (!found.length) throw new CliError(`No sessions match ${JSON.stringify(plan.where)}: there is nothing to label`, { reason: "not_found", next: ["See what the query matches:", cliCommand(env, ["sessions", "--where", plan.where])] });
-
-    let refs: ItemRef[];
-    if (plan.grain === "session") refs = found.map((s) => ({ target: "session", targetId: s.id, session: s }));
-    else {
-      const prompts = await turnPrompts(ctx, found);
-      refs = found.flatMap((s) => {
-        const turns = prompts.get(s.id) ?? [];
-        return turns.map((t, i) => {
-          const r: ItemRef = { target: "event", targetId: t.promptId, session: s, turn: t.turn };
-          const next = turns[i + 1];
-          if (next) r.nextPromptId = next.promptId;
-          return r;
-        });
-      });
-      if (!refs.length) throw new CliError(`The ${plural(found.length, "session")} ${JSON.stringify(plan.where)} matches have no turn that opens with a prompt`, { reason: "not_found", next: ["Label whole sessions instead (leave out --grain turn)"] });
-    }
-    const matched = refs.length;
-    if (plan.sample !== undefined) refs = sampleItems(refs, plan.sample, plan.seed);
+    const { refs, matched } = await findItems(c, ctx, plan, now);
 
     const q: LabelQuestion = { name: plan.name, categories: plan.categories };
     if (plan.prompt) q.prompt = plan.prompt;
+    if (plan.definitions) q.definitions = plan.definitions;
     const version = labelVersion(q, base);
     const schema = labelSchema(plan.categories);
     const redactor = createRedactor({ redact: ctx.config.capture.redact, patterns: ctx.config.capture.redactPatterns, env });
@@ -252,12 +331,8 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     const prices = pricesFor(ctx.config.pricing);
     let spent = 0;
     const provider = metered(base, prices, (x) => (spent += x));
-    // The estimate of a call: its text at four characters a token, scaled by the most the
-    // reported input tokens have run over that so far, and the longest reply seen.
-    let inputRatio = 1;
-    let replyTokens = REPLY_TOKENS;
-    // The mock is never charged (metered), so its calls are estimated at nothing too.
-    const estimate = (user: string) => (base.name === "mock" ? 0 : callCost(Math.ceil(textTokens(LABEL_SYSTEM.length + user.length) * inputRatio), replyTokens, base.model, prices));
+    const est = estimator(base, prices, REPLY_TOKENS);
+    const estimate = (user: string) => est.cost(LABEL_SYSTEM.length + user.length);
 
     const counts = new Map<string, number>([...plan.categories, ABSTAINED].map((x) => [x, 0]));
     let cached = 0;
@@ -298,9 +373,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           });
         });
         called++;
-        const sent = textTokens(LABEL_SYSTEM.length + user.length);
-        if (res.usage?.inputTokens !== undefined) inputRatio = Math.max(inputRatio, res.usage.inputTokens / sent);
-        replyTokens = Math.max(replyTokens, res.usage?.outputTokens ?? textTokens(res.text.length));
+        est.seen(LABEL_SYSTEM.length + user.length, res);
         parsed = parseLabel(res.text, plan.categories);
         if (cache) {
           const v: CachedVerdict = { score: parsed.abstained ? 0 : 1, pass: !parsed.abstained, confidence: 0, label: parsed.value, reason: parsed.reason, model: res.model || base.model, raw: res.text, ts: now() };

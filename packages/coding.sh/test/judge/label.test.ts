@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { mockProvider } from "../../src/graders/mock.ts";
-import { ABSTAINED, labelSchema, labelVersion, parseLabel, sampleItems } from "../../src/judge/label.ts";
+import { shortHash } from "../../src/datasets/hash.ts";
+import { ABSTAINED, LABEL_SYSTEM, labelSchema, labelVersion, parseLabel, sampleItems } from "../../src/judge/label.ts";
 
 const CATS = ["bug", "feature", "question"];
 const provider = { name: "fake", model: "m", params: {} };
@@ -57,6 +58,15 @@ describe("labelVersion", () => {
     assert.notEqual(labelVersion({ name: "kind", categories: CATS, prompt: "Which?" }, provider), v);
     assert.notEqual(labelVersion({ name: "kind", categories: [...CATS, "chore"] }, provider), v);
     assert.notEqual(labelVersion({ name: "kind", categories: CATS }, { ...provider, model: "n" }), v);
+  });
+
+  test("definitions change it; none, or an empty set, keeps the version labels had before definitions existed", () => {
+    const before = `label:kind@${shortHash({ kind: "label", name: "kind", categories: [...CATS].sort(), prompt: "", system: LABEL_SYSTEM, provider: provider.name, model: provider.model, params: provider.params }, 12)}`;
+    assert.equal(labelVersion({ name: "kind", categories: CATS }, provider), before);
+    assert.equal(labelVersion({ name: "kind", categories: CATS, definitions: {} }, provider), before);
+    const defined = labelVersion({ name: "kind", categories: CATS, definitions: { bug: "Something broke." } }, provider);
+    assert.notEqual(defined, before);
+    assert.notEqual(labelVersion({ name: "kind", categories: CATS, definitions: { bug: "Something failed." } }, provider), defined);
   });
 });
 
