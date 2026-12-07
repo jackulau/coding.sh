@@ -104,7 +104,7 @@ export function invariantVersion(def: InvariantDef): string {
 
 /** Compiles one validated `InvariantDef` into an immutable `CompiledInvariant`. */
 export function compileInvariant(def: InvariantDef): CompiledInvariant {
-  const appliesQuery = def.applies !== undefined ? parseWhere(def.applies) : undefined;
+  const appliesQuery = def.applies !== undefined ? parseWhere(def.applies, { refs: false }) : undefined;
   const appliesHasRelativeTime = hasTimeKey(appliesQuery?.root);
   const appliesNeedsEvents = needsEvents(appliesQuery?.root);
   const appliesNeedsScores = needsScores(appliesQuery?.root);
@@ -132,7 +132,7 @@ export function compileInvariant(def: InvariantDef): CompiledInvariant {
       expectNeedsEvents = true;
     } else {
       expectKind = "where";
-      expectQuery = parseWhere(def.expect);
+      expectQuery = parseWhere(def.expect, { refs: false });
       expectHasRelativeTime = hasTimeKey(expectQuery.root);
       expectNeedsEvents = needsEvents(expectQuery.root);
       expectNeedsScores = needsScores(expectQuery.root);

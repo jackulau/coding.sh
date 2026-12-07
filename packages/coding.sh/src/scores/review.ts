@@ -8,6 +8,7 @@ import { findSessionRef } from "../core/session-ref.ts";
 import { isEmptySession } from "../core/sessions.ts";
 import type { IndexStore, ReviewItem, ReviewQueue, Score, ScoreConfig, SessionFilter } from "../core/types.ts";
 import { matchesSession } from "../query/match.ts";
+import { resolveWhereRefs } from "../query/refs.ts";
 import { findSessions } from "../query/run.ts";
 import { parseWhere, scopesSubagents, scoreNames, splitTurnTerms, type Node } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
@@ -123,7 +124,7 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
   const things = turnGrain ? "turns" : "sessions";
   if (!where) throw new ReviewError("bad_value", "a review queue needs a query, e.g. --where 'is:flagged agent:codex'");
   if (o.stratify !== undefined && o.sample === undefined) throw new ReviewError("bad_value", `stratify needs sample: how many ${things} to pick across the label's categories`);
-  const q = parseWhere(where, { now });
+  const q = await resolveWhereRefs(index, parseWhere(where, { now }), { now });
   // Turns: the score.<name> terms are checked against each turn's labels, the rest pick the sessions.
   const split = turnGrain ? splitTurnTerms(q.root) : undefined;
   if (turnGrain && !o.turns) throw new ReviewError("bad_value", "a queue of turns reads the turns view of the SQLite index, and this store has none");

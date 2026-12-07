@@ -253,7 +253,7 @@ export function rolledSpend(rows: readonly SpendRow[], matched: (id: string) => 
 export function whereRoot(b: Budget): Node | undefined {
   if (!b.where) return undefined;
   try {
-    return parseWhere(b.where).root ?? { t: "and", items: [] };
+    return parseWhere(b.where, { refs: false }).root ?? { t: "and", items: [] };
   } catch (e) {
     throw new Error(`--where does not parse (${(e as Error).message})`);
   }

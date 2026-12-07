@@ -243,6 +243,7 @@ not read labels.
 | `is` | session | Is `root` (top level), `child` (a subagent), `flagged` (a failure flag: no colon, and not `compaction`, `step-retried` or `resumed`), `run` (has a `CODING_SH_RUN_ID`, fan-out or trial), `trial` (from an eval, compare, exp or bench trial), `ended` or `violating` (has a violated invariant on the session or its run) | `is:root` |
 | `sort` | query | Order by `started` or any number key above; `-` for descending | `sort:-cost` |
 | `limit` | query | Maximum rows | `limit:50` |
+| `view` | query | A [saved view](#saved-views)'s query, joined with the other terms | `view:red-tests` |
 
 `sessions` and `export` leave out subagent sessions unless you pass `--subagents`. A query with
 `id:`, `parent:`, `is:root` or `is:child` decides that itself, so `--where is:child` lists
@@ -290,8 +291,11 @@ $ coding.sh sessions --where 'agent:codex modle:x'
 | `bad_operator` | `=`, `==` or `!=` where `:` goes. Write `key:value`, or `-key:value` for not equal. |
 | `unterminated_quote`, `unbalanced_parens` | A quote or parenthesis is not closed. |
 | `dangling_or`, `dangling_not`, `empty_group` | `OR`, `-` or `( )` has nothing to work on. |
-| `bad_directive` | `sort:` or `limit:` is inside a group, an `OR` or a `-`. |
+| `bad_directive` | `sort:` or `limit:`, or a view that holds one, is inside a group, an `OR` or a `-`. |
 | `too_long` | The query is over 2,000 characters. |
+| `unknown_view` | `view:<name>` names no saved view. The message lists the views there are. |
+| `ref_cycle`, `ref_too_deep` | Views that use views form a loop, or nest more than 8 deep. The message names the chain. |
+| `ref_not_allowed` | A stored query, such as a budget, alert, monitor or invariant, uses `view:`. Write the view's query there instead. |
 
 With `--json` the error carries `reason`, `next` and `data.offset` (0-based). The viewer API
 answers 400 with `reason`, `offset` and `next`, and the viewer shows the error under its filter bar.
@@ -304,8 +308,8 @@ candidate event, so pair them with an indexed key (`kind:tool.end timeout`) on a
 `file` and `file.read` find events through the `kind` and `tool` indexes, then work out each path.
 
 The Postgres and ClickHouse store plugins run every session and event key, `has:`, `is:`, bare words,
-`sort:`, `limit:` and `--facets` in their own database. They keep no scores, so `invariant:`,
-`is:violating` and `score.<name>` fail there with reason `unsupported_store`.
+`sort:`, `limit:` and `--facets` in their own database. They keep no scores or saved views, so
+`invariant:`, `is:violating`, `score.<name>` and `view:` fail there with reason `unsupported_store`.
 
 A plugin older than coding.sh fails on a key it does not know, with reason `unsupported_store`.
 Event rows (`GET /api/events`) need the SQLite store.
@@ -338,13 +342,37 @@ coding.sh views rm codex-flagged
   `agent:codex OR agent:gemini` with `--where -flag:compaction` is
   `(agent:codex OR agent:gemini) -flag:compaction`.
 - A `sort:` or `limit:` in `--where` wins over the view's.
-- An unknown name exits 1 and names the views that exist.
+- An unknown name in `--view` exits 1 and names the views that exist.
 - The MCP tool `sessions_list` takes `view`, and the viewer reads and writes views at
   [`/api/views`](api.md#get-apiviews-post-apiviews-delete-apiviewsname): Save view on the session
   list saves its filter, and Views lists, applies and deletes them.
 - Views live in the index: SQLite or the memory store. The Postgres and ClickHouse store plugins
   have none, and the commands exit 1 with `saved views need the local index (this store has no
   views)`.
+
+### `view:<name>` in a query
+
+`view:<name>` stands for a saved view's query inside any `--where`, joined with the other terms.
+It works wherever `--where` does: every command that takes it, the MCP tools' `where` and the
+viewer's `?where=`.
+
+```sh
+coding.sh views save red-tests --where 'tests.failed>0'
+coding.sh stats --where 'view:red-tests agent:codex'
+coding.sh judge label failure-mode --where 'view:red-tests since:7d' --categories setup,logic,flaky
+coding.sh sessions --where '-view:red-tests since:7d'
+```
+
+- At the top level, the view's terms join the others as `--view` joins them, so its `since:` sets
+  the window. Its `sort:` and `limit:` apply unless the query has its own.
+- Inside parentheses, an `OR` or a `-`, the view is one group. It can't hold `sort:` or `limit:`
+  there (reason `bad_directive`).
+- A view's query may use other views, up to 8 deep. A loop is refused with its chain, such as
+  `view:a -> view:b -> view:a`.
+- A view is read when the query runs, so a change to it applies the next time.
+- An unknown name exits 2, points at it, and lists the views there are (reason `unknown_view`).
+- Budgets, alerts, monitors and invariants keep their query, and refuse `view:` with reason
+  `ref_not_allowed`. Write the view's query there instead.
 
 ## Flags and derails
 

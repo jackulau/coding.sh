@@ -20,6 +20,7 @@ import type { IndexStore, SessionFilter } from "../../core/types.ts";
 import { agreement, readLabels, type AgreementBy, type AgreementOptions, type AgreementReport, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
 import { ABSTAINED } from "../../judge/label.ts";
 import { findSessions } from "../../query/run.ts";
+import { resolveWhereRefs } from "../../query/refs.ts";
 import { parseWhere, printScoreRef, scopesSubagents, scoreClauseText } from "../../query/where.ts";
 import { QUEUE_NAME_RE, queueConfigs } from "../../scores/review.ts";
 import { hasScores, listScoreConfigs, NAME_RE } from "../../scores/scores.ts";
@@ -221,7 +222,7 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
 
 /** The ids of the sessions a query matches, as sessions --where lists them. */
 async function sessionsMatching(index: IndexStore, where: string, now: number): Promise<Set<string>> {
-  const q = parseWhere(where, { now });
+  const q = await resolveWhereRefs(index, parseWhere(where, { now }), { now });
   const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
   const findOpts: { filter: SessionFilter; limit?: number } = { filter };
   if (q.limit !== undefined) findOpts.limit = q.limit;

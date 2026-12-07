@@ -10,7 +10,7 @@
 // `sessions s`): every clause applies to the event or its session. Semantics
 // match src/query/match.ts, the scan fallback.
 import { ftsQuery } from "../store/common.ts";
-import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, pathPattern, QueryError, scoreBool, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
+import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, pathPattern, QueryError, scoreBool, unresolvedRef, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
 
 export type Param = string | number;
 export interface Sql {
@@ -166,6 +166,8 @@ class Compiler {
         return HAS[n.name]!.sql;
       case "is":
         return IS[n.name]!.sql;
+      case "ref":
+        throw unresolvedRef(n);
     }
   }
 
@@ -188,6 +190,8 @@ class Compiler {
         return HAS[n.name]!.sql;
       case "is":
         return IS[n.name]!.sql;
+      case "ref":
+        throw unresolvedRef(n);
       case "not":
         return levelOf(n.item) === "event" ? this.exists(n.item, true) : `NOT (${this.session(n.item, !negated)})`;
       case "or":

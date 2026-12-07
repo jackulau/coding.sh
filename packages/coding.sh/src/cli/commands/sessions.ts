@@ -11,7 +11,7 @@ import { missingScoreLines, scoreRefs } from "../../query/missing-scores.ts";
 import { viewCliError } from "./views.ts";
 import type { Session } from "../../schema/index.ts";
 import { parseSinceWhen, positiveInt, UsageError } from "../args.ts";
-import { agentScope, agentsFlag, autoIngest, rejectAgentTypos, fieldsFlag, pendingField, pickFields, queryCliError, readIngest, num, oneLine, SESSION_FIELDS, sessionJson, str, timeWindow, whereFlag, windowJson, windowNote, withContext, type IngestBacklog } from "../common.ts";
+import { agentScope, agentsFlag, autoIngest, rejectAgentTypos, fieldsFlag, pendingField, pickFields, queryCliError, readIngest, num, resolveWhere, oneLine, SESSION_FIELDS, sessionJson, str, timeWindow, whereFlag, windowJson, windowNote, withContext, type IngestBacklog } from "../common.ts";
 import { printedRefs } from "../../core/session-ref.ts";
 import { ago, clean, duration, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
@@ -93,7 +93,8 @@ export async function run(c: CommandContext): Promise<number> {
   const agents = agentsFlag(c);
   return withContext(c, async (ctx) => {
     // --view: the saved query, AND --where when both are given (each side keeps its OR and negations).
-    const where = viewName === undefined ? typed : (await viewQuery(ctx.index, viewName, typed).catch((e) => Promise.reject(viewCliError(e)))).query;
+    const asked = await resolveWhere(ctx, typed, str(c.flags.where));
+    const where = viewName === undefined ? asked : await resolveWhere(ctx, (await viewQuery(ctx.index, viewName, asked).catch((e) => Promise.reject(viewCliError(e)))).query);
     const window = timeWindow({ since: sinceWhen }, where);
     // Several agents: an `agent:a,b` clause on the query (facets, --where), or one listing per agent.
     const scope = agentScope(agents, where);

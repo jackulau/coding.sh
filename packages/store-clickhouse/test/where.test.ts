@@ -111,6 +111,11 @@ describe("clickhouse --where compiler", () => {
     assert.throws(() => p('"#!"'), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
   });
 
+  it("refuses a view:<name> coding.sh did not resolve: saved views need the local index", () => {
+    assert.throws(() => compile("agent:codex view:red"), (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store" && /keeps no saved views, so it can't read view:red/.test(e.message));
+    assert.throws(() => compile("-(view:red OR agent:codex)"), (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store");
+  });
+
   it("facet rows: flags through arrayJoin, event keys over the selected sessions", () => {
     const params = new Params();
     assert.equal(

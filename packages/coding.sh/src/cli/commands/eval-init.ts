@@ -13,7 +13,7 @@ import { DraftError } from "../../eval/draft.ts";
 import { toPosix } from "../../runner/fsutil.ts";
 import type { SuitePurpose } from "../../eval/report.ts";
 import { parseAge, positiveInt, UsageError } from "../args.ts";
-import { autoIngest, jsonArg, list, resolveSession, str, whereFlag, withContext } from "../common.ts";
+import { autoIngest, jsonArg, list, resolveSession, resolveWhere, str, whereFlag, withContext } from "../common.ts";
 import { nextStepBin, quoteArg } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
@@ -167,6 +167,7 @@ export async function evalInit(c: CommandContext): Promise<number> {
   if (workRoot) o.validate = { workRoot, k: positiveInt(flags["validate-k"], "validate-k") ?? 1 };
 
   const { r, ref } = await withContext(c, async (ctx) => {
+    if (o.where) o.where = await resolveWhere(ctx, o.where, str(flags.where));
     // The session that just ended may still be in the ingest its hook started: wait for it, then ingest the rest.
     if (o.source === "sessions") await autoIngest(ctx, { lockWaitMs: SESSION_INGEST_WAIT_MS });
     // `latest` and id prefixes, as in `eval new`.

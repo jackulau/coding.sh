@@ -62,6 +62,7 @@ import { estimator, KEY_ENV, metered, providerKind, type CallEstimator } from ".
 import type { ChatProvider, ChatRequest } from "../../judge/providers.ts";
 import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
+import { resolveWhereRefs } from "../../query/refs.ts";
 import { parseWhere, scopesSubagents, scoreClauseText } from "../../query/where.ts";
 import { addScore, hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
 import { wilson } from "../../stats/interval.ts";
@@ -361,7 +362,8 @@ export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan
   const verb = c.action === "discover" ? "sample" : c.action === "extract" ? "extract from" : "label";
   let found: Session[];
   try {
-    const q = parseWhere(plan.where, { now: now() });
+    const at = now();
+    const q = await resolveWhereRefs(ctx.index, parseWhere(plan.where, { now: at }), { now: at });
     const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
     const findOpts: { filter: SessionFilter; limit?: number } = { filter };
     if (q.limit !== undefined) findOpts.limit = q.limit;

@@ -193,6 +193,19 @@ Matched 1 session: 1 kept, 0 dropped
   Dry run: nothing written
 ```
 
+A filter you use in several steps can be saved once as a view. `view:<name>` in any `--where`
+stands for its query and joins the other terms, so the dataset, the labels and the stats read the
+same sessions:
+
+```sh
+coding.sh views save red-tests --where 'tests.failed>0'
+coding.sh dataset add red-tests --where 'view:red-tests' --split test
+coding.sh judge label failure-mode --where 'view:red-tests since:7d' --categories setup,logic,flaky
+coding.sh stats --where 'view:red-tests agent:codex'
+```
+
+See [`view:<name>` in a query](../reference/query.md#viewname-in-a-query).
+
 For coding agents, `coding.sh eval candidates` ranks sessions to replay as repo tasks, and
 `coding.sh eval init --sessions` writes the suite. Both need sessions captured in a git repo,
 with the repo's state at their start. [Turn failed runs into evals](session-to-eval.md) walks
