@@ -85,8 +85,9 @@ describe("toOpenAI", () => {
         { step_id: 2, source: "agent", message: "", tool_calls: [{ tool_call_id: "c1", function_name: "shell", arguments: { command: "ls" } }], observation: { results: [{ source_call_id: "c1", content: "a.txt" }] } },
         { step_id: 3, source: "agent", message: "", tool_calls: [{ tool_call_id: "c1", function_name: "web.run", arguments: {} }] },
         { step_id: 4, source: "agent", message: " \n" },
-        { step_id: 5, source: "agent", message: "One file: a.txt." },
-        { step_id: 6, source: "user", message: "Thanks" },
+        { step_id: 5, source: "user", message: " \t" },
+        { step_id: 6, source: "agent", message: "One file: a.txt." },
+        { step_id: 7, source: "user", message: "Thanks" },
       ],
     };
     const x = toOpenAI(t);
