@@ -149,10 +149,17 @@ directory, and every `\` becomes `/`.
 - A path without `*` is case-sensitive. A leading `./` is dropped. `..` is kept as typed, not
   resolved.
 - On Windows, type `\` or `/` and a drive letter in either case: `file:c:\w\a.ts` matches
-  `C:\w\a.ts`.
+  `C:\w\a.ts`. Inside quotes `\` escapes the next character, so a quoted path takes `/`:
+  `file:"C:/My Docs/*.md"`.
+- A folder takes `/*`: `file:src/*`. `file:src` is a file named `src`.
 - An event with no working directory keeps its relative path, so only a relative value matches it.
 - `-file:a.ts` is a session where no change touched `a.ts`. `file:a.ts tool:Edit` is a change to
   `a.ts` that the Edit tool made.
+- Two file keys in one group must match one event, so `file:a.ts file:b.ts` finds nothing. For a
+  session that changed both, write `-(-file:a.ts) -(-file:b.ts)`.
+
+`file.read` matches the call, not its result: a read that failed still counts. `ok:` and `error:`
+are on the call's end, so beside `file.read` in one group they match nothing.
 
 `file.read` counts a call to `Read`, `read_file`, `ReadFile`, `view`, `view_file` or `NotebookRead`,
 in any case. It reads the first of the input fields `file_path`, `filePath`, `path`,
