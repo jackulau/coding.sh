@@ -20,6 +20,7 @@ export const SKILL_LIMITS = { files: 512, bytes: 16 * 1024 * 1024, skillMdBytes:
  * that this list is the folder's contents.
  */
 const SOURCES: Record<string, () => Promise<{ default: string }>> = {
+  "analyze-agent-failures/SKILL.md": () => import("../../skills/analyze-agent-failures/SKILL.md"),
   "build-agent-evals/SKILL.md": () => import("../../skills/build-agent-evals/SKILL.md"),
   "improve-agent-setup/SKILL.md": () => import("../../skills/improve-agent-setup/SKILL.md"),
   "query-agent-sessions/SKILL.md": () => import("../../skills/query-agent-sessions/SKILL.md"),
