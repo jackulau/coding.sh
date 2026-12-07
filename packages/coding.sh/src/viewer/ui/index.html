@@ -1526,7 +1526,7 @@ a.wfg-bar:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .facet .not-btn { position: absolute; right: 2.6rem; top: 50%; transform: translateY(-50%); height: 20px; padding: 0 0.35rem; border-radius: 4px; font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); background: var(--surface); box-shadow: inset 0 0 0 1px var(--line-strong); opacity: 0; pointer-events: none; transition: opacity var(--dur-hover-out) ease-out; }
 .facet .not-btn:focus-visible { opacity: 1; pointer-events: auto; }
 .facet-note { margin: 0; padding: 0 0.5rem; font-size: 11.5px; color: var(--text-muted); }
-.facet h3 .facet-head { display: inline-flex; align-items: center; gap: 0.35rem; height: 24px; margin-left: -0.15rem; padding: 0 0.15rem; font-size: 12px; font-weight: inherit; color: var(--text-muted); border-radius: 4px; }
+.facet h3 .facet-head { display: inline-flex; align-items: center; gap: 0.35rem; min-width: 0; height: 24px; margin-left: -0.15rem; padding: 0 0.15rem; font-size: 12px; font-weight: inherit; color: var(--text-muted); border-radius: 4px; }
 .facet h3 .facet-head .caret { display: inline-block; width: 8px; font-size: 9px; }
 .facet h3 .facet-head[aria-expanded="true"] .caret { transform: rotate(90deg); }
 .facet h3 .facet-head .count { font-family: var(--font-mono); font-size: 10.5px; color: var(--text); padding: 0 0.3rem; border-radius: 4px; background: var(--raised-2); }
@@ -2990,6 +2990,9 @@ function whereTerms(s) {
   return out;
 }
 function termOf(text, start, end) {
+  // score.<name>[@<source>]: the name keeps its case and may be quoted; the key reads as the server prints it.
+  const sc = /^(-?)score\.("(?:[^"\\]|\\.)*"|[\w./-]+)(?:@([A-Za-z]+))?(:|>=|<=|>|<)([\s\S]*)$/.exec(text);
+  if (sc) return { text, start, end, neg: !!sc[1], key: scoreKey(sc[2][0] === '"' ? splitValues(sc[2])[0] : sc[2], sc[3] && sc[3].toLowerCase()), op: sc[4], raw: sc[5], values: splitValues(sc[5]) };
   const m = /^(-?)([a-z][a-z.]*)(:|>=|<=|>|<|=)([\s\S]*)$/i.exec(text);
   if (!m) return { text, start, end, neg: text.length > 1 && text[0] === "-", op: /^(OR|AND)$/.test(text) ? text : "" };
   return { text, start, end, neg: !!m[1], key: m[2].toLowerCase(), op: m[3], raw: m[4], values: splitValues(m[4]) };
@@ -3016,6 +3019,15 @@ function quoteValue(v) {
   v = String(v);
   return /^[^\s(),":]+$/.test(v) && v !== "OR" && v !== "AND" ? v : '"' + v.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
+/** A score facet key as the server prints it (printScoreRef): score.<name>[@<source>], the name quoted when it holds ':'. */
+function scoreKey(name, source) {
+  return "score." + (/^[\w./-]+$/.test(name) ? name : '"' + name.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"') + (source ? "@" + source : "");
+}
+/** A score value as its clause matches it: a word (true and false bare, as a boolean needs) else quoted, its stars literal. */
+function quoteScoreValue(v) {
+  v = String(v);
+  return /^[\w-]+(?:\.[\w-]+)*$/.test(v) ? v : '"' + v.replace(/[\\"*]/g, (c) => "\\" + c) + '"';
+}
 /** The string with one term replaced, or removed along with an OR it would leave dangling. */
 function spliceTerm(s, t, text) {
   if (text) return s.slice(0, t.start) + text + s.slice(t.end);
@@ -3040,16 +3052,17 @@ function facetState(terms, key, value) {
 }
 /** A facet click: add the value (OR-ed with the key's other picks), or take it back out. */
 function toggleFacet(s, key, value, exclude) {
+  const quote = key.startsWith("score.") ? quoteScoreValue : quoteValue;
   const hit = whereTerms(s).find((t) => t.key === key && t.op === ":" && t.values.includes(value));
   if (hit) {
     const rest = hit.values.filter((v) => v !== value);
-    s = spliceTerm(s, hit, rest.length ? (hit.neg ? "-" : "") + key + ":" + rest.map(quoteValue).join(",") : "");
+    s = spliceTerm(s, hit, rest.length ? (hit.neg ? "-" : "") + key + ":" + rest.map(quote).join(",") : "");
     // The same click again takes it out; the other click (exclude an included value) switches it.
     if (hit.neg === !!exclude) return s;
   }
   const same = whereTerms(s).find((t) => t.key === key && t.op === ":" && t.neg === !!exclude && !t.values.some((v) => v.includes("*")));
-  if (same) return spliceTerm(s, same, (same.neg ? "-" : "") + key + ":" + same.values.concat(value).map(quoteValue).join(","));
-  return addClause(s, (exclude ? "-" : "") + key + ":" + quoteValue(value));
+  if (same) return spliceTerm(s, same, (same.neg ? "-" : "") + key + ":" + same.values.concat(value).map(quote).join(","));
+  return addClause(s, (exclude ? "-" : "") + key + ":" + quote(value));
 }
 /** The rows the sessions list shows: top-level rows, each followed by its expanded subagents. */
 function visibleRows() {
@@ -3134,6 +3147,8 @@ function rowTokens(u) {
 const SESSION_FACETS = ["agent", "model", "repo", "branch", "flag"];
 const EVENT_FACETS = ["tool", "mcp", "kind"];
 const FACET_PAGE = 40;
+/** Score groups the sidebar shows at most: the most scored categorical and boolean scores. */
+const SCORE_FACETS = 4;
 /** A 400 that names what is wrong with the query (reason, offset, next). */
 function isQueryError(e) { return !!(e && e.status === 400 && e.body && e.body.reason); }
 
@@ -3141,10 +3156,22 @@ function fetchStats(p) {
   // The totals keep the scope they were counted in: summaryLine reads `sessions` by it.
   return api("/api/stats" + qs(p)).then((s) => s && Object.assign(s, { scope: p.scope })).catch((e) => { if (e.status === 401 || isQueryError(e)) throw e; return null; });
 }
+/** The score keys the query picks values of, so their groups keep counts when they are not among the most scored. */
+function pickedScoreKeys(where) {
+  return [...new Set(whereTerms(where || "").filter((t) => t.op === ":" && t.key && t.key.startsWith("score.")).map((t) => t.key))];
+}
+/** A score group's heading: "failure · judge" for score.failure@judge. */
+function scoreLabel(key) {
+  const m = /^score\.("(?:[^"\\]|\\.)*"|[^@]+)(?:@([a-z]+))?$/.exec(key);
+  if (!m) return key;
+  const name = m[1][0] === '"' ? splitValues(m[1])[0] : m[1];
+  return m[2] ? name + " · " + m[2] : name;
+}
 async function fetchFacets(p) {
-  const get = (keys) => api("/api/facets" + qs({ ...p, keys: keys.join(","), limit: FACET_PAGE }), null, true).then((b) => b.facets || {});
+  const get = (keys, more) => api("/api/facets" + qs({ ...p, keys: keys.join(","), limit: FACET_PAGE, ...more }), null, true).then((b) => b.facets || {});
   const [session, event] = await Promise.all([
-    get(SESSION_FACETS),
+    // scores: the server adds the most scored categorical and boolean scores (none on a store without scores).
+    get(SESSION_FACETS.concat(pickedScoreKeys(p.where).slice(0, 12 - SESSION_FACETS.length)), { scores: SCORE_FACETS }),
     get(EVENT_FACETS).catch((e) => { if (e.status === 401 || (isQueryError(e) && e.body.reason !== "unsupported_store")) throw e; return {}; }),
   ]);
   return { ...session, ...event };
@@ -3782,19 +3809,20 @@ function facetPanel(view) {
     const picked = rows.filter(([v]) => facetState(terms, key, v));
     let shown = open ? rows : rows.slice(0, FACET_LIMIT);
     for (const r of picked) if (!shown.includes(r)) shown = shown.concat([r]);
-    const at = (v) => `[data-filter="${key}"] [data-value="${CSS.escape(v)}"]`;
+    const group = `[data-filter="${CSS.escape(key)}"]`;
+    const at = (v) => `${group} [data-value="${CSS.escape(v)}"]`;
     const pick = (v, exclude) => setWhere(view, toggleFacet(list.where, key, v, exclude), at(v));
     const head = h("h3", null,
       h("button", {
-        class: "facet-head", type: "button", "aria-expanded": String(!collapsed),
+        class: "facet-head", type: "button", "aria-expanded": String(!collapsed), title: key.startsWith("score.") ? "Score " + key.slice(6) : null,
         onclick: () => {
           if (collapsed) list.collapsed.delete(key); else list.collapsed.add(key);
           saveCollapsed();
           renderSessions(view);
-          $(`[data-filter="${key}"] .facet-head`, view)?.focus({ preventScroll: true });
+          $(`${group} .facet-head`, view)?.focus({ preventScroll: true });
         },
-      }, h("span", { class: "caret", "aria-hidden": "true" }, "▸"), label, collapsed && picked.length ? h("span", { class: "count" }, String(picked.length)) : null),
-      picked.length ? h("button", { type: "button", onclick: () => setWhere(view, withoutKeyClauses(list.where, key), `[data-filter="${key}"] .facet-head`) }, "Clear") : null);
+      }, h("span", { class: "caret", "aria-hidden": "true" }, "▸"), h("span", { class: "truncate" }, label), collapsed && picked.length ? h("span", { class: "count" }, String(picked.length)) : null),
+      picked.length ? h("button", { type: "button", onclick: () => setWhere(view, withoutKeyClauses(list.where, key), `${group} .facet-head`) }, "Clear") : null);
     const items = collapsed ? null : h("div", { class: "facet-list" },
       shown.map(([v, n]) => {
         const state = facetState(terms, key, v);
@@ -3811,7 +3839,7 @@ function facetPanel(view) {
         return state === "out" ? chip : h("div", { class: "facet-row" }, chip,
           h("button", { class: "not-btn", type: "button", tabindex: "-1", "aria-label": "Exclude " + name, onclick: () => pick(v, true) }, "not"));
       }),
-      rows.length > FACET_LIMIT ? h("button", { class: "more-link", type: "button", onclick: () => { if (open) list.showAll.delete(key); else list.showAll.add(key); renderSessions(view); $(`[data-filter="${key}"] .more-link`, view)?.focus({ preventScroll: true }); } },
+      rows.length > FACET_LIMIT ? h("button", { class: "more-link", type: "button", onclick: () => { if (open) list.showAll.delete(key); else list.showAll.add(key); renderSessions(view); $(`${group} .more-link`, view)?.focus({ preventScroll: true }); } },
         open ? "Show fewer" : "Show " + fmtNum(rows.length - FACET_LIMIT) + " more") : null);
     return h("section", { class: "facet", role: "group", "aria-label": label + " filter", "data-filter": key, "data-collapsed": String(collapsed) }, head, items);
   };
@@ -3849,6 +3877,14 @@ function facetPanel(view) {
     else if (!open && aside.contains(document.activeElement)) toggle.focus({ preventScroll: true });
   }
   const groups = FACET_GROUPS.map(group);
+  // Score groups after Flag: the server's most scored first, then any other score the query picks.
+  // A score picked with no source is one group; its per-source groups would only repeat it.
+  const source = /@[a-z]+$/;
+  const anySource = new Set(pickedScoreKeys(list.where).filter((k) => !source.test(k)));
+  const scoreGroups = [...new Set(Object.keys(facets).filter((k) => k.startsWith("score.")).concat(pickedScoreKeys(list.where)))]
+    .filter((k) => !source.test(k) || !anySource.has(k.replace(source, "")))
+    .map((k) => group([k, scoreLabel(k)]));
+  groups.splice(FACET_GROUPS.findIndex(([k]) => k === "flag") + 1, 0, ...scoreGroups);
   const aside = h("aside", {
     class: "facets", "aria-label": "Filters", "data-open": String(list.facetsOpen),
     onclick: (e) => { if (e.target === aside && list.facetsOpen && PHONE.matches) setOpen(false); },
@@ -8488,6 +8524,13 @@ const EXPLORE_PANELS = [
 function pctFine(x) { return x > 0 && x < 0.1 ? (x * 100).toFixed(1) + "%" : pct(x); }
 function fmtScore(x) { return typeof x !== "number" ? "—" : Number.isInteger(x) ? String(x) : String(Math.round(x * 1000) / 1000); }
 const SCORE_MEASURE_RE = /^score:[\w.:/-]{1,100}$/;
+/** A split by a score's values: score:<name>, or score:<name>@<source> for one source. */
+const SCORE_BY_RE = /^score:[\w.:/-]{1,100}(?:@[a-z]+)?$/;
+/** The breakdown's heading: "Agent", or "Score: failure · judge" for score:failure@judge. */
+function exploreByLabel(by) {
+  const builtin = EXPLORE_BY.find(([k]) => k === by);
+  return builtin ? builtin[1] : "Score: " + by.slice(6).replace("@", " · ");
+}
 /** Parses #/explore's query into the API's params, dropping anything malformed. */
 function exploreState(query) {
   const since = query.get("since") || "30d";
@@ -8498,7 +8541,7 @@ function exploreState(query) {
     where: (query.get("where") || "").trim().slice(0, WHERE_MAX),
     since: /^(\d{1,4}d|\d{1,16})$/.test(since) ? since : "30d",
     per: query.get("per") === "week" ? "week" : "day",
-    by: EXPLORE_BY.some(([k]) => k === by) ? by : "agent",
+    by: EXPLORE_BY.some(([k]) => k === by) || SCORE_BY_RE.test(by) ? by : "agent",
     scope: query.get("scope") === "all" ? "all" : "top",
     measure: SCORE_MEASURE_RE.test(measure) ? measure : "",
   };
@@ -8527,8 +8570,11 @@ function niceAxis(max, rate, whole) {
 }
 /** A session-list link for one group of the breakdown; undefined where no query names it. */
 function exploreSessionsHref(st, m, key) {
-  if (key === "other" || key === "(none)") return undefined;
-  const clause = st.by + ":" + quoteValue(key);
+  // A score split rolls up into "(other)", since "other" is a common category.
+  const score = SCORE_BY_RE.test(st.by);
+  if (key === (score ? "(other)" : "other") || key === "(none)") return undefined;
+  const at = st.by.indexOf("@");
+  const clause = score ? scoreKey(st.by.slice(6, at < 0 ? undefined : at), at < 0 ? "" : st.by.slice(at + 1)) + ":" + quoteScoreValue(key) : st.by + ":" + quoteValue(key);
   return "#/" + qs({ where: [st.where, clause].filter(Boolean).join(" "), since: String(m.since), until: String(m.until), scope: st.scope === "all" ? "all" : "" });
 }
 
@@ -8552,22 +8598,22 @@ async function showExplore(seq, query) {
   input.addEventListener("keydown", (e) => { if (e.key === "Escape" && input.value) { e.preventDefault(); e.stopPropagation(); input.value = ""; go({ where: "" }); } });
   const seg = (label, opts, cur, key) => h("div", { class: "seg", role: "group", "aria-label": label },
     opts.map(([v, text]) => h("button", { type: "button", "aria-pressed": String(cur === v), onclick: () => go({ [key]: v }) }, text)));
+  // Score splits join the list once the score names are in (below).
+  const bySel = h("select", { class: "field", "aria-label": "Split by", onchange: (e) => go({ by: e.target.value }) },
+    EXPLORE_BY.map(([v, t]) => h("option", { value: v }, t)),
+    SCORE_BY_RE.test(st.by) ? h("option", { value: st.by }, exploreByLabel(st.by)) : null);
+  bySel.value = st.by;
   const controls = h("div", { class: "mx-controls" },
     seg("Range", EXPLORE_RANGES.map((r) => [r, r === "365d" ? "1y" : r]), st.since, "since"),
     seg("Bucket", [["day", "Day"], ["week", "Week"]], st.per, "per"),
     seg("Sessions", [["top", "Top-level"], ["all", "With subagents"]], st.scope, "scope"),
-    h("label", { class: "mx-by" }, h("span", { class: "meta" }, "Split by"),
-      (() => {
-        const sel = h("select", { class: "field", "aria-label": "Split by", onchange: (e) => go({ by: e.target.value }) }, EXPLORE_BY.map(([v, t]) => h("option", { value: v }, t)));
-        sel.value = st.by;
-        return sel;
-      })()));
+    h("label", { class: "mx-by" }, h("span", { class: "meta" }, "Split by"), bySel));
   const meta = h("p", { class: "meta" }, "Loading…");
   append(view, [h("div", { class: "page-head" }, h("div", null, h("h1", { id: "explore-h" }, "Explore"), meta), form), problem, controls]);
   const slot = h("div", { class: "mx-body" });
   view.append(slot);
   setView(view, false, keys);
-  let m, scoreNames = [];
+  let m, scoreNames = [], splitNames = [];
   try {
     const [metricsDoc, cfgDoc, scoreDoc] = await Promise.all([
       api("/api/metrics" + qs({ since: st.since, bucket: st.per, scope: st.scope, by: st.by || undefined, where: st.where || undefined, measure: st.measure || undefined, tz: new Date().getTimezoneOffset() })),
@@ -8575,11 +8621,15 @@ async function showExplore(seq, query) {
       api("/api/scores" + qs({ target: "session", limit: 500 })).catch(() => ({ items: [] })),
     ]);
     m = metricsDoc;
-    const names = new Set();
-    for (const c of cfgDoc.items || []) if (c.dataType === "numeric" || c.dataType === "boolean") names.add(c.name);
-    for (const s of scoreDoc.items || []) if (s.dataType === "numeric" || s.dataType === "boolean") names.add(s.name);
+    // Numeric and boolean scores have a mean (the Score measure); categorical and boolean ones split.
+    const names = new Set(), splits = new Set();
+    for (const c of (cfgDoc.items || []).concat(scoreDoc.items || [])) {
+      if (c.dataType === "numeric" || c.dataType === "boolean") names.add(c.name);
+      if (c.dataType === "categorical" || c.dataType === "boolean") splits.add(c.name);
+    }
     if (st.measure) names.add(st.measure.slice(6));
     scoreNames = [...names].sort();
+    splitNames = [...splits].sort().filter((name) => SCORE_BY_RE.test("score:" + name));
   } catch (e) {
     if (!current(seq)) return;
     meta.textContent = "";
@@ -8587,6 +8637,13 @@ async function showExplore(seq, query) {
     return;
   }
   if (!current(seq)) return;
+  const splits = splitNames.map((name) => "score:" + name).filter((v) => v !== st.by);
+  if (splits.length) {
+    $("option[value^='score:']", bySel)?.remove();
+    const picked = SCORE_BY_RE.test(st.by) ? [st.by] : [];
+    bySel.append(h("optgroup", { label: "Score" }, picked.concat(splits).sort().map((v) => h("option", { value: v }, exploreByLabel(v).slice(7)))));
+    bySel.value = st.by;
+  }
   if (scoreNames.length) {
     const scoreSel = h("select", { class: "field", "aria-label": "Score", onchange: (e) => go({ measure: e.target.value }) },
       h("option", { value: "" }, "None"),
@@ -8632,6 +8689,7 @@ async function showExplore(seq, query) {
   if (m.by && m.series.length) out.push(exploreTable(st, m, color, scoreName));
   if (t.pricedSessions && t.pricedSessions < t.sessions) out.push(h("p", { class: "meta" }, "Cost covers the " + fmtNum(t.pricedSessions) + " of " + plural(t.sessions, "session") + " with a price."));
   if (m.by === "flag") out.push(h("p", { class: "meta" }, "A session with several flags counts once in each row."));
+  if (SCORE_BY_RE.test(m.by || "")) out.push(h("p", { class: "meta" }, "A session with several values of the score counts once in each row."));
   swap(slot, ...out);
   announce(plural(t.sessions, "session") + " in " + plural(m.buckets.length, st.per));
 }
@@ -8648,7 +8706,7 @@ function exploreTable(st, m, color, scoreName) {
     cells(tt).map((c) => h("td", null, c)));
   return h("div", { class: "panel mx-table-wrap" }, h("table", { class: "mx-table" },
     h("caption", { class: "sr-only" }, "Totals by " + st.by),
-    h("thead", null, h("tr", null, h("th", { scope: "col" }, EXPLORE_BY.find(([k]) => k === st.by)[1]), cols.map((c) => h("th", { scope: "col" }, c)))),
+    h("thead", null, h("tr", null, h("th", { scope: "col" }, exploreByLabel(st.by)), cols.map((c) => h("th", { scope: "col" }, c)))),
     h("tbody", null, m.series.map((s) => row(s.key, s.totals, s.key, exploreSessionsHref(st, m, s.key))), row("total", m.totals, "total"))));
 }
 

@@ -32,7 +32,7 @@ import type { ExperimentResult } from "../datasets/types.ts";
 import { checkpointRuns, checkpointSessions, withSessions } from "../experiments/checkpoints.ts";
 import { compareExperiments } from "../experiments/compare.ts";
 import { stampedWith, weightsOf } from "../experiments/weights.ts";
-import { facetCounts, findEvents, findSessions, searchWhere } from "../query/run.ts";
+import { facetCounts, findEvents, findSessions, searchWhere, topScoreFacets } from "../query/run.ts";
 import type { AgentEvent } from "../schema/index.ts";
 import { searchableText, searchTerms, snippet } from "../store/common.ts";
 import { andQuery, keyGuide, parseWhere, QueryError, QueryUnsupported, type Node, type Query } from "../query/where.ts";
@@ -1098,7 +1098,17 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       // Autocomplete: only values starting with what was typed.
       const prefix = q.get("prefix") ?? "";
       if (prefix.length > 200) throw new HttpError(400, "prefix is too long");
-      const facets = await facetCounts(ctx.index, whereParam(q) ?? {}, keys, { filter, limit: intParam(q, "limit", 20, 1, 200), ...(prefix ? { prefix } : {}) }).catch((e) => Promise.reject(queryHttpError(e)));
+      const where = whereParam(q) ?? {};
+      const opts = { filter, limit: intParam(q, "limit", 20, 1, 200), ...(prefix ? { prefix } : {}) };
+      const facets = await facetCounts(ctx.index, where, keys, opts).catch((e) => Promise.reject(queryHttpError(e)));
+      // scores=N: also the N most scored categorical and boolean scores, counted the same way
+      // and under the same project, so the sidebar learns score names without another request.
+      // A store that can't count scores adds none rather than failing the other facets.
+      const scores = intParam(q, "scores", 0, 0, 8);
+      if (scores > 0) {
+        const top = await topScoreFacets(ctx.index, where, scores, opts).catch((e) => (e instanceof QueryUnsupported ? {} : Promise.reject(queryHttpError(e))));
+        for (const [key, counts] of Object.entries(top)) if (!(key in facets)) facets[key] = counts;
+      }
       return sendJsonCompressed(req, res, { facets });
     }
 
