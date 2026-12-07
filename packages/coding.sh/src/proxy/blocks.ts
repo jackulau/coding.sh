@@ -146,6 +146,18 @@ export class RecentBlobs {
   }
 }
 
+/**
+ * Reads the delete mark; undefined when the read failed (a store error). The call then checks the
+ * puts it skipped, as with no mark to read, instead of failing.
+ */
+async function readMark(deletes: () => Promise<string | undefined>): Promise<{ value: string | undefined } | undefined> {
+  try {
+    return { value: await deletes() };
+  } catch {
+    return undefined;
+  }
+}
+
 /** What putMessages asks of a call's Skips: whether a ref is known stored, that one now is, and a put it skipped. */
 export interface Seen {
   has(ref: string): boolean;
@@ -177,7 +189,10 @@ export class Skips implements Seen {
    * skipped put is checked. The first call of a process reads the mark before it puts anything.
    */
   static async begin(recent: RecentBlobs, deletes?: () => Promise<string | undefined>, pending?: Set<string>): Promise<Skips> {
-    if (deletes && !recent.synced) recent.sync(await deletes());
+    if (deletes && !recent.synced) {
+      const mark = await readMark(deletes);
+      if (mark) recent.sync(mark.value);
+    }
     return new Skips(recent, deletes, pending);
   }
   has(ref: string): boolean {
@@ -192,13 +207,15 @@ export class Skips implements Seen {
   }
   /**
    * Call once the call has put everything, before its batch is flushed. With the delete mark
-   * unchanged and quiet since the call began, the skipped puts stand. Otherwise, or with no mark to
-   * read, one has() covers every skipped ref and each one the store no longer has is put again.
+   * unchanged and quiet since the call began, the skipped puts stand. Otherwise, with no mark to
+   * read, or when reading it failed, one has() covers every skipped ref and each one the store no
+   * longer has is put again.
    */
   async confirm(blobs: Pick<BlobStore, "put" | "has">): Promise<void> {
     if (!this.skipped.size) return;
-    if (this.deletes) {
-      const quiet = this.recent.sync(await this.deletes());
+    const mark = this.deletes && (await readMark(this.deletes));
+    if (mark) {
+      const quiet = this.recent.sync(mark.value);
       const trusted = quiet && this.era === this.recent.era;
       // What the call puts from here on is put after the mark was read.
       this.era = this.recent.era;

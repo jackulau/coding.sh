@@ -354,4 +354,49 @@ describe("proxy request blocks", () => {
     assert.deepEqual(await blobs.has([R]), [true], "R is put again");
     assert.deepEqual(await getMessages(blobs, again), items);
   });
+
+  it("a call is recorded, and puts back a deleted block, system prompt and tools list, when reading the delete mark fails", async () => {
+    class FlakyKv extends MemoryIndexStore {
+      down = true;
+      override async kvGet(key: string): Promise<string | undefined> {
+        if (this.down) throw new Error("index unreachable");
+        return super.kvGet(key);
+      }
+    }
+    const index = new FlakyKv();
+    const blobs = new MemoryBlobStore();
+    const errors: Error[] = [];
+    const rec = createRecorder({ blobs, redactor, metadata: false, prices: pricesFor({}), write: storeWriter(index), blobDeletes: blobDeletesOf(index), onError: (e) => errors.push(e) });
+    const run = async (from: number, to: number) => {
+      for (let n = from; n < to; n++) {
+        rec.record(captured(n));
+        await rec.flush();
+      }
+      return index.listEvents(SESSION, { kinds: ["llm.call"] });
+    };
+    // Another process deletes the first block, the system prompt and the tools list, which the recorder remembers putting.
+    const drop = async (e: AgentEvent) => {
+      const doc = JSON.parse((await blobs.getText(e.payload.requestRef as string))!);
+      const refs = [doc.body.messages.$blocks[0], e.payload.systemRef, e.payload.toolsRef];
+      assert.ok(refs.every((r) => typeof r === "string"));
+      for (const r of refs) await blobs.delete(r);
+    };
+    // The mark cannot be read from the process's first call: Skips.begin reads it.
+    let events = await run(0, 11);
+    assert.equal(events.length, 11);
+    await drop(events[10]!);
+    events = await run(11, 12);
+    // The mark reads again, then fails once more: only Skips.confirm reads it now.
+    index.down = false;
+    events = await run(12, 14);
+    index.down = true;
+    await drop(events[13]!);
+    events = await run(14, 15);
+    assert.deepEqual(errors, []);
+    assert.equal(events.length, 15, "every call is recorded");
+    for (const [n, e] of events.entries()) {
+      const l = await loadCall(blobs, e);
+      assert.equal(JSON.stringify(l.request?.body), JSON.stringify(redactor.value(body(n))), `call ${n} reads back whole`);
+    }
+  });
 });

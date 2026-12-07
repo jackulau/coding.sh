@@ -17,7 +17,7 @@ import { decodeLogsJson, decodeTraceJson } from "../../src/otel/json.ts";
 import { type MapContext, mapLogs, mapTraces, mergeCallCopies, TraceSessionMap } from "../../src/otel/map.ts";
 import { isPagedRaw, pageRaw, rawBlobRefs, readableBlobs, restoreRaw, splitJsonArray, storedBlobs } from "../../src/otel/raw.ts";
 import { createOtlpPipeline, defaultEnricher } from "../../src/otel/receiver.ts";
-import { BIG_BYTES, RecentBlobs } from "../../src/proxy/blocks.ts";
+import { BIG_BYTES, BLOB_DELETES_KEY, RecentBlobs } from "../../src/proxy/blocks.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
 import { openBlobStore } from "../../src/store/factory.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
@@ -539,6 +539,46 @@ describe("OTel model-call spans with their history in blocks", () => {
     assert.equal(marked.refs, 0, `${marked.refs} refs checked in ${marked.calls} has() calls`);
     const plain = await run(Object.assign(new MemoryIndexStore(), { kvGet: undefined, kvSet: undefined }));
     assert.ok(plain.calls > 0 && plain.calls <= CALLS, `${plain.calls} has() calls for ${CALLS} requests`);
+  });
+
+  it("serve maps a request, and puts back a deleted block, when reading the delete mark fails", async () => {
+    // Only the mark's read fails: the trace map's kv reads go on working.
+    class FlakyMark extends MemoryIndexStore {
+      down = true;
+      override async kvGet(key: string): Promise<string | undefined> {
+        if (this.down && key === BLOB_DELETES_KEY) throw new Error("index unreachable");
+        return super.kvGet(key);
+      }
+    }
+    const store = new FlakyMark();
+    const blobs = new MemoryBlobStore();
+    const view = readableBlobs(blobs);
+    const p = createOtlpPipeline({ store, blobs: view });
+    const ingest = async (req: unknown) => (await p.map("traces", decodeTraceJson(req))).events.filter((e) => e.payload.rawPaged === true);
+    // Another process deletes the blocks of a stored call, which serve remembers putting.
+    const drop = async (e: AgentEvent) => {
+      const refs = await rawBlobRefs(blobs, e.blobs![0]!, new Set());
+      assert.ok(refs.length > 0);
+      for (const r of refs) await blobs.delete(r);
+    };
+    const readsBack = async (calls: AgentEvent[], from: number) => {
+      for (const [k, e] of calls.entries()) {
+        const span = JSON.parse((await view.getText(e.blobs![0]!))!);
+        assert.equal(JSON.parse(span.span.attributes["gen_ai.input.messages"]).length, 2 * (from + k) + 2, `call ${from + k} reads back whole`);
+      }
+    };
+    // The mark cannot be read from the pipeline's first request: Skips.begin reads it.
+    const first = await ingest(conversation(25));
+    assert.ok(first.length >= 10, `${first.length} calls paged`);
+    await readsBack(first, 25 - first.length);
+    await drop(first.at(-1)!);
+    await readsBack(await ingest(conversation(26, { from: 25 })), 25);
+    // The mark reads again, then fails once more: only Skips.confirm reads it now.
+    store.down = false;
+    const up = await ingest(conversation(27, { from: 26 }));
+    store.down = true;
+    await drop(up[0]!);
+    await readsBack(await ingest(conversation(28, { from: 27 })), 27);
   });
 
   it("serve puts a block again when gc deleted it, though it remembers putting it", async () => {
