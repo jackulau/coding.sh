@@ -330,6 +330,30 @@ brackets is the paired median difference with its 95% bootstrap interval.
 The other 19 queries (sessions, events, search and the other facets) moved by at most 0.8 ms, each
 with an interval that includes no change, and every query returned the same number of rows.
 
+## File keys
+
+`file:` and `file.read:` work out each event's full path when the query runs, from its payload and
+working directory. They add no column and no migration. `bench-where.mjs gen --files` adds the
+file change each Edit or Write makes, so the `run` step times both keys.
+
+Desk, Windows 11, Node 24, Dec 6, 2026, with other jobs using about half the CPU. Warm medians of 5
+runs, as `sessions --where`:
+
+| Store | `error:*timed*` | `file:src/handler.ts` | `file.read:src/cache.ts` |
+| --- | --- | --- | --- |
+| 105,560 events: 5,080 file changes, 8,047 reads | 40 ms | 36 ms | 87 ms |
+| 1,478,689 events: 71,609 file changes, 112,381 reads | 940 ms | 696 ms | 1,609 ms |
+
+On the larger store, finding the file changes through the `kind` index took 13 ms. Reading their
+payloads took 460 ms more, and working out the paths 270 ms more. `file.read` takes the row ids of
+read calls from the `tool` index first (540 ms). Testing the tool on each `tool.start` row instead
+fetched every tool call: on the smaller store that step took 5 times as long, and the whole query
+1.7 times.
+
+`file:` took less time than `error:*timed*`, and `file.read:` 1.7 times as long. A stored path
+column would skip the payload reads, the larger part of the time, but at these sizes it did not
+seem worth a migration.
+
 ## OTLP collector
 
 `coding.sh collector` stores concurrent OTLP requests together:

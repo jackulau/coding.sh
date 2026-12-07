@@ -56,6 +56,23 @@ const slashed = (x: string) => `replace(${x}, chr(92), '/')`;
 const claudeRepo = (x: string) => `(CASE WHEN ${slashed(x)} ~ '.+/[.]claude/worktrees/.' THEN substr(${x}, 1, strpos(${slashed(x)}, '/.claude/worktrees/') - 1) END)`;
 const groupPath = `coalesce(${MAIN}, ${claudeRepo(DIR)})`;
 const groupName = `(CASE WHEN ${MAIN} IS NOT NULL THEN ${base(MAIN)} WHEN ${claudeRepo(DIR)} IS NOT NULL THEN ${base(claudeRepo(DIR))} WHEN ${slashed(DIR)} ~ '/[.]t3/worktrees/.+/.' THEN substring(${slashed(DIR)} from '/[.]t3/worktrees/([^/]*)/') WHEN ${slashed(DIR)} ~ '/[.]codex/worktrees/.+/.' THEN substring(${slashed(DIR)} from '/[.]codex/worktrees/[^/]*/([^/]*)') ELSE ${base(DIR)} END)`;
+/** A drive letter at the start of path `n`, in the ASCII range from `lo`: C: alone, or before a /. */
+const driveAt = (n: string, lo: number) => `(ascii(${n}) BETWEEN ${lo} AND ${lo + 25} AND substr(${n}, 2, 1) = ':' AND (length(${n}) = 2 OR substr(${n}, 3, 1) = '/'))`;
+/** coding.sh's pathSpelling: / for every \, and an upper-case drive letter (c:/w is C:/w). */
+const spelled = (x: string) => `(CASE WHEN ${driveAt(slashed(x), 97)} THEN chr(ascii(${slashed(x)}) - 32) || substr(${slashed(x)}, 2) ELSE ${slashed(x)} END)`;
+/**
+ * coding.sh's fullFilePath of `path` and the event's cwd: an absolute path as it is, a relative one
+ * (less a leading ./) after the cwd. The subquery spells the path once per row (OFFSET 0 keeps
+ * Postgres from inlining it back into every use).
+ */
+const fullPath = (path: string): string => {
+  const rel = "(CASE WHEN left(q.p, 2) = './' THEN substr(q.p, 3) ELSE q.p END)";
+  const absolute = `(left(q.p, 1) = '/' OR ${driveAt("q.p", 65)} OR ${driveAt("q.p", 97)})`;
+  return `(SELECT CASE WHEN q.p IS NULL OR q.p = '' THEN NULL WHEN ${absolute} THEN q.p WHEN q.c IS NULL OR q.c = '' THEN ${rel} ELSE rtrim(${spelled("q.c")}, '/') || '/' || ${rel} END FROM (SELECT ${spelled("r.p")} AS p, r.c FROM (VALUES (${path}, e.cwd)) AS r(p, c) OFFSET 0) AS q)`;
+};
+/** Tools that read the one file their input names, and the input fields that name it (coding.sh's FILE_READ_TOOLS, FILE_READ_FIELDS). */
+const READ_TOOLS = ["read", "view", "read_file", "readfile", "view_file", "notebookread"];
+const READ_FIELDS = ["file_path", "filePath", "path", "absolute_path", "absolutePath", "AbsolutePath", "target_file", "targetFile", "notebook_path"];
 const tokens = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"].map((k) => `coalesce(${stat(`usage,${k}`)}, 0)`).join(" + ");
 
 /** SQL over `s` (sessions) or `e` (events) per key; a clause matches when any expression does. List-valued keys (flags, weights.checkpoint) use `f.v`, an item of MULTI_FROM. */
@@ -118,7 +135,20 @@ export const KEY_SQL: Record<string, string[]> = {
   user: ["user", "userId"].map((f) => `(CASE WHEN e.kind = 'session.start' THEN ${jstr("e.payload", f)} END)`),
   env: [`(CASE WHEN e.kind = 'session.start' THEN ${jstr("e.payload", "environment")} END)`],
   release: [`(CASE WHEN e.kind = 'session.start' THEN ${jstr("e.payload", "release")} END)`],
+  // Full paths, compared by pathSql: a file change's path or where it moved the file, and the file a read tool read.
+  file: ["path", "movedTo"].map((f) => `(CASE WHEN e.kind = 'file.change' THEN ${fullPath(jstr("e.payload", f))} END)`),
+  "file.read": [`(CASE WHEN e.kind = 'tool.start' AND ${lowerSql("e.tool")} IN (${READ_TOOLS.map((t) => `'${t}'`).join(", ")}) THEN ${fullPath(`coalesce(${READ_FIELDS.map((f) => jstr("e.payload", `input,${f}`)).join(", ")})`)} END)`],
 };
+/** Keys over full file paths: an absolute value matches the whole path, a relative one its end after a / (pathSql). */
+const PATH_KEYS = new Set(["file", "file.read"]);
+const isAbsolutePath = (p: string): boolean => p.startsWith("/") || /^[A-Za-z]:(?:\/|$)/.test(p);
+/** coding.sh's pathPattern: the value's pieces between wildcards, less a leading ./ when relative. */
+function pathPattern(v: Value): { absolute: boolean; parts: string[] } {
+  const parts = v.kind === "glob" ? [...(v.parts ?? v.raw.split("*"))] : [v.raw];
+  const absolute = isAbsolutePath(parts[0]!);
+  if (!absolute && parts[0]!.startsWith("./")) parts[0] = parts[0]!.slice(2);
+  return { absolute, parts };
+}
 /** Facet value when it differs from the key's first expression. */
 const FACET_SQL: Record<string, string> = { repo: groupName };
 
@@ -196,8 +226,20 @@ class Compiler {
     return name === "trial" ? pgTrialSql((t) => this.table(t), "s.") : IS_SQL[name]!;
   }
 
+  /** A path value against a full path, as coding.sh's compiler: exact text is case-sensitive, `*` folds ASCII case. */
+  private pathSql(v: Value, expr: string): string {
+    const { absolute, parts } = pathPattern(v);
+    if (v.kind === "glob") {
+      const pattern = parts.map(esc).join("%");
+      return absolute ? `${lowerSql(expr)} LIKE ${this.bind(asciiLower(pattern))}` : `${lowerSql(`('/' || ${expr})`)} LIKE ${this.bind(asciiLower(`%/${pattern}`))}`;
+    }
+    if (absolute) return `${expr} = ${this.bind(parts[0]!)}`;
+    return `('/' || ${expr}) LIKE ${this.bind(`%${esc(`/${parts[0]!}`)}`)}`;
+  }
+
   private valueSql(def: KeyDef, c: Cmp, v: Value, expr: string): string {
     if (def.type === "text") {
+      if (PATH_KEYS.has(c.key)) return this.pathSql(v, expr);
       const p = def.multi?.prefix ?? "";
       if (def.match === "contains") return `${lowerSql(expr)} LIKE ${this.bind(asciiLower(`%${likePattern(v)}%`))}`;
       if (v.kind === "glob") return `${lowerSql(expr)} LIKE ${this.bind(asciiLower(esc(p) + likePattern(v)))}`;

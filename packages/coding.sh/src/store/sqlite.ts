@@ -30,7 +30,7 @@ import type {
   WriterLock,
 } from "../core/types.ts";
 import { compileWhere, facetSource, orderBy } from "../query/compile.ts";
-import type { Query } from "../query/where.ts";
+import { fullFilePath, type Query } from "../query/where.ts";
 import { acquireLock, LockBusyError, type Lock } from "../core/lock.ts";
 import type { Dataset, DatasetVersionInfo, ExperimentResult, JudgeVersion } from "../datasets/types.ts";
 import type { DatasetListing } from "../core/types.ts";
@@ -77,6 +77,15 @@ function defineSearchText(db: DatabaseSync): void {
     return searchableText({ kind, payload: p ?? {} } as AgentEvent) ?? null;
   });
   searchTextDefined.add(db);
+}
+
+/**
+ * Defines coding_sh_file_path(path, cwd), the full path the file: and file.read: keys compare
+ * (query/where.ts fullFilePath, so SQLite and the scan agree byte for byte). Set when the
+ * connection opens, before any transaction.
+ */
+function defineFilePath(db: DatabaseSync): void {
+  db.function("coding_sh_file_path", { deterministic: true }, (path, cwd) => fullFilePath(path, cwd) ?? null);
 }
 
 /**
@@ -932,6 +941,7 @@ export class SqliteIndexStore implements IndexStore {
       // re-decode pages this keeps resident. No effect on the on-disk file or its
       // locking, so it is safe for read-only connections and on Windows.
       db.exec(`PRAGMA cache_size = -${CACHE_SIZE_KIB}; PRAGMA temp_store = MEMORY;`);
+      defineFilePath(db);
       const store = new SqliteIndexStore(db, path, opts);
       if (!opts.readOnly) await store.migrate();
       return store;
