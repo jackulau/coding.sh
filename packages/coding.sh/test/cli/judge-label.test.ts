@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import { turnSampleSql } from "../../src/cli/commands/judge-agreement.ts";
 import { byModelSql, label } from "../../src/cli/commands/judge-label.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
+import { LABEL_CONFIDENCE_SYSTEM, LABEL_SYSTEM } from "../../src/judge/label.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
 import { findSessions } from "../../src/query/run.ts";
 import { runSql } from "../../src/query/sql.ts";
@@ -23,7 +24,7 @@ function ev(sessionId: string, n: number, kind: AgentEvent["kind"], payload: Rec
 }
 
 /** A session with one prompt and one reply, the same length for every id of the same length. */
-function oneTurn(id: string, prompt: string, extra: Partial<Session> = {}): { session: Session; events: AgentEvent[] } {
+function oneTurn(id: string, prompt: string, extra: Parameters<typeof mkSession>[2] = {}): { session: Session; events: AgentEvent[] } {
   return {
     session: mkSession(id, T0, { model: "model-a", ...extra }),
     events: [ev(id, 1, "user.message", { text: prompt }), ev(id, 2, "assistant.message", { text: "done" })],
@@ -35,17 +36,17 @@ interface Fake extends ChatProvider {
 }
 
 /** A model that records each request and answers what `answer` returns (an object is sent as JSON). */
-function fake(answer: (req: ChatRequest) => unknown = () => ({ category: "bug", reason: "it fixes a bug" }), usage?: ChatResponse["usage"]): Fake {
+function fake(answer: (req: ChatRequest) => unknown = () => ({ category: "bug", reason: "it fixes a bug" }), usage?: ChatResponse["usage"], model = "unpriced-test-model"): Fake {
   const reqs: ChatRequest[] = [];
   return {
     name: "fake",
-    model: "unpriced-test-model",
+    model,
     params: {},
     reqs,
     async complete(req) {
       reqs.push(req);
       const body = answer(req);
-      const res: ChatResponse = { text: typeof body === "string" ? body : JSON.stringify(body), model: "unpriced-test-model" };
+      const res: ChatResponse = { text: typeof body === "string" ? body : JSON.stringify(body), model };
       if (usage) res.usage = usage;
       return res;
     },
@@ -445,6 +446,289 @@ describe("judge label", () => {
       assert.equal(res.error?.reason, "invalid_argument", JSON.stringify(flags));
       assert.match(res.error.message, message);
       assert.doesNotMatch(res.error.message, /at least two/);
+    }
+  });
+});
+
+/** A first-pass model and a stronger one; each answers by the prompt's text. */
+function cascade(sb: Sandbox, first: ChatProvider, strong: ChatProvider, flags: Record<string, string | number | boolean | string[]>, opts: { name?: string; json?: boolean } = {}) {
+  return runCmd({ run: (c) => label(c, { provider: first, escalate: strong }) }, sb, {
+    action: "label",
+    positionals: [opts.name ?? "kind"],
+    flags: { where: "agent:claude-code", categories: CATS.split(","), "escalate-to": strong.model, ...flags },
+    json: opts.json ?? true,
+  });
+}
+
+/** Seeds sessions s1..sN, each with its own prompt "task <id>". */
+async function seedTasks(sb: Sandbox, n: number): Promise<void> {
+  const items = Array.from({ length: n }, (_, i) => oneTurn(`s${i + 1}`, `task s${i + 1}`));
+  await sb.seed(
+    items.map((x) => x.session),
+    items.flatMap((x) => x.events),
+  );
+}
+
+/** The id of the task a label prompt is about. */
+function taskOf(req: ChatRequest): string {
+  return /task (s\d+)/.exec(req.user)?.[1] ?? "";
+}
+
+const STRONG = "strong-test-model";
+
+describe("judge label --escalate-to", () => {
+  test("an abstained label goes on to the stronger model, whose label is stored under its own judge version", async () => {
+    await seedTasks(sb, 3);
+    const first = fake((req) => (taskOf(req) === "s3" ? "I cannot tell." : { category: "bug", reason: "a fix" }));
+    const strong = fake(() => ({ category: "feature", reason: "adds something" }), undefined, STRONG);
+    // --escalate-below 0: no confidence is asked, so only an abstained label goes on.
+    const r = await cascade(sb, first, strong, { "max-usd": 1, "escalate-below": 0 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 0);
+    assert.equal(first.reqs.length, 3);
+    assert.equal(first.reqs[0]!.system, LABEL_SYSTEM);
+    assert.deepEqual(Object.keys((first.reqs[0]!.jsonSchema as { properties: object }).properties), ["category", "reason"]);
+    assert.deepEqual(strong.reqs.map(taskOf), ["s3"]);
+    assert.deepEqual(r.json.counts, { bug: 2, feature: 1, question: 0, abstained: 0 });
+    assert.equal(r.json.calls, 3);
+    assert.deepEqual(
+      { unsure: r.json.escalation.unsure, abstained: r.json.escalation.abstained, lowConfidence: r.json.escalation.lowConfidence, escalated: r.json.escalation.escalated, calls: r.json.escalation.calls, model: r.json.escalation.model },
+      { unsure: 1, abstained: 1, lowConfidence: 0, escalated: 1, calls: 1, model: STRONG },
+    );
+
+    // Provenance: each label's judge version is the version of the model that gave it.
+    const strongVersion = r.json.escalation.judgeVersion;
+    assert.match(strongVersion, /^label:kind@[0-9a-f]{12}$/);
+    assert.notEqual(strongVersion, r.json.judgeVersion);
+    const rows = await sql(sb, "SELECT target_id, string_value, source, judge_version FROM scores WHERE name = 'kind' ORDER BY target_id");
+    assert.deepEqual(rows, [
+      ["s1", "bug", "judge", r.json.judgeVersion],
+      ["s2", "bug", "judge", r.json.judgeVersion],
+      ["s3", "feature", "judge", strongVersion],
+    ]);
+    const byId = Object.fromEntries(r.json.scores.map((x: { targetId: string }) => [x.targetId, x]));
+    assert.deepEqual([byId.s1.model, byId.s1.escalated, byId.s3.model, byId.s3.escalated], ["unpriced-test-model", false, STRONG, true]);
+    // The label keeps its name and source: --where finds it as before.
+    assert.deepEqual(await matching(sb, "score.kind@judge:feature"), ["s3"]);
+    assert.deepEqual(await matching(sb, "score.kind@judge:bug"), ["s1", "s2"]);
+
+    // With no confidence asked, the first pass is the plain run's: a plain rerun is served from the cache.
+    const plain = fake();
+    const p = await run(sb, plain, { "max-usd": 1 });
+    assert.equal(plain.reqs.length, 0);
+    assert.equal(p.json.cached, 3);
+    assert.equal(p.json.judgeVersion, r.json.judgeVersion);
+  });
+
+  test("--escalate-below sends on a confidence under it or a missing one, and asks both models for one", async () => {
+    await seedTasks(sb, 4);
+    const conf: Record<string, unknown> = { s1: 0.95, s2: "60%", s4: 0.8 };
+    const first = fake((req) => {
+      const id = taskOf(req);
+      return id in conf ? { category: "bug", reason: "a fix", confidence: conf[id] } : { category: "bug", reason: "a fix" };
+    });
+    const strong = fake(() => ({ category: "question", reason: "asks", confidence: 0.99 }), undefined, STRONG);
+    const r = await cascade(sb, first, strong, { "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    for (const req of [...first.reqs, ...strong.reqs]) {
+      assert.equal(req.system, LABEL_CONFIDENCE_SYSTEM);
+      assert.deepEqual((req.jsonSchema as { required: string[] }).required, ["category", "reason", "confidence"]);
+    }
+    // s2 is under the default 0.8 and s3 gave none; s4's 0.8 is not under it.
+    assert.deepEqual(strong.reqs.map(taskOf).sort(), ["s2", "s3"]);
+    assert.equal(r.json.escalation.escalateBelow, 0.8);
+    assert.deepEqual([r.json.escalation.unsure, r.json.escalation.abstained, r.json.escalation.lowConfidence, r.json.escalation.escalated], [2, 0, 2, 2]);
+    assert.deepEqual(r.json.counts, { bug: 2, feature: 0, question: 2, abstained: 0 });
+
+    // The threshold is not part of either version: at 0.5 every verdict comes from the cache, s2 is confident, and s3 still goes on.
+    const first2 = fake();
+    const strong2 = fake(undefined, undefined, STRONG);
+    const r2 = await cascade(sb, first2, strong2, { "max-usd": 1, "escalate-below": 0.5 });
+    assert.equal(first2.reqs.length + strong2.reqs.length, 0);
+    assert.equal(r2.json.cached, 4);
+    assert.equal(r2.json.escalation.cached, 1);
+    assert.equal(r2.json.escalation.escalated, 1);
+    assert.deepEqual(await sql(sb, "SELECT target_id, string_value FROM scores WHERE name = 'kind' ORDER BY target_id"), [
+      ["s1", "bug"],
+      ["s2", "bug"],
+      ["s3", "question"],
+      ["s4", "bug"],
+    ]);
+  });
+
+  test("the cache keeps the two models' verdicts apart", async () => {
+    await seedTasks(sb, 2);
+    const unsure = () => ({ category: "bug", reason: "maybe", confidence: 0.3 });
+    const r1 = await cascade(sb, fake(unsure), fake(() => ({ category: "feature", reason: "x", confidence: 0.9 }), undefined, STRONG), { "max-usd": 1 });
+    assert.equal(r1.json.escalation.calls, 2);
+
+    // The same two models again: nothing is called.
+    const first = fake(unsure);
+    const strong = fake(undefined, undefined, STRONG);
+    const r2 = await cascade(sb, first, strong, { "max-usd": 1 });
+    assert.equal(first.reqs.length + strong.reqs.length, 0);
+    assert.deepEqual([r2.json.cached, r2.json.escalation.cached], [2, 2]);
+    assert.deepEqual(r2.json.counts, { bug: 0, feature: 2, question: 0, abstained: 0 });
+
+    // Another stronger model gets none of the first one's verdicts, and the first pass is still cached.
+    const other = fake(() => ({ category: "question", reason: "x", confidence: 0.9 }), undefined, "other-strong-model");
+    const r3 = await cascade(sb, fake(unsure), other, { "max-usd": 1 });
+    assert.equal(other.reqs.length, 2);
+    assert.equal(r3.json.cached, 2);
+    assert.deepEqual(r3.json.counts, { bug: 0, feature: 0, question: 2, abstained: 0 });
+    assert.notEqual(r3.json.escalation.judgeVersion, r1.json.escalation.judgeVersion);
+
+    // The cache is keyed by model, not by pass: the stronger model as the first model gets its own verdicts back.
+    const swapped = fake(undefined, undefined, STRONG);
+    const r4 = await cascade(sb, swapped, fake(undefined, undefined, "unpriced-test-model"), { "max-usd": 1 });
+    assert.equal(swapped.reqs.length, 0);
+    assert.equal(r4.json.judgeVersion, r1.json.escalation.judgeVersion);
+    assert.deepEqual(r4.json.counts, { bug: 0, feature: 2, question: 0, abstained: 0 });
+  });
+
+  test("--max-usd caps both passes together, and a rerun sends on what the cap held back", async () => {
+    await seedTasks(sb, 2);
+    // Every reply reports a million input tokens: $3 at the fallback rates, on either model.
+    const usage = { inputTokens: 1_000_000, outputTokens: 0 };
+    const unsure = () => ({ category: "bug", reason: "maybe", confidence: 0.3 });
+    const first = fake(unsure, usage);
+    const strong = fake(() => ({ category: "feature", reason: "x", confidence: 0.9 }), usage, STRONG);
+    // Item one: $3 + $3. Item two: $3 more is $9, and its escalation would make $12.
+    const r = await cascade(sb, first, strong, { "max-usd": 10 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 1);
+    assert.equal(first.reqs.length, 2);
+    assert.equal(strong.reqs.length, 1);
+    assert.equal(r.json.stopped, true);
+    assert.equal(r.json.labelled, 1);
+    assert.equal(r.json.left, 1);
+    assert.ok(Math.abs(r.json.spentUsd - 9) < 1e-9, String(r.json.spentUsd));
+    assert.ok(Math.abs(r.json.escalation.firstPassUsd - 6) < 1e-9, String(r.json.escalation.firstPassUsd));
+    assert.ok(Math.abs(r.json.escalation.spentUsd - 3) < 1e-9, String(r.json.escalation.spentUsd));
+    assert.ok(r.json.spentUsd <= 10);
+
+    // The held-back item's first label is cached: the rerun makes only its escalation call.
+    const first2 = fake(unsure, usage);
+    const strong2 = fake(() => ({ category: "feature", reason: "x", confidence: 0.9 }), usage, STRONG);
+    const r2 = await cascade(sb, first2, strong2, { "max-usd": 10 });
+    assert.equal(r2.code, 0);
+    assert.equal(first2.reqs.length, 0);
+    assert.equal(strong2.reqs.length, 1);
+    assert.equal(r2.json.labelled, 2);
+    assert.ok(Math.abs(r2.json.spentUsd - 3) < 1e-9, String(r2.json.spentUsd));
+  });
+
+  test("--dry-run estimates both passes: an assumed share of uncached first labels, the known ones as they are", async () => {
+    await seedTasks(sb, 4);
+    const first = fake();
+    const strong = fake(undefined, undefined, STRONG);
+    const r = await cascade(sb, first, strong, { "dry-run": true, "agreement-sample": 2 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(first.reqs.length + strong.reqs.length, 0);
+    const e = r.json.escalation;
+    assert.equal(r.json.calls, 4);
+    assert.equal(e.assumedShare, 0.25);
+    assert.equal(e.expectedCalls, 1);
+    assert.ok(e.firstPassEstimatedUsd > 0);
+    // Both models are unpriced, so a call costs the same on either.
+    const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-12, `${a} vs ${b}`);
+    near(e.estimatedUsd, e.firstPassEstimatedUsd * 0.25);
+    near(e.allStrongEstimatedUsd, e.firstPassEstimatedUsd);
+    near(r.json.agreement.expectedCalls, 2 * 0.75);
+    near(r.json.agreement.estimatedUsd, (e.firstPassEstimatedUsd / 4) * 2 * 0.75);
+    near(r.json.estimatedUsd, e.firstPassEstimatedUsd + e.estimatedUsd + r.json.agreement.estimatedUsd);
+    near(e.worstCaseUsd, 2 * e.firstPassEstimatedUsd);
+
+    const text = await cascade(sb, fake(), fake(undefined, undefined, STRONG), { "dry-run": true }, { json: false });
+    assert.match(text.stdout, /Escalation to strong-test-model: about 1 call, estimated \$/);
+    assert.match(text.stdout, /--max-usd caps all passes together/);
+    assert.match(text.stderr, /assumes 25% of the first labels not yet cached go on to strong-test-model/);
+
+    // Once the first labels are cached, the share is known: two of four are unsure.
+    const conf: Record<string, number> = { s1: 0.9, s2: 0.9, s3: 0.2, s4: 0.2 };
+    await cascade(sb, fake((req) => ({ category: "bug", reason: "x", confidence: conf[taskOf(req)] })), fake(undefined, undefined, STRONG), { "max-usd": 1 });
+    const known = await cascade(sb, fake(), fake(undefined, undefined, "other-strong-model"), { "dry-run": true });
+    assert.equal(known.json.calls, 0);
+    assert.equal(known.json.cached, 4);
+    assert.equal(known.json.escalation.expectedCalls, 2);
+  });
+
+  test("--agreement-sample labels a seeded sample with both models and reports how often they agree", async () => {
+    await seedTasks(sb, 6);
+    const first = fake((req) => ({ category: "bug", reason: "x", confidence: taskOf(req) === "s6" ? 0.3 : 0.9 }));
+    const strong = fake((req) => ({ category: ["s4", "s5"].includes(taskOf(req)) ? "feature" : "bug", reason: "y", confidence: 0.9 }), undefined, STRONG);
+    const r = await cascade(sb, first, strong, { "max-usd": 1, "agreement-sample": 6 });
+    assert.equal(r.error, undefined, String(r.error));
+    // Five checks and one escalation.
+    assert.equal(strong.reqs.length, 6);
+    const a = r.json.agreement;
+    assert.deepEqual([a.items, a.calls, a.skipped, a.seed], [6, 5, 0, 0]);
+    assert.deepEqual([a.confident.n, a.confident.agree, a.unsure.n, a.unsure.agree], [5, 3, 1, 1]);
+    assert.equal(a.confident.rate, 0.6);
+    assert.ok(a.confident.lo < 0.6 && a.confident.hi > 0.6 && a.confident.lo > 0 && a.confident.hi < 1);
+    assert.deepEqual(
+      a.disagreements.map((d: { targetId: string; first: string; firstConfidence: number; second: string }) => [d.targetId, d.first, d.firstConfidence, d.second]).sort(),
+      [
+        ["s4", "bug", 0.9, "feature"],
+        ["s5", "bug", 0.9, "feature"],
+      ],
+    );
+    // A check does not replace a confident label: s4 keeps the first model's label and version.
+    assert.deepEqual(await sql(sb, "SELECT string_value, judge_version FROM scores WHERE name = 'kind' AND target_id = 's4'"), [["bug", r.json.judgeVersion]]);
+    assert.equal(r.json.escalation.escalated, 1);
+
+    // A smaller sample is seeded: the same seed checks the same items, from the cache.
+    const sample = async (seed: number) => {
+      const s = await cascade(sb, fake(), fake(undefined, undefined, STRONG), { "max-usd": 1, "agreement-sample": 3, seed });
+      assert.equal(s.json.agreement.calls, 0);
+      return s.json.agreement;
+    };
+    const s1 = await sample(7);
+    assert.equal(s1.items, 3);
+    assert.equal(s1.confident.n + s1.unsure.n, 3);
+    assert.deepEqual(await sample(7), s1);
+
+    const text = await cascade(sb, fake(), fake(undefined, undefined, STRONG), { "max-usd": 1, "agreement-sample": 6 }, { json: false });
+    assert.match(text.stdout, /Escalated 1 of 6 sessions to strong-test-model: 1 unsure \(0 abstained, 1 under 0\.8 confidence\)/);
+    assert.match(text.stdout, /Cost: first pass \$[0-9.]+, escalation \$[0-9.]+, agreement check \$[0-9.]+; all 6 sessions on strong-test-model alone: about \$[0-9.]+ \(estimated\)/);
+    assert.match(text.stdout, /Judge versions: label:kind@[0-9a-f]{12} is unpriced-test-model, label:kind@[0-9a-f]{12} is strong-test-model/);
+    assert.match(text.stdout, /strong-test-model gave the same label to 3 of 5 confident first labels \(60%, 95% CI \d+% to \d+%\)/);
+    assert.match(text.stdout, /s4: bug \(0\.9\), strong-test-model says feature/);
+  });
+
+  test("the mock is a stand-in for both models, offline: an item that ended with an error goes on", async () => {
+    const a = oneTurn("s1", "fix the crash");
+    const b = oneTurn("s2", "fix the leak", { stats: { toolCalls: 2, toolErrors: 1 } });
+    await sb.seed([a.session, b.session], [...a.events, ...b.events]);
+    const r = await run(sb, undefined, { provider: "mock", "escalate-to": "mock-strong", "max-usd": 0.000001 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.escalation.provider, "mock");
+    assert.equal(r.json.escalation.model, "mock-strong");
+    assert.equal(r.json.escalation.escalated, 1);
+    assert.equal(r.json.spentUsd, 0);
+    const rows = await sql(sb, "SELECT target_id, judge_version FROM scores WHERE name = 'kind' ORDER BY target_id");
+    assert.deepEqual(rows, [
+      ["s1", r.json.judgeVersion],
+      ["s2", r.json.escalation.judgeVersion],
+    ]);
+  });
+
+  test("checks the cascade flags before it opens the store", async () => {
+    const r = (flags: Record<string, string | number | string[] | boolean>) => runCmd({ run: (c) => label(c) }, sb, { action: "label", positionals: ["kind"], flags: { where: "x", categories: ["a", "b"], "dry-run": true, ...flags } });
+    const cases: [Record<string, string | number | string[] | boolean>, string, RegExp][] = [
+      [{ "escalate-below": 0.5 }, "missing_argument", /^--escalate-below needs --escalate-to <MODEL>/],
+      [{ "agreement-sample": 5 }, "missing_argument", /^--agreement-sample needs --escalate-to <MODEL>/],
+      [{ "escalate-to": " " }, "invalid_argument", /^--escalate-to needs a model name/],
+      [{ "escalate-to": "big", "escalate-below": 1.5 }, "invalid_argument", /^--escalate-below must be a confidence from 0 to 1, got 1\.5/],
+      [{ "escalate-to": "big", "escalate-below": -0.1 }, "invalid_argument", /^--escalate-below must be a confidence from 0 to 1/],
+      [{ "escalate-to": "big", "agreement-sample": 0 }, "", /^--agreement-sample must be a whole number/],
+      [{ "escalate-to": "mock", provider: "mock" }, "invalid_argument", /^--escalate-to names the model the first pass calls \(mock\)/],
+    ];
+    for (const [flags, reason, message] of cases) {
+      const res = await r(flags);
+      if (reason) assert.equal(res.error?.reason, reason, JSON.stringify(flags));
+      else assert.ok(res.error, JSON.stringify(flags));
+      assert.match(res.error.message, message);
     }
   });
 });
