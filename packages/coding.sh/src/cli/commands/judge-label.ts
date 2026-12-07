@@ -14,6 +14,14 @@
 //
 // --categories-file reads the categories with a one-line definition each, as
 // judge discover --json prints them; the definitions go in the prompt.
+//
+// --escalate-to <MODEL> makes it a cascade: the first model labels every item, and
+// each label it is unsure of goes on to the stronger model, whose label replaces it.
+// Unsure means abstained, or (with --escalate-below above 0, the default 0.8) a
+// confidence under the threshold or none at all; both models are asked for one. The
+// stored score's judge version is the version of the model that gave the label.
+// --max-usd caps all passes together. --agreement-sample <N> also sends a seeded N of
+// the items to the stronger model, confident or not, and reports how often the two agree.
 import { resolve } from "node:path";
 import type { Context } from "../../core/context.ts";
 import { createRedactor } from "../../core/redact.ts";
@@ -22,11 +30,14 @@ import { isEmptySession } from "../../core/sessions.ts";
 import { readTextFile } from "../../core/text-file.ts";
 import type { AgentEvent, Session, SessionFilter } from "../../core/types.ts";
 import { providerFromSpec, type LlmProviderSpec } from "../../graders/index.ts";
+import { mockProvider } from "../../graders/mock.ts";
 import { FileJudgeCache, type CachedVerdict } from "../../judge/cache.ts";
 import {
   ABSTAINED,
   byTime,
   inputHash,
+  isUnsure,
+  LABEL_CONFIDENCE_SYSTEM,
   LABEL_SYSTEM,
   labelPrompt,
   labelSchema,
@@ -40,12 +51,13 @@ import {
   type LabelQuestion,
   type ParsedLabel,
 } from "../../judge/label.ts";
-import { estimator, KEY_ENV, metered, providerKind } from "../../judge/meter.ts";
+import { estimator, KEY_ENV, metered, providerKind, type CallEstimator } from "../../judge/meter.ts";
 import type { ChatProvider, ChatRequest } from "../../judge/providers.ts";
 import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
 import { parseWhere, scopesSubagents, scoreClauseText } from "../../query/where.ts";
 import { addScore, hasScores, listScoreConfigs, NAME_RE } from "../../scores/scores.ts";
+import { wilson } from "../../stats/interval.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, list, num, queryCliError, readIngest, str, withContext } from "../common.ts";
@@ -65,10 +77,18 @@ const MAX_DEFINITION = 500;
 const MAX_CATEGORIES_FILE = 256 * 1024;
 /** Sessions per turns-view query. */
 const TURN_QUERY_CHUNK = 200;
+/** --escalate-below's default: a first-pass confidence under it sends the label on. */
+export const DEFAULT_ESCALATE_BELOW = 0.8;
+/** The share of the first-pass labels not yet cached that a dry run assumes go on to the stronger model. */
+export const ASSUMED_ESCALATION_SHARE = 0.25;
+/** Disagreements the text report lists. */
+const SHOWN_DISAGREEMENTS = 5;
 
 export interface LabelDeps {
   /** The model to call instead of the one --provider and --model pick (tests). */
   provider?: ChatProvider;
+  /** The model to call instead of --escalate-to (tests). A test that passes `provider` and --escalate-to passes this too. */
+  escalate?: ChatProvider;
   now?: () => number;
 }
 
@@ -87,6 +107,12 @@ export interface ItemsPlan {
 interface Plan extends ItemsPlan {
   categories: string[];
   definitions?: Record<string, string>;
+  /** --escalate-to: the stronger model the unsure labels go on to. */
+  escalateTo?: string;
+  /** --escalate-below: a first-pass confidence under it is unsure. 0 asks for none, so only abstained labels go on. */
+  escalateBelow: number;
+  /** --agreement-sample: how many items both models label, whatever the confidence. */
+  agreementSample?: number;
 }
 
 /** The flags judge label and judge discover share, checked before the store opens. */
@@ -135,8 +161,18 @@ async function readPlan(c: CommandContext): Promise<Plan> {
   const long = categories.find((x) => x.length > MAX_CATEGORY);
   if (long) throw new UsageError(`each category is at most ${MAX_CATEGORY} characters; ${JSON.stringify(long.slice(0, 40))}... is ${long.length}`, { reason: "invalid_argument" });
   if (categories.includes(ABSTAINED)) throw new UsageError(`"${ABSTAINED}" can't be a category: it is the value an answer off the list gets`, { reason: "invalid_argument" });
-  const plan: Plan = { ...items, categories };
+  const escalateTo = str(c.flags["escalate-to"])?.trim();
+  if (escalateTo === "") throw new UsageError("--escalate-to needs a model name: the stronger model unsure labels go on to", { reason: "invalid_argument" });
+  const below = num(c.flags["escalate-below"]);
+  const agreementSample = positiveInt(c.flags["agreement-sample"], "agreement-sample");
+  if (escalateTo === undefined && (below !== undefined || agreementSample !== undefined)) {
+    throw new UsageError(`${below !== undefined ? "--escalate-below" : "--agreement-sample"} needs --escalate-to <MODEL>: the stronger model unsure labels go on to`, { reason: "missing_argument" });
+  }
+  if (below !== undefined && !(below >= 0 && below <= 1)) throw new UsageError(`--escalate-below must be a confidence from 0 to 1, got ${JSON.stringify(c.flags["escalate-below"])}`, { reason: "invalid_argument" });
+  const plan: Plan = { ...items, categories, escalateBelow: below ?? DEFAULT_ESCALATE_BELOW };
   if (Object.keys(read.definitions).length) plan.definitions = read.definitions;
+  if (escalateTo !== undefined) plan.escalateTo = escalateTo;
+  if (agreementSample !== undefined) plan.agreementSample = agreementSample;
   return plan;
 }
 
@@ -179,8 +215,8 @@ async function readCategoriesFile(path: string, shown: string): Promise<{ catego
  * The model to call: the one tests pass, else --provider (or the first provider with a key set)
  * and --model. `offline` is the hint the missing-key error ends with.
  */
-export function pickProvider(c: CommandContext, deps: LabelDeps, dryRun: boolean, offline = "Or label offline with the mock provider (it answers the first category): --provider mock"): { provider: ChatProvider; keyless: boolean } {
-  if (deps.provider) return { provider: deps.provider, keyless: false };
+export function pickProvider(c: CommandContext, deps: LabelDeps, dryRun: boolean, offline = "Or label offline with the mock provider (it answers the first category): --provider mock"): { provider: ChatProvider; keyless: boolean; kind: string } {
+  if (deps.provider) return { provider: deps.provider, keyless: false, kind: deps.provider.name };
   const flag = str(c.flags.provider);
   const model = str(c.flags.model);
   const kind = providerKind(flag, c.env);
@@ -197,7 +233,54 @@ export function pickProvider(c: CommandContext, deps: LabelDeps, dryRun: boolean
   const spec: LlmProviderSpec = {};
   for (const p of LABEL_PROVIDERS) if (p === named) spec.provider = p;
   if (model) spec.model = model;
-  return { provider: providerFromSpec(spec, { env: c.env }), keyless: !kind };
+  return { provider: providerFromSpec(spec, { env: c.env }), keyless: !kind, kind: named };
+}
+
+/**
+ * The stronger model of a cascade: --escalate-to on the provider the first pass calls. The mock
+ * stands in for it under the name given, so its labels get a judge version of their own.
+ */
+function escalationProvider(c: CommandContext, deps: LabelDeps, base: ChatProvider, kind: string, model: string): ChatProvider {
+  if (deps.escalate) return deps.escalate;
+  if (deps.provider) throw new Error("judge label: a test that passes deps.provider with --escalate-to passes deps.escalate too");
+  if (base.name === "mock") return { ...mockProvider(), model };
+  const spec: LlmProviderSpec = { model };
+  for (const p of LABEL_PROVIDERS) if (p === kind) spec.provider = p;
+  return providerFromSpec(spec, { env: c.env });
+}
+
+/** What one pass of a run did: the first model's labels, the escalations, or the agreement check. */
+interface PassTally {
+  calls: number;
+  cached: number;
+  spent: number;
+  /** Dry run: the calls the pass is expected to make (a share of an item each when it is not known), and their cost. */
+  expected: number;
+  estimated: number;
+}
+
+const tally = (): PassTally => ({ calls: 0, cached: 0, spent: 0, expected: 0, estimated: 0 });
+
+/** A fraction as a whole percent. */
+const pct = (x: number) => `${Math.round(x * 100)}%`;
+
+interface Labelled {
+  target: string;
+  targetId: string;
+  sessionId: string;
+  value: string;
+  /** With --escalate-to: the model that gave the label, and whether it was the stronger one. */
+  model?: string;
+  escalated?: boolean;
+}
+
+interface Disagreement {
+  target: string;
+  targetId: string;
+  sessionId: string;
+  first: string;
+  firstConfidence?: number;
+  second: string;
 }
 
 /** Each turn's opening prompt event, per session, from the turns view of the SQLite index. */
@@ -309,7 +392,9 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
   const { out, env } = c;
   const plan = await readPlan(c);
   const now = deps.now ?? Date.now;
-  const { provider: base, keyless } = pickProvider(c, deps, plan.dryRun);
+  const { provider: base, keyless, kind } = pickProvider(c, deps, plan.dryRun);
+  if (plan.escalateTo !== undefined && plan.escalateTo === base.model) throw new UsageError(`--escalate-to names the model the first pass calls (${base.model}): name a stronger one`, { reason: "invalid_argument" });
+  const strong = plan.escalateTo !== undefined ? escalationProvider(c, deps, base, kind, plan.escalateTo) : undefined;
   return withContext(c, async (ctx) => {
     if (!hasScores(ctx.index)) throw new CliError(`the ${ctx.index.kind} store does not keep scores, so it can't keep labels`, { reason: "unsupported_store", next: ["Use the default SQLite store"] });
     await autoIngest(ctx, readIngest(c));
@@ -332,24 +417,40 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     const q: LabelQuestion = { name: plan.name, categories: plan.categories };
     if (plan.prompt) q.prompt = plan.prompt;
     if (plan.definitions) q.definitions = plan.definitions;
-    const version = labelVersion(q, base);
-    const schema = labelSchema(plan.categories);
+    // A cascade with a threshold asks both models for a confidence. With --escalate-below 0 it asks for
+    // none, so the first pass has the version (and the cached verdicts) of a run without --escalate-to.
+    const askConfidence = strong !== undefined && plan.escalateBelow > 0;
+    const system = askConfidence ? LABEL_CONFIDENCE_SYSTEM : LABEL_SYSTEM;
+    const schema = labelSchema(plan.categories, askConfidence);
+    const version = labelVersion(q, base, system);
     const redactor = createRedactor({ redact: ctx.config.capture.redact, patterns: ctx.config.capture.redactPatterns, env });
     // The mock answers instantly and for free: its verdicts never go in the shared cache.
     const cache = base.name !== "mock" ? new FileJudgeCache(ctx.paths.judgeCache) : undefined;
     const prices = pricesFor(ctx.config.pricing);
+    // One total over every pass: --max-usd caps it.
     let spent = 0;
-    const provider = metered(base, prices, (x) => (spent += x));
+    const charge = (x: number) => (spent += x);
+    const provider = metered(base, prices, charge);
     const est = estimator(base, prices, REPLY_TOKENS);
-    const estimate = (user: string) => est.cost(LABEL_SYSTEM.length + user.length);
+    // Each model's labels have a version of their own: the cache keeps their verdicts apart, and the stored score says which model gave it.
+    const cascade = strong ? { provider: strong, model: metered(strong, prices, charge), est: estimator(strong, prices, REPLY_TOKENS), version: labelVersion(q, strong, system) } : undefined;
+    const checkSet = cascade && plan.agreementSample !== undefined ? new Set(sampleItems(refs, plan.agreementSample, plan.seed)) : undefined;
 
     const counts = new Map<string, number>([...plan.categories, ABSTAINED].map((x) => [x, 0]));
-    let cached = 0;
-    let called = 0;
-    let estimated = 0;
+    const first = tally();
+    const escalation = tally();
+    const check = tally();
     let left = 0;
     let stopped = false;
-    const labelled: { target: string; targetId: string; sessionId: string; value: string }[] = [];
+    let unsure = 0;
+    let unsureAbstained = 0;
+    let escalated = 0;
+    // Dry run: what the stronger model's calls would cost if every item went on.
+    let worstUsd = 0;
+    const itemChars: number[] = [];
+    const agreement = { confident: 0, confidentAgree: 0, unsure: 0, unsureAgree: 0, skipped: 0 };
+    const disagreements: Disagreement[] = [];
+    const labelled: Labelled[] = [];
     // Ctrl-C, between calls or during one. main() prints an interrupted command's error only when it names a next step.
     const canceled = () =>
       new CliError(`Canceled after ${plural(labelled.length, what)} ${labelled.length === 1 ? "was" : "were"} labelled; their scores are stored`, {
@@ -357,6 +458,42 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         exitCode: 130,
         next: ["Run the same command again to label the rest (labels already made are cached and cost nothing)"],
       });
+    // Whether a call of this cost fits under --max-usd. Once one doesn't, the run makes no more calls.
+    const fits = (cost: number): boolean => {
+      if (!stopped && spent + cost > plan.maxUsd!) stopped = true;
+      return !stopped;
+    };
+    const fromCache = async (v: string, hash: string): Promise<ParsedLabel | undefined> => {
+      const hit = cache ? await cache.get(v, hash) : undefined;
+      if (!hit || typeof hit.label !== "string" || !(hit.label === ABSTAINED || plan.categories.includes(hit.label))) return undefined;
+      const p: ParsedLabel = { value: hit.label, reason: hit.reason ?? "", abstained: hit.abstained === true };
+      // A verdict with no confidence is cached with 0: either way it is unsure.
+      if (askConfidence && !p.abstained && typeof hit.confidence === "number" && hit.confidence > 0) p.confidence = hit.confidence;
+      return p;
+    };
+    const ask = async (model: ChatProvider, estimate: CallEstimator, v: string, user: string, hash: string, pass: PassTally, role: string): Promise<ParsedLabel> => {
+      const req: ChatRequest = { system, user, jsonSchema: schema };
+      if (c.signal) req.signal = c.signal;
+      const before = spent;
+      const res = await model.complete(req).catch((e: unknown) => {
+        if (c.signal?.aborted) throw canceled();
+        throw new CliError(`the ${role} failed after ${plural(labelled.length, what)} were labelled: ${e instanceof Error ? e.message : String(e)}`, {
+          reason: "judge_error",
+          next: [`Check --provider, ${role === "label model" ? "--model" : "--escalate-to"} and the API key, then run again (labels already made are cached and cost nothing):`, "coding.sh judge label --help"],
+        });
+      });
+      pass.calls++;
+      pass.spent += spent - before;
+      estimate.seen(system.length + user.length, res);
+      const parsed = parseLabel(res.text, plan.categories);
+      if (cache) {
+        const cv: CachedVerdict = { score: parsed.abstained ? 0 : 1, pass: !parsed.abstained, confidence: parsed.confidence ?? 0, label: parsed.value, reason: parsed.reason, model: res.model || model.model, raw: res.text, ts: now() };
+        if (parsed.abstained) cv.abstained = true;
+        await cache.set(v, hash, cv);
+      }
+      return parsed;
+    };
+
     // One session's events are read once, for all its turns.
     let eventsOf: { id: string; events: AgentEvent[] } | undefined;
     for (const ref of refs) {
@@ -364,53 +501,123 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       if (eventsOf?.id !== ref.session.id) eventsOf = { id: ref.session.id, events: await ctx.index.listEvents(ref.session.id) };
       const item = itemOf(ref, eventsOf.events);
       const user = labelPrompt(q, item, redactor);
-      const hash = inputHash(LABEL_SYSTEM, user);
-      const hit = cache ? await cache.get(version, hash) : undefined;
-      let parsed: ParsedLabel | undefined;
-      if (hit && typeof hit.label === "string" && (hit.label === ABSTAINED || plan.categories.includes(hit.label))) {
-        parsed = { value: hit.label, reason: hit.reason ?? "", abstained: hit.abstained === true };
-        cached++;
-      } else if (plan.dryRun) {
-        estimated += estimate(user);
-        called++;
+      const chars = system.length + user.length;
+      const hash = inputHash(system, user);
+      const checked = checkSet?.has(ref) === true;
+      itemChars.push(chars);
+      const hit = await fromCache(version, hash);
+      if (hit) first.cached++;
+      if (plan.dryRun) {
+        if (!hit) {
+          first.estimated += est.cost(chars);
+          first.calls++;
+        }
+        // The stronger model's share: known when the first label is cached, else ASSUMED_ESCALATION_SHARE.
+        if (cascade && !(await fromCache(cascade.version, hash))) {
+          const share = hit ? (isUnsure(hit, plan.escalateBelow) ? 1 : 0) : ASSUMED_ESCALATION_SHARE;
+          const cost = cascade.est.cost(chars);
+          escalation.expected += share;
+          escalation.estimated += share * cost;
+          if (checked) {
+            check.expected += 1 - share;
+            check.estimated += (1 - share) * cost;
+          }
+          worstUsd += cost;
+        }
         continue;
-      } else if (stopped || spent + estimate(user) > plan.maxUsd!) {
-        stopped = true;
-        left++;
-        continue;
-      } else {
-        const req: ChatRequest = { system: LABEL_SYSTEM, user, jsonSchema: schema };
-        if (c.signal) req.signal = c.signal;
-        const res = await provider.complete(req).catch((e: unknown) => {
-          if (c.signal?.aborted) throw canceled();
-          throw new CliError(`the label model failed after ${plural(labelled.length, what)} were labelled: ${e instanceof Error ? e.message : String(e)}`, {
-            reason: "judge_error",
-            next: ["Check --provider, --model and the API key, then run again (labels already made are cached and cost nothing):", "coding.sh judge label --help"],
-          });
-        });
-        called++;
-        est.seen(LABEL_SYSTEM.length + user.length, res);
-        parsed = parseLabel(res.text, plan.categories);
-        if (cache) {
-          const v: CachedVerdict = { score: parsed.abstained ? 0 : 1, pass: !parsed.abstained, confidence: 0, label: parsed.value, reason: parsed.reason, model: res.model || base.model, raw: res.text, ts: now() };
-          if (parsed.abstained) v.abstained = true;
-          await cache.set(version, hash, v);
+      }
+      let firstLabel = hit;
+      if (!firstLabel) {
+        if (!fits(est.cost(chars))) {
+          left++;
+          continue;
+        }
+        firstLabel = await ask(provider, est, version, user, hash, first, "label model");
+      }
+      let final = firstLabel;
+      let finalVersion = version;
+      let wentOn = false;
+      if (cascade && isUnsure(firstLabel, plan.escalateBelow)) {
+        unsure++;
+        if (firstLabel.abstained) unsureAbstained++;
+        let second = await fromCache(cascade.version, hash);
+        if (second) escalation.cached++;
+        else if (!fits(cascade.est.cost(chars))) {
+          // Its first label is cached; a rerun with a higher --max-usd sends it on.
+          left++;
+          continue;
+        } else second = await ask(cascade.model, cascade.est, cascade.version, user, hash, escalation, `escalation model ${cascade.provider.model}`);
+        if (checked) {
+          agreement.unsure++;
+          if (second.value === firstLabel.value) agreement.unsureAgree++;
+        }
+        final = second;
+        finalVersion = cascade.version;
+        wentOn = true;
+        escalated++;
+      } else if (cascade && checked) {
+        let second = await fromCache(cascade.version, hash);
+        if (second) check.cached++;
+        else if (fits(cascade.est.cost(chars))) second = await ask(cascade.model, cascade.est, cascade.version, user, hash, check, `escalation model ${cascade.provider.model}`);
+        if (!second) agreement.skipped++;
+        else {
+          agreement.confident++;
+          if (second.value === firstLabel.value) agreement.confidentAgree++;
+          else {
+            const d: Disagreement = { target: item.target, targetId: item.targetId, sessionId: item.sessionId, first: firstLabel.value, second: second.value };
+            if (firstLabel.confidence !== undefined) d.firstConfidence = firstLabel.confidence;
+            disagreements.push(d);
+          }
         }
       }
-      if (plan.dryRun) continue;
-      await addScore(ctx.index, { target: item.target, targetId: item.targetId, name: plan.name, dataType: "categorical", value: parsed.value, source: "judge", judgeVersion: version, comment: redactor.string(parsed.reason).slice(0, 4000) }, { by: "judge", source: "judge", now: now() });
-      counts.set(parsed.value, (counts.get(parsed.value) ?? 0) + 1);
-      labelled.push({ target: item.target, targetId: item.targetId, sessionId: item.sessionId, value: parsed.value });
+      await addScore(ctx.index, { target: item.target, targetId: item.targetId, name: plan.name, dataType: "categorical", value: final.value, source: "judge", judgeVersion: finalVersion, comment: redactor.string(final.reason).slice(0, 4000) }, { by: "judge", source: "judge", now: now() });
+      counts.set(final.value, (counts.get(final.value) ?? 0) + 1);
+      const row: Labelled = { target: item.target, targetId: item.targetId, sessionId: item.sessionId, value: final.value };
+      if (cascade) {
+        row.model = wentOn ? cascade.provider.model : base.model;
+        row.escalated = wentOn;
+      }
+      labelled.push(row);
     }
     if (c.signal?.aborted) throw canceled();
 
     const items = refs.length;
     const sampleNote = plan.sample !== undefined && items < matched ? ` (a seeded sample of ${matched}, seed ${plan.seed})` : "";
+    // What labelling every item with the stronger model alone would cost: an estimate, from what its calls cost so far.
+    const allStrongUsd = cascade ? itemChars.reduce((n, ch) => n + cascade.est.cost(ch), 0) : 0;
     if (plan.dryRun) {
-      if (out.json) out.data({ dryRun: true, name: plan.name, grain: plan.grain, judgeVersion: version, provider: base.name, model: base.model, keyless, matched, items, cached, calls: called, estimatedUsd: estimated });
-      else {
-        out.print(`${plural(items, what)} to label as ${plan.name}${sampleNote}: ${cached} cached, ${plural(called, "call")} to ${base.model}, estimated ${usd(estimated)}`);
-        out.note(`The estimate counts four characters a token and ${REPLY_TOKENS} reply tokens a call${keyless ? `; no API key is set, so it prices ${base.model}` : ""}.`);
+      const estimatedUsd = first.estimated + escalation.estimated + check.estimated;
+      if (out.json) {
+        const data: Record<string, unknown> = { dryRun: true, name: plan.name, grain: plan.grain, judgeVersion: version, provider: base.name, model: base.model, keyless, matched, items, cached: first.cached, calls: first.calls, estimatedUsd };
+        if (cascade) {
+          data.escalation = {
+            provider: cascade.provider.name,
+            model: cascade.provider.model,
+            judgeVersion: cascade.version,
+            escalateBelow: plan.escalateBelow,
+            assumedShare: ASSUMED_ESCALATION_SHARE,
+            expectedCalls: escalation.expected,
+            estimatedUsd: escalation.estimated,
+            firstPassEstimatedUsd: first.estimated,
+            // Every item on the stronger model too; the agreement check then calls it for none.
+            worstCaseUsd: first.estimated + worstUsd,
+            allStrongEstimatedUsd: allStrongUsd,
+          };
+          if (checkSet) data.agreement = { sample: plan.agreementSample, seed: plan.seed, items: checkSet.size, expectedCalls: check.expected, estimatedUsd: check.estimated };
+        }
+        out.data(data);
+      } else {
+        out.print(`${plural(items, what)} to label as ${plan.name}${sampleNote}: ${first.cached} cached, ${plural(first.calls, "call")} to ${base.model}, estimated ${usd(first.estimated)}`);
+        if (cascade) {
+          const m = cascade.provider.model;
+          out.print(`Escalation to ${m}: about ${plural(Math.round(escalation.expected * 10) / 10, "call")}, estimated ${usd(escalation.estimated)}; ${usd(worstUsd)} if every ${what} goes on`);
+          if (checkSet) out.print(`Agreement check on a seeded ${plural(checkSet.size, what)}: about ${plural(Math.round(check.expected * 10) / 10, "call")} to ${m}, estimated ${usd(check.estimated)}`);
+          out.print(`Total estimated ${usd(estimatedUsd)}, at most ${usd(first.estimated + worstUsd)}; --max-usd caps all passes together. All ${plural(items, what)} on ${m} alone: about ${usd(allStrongUsd)}`);
+        }
+        out.note(
+          `The estimate counts four characters a token and ${REPLY_TOKENS} reply tokens a call${keyless ? `; no API key is set, so it prices ${base.model}` : ""}.` +
+            (cascade ? ` It assumes ${pct(ASSUMED_ESCALATION_SHARE)} of the first labels not yet cached go on to ${cascade.provider.model}; a cached one counts as it is.` : ""),
+        );
       }
       return 0;
     }
@@ -418,13 +625,13 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     const abstained = counts.get(ABSTAINED) ?? 0;
     // A check already under way (a review queue for this label with items left) goes on; otherwise a new one.
     const open = plan.grain === "session" ? await openQueue(ctx.index, plan.name) : undefined;
-    const check: CheckPlan = { name: plan.name, grain: plan.grain, categories: plan.categories, config: config !== undefined, queue: await checkQueue(ctx.index, plan.name) };
-    if (open !== undefined) check.open = open;
+    const checkPlan: CheckPlan = { name: plan.name, grain: plan.grain, categories: plan.categories, config: config !== undefined, queue: await checkQueue(ctx.index, plan.name) };
+    if (open !== undefined) checkPlan.open = open;
     const steps: { label: string; commands: string[] }[] = [
       { label: "Count the labels by model:", commands: [cliCommand(env, ["sql", byModelSql(plan.name, plan.grain)])] },
       {
         label: open !== undefined ? `Check the labels against your own before you trust the counts: label the rest of the ${open} queue, then compare:` : `Check the labels against your own before you trust the counts: label a sample by hand, the same number from each category, then compare:`,
-        commands: checkCommands(env, check),
+        commands: checkCommands(env, checkPlan),
       },
     ];
     // The most common category as a --where clause: the sessions with it, or with a turn that has it.
@@ -432,8 +639,9 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     if (top !== undefined) steps.push({ label: `List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`, commands: [cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")])] });
     steps.push({ label: "Sessions, failures and cost per label over the last 30 days:", commands: [cliCommand(env, ["stats", "--by", `score:${plan.name}@judge`])] });
     const next = steps.flatMap((st) => st.commands);
+    const agreed = wilson(agreement.confidentAgree, agreement.confident);
     if (out.json) {
-      out.data({
+      const data: Record<string, unknown> = {
         name: plan.name,
         grain: plan.grain,
         judgeVersion: version,
@@ -442,21 +650,74 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         matched,
         items,
         labelled: labelled.length,
-        cached,
-        calls: called,
+        cached: first.cached,
+        calls: first.calls,
         abstained,
         counts: Object.fromEntries(counts),
         spentUsd: spent,
         maxUsd: plan.maxUsd,
         stopped,
         left,
-        scores: labelled,
-        next,
-      });
+      };
+      if (cascade) {
+        data.escalation = {
+          provider: cascade.provider.name,
+          model: cascade.provider.model,
+          judgeVersion: cascade.version,
+          escalateBelow: plan.escalateBelow,
+          unsure,
+          abstained: unsureAbstained,
+          lowConfidence: unsure - unsureAbstained,
+          escalated,
+          calls: escalation.calls,
+          cached: escalation.cached,
+          firstPassUsd: first.spent,
+          spentUsd: escalation.spent,
+          allStrongEstimatedUsd: allStrongUsd,
+        };
+        if (checkSet) {
+          data.agreement = {
+            sample: plan.agreementSample,
+            seed: plan.seed,
+            items: checkSet.size,
+            confident: { n: agreement.confident, agree: agreement.confidentAgree, rate: agreement.confident ? agreed.p : null, lo: agreed.lo, hi: agreed.hi },
+            unsure: { n: agreement.unsure, agree: agreement.unsureAgree },
+            skipped: agreement.skipped,
+            calls: check.calls,
+            cached: check.cached,
+            spentUsd: check.spent,
+            disagreements,
+          };
+        }
+      }
+      data.scores = labelled;
+      data.next = next;
+      out.data(data);
     } else {
-      out.print(`Labelled ${plural(labelled.length, what)} as ${plan.name}${sampleNote}: ${plural(called, "model call")}, ${cached} cached, ${usd(spent)} of ${usd(plan.maxUsd)}`);
+      const calls = first.calls + escalation.calls + check.calls;
+      out.print(`Labelled ${plural(labelled.length, what)} as ${plan.name}${sampleNote}: ${plural(calls, "model call")}, ${first.cached + escalation.cached + check.cached} cached, ${usd(spent)} of ${usd(plan.maxUsd)}`);
       const width = Math.max(...[...counts.keys()].map((k) => k.length));
       for (const [k, n] of counts) out.print(`  ${k.padEnd(width)}  ${n}`);
+      if (cascade) {
+        const m = cascade.provider.model;
+        const why = [`${unsureAbstained} abstained`];
+        if (plan.escalateBelow > 0) why.push(`${unsure - unsureAbstained} under ${plan.escalateBelow} confidence`);
+        out.print("");
+        out.print(`Escalated ${escalated} of ${plural(labelled.length + (unsure - escalated), what)} to ${m}: ${unsure} unsure (${why.join(", ")})`);
+        out.print(`  Cost: first pass ${usd(first.spent)}, escalation ${usd(escalation.spent)}${checkSet ? `, agreement check ${usd(check.spent)}` : ""}; all ${plural(items, what)} on ${m} alone: about ${usd(allStrongUsd)} (estimated)`);
+        out.print(`  Judge versions: ${version} is ${base.model}, ${cascade.version} is ${m}`);
+        if (checkSet) {
+          out.print(
+            agreement.confident
+              ? `Agreement on a seeded ${plural(checkSet.size, what)}: ${m} gave the same label to ${agreement.confidentAgree} of ${agreement.confident} confident first labels (${pct(agreed.p)}, 95% CI ${pct(agreed.lo)} to ${pct(agreed.hi)})`
+              : `Agreement on a seeded ${plural(checkSet.size, what)}: no confident first label was checked`,
+          );
+          if (agreement.unsure) out.print(`  and to ${agreement.unsureAgree} of the ${agreement.unsure} unsure ones it relabelled`);
+          for (const d of disagreements.slice(0, SHOWN_DISAGREEMENTS)) out.print(`  ${d.target === "session" ? d.targetId : `${d.sessionId} ${d.targetId}`}: ${d.first}${d.firstConfidence !== undefined ? ` (${d.firstConfidence})` : ""}, ${m} says ${d.second}`);
+          if (disagreements.length > SHOWN_DISAGREEMENTS) out.print(`  and ${disagreements.length - SHOWN_DISAGREEMENTS} more (--json lists them all)`);
+          if (agreement.skipped) out.note(`${plural(agreement.skipped, what)} of the agreement sample went unchecked: the check would have passed --max-usd.`);
+        }
+      }
       if (stopped) out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left unlabelled. Raise --max-usd and run again; labels already made are cached.`);
       if (abstained) out.note(`${plural(abstained, what)} got "${ABSTAINED}": the model's answer was not one of the categories (the score comment says what it said).`);
       if (labelled.length) {

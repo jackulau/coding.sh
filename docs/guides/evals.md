@@ -1690,6 +1690,81 @@ coding.sh sql "SELECT target_id, comment FROM scores WHERE name = 'task-type' AN
 
 All flags are in the [CLI reference](../reference/cli.md#codingsh-judge-label).
 
+#### Sending unsure labels to a stronger model
+
+`--escalate-to <MODEL>` runs two passes. The `--model` model labels every item first. Each label it
+is unsure of goes on to the `--escalate-to` model, on the same provider, and that model's label is
+the one stored. When most items are clear, this costs less than labelling them all with the
+stronger model.
+
+```sh
+coding.sh judge label task-type --where 'since:7d' --categories bug,feature,question \
+  --model claude-haiku-5-5 --escalate-to claude-opus-5-5 --agreement-sample 50 --dry-run
+coding.sh judge label task-type --where 'since:7d' --categories bug,feature,question \
+  --model claude-haiku-5-5 --escalate-to claude-opus-5-5 --agreement-sample 50 --max-usd 5
+```
+
+A label is unsure when the model abstained, or when its confidence is under `--escalate-below`
+(default 0.8). Both models are asked for the probability, from 0 to 1, that their category is the
+right one. The command reads a number or numeric text; a value over 1 and up to 100, or one written
+with `%`, is a percent. A missing or unreadable confidence counts as unsure, since the model has not
+said it is sure. `--escalate-below 0` asks for no confidence and sends on abstained labels only.
+The first pass is then the same as a run without `--escalate-to`, and shares its cache.
+
+Each model's labels get a judge version of their own. The stored score's `judge_version` says which
+model gave it, and the cache keeps the two models' verdicts apart. The threshold is in neither
+version, so a rerun with another `--escalate-below` above 0 reads both models' verdicts from the
+cache.
+
+The label keeps its name and source `judge`, so `score.<name>@judge` in `--where` and `--facets`,
+and `stats --by score:<name>@judge`, work as before. `--json` adds `escalation` and `agreement`
+objects, and each row in `scores` gets the `model` that gave it and whether it was `escalated`.
+
+`--max-usd` caps both passes together. When the cap stops the run, an item with a first label but
+no escalation yet is left unlabelled. A rerun reads its first label from the cache and sends it on.
+
+The dry run can't know how many labels will be unsure before the first model answers. It assumes a
+quarter of the first labels not yet cached go on, and counts a cached first label as it is. It also
+estimates the cost if every item went on, and the cost of labelling every item with the stronger
+model alone.
+
+`--agreement-sample N` checks the threshold. The stronger model also labels a seeded N of the items
+(by `--seed`), whatever their confidence. The report says how often it gave the same label as a
+confident first label, with a 95% Wilson interval, and lists up to five that differ (`--json` lists
+them all). A confident label stays the first model's: the check only measures. A low rate means
+wrong labels get through as confident. Raise `--escalate-below`, or label with the stronger model
+alone.
+
+Here it is with the mock on six sessions from the claude-code test fixtures, four of them flagged.
+With a confidence asked for, the mock answers 0.5 when the item's end state counts a tool error or
+a failed call, or lists a flag, and 0.9 otherwise. It stands in for the stronger model under the
+name given. The dry run, with `--provider mock --escalate-to mock-strong --agreement-sample 4`:
+
+```text
+6 sessions to label as task-type: 0 cached, 6 calls to mock, estimated $0.0000
+Escalation to mock-strong: about 1.5 calls, estimated $0.0000; $0.0000 if every session goes on
+Agreement check on a seeded 4 sessions: about 3 calls to mock-strong, estimated $0.0000
+Total estimated $0.0000, at most $0.0000; --max-usd caps all passes together. All 6 sessions on mock-strong alone: about $0.0000
+  The estimate counts four characters a token and 200 reply tokens a call. It assumes 25% of the first labels not yet cached go on to mock-strong; a cached one counts as it is.
+```
+
+The same command with `--max-usd 1` in place of `--dry-run` prints this, then the four next steps:
+
+```text
+Labelled 6 sessions as task-type: 11 model calls, 0 cached, $0.0000 of $1.00
+  bug        6
+  feature    0
+  question   0
+  abstained  0
+
+Escalated 4 of 6 sessions to mock-strong: 4 unsure (0 abstained, 4 under 0.8 confidence)
+  Cost: first pass $0.0000, escalation $0.0000, agreement check $0.0000; all 6 sessions on mock-strong alone: about $0.0000 (estimated)
+  Judge versions: label:task-type@d975ad0f2c57 is mock, label:task-type@be59ab055c67 is mock-strong
+Agreement on a seeded 4 sessions: mock-strong gave the same label to 1 of 1 confident first labels (100%, 95% CI 21% to 100%)
+  and to 3 of the 3 unsure ones it relabelled
+```
+
+The mock answers the first category every time, so the two always agree here.
 ### Checking a label against your own
 
 Counts by a model's label are only as good as the labels. Before you trust them, label a sample by

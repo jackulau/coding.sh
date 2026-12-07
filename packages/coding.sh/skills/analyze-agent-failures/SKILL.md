@@ -72,6 +72,7 @@ coding.sh judge label failure --where 'tool.errors>0 since:30d' --categories-fil
   replaces each label, and an unchanged session is cached.
 - A turn label goes on the prompt event that opens the turn, and counts for the turn's session.
 - It prints the count per category and the commands to run next.
+- `--escalate-to <MODEL>` sends only the labels the first model is unsure of to a stronger model.
 
 To label a handful of sessions yourself instead, read each with `session_get` with `sessionId`,
 then store the labels with `score_add_batch` with `scores`: one `score_add` input per session,
@@ -159,8 +160,7 @@ LIMIT 20
 
 - Give each category with its sessions, share and cost, largest first, one example session each,
   and the command or query behind each number.
-- Before you trust a count, open two or three sessions per category with `session_get` and check
-  the label.
+- Open two or three sessions per category with `session_get` to check the labels.
 - Then offer the next step: the improve-agent-setup skill finds the AGENTS.md line for the top
   category, and build-agent-evals turns its sessions into eval cases (`dataset add --where`
   keeps their labels).

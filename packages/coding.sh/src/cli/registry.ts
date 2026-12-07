@@ -2106,6 +2106,9 @@ export const COMMANDS: CommandSpec[] = [
           { name: "dry-run", type: "boolean", desc: "Print the item count and the estimated cost, and call no model" },
           { name: "provider", type: "string", value: "<PROVIDER>", choices: ["anthropic", "openai", "gateway", "gemini", "mock"], desc: "The model provider (default: the first of ANTHROPIC_API_KEY, OPENAI_API_KEY, AI_GATEWAY_API_KEY, GEMINI_API_KEY that is set); mock answers the first category, offline" },
           { name: "model", type: "string", value: "<MODEL>", desc: "The model (default: the provider's default)" },
+          { name: "escalate-to", type: "string", value: "<MODEL>", desc: "A stronger model on the same provider: each label the first model is unsure of goes on to it, and its label is the one stored" },
+          { name: "escalate-below", type: "number", value: "<CONF>", desc: "With --escalate-to: a label is unsure when the model abstained or gave a confidence under this (0 to 1); 0 sends on abstained labels alone", default: "0.8" },
+          { name: "agreement-sample", type: "number", value: "<N>", desc: "With --escalate-to: the stronger model also labels a seeded N of the items whatever the confidence, and the report says how often the two agree" },
           FRESH,
         ],
         examples: [
@@ -2113,6 +2116,7 @@ export const COMMANDS: CommandSpec[] = [
           "coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --max-usd 2",
           `coding.sh judge label outcome --where 'agent:codex' --grain turn --categories done,partial,stuck --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1`,
           "coding.sh judge label failure --where 'since:7d' --categories-file categories.json --max-usd 2",
+          "coding.sh judge label task-type --where 'since:7d' --categories bug,feature,question --model claude-haiku-5-5 --escalate-to claude-opus-5-5 --agreement-sample 50 --max-usd 5",
         ],
       },
       {
@@ -2156,6 +2160,7 @@ export const COMMANDS: CommandSpec[] = [
       "judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost.",
       "judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.",
       "judge label caches verdicts by label name, categories and their definitions, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.",
+      "judge label --escalate-to asks both models for a confidence (unless --escalate-below is 0), and --max-usd caps both passes together. Each model's labels get a judge version of their own, so the stored score says which model gave it; the dry run assumes a quarter of the uncached first labels go on.",
       "judge agreement reads the labels people gave under the same name (score add, or review done on a queue scored with that name). With several people on one item it takes each one's latest label, then the most common value; a tie, or an item every person marked abstained, is left out, and so is an item the judge abstained on. When the sample is stratified by the judge's label (review create --stratify), each item counts for the judge's sessions in its category.",
       "judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.",
     ],
