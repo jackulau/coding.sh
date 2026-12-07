@@ -179,6 +179,10 @@
     "title": "Test an AGENTS.md change",
     "template": "v1:docs:coding.sh docs"
   },
+  "og/docs-how-to-trace-analytics-by-workload": {
+    "title": "Trace analytics by workload",
+    "template": "v1:docs:coding.sh docs"
+  },
   "og/docs-how-to-trace-durable-workflow": {
     "title": "Trace a durable workflow",
     "template": "v1:docs:coding.sh docs"
