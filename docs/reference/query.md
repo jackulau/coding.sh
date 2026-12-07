@@ -615,6 +615,10 @@ sessions <- turns <- llm_calls, tool_calls <- file_changes, tests
   belongs to the prompt's turn.
 - `turns` counts prompts, so it can differ from `stats.turns`, which counts the agent's `turn.end`
   events.
+- The viewer also starts a turn at harness text and at a new turn id, so `turns.turn` N need not
+  be the viewer's turn N.
+- `session.start` and `session.end` are not part of a turn. A session with only those events has
+  no `turns` row.
 - Each row takes the turn of its time. A tool call takes the turn of its start, or of its end when
   only the end was captured.
 - `tool_calls.ok` is 0 for every call that failed. `stats.toolErrors` counts real failures only:
@@ -768,6 +772,13 @@ One row per subagent a session launched: its subagent.start and subagent.end pai
 | `end_event_id` | TEXT | The subagent.end event |
 
 ### Worked queries
+
+Each query reads the whole store. Pass it to `coding.sh sql` in quotes, with more time on a large
+store:
+
+```sh
+coding.sh sql --timeout 60 "SELECT session_id, turn, prompt, cost_usd FROM turns ORDER BY cost_usd DESC LIMIT 10"
+```
 
 Tool error rate by tool, per week. Weeks start on Monday. `ok` is NULL for a call with no end, so
 `count(ok)` counts the calls that ended.
