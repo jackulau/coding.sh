@@ -7,6 +7,7 @@ import { defaultConfig } from "../../src/core/config.ts";
 import { gc } from "../../src/core/gc.ts";
 import { ingest, sinkCursorKey, spoolInFlightKeys } from "../../src/core/ingest.ts";
 import type { Adapter, BlobStore } from "../../src/core/types.ts";
+import { BLOB_DELETES_KEY } from "../../src/proxy/blocks.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
 import { ageBlob, closeBlobs, fsBlobs, track } from "../store/_blobs.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
@@ -383,5 +384,38 @@ describe("gc", () => {
     assert.deepEqual([once.dry, once.real, once.left], [walked.dry, walked.real, walked.left]);
     assert.deepEqual([once.dry.tmpFiles, once.dry.tmpBytes, once.real.deleted], [2, 4, 2]);
     assert.deepEqual(once.left, [false, true, false]);
+  });
+
+  it("sets the blob delete mark before its first delete, and a new one before a delete once its last is over 30 s old", async (c) => {
+    let clock = 1_800_000_000_000;
+    c.mock.method(Date, "now", () => clock);
+    /** The delete marks gc writes when each delete takes `gapMs`. */
+    const marks = async (gapMs: number) => {
+      const t = setup();
+      const written: string[] = [];
+      class Marks extends MemoryIndexStore {
+        override async kvSet(key: string, value: string | undefined): Promise<void> {
+          if (key === BLOB_DELETES_KEY && value !== undefined) written.push(value);
+          return super.kvSet(key, value);
+        }
+      }
+      class Slow extends MemoryBlobStore {
+        override async delete(ref: string): Promise<void> {
+          await super.delete(ref);
+          clock += gapMs;
+        }
+      }
+      const blobs = new Slow();
+      await blobs.put("stale one");
+      await blobs.put("stale two");
+      clock += 2 * DAY;
+      const r = await gc({ index: new Marks(), blobs, config: t.config, env: t.env, judgeCacheDir: false, llmCacheDir: false, lock: false });
+      assert.equal(r.blobs.deleted, 2);
+      return written;
+    };
+    const apart = await marks(31_000);
+    assert.equal(apart.length, 2, "two deletes 31 s apart: a mark before each");
+    assert.notEqual(apart[0], apart[1]);
+    assert.equal((await marks(10_000)).length, 1, "two deletes 10 s apart: one mark");
   });
 });

@@ -10,7 +10,7 @@ import { defaultConfig } from "../../src/core/config.ts";
 import { gc } from "../../src/core/gc.ts";
 import { pricesFor } from "../../src/core/pricing.ts";
 import { createRedactor } from "../../src/core/redact.ts";
-import { BIG_BYTES, blobDeletesOf, FANOUT, getMessages, HOLD_BACK, MARK_LASTS_MS, putMessages, RecentBlobs, requestBlobRefs } from "../../src/proxy/blocks.ts";
+import { BIG_BYTES, BLOB_DELETES_KEY, blobDeletesOf, FANOUT, getMessages, HOLD_BACK, MARK_LASTS_MS, markDeletes, putMessages, RecentBlobs, requestBlobRefs, Skips } from "../../src/proxy/blocks.ts";
 import { loadCall } from "../../src/proxy/calls.ts";
 import { type CapturedCall, createRecorder, storeWriter } from "../../src/proxy/record.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
@@ -315,5 +315,43 @@ describe("proxy request blocks", () => {
     } finally {
       await index.close();
     }
+  });
+
+  it("a call that began while the delete mark was not yet quiet checks the blocks it skipped, though the mark is quiet when it confirms", async (t) => {
+    const T0 = 1_800_000_000_000;
+    let clock = T0;
+    t.mock.method(Date, "now", () => clock);
+    const index = new MemoryIndexStore();
+    const blobs = new MemoryBlobStore();
+    const deletes = blobDeletesOf(index);
+    const recent = new RecentBlobs();
+    const items = Array.from({ length: FANOUT + HOLD_BACK }, (_, i) => message(i));
+    // A purge marks the index at T0, before its first delete.
+    const purge = markDeletes((key, value) => index.kvSet(key, value));
+    await purge();
+    // The process first reads that mark at T0+1s; call 1 puts block R.
+    clock = T0 + 1000;
+    const one = await Skips.begin(recent, deletes);
+    const stored = await putMessages(blobs, items, one);
+    await one.confirm(blobs);
+    const R = stored.$blocks[0]!;
+    assert.equal(stored.$blocks.length, 1);
+    // The purge deletes R at T0+2s, and writes no new mark: its last one is under 30 s old.
+    clock = T0 + 2000;
+    const mark = await index.kvGet(BLOB_DELETES_KEY);
+    await purge();
+    assert.equal(await index.kvGet(BLOB_DELETES_KEY), mark);
+    await blobs.delete(R);
+    // Call 2 starts at T0+4m59s and skips R, which the process remembers putting.
+    clock = T0 + MARK_LASTS_MS - 1000;
+    const two = await Skips.begin(recent, deletes);
+    const again = await putMessages(blobs, items, two);
+    assert.deepEqual(again, stored);
+    assert.deepEqual(await blobs.has([R]), [false], "R was skipped, not put");
+    // Its confirm runs at T0+5m01s. The mark is quiet now, but it was not when the call began.
+    clock = T0 + MARK_LASTS_MS + 1000;
+    await two.confirm(blobs);
+    assert.deepEqual(await blobs.has([R]), [true], "R is put again");
+    assert.deepEqual(await getMessages(blobs, again), items);
   });
 });
