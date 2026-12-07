@@ -2109,8 +2109,10 @@ Review queues: the sessions a query matched, scored by hand one at a time with o
 ([evals guide](../guides/evals.md#review-queues)). The viewer's Review page (`#/review`) is built on
 them.
 
-- `GET /api/review` answers `{"items": [{queue, config, configs?, done, skipped, total, where, createdAt}]}` (`configs` is set on multi-config queues).
-- `GET /api/review/{queue}` answers `{queue, config, configs?, done, skipped, total}`.
+- `GET /api/review` answers `{"items": [{queue, config, configs?, assignees?, done, skipped, total, where, createdAt}]}` (`configs` is set on multi-config queues).
+- `GET /api/review/{queue}` answers `{queue, config, configs?, assignees?, done, skipped, total}`.
+- `assignees` lists, sorted, the names the queue's items are assigned to. It is absent when every item
+  is for anyone. The counts and names cover only the items the caller may see.
 - `GET /api/review/{queue}/next` answers the next pending item, or 204 when none is left:
   `{queue, item, target, targetId, sessionId, assignee, title, agent, flags, config, configs?, values, command, pending}`.
 - In an item, `values` describes what the config takes and `command` is the `coding.sh review done`
