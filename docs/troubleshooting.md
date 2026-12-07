@@ -333,6 +333,7 @@ The command line was wrong. Nothing ran.
 | `unknown_agent` | `Unknown agent "claude"` | Use an agent id from [Coding agents](https://coding.sh/docs/agents). |
 | `unknown_flag` | `Unknown session flag "no-verificaton"` / `Did you mean --flag no-verification?` (sessions, export, search, usage) | Use the flag it names, or one from [Flags and derails](https://coding.sh/docs/query#flags-and-derails). |
 | `unknown_key` | `Can't set "capture.mod". Settable keys: …`, or in `--where`: `unknown key "modle" at character 13` | Use a key from [Configuration](https://coding.sh/docs/config), or a `--where` key from [Query language](https://coding.sh/docs/query#filter-with---where). To search for the word itself, quote it. |
+| `bad_operator` | `--where: tests.failed=0: a key takes ':' to match a value, not '='` | Write the clause with `:` (`tests.failed:0`), or `-key:value` for not equal. To search for the text itself, quote it. |
 | `bad_value` | `--where: cost: must be a USD amount like 0.5, got "abc" at character 6` | Use a value the key takes; the message gives one. Durations need a unit (`duration>10m`). |
 | `unterminated_quote`, `unbalanced_parens` | `--where: missing ')' at character 23` | Close the quote or parenthesis the caret points at. |
 | `dangling_or`, `dangling_not`, `empty_group` | `--where: OR needs a clause on each side` | Put a clause after `OR` or `-`, or inside `( )`. |
