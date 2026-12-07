@@ -736,13 +736,15 @@ export function runIndexStoreConformance(name: string, make: () => Promise<Index
         fixtureEvent({ sessionId: "mx-1", kind: "user.message", payload: { text: "deploy the docs" } }),
         fixtureEvent({ sessionId: "mx-2", kind: "error", payload: { message: "Rate limit hit (429)" } }),
         fixtureEvent({ sessionId: "mx-3", kind: "tool.end", payload: { tool: "Read", ok: true } }),
+        fixtureEvent({ sessionId: "mx-2", kind: "file.change", cwd: "c:\\w", payload: { path: "src\\a.ts", op: "modify" } }),
+        fixtureEvent({ sessionId: "mx-4", kind: "tool.start", cwd: "/w", payload: { tool: "Read", toolUseId: "r1", input: { file_path: "notes.md" } } }),
       ];
       for (const st of [s, memory]) {
         await st.putEvents(events);
         for (const x of sessions) await st.upsertSession(x);
       }
       const spec = { since: t, until: t + 86_400_000, bucket: "day" as const };
-      for (const q of ["tool:Bash", "-tool:Bash", "kind:error", "ok:false", "error:denied", "error:rate", "event.duration>30s", "deploy", 'dir:"/a b/*"', 'dir:"/a b/\\*"']) {
+      for (const q of ["tool:Bash", "-tool:Bash", "kind:error", "ok:false", "error:denied", "error:rate", "event.duration>30s", "deploy", 'dir:"/a b/*"', 'dir:"/a b/\\*"', "file:a.ts", "-file:src/a.ts", "file:C:/w/*", "file.read:*.MD"]) {
         for (const filter of [{}, { parentSessionId: null }]) {
           const where = parseWhere(q);
           const got = await computeMetrics(s, { ...spec, where, filter });
@@ -753,6 +755,9 @@ export function runIndexStoreConformance(name: string, make: () => Promise<Index
       assert.deepEqual(await ids("error:rate"), ["mx-2"], "error: matches an error event's message");
       assert.deepEqual(await ids('dir:"/a b/*"'), ["mx-1", "mx-2"], "a quoted * is a wildcard");
       assert.deepEqual(await ids('dir:"/a b/\\*"'), ["mx-2"], "\\* is a literal star");
+      assert.deepEqual(await ids("file:C:\\w\\src\\a.ts"), ["mx-2"], "file: joins a relative path to the event's cwd, either separator");
+      assert.deepEqual(await ids("file.read:/w/notes.md"), ["mx-4"], "file.read: reads a read tool's input path");
+      assert.deepEqual(await ids("-file:*"), ["mx-1", "mx-3", "mx-4"], "-file: keeps sessions with no file change");
       assert.equal((await computeMetrics(s, { ...spec, filter: { parentSessionId: null } })).totals.costUsd, 0.1, "a subagent's cost adds to its parent's");
     }));
 

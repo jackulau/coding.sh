@@ -83,7 +83,7 @@ const EXP_SESSION = { type: "string", description: "Default: the project's sessi
 const WHERE = {
   type: "string",
   description:
-    "Query: key:value (AND; OR, (), - negates, a,b either, * wildcard, > >= < <= a..b on numbers; bare words search text). Keys: agent model repo branch title flag skill risk proof.lang invariant cost tokens duration turns tools tool.errors since until has:tests|cost|error is:root|child|flagged|violating; event: tool kind ok mcp error.",
+    "Query: key:value (AND; OR, (), - negates, a,b either, * wildcard, > >= < <= a..b on numbers; bare words search text). Keys: agent model repo branch title flag skill risk proof.lang invariant cost tokens duration turns tools tool.errors since until has:tests|cost|error is:root|child|flagged|violating; event: tool kind ok mcp error file file.read.",
 };
 const WHERE_SAME = (what: string) => ({ type: "string", description: `Filter query, same language as sessions_list where${what}.` });
 const SESSION_ID = { type: "string", minLength: 1, description: 'Id, prefix or "latest".' };

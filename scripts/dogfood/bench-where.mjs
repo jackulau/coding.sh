@@ -2,8 +2,12 @@
 // `--where` on a store the size of a heavy real one: 3,600 sessions, 1.4M events,
 // about 3.6 GB. Synthetic and deterministic (seeded PRNG); never reads a real home.
 //
-//   node scripts/dogfood/bench-where.mjs gen <db> [--events 1400000] [--sessions 3600] [--memory]
+//   node scripts/dogfood/bench-where.mjs gen <db> [--events 1400000] [--sessions 3600] [--memory] [--files]
 //   node scripts/dogfood/bench-where.mjs run <db> [--runs 5] [--json]
+//
+// --files adds the file.change event each Edit or Write makes, for the file: queries (one in three
+// with a path relative to the session's folder). It draws no random numbers, so the rest of the
+// store is the same with or without it.
 //
 // `gen` writes the store with the code in this checkout. --memory adds what a harness
 // audit looks for (bench.mjs harness-audit): each session's load notification and, for
@@ -28,11 +32,11 @@ const { REFOLD_CURSOR } = await import(new URL("core/ingest.ts", SRC).href);
 
 const { positionals, values } = parseArgs({
   allowPositionals: true,
-  options: { events: { type: "string", default: "1400000" }, sessions: { type: "string", default: "3600" }, runs: { type: "string", default: "5" }, json: { type: "boolean", default: false }, memory: { type: "boolean", default: false } },
+  options: { events: { type: "string", default: "1400000" }, sessions: { type: "string", default: "3600" }, runs: { type: "string", default: "5" }, json: { type: "boolean", default: false }, memory: { type: "boolean", default: false }, files: { type: "boolean", default: false } },
 });
 const [cmd, db] = positionals;
 if (!db || (cmd !== "gen" && cmd !== "run")) {
-  console.error("usage: bench-where.mjs gen|run <db> [--events N] [--sessions N] [--memory] [--runs N] [--json]");
+  console.error("usage: bench-where.mjs gen|run <db> [--events N] [--sessions N] [--memory] [--files] [--runs N] [--json]");
   process.exit(2);
 }
 
@@ -83,7 +87,7 @@ const mtext = (n) => {
   return out.slice(0, n);
 };
 
-async function gen(path, nEvents, nSessions, memory) {
+async function gen(path, nEvents, nSessions, memory, files) {
   const store = await SqliteIndexStore.open(path);
   const now = Date.now();
   // Heavy-tailed sizes, one session of 154,773 events like the real store's largest.
@@ -114,6 +118,7 @@ async function gen(path, nEvents, nSessions, memory) {
     let tokensIn = 0;
     let tokensOut = 0;
     let compactions = 0;
+    let changes = 0;
     // With --memory: the events a session fold reads for stats.memoryUse.
     const audited = [];
     const ev = (kind, payload, over = {}) => {
@@ -138,6 +143,10 @@ async function gen(path, nEvents, nSessions, memory) {
         const tid = `tu${seq}`;
         const input = tool === "Bash" ? { command: `npm test -- ${pick(WORDS)}` } : tool === "Grep" ? { pattern: pick(WORDS) } : { file_path: `${cwd}/src/${pick(WORDS)}.ts` };
         ev("tool.start", { tool, toolUseId: tid, input, ...(mcp ? { server: mcp } : {}) });
+        if (files && (tool === "Edit" || tool === "Write")) {
+          const path = changes++ % 3 ? input.file_path : input.file_path.slice(cwd.length + 1);
+          batch.push({ id: `${id}-f${changes}`, v: 0, sessionId: id, ts, agent, model, cwd, kind: "file.change", payload: { path, op: tool === "Write" ? "add" : "modify", tool, toolUseId: tid }, turnId: `${id}-t${turns}` });
+        }
         const ok = rnd() > 0.06;
         toolCalls++;
         if (!ok) toolErrors++;
@@ -165,7 +174,7 @@ async function gen(path, nEvents, nSessions, memory) {
         else if (r < 0.45) call("Bash", { command: `cat ${file}`, description: "read the notes" });
         else if (r < 0.6) {
           call("Edit", { file_path: file, old_string: mtext(400), new_string: mtext(600) });
-          mev("file.change", { path: file, op: "modify" });
+          mev("file.change", { path: file, op: "modify", tool: "Edit", toolUseId: `mu${m - 1}` });
         } else if (r < 0.65) call("Skill", { skill: mpick(["pdf", "review", "deploy"]) });
         // A .md file that is no memory file: the audit has to read the call to tell.
         else call("Write", { file_path: `${cwd}/docs/${mpick(WORDS)}.md`, content: mtext(4000) });
@@ -173,7 +182,7 @@ async function gen(path, nEvents, nSessions, memory) {
       written += m;
       await flush();
     }
-    written += seq;
+    written += seq + changes;
     const flags = FLAGS.filter(([, w]) => rnd() * 100 < w).map(([f]) => f);
     if (compactions && !flags.includes("compaction")) flags.push("compaction");
     const memoryUse = memory ? memoryUseOfEvents(audited, cwd) : undefined;
@@ -211,6 +220,18 @@ const QUERIES = [
   // As reported, on a store where neither matches: the whole index is still read for the answer.
   ["sessions event.duration>60s", (s) => run.findSessions(s, parseWhere("event.duration>60s"), { limit: 50 }), ALONE_BUDGET_MS],
   ["sessions error:*timeout*", (s) => run.findSessions(s, parseWhere("error:*timeout*"), { limit: 50 }), ALONE_BUDGET_MS],
+  // file: and file.read: (gen --files): the kind index, then the full path of each file change or read
+  // (coding_sh_file_path). nomatch.ts reads every file change for no rows; kind:file.change and
+  // tool:Read are the same events without the path.
+  ["sessions kind:file.change", (s) => run.findSessions(s, parseWhere("kind:file.change"), { limit: 50 })],
+  ["sessions file:src/handler.ts", (s) => run.findSessions(s, parseWhere("file:src/handler.ts"), { limit: 50 })],
+  ["sessions file:/work/repo-3/*", (s) => run.findSessions(s, parseWhere("file:/work/repo-3/*"), { limit: 50 })],
+  ["sessions file:nomatch.ts", (s) => run.findSessions(s, parseWhere("file:nomatch.ts"), { limit: 50 })],
+  ["sessions -file:src/*.ts", (s) => run.findSessions(s, parseWhere("-file:src/*.ts"), { limit: 50 })],
+  ["sessions file:src/handler.ts tool:Edit", (s) => run.findSessions(s, parseWhere("file:src/handler.ts tool:Edit"), { limit: 50 })],
+  ["sessions tool:Read", (s) => run.findSessions(s, parseWhere("tool:Read"), { limit: 50 })],
+  ["sessions file.read:src/cache.ts", (s) => run.findSessions(s, parseWhere("file.read:src/cache.ts"), { limit: 50 })],
+  ["sessions file.read:nomatch.ts", (s) => run.findSessions(s, parseWhere("file.read:nomatch.ts"), { limit: 50 })],
   ["facets agent,model,repo,flag", (s) => run.facetCounts(s, {}, ["agent", "model", "repo", "flag"])],
   ["facets tool,mcp,kind", (s) => run.facetCounts(s, {}, ["tool", "mcp", "kind"])],
   ["facets tool | ok:false", (s) => run.facetCounts(s, parseWhere("ok:false"), ["tool"])],
@@ -224,6 +245,8 @@ const EVENT_QUERIES = [
   ["events kind:tool.end event.duration>15s agent:codex", "kind:tool.end event.duration>15s agent:codex"],
   ["events error:timed", "kind:tool.end error:timed since:7d"],
   ["events retry flaky", "retry flaky tool:Bash"],
+  ["events file:src/handler.ts", "file:src/handler.ts"],
+  ["events file.read:*/cache.ts agent:codex", "file.read:*/cache.ts agent:codex"],
 ];
 
 /** A result row with its budget, when the query has one. */
@@ -266,7 +289,7 @@ async function bench(path, runs) {
   return { db: path, events: undefined, openMs: Math.round(openMs), sizeMB: Math.round(size / 1e6), sizeAfterMB: Math.round(sizeAfter / 1e6), rows };
 }
 
-if (cmd === "gen") await gen(db, Number(values.events), Number(values.sessions), values.memory);
+if (cmd === "gen") await gen(db, Number(values.events), Number(values.sessions), values.memory, values.files);
 else {
   const r = await bench(db, Number(values.runs));
   if (values.json) console.log(JSON.stringify(r, null, 2));
