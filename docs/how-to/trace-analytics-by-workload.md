@@ -37,6 +37,9 @@ turn  prompt                                          llm_calls  tool_calls  fil
 `coding.sh sql --schema` lists every column, and [Derived views](../reference/query.md#derived-views)
 explains each one.
 
+To run a query like this again, save it with `:session` in place of the id and give the id with
+`--param` ([Saved queries](../reference/query.md#saved-queries)).
+
 Counting and joining fit SQL: cost per turn, failed calls per tool, test runs after an edit. Reading
 a run in order does not. To see what the agent read, why it took a step and what a tool printed,
 read the session with `coding.sh show`, an evidence folder or a trajectory.

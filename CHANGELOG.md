@@ -47,6 +47,7 @@ grouped by area, with links to the docs for the details.
 - **Datasets.** `dataset add --where --grain turn` makes a case of each turn: its prompt, its last reply, and the labels on that turn. A `score.<name>` term in the query keeps only the turns whose own labels match it, so `score.outcome:stuck` adds the stuck turns. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#datasets-from-a-query-with-labels))
 - **Experiments.** `exp compare` splits the comparison by case label: for each label value, the pass rate on A and on B over the cases graded on both sides, the change and its paired bootstrap interval (`labels` in `--json`). An older experiment without labels takes the other side's. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#datasets-from-a-query-with-labels))
 - **Viewer.** The experiments compare page shows the comparison split by case kind and by case label, as `exp compare` prints it: each kind's pass rate and the cases fixed or broken, and per label value the pass rate on both sides with B − A and its 95% interval. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#case-kinds-bad-guard-control))
+- **Query.** `coding.sh sql --save <name> "<query>"` keeps a read-only query in the index, and `sql --run <name> --param key=value` runs it again with its `:key` placeholders bound by SQLite. `sql --saved` lists them and `sql --rm <name>` removes one. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#saved-queries))
 
 ### Changed
 

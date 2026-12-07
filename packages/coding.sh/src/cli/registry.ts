@@ -918,13 +918,18 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "sql",
     group: "Explore",
-    summary: "Run one read-only SQL query against the SQLite index",
-    args: [{ name: "query", desc: "One SELECT or WITH statement; none with --schema", variadic: true }],
+    summary: "Run one read-only SQL query against the SQLite index, or a query saved under a name",
+    args: [{ name: "query", desc: "One SELECT or WITH statement; none with --schema, --run, --saved or --rm", variadic: true }],
     flags: [
       { name: "csv", type: "boolean", desc: "Print CSV instead of a table" },
       { name: "limit", short: "n", type: "number", value: "<N>", desc: "Most rows to return", default: "1000" },
       { name: "timeout", type: "number", value: "<SECONDS>", desc: "Stop the query after this long", default: "10" },
       { name: "schema", type: "boolean", desc: "List every table and view with its columns, what one row is and its keys, instead of running a query" },
+      { name: "save", type: "string", value: "<NAME>", desc: "Save the query under this name instead of running it; saving a name that exists replaces its query" },
+      { name: "run", type: "string", value: "<NAME>", desc: "Run the query saved under this name (coding.sh sql --saved)" },
+      { name: "param", type: "list", value: "<KEY=VALUE>", desc: "With --run: the value of the query's :KEY placeholder (repeatable)" },
+      { name: "saved", type: "boolean", desc: "List the saved queries, by name" },
+      { name: "rm", type: "string", value: "<NAME>", desc: "Remove the query saved under this name" },
       FRESH,
     ],
     examples: [
@@ -932,9 +937,12 @@ export const COMMANDS: CommandSpec[] = [
       "coding.sh sql \"select tool, count(*) from events where kind = 'tool.end' and ok = 0 group by tool order by 2 desc\" --csv",
       'coding.sh sql "select tool, count(*) as calls, sum(ok = 0) as errors from tool_calls group by tool order by errors desc"',
       "coding.sh sql --schema",
+      'coding.sh sql --save failing-tools "select tool, sum(ok = 0) as errors from tool_calls group by tool having errors >= :min order by errors desc"',
+      "coding.sh sql --run failing-tools --param min=5",
     ],
     notes: [
       "Read-only: the index is opened read-only with query_only on, and only one SELECT or WITH statement is accepted. INSERT, UPDATE, DELETE, ATTACH, PRAGMA statements and a second statement exit 2.",
+      "Saved queries live in the index, in the saved_queries table. --save refuses a query the read-only check refuses (exit 2), and --run checks it again. A placeholder is :NAME; each needs a --param, and a --param the query has no placeholder for exits 2. SQLite binds the values: a plain decimal number as a number, anything else as text. An unknown name exits 1 and lists the saved names.",
       "Derived views, built from sessions and events for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn), and a step is one model call and the tool calls it asked for. coding.sh sql --schema lists their columns and keys.",
       "Postgres and ClickHouse stores are not supported here: use coding.sh export, or the database's own client.",
       "Tables, views and worked queries: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').",
