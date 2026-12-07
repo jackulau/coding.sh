@@ -250,3 +250,5 @@ command is the verifier: exit 0 means the proof checked. See
 - [Turn failed runs into evals](session-to-eval.md): make tasks from the sessions you found.
 - [Test an AGENTS.md change](test-agents-md-change.md): measure the rule from step 3 on your tasks.
 - [Evals](../guides/evals.md): verifiers, graders and the compare gate in full.
+- [Trace analytics by workload](trace-analytics-by-workload.md): SQL for failed tool calls per turn
+  and the test runs after each edit.
