@@ -179,6 +179,23 @@ describe("parseWhere", () => {
     assert.equal(printWhere(parseWhere("agent:codex", { refs: false })), "agent:codex");
   });
 
+  test("sql:<name> is a ref to a saved SQL query, alone or beside other terms and views", () => {
+    assert.deepEqual(p("sql:slow-tool-loops"), { root: { t: "ref", kind: "sql", name: "slow-tool-loops", at: 0 } });
+    const joined = p("sql:slow since:7d -(view:a OR sql:b)");
+    assert.deepEqual((joined.root as Extract<Node, { t: "and" }>).items.map((n) => (n.t === "ref" ? `${n.kind}:${n.name}` : n.t)), ["sql:slow", "cmp", "not"]);
+    for (const q of ["sql:slow since:7d tool:Bash", "-(sql:a OR agent:codex)", "agent:codex sql:v1.2_x view:red sort:-cost"]) assert.equal(printWhere(p(q)), q);
+    assert.equal(hasRefs(joined.root), true);
+    assert.equal(hasRefs(p("-(agent:codex OR sql:a)").root), true);
+  });
+
+  test("sql: takes ':' and one saved query name; a config file's query refuses it", () => {
+    for (const [q, reason, at] of [["sql:a/b", "bad_value", 4], ["sql:", "bad_value", 4], ["sql:a,b", "bad_value", 4], ["sql:a*", "bad_value", 4], ["sql>a", "bad_operator", 0], [`sql:${"x".repeat(65)}`, "bad_value", 4]] as const) {
+      assert.throws(() => p(q), (e: unknown) => e instanceof QueryError && e.reason === reason && e.offset === at, q);
+    }
+    assert.throws(() => p("sql:a/b"), (e: unknown) => e instanceof QueryError && e.next.includes("coding.sh sql --saved lists the saved queries"));
+    assert.throws(() => parseWhere("agent:codex sql:slow", { refs: false }), (e: unknown) => e instanceof QueryError && e.reason === "ref_not_allowed" && e.offset === 12 && /a saved SQL query can't be used here/.test(e.message));
+  });
+
   test("the compiler and the matcher refuse a view: that was not resolved", () => {
     const unresolved = (e: unknown) => e instanceof QueryUnsupported && /^view:red was not resolved to its query/.test(e.message);
     for (const q of ["view:red", "agent:codex view:red", "-(tool:Bash OR view:red)"]) {
@@ -191,6 +208,11 @@ describe("parseWhere", () => {
     assert.throws(() => matchesSession(p("agent:codex view:red").root, s, () => [e]), unresolved);
     assert.throws(() => matchesEvent(p("view:red").root, e, s), unresolved);
     assert.throws(() => leafMatches({ t: "ref", kind: "view", name: "red", at: 0 }, s), unresolved);
+    const sql = (e: unknown) => e instanceof QueryUnsupported && /^sql:slow was not resolved to its query/.test(e.message);
+    assert.throws(() => compileWhere(p("agent:codex -sql:slow").root!, "session"), sql);
+    assert.throws(() => compileWhere(p("sql:slow").root!, "event"), sql);
+    assert.throws(() => matchesSession(p("agent:codex sql:slow").root, s, () => [e]), sql);
+    assert.throws(() => matchesEvent(p("sql:slow").root, e, s), sql);
   });
 });
 
@@ -581,6 +603,34 @@ describe("query compiler and matcher regressions", () => {
       assert.deepEqual(await ids(sqlite, q), want, `sqlite ${q}`);
       assert.deepEqual(await ids(memory, q), want, `memory ${q}`);
     }
+  });
+
+  test("an ids clause (what sql:<name> resolves to) matches the same sessions and events on SQLite and Memory", async () => {
+    const picked: Node = { t: "ids", ids: ["r1", "r3", "gone"], from: "sql:picked", at: 0 };
+    const none: Node = { t: "ids", ids: [], from: "sql:none", at: 0 };
+    const cases: [Node, string[]][] = [
+      [picked, ["r3", "r1"]],
+      [{ t: "not", item: picked }, ["r2"]],
+      [{ t: "or", items: [picked, p("agent:claude-code").root!] }, ["r3", "r2", "r1"]],
+      [{ t: "and", items: [picked, p("tool:Bash").root!] }, ["r1"]],
+      [{ t: "and", items: [p("-tool:Bash").root!, { t: "not", item: picked }] }, []],
+      [{ t: "or", items: [p("tool:Edit").root!, { t: "not", item: picked }] }, ["r2", "r1"]],
+      [none, []],
+      [{ t: "not", item: none }, ["r3", "r2", "r1"]],
+    ];
+    for (const [root, want] of cases) {
+      const q = printWhere({ root });
+      assert.deepEqual((await findSessions(sqlite, { root })).sessions.map((x) => x.id), want, `sqlite ${q}`);
+      assert.deepEqual((await findSessions(memory, { root })).sessions.map((x) => x.id), want, `memory ${q}`);
+    }
+    // At event level it reads each event's session.
+    for (const st of [sqlite, memory] as IndexStore[]) {
+      const page = await findEvents(st, { root: { t: "and", items: [picked, p("tool:Bash").root!] } });
+      assert.deepEqual(page.items.map((x) => x.sessionId), ["r1"], st.kind);
+    }
+    // It prints as the ref it came from, so a printed query reads it again.
+    assert.equal(printWhere({ root: { t: "and", items: [p("agent:codex").root!, { t: "not", item: picked }] } }), "agent:codex -sql:picked");
+    assert.equal(hasRefs(picked), false);
   });
 
   test("symbol-only and combining-mark text is rejected consistently across parser, SQLite and Memory", async () => {
