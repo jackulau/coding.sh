@@ -483,6 +483,48 @@ this change, with its 95% bootstrap interval.
 | `usage` | +169.0 ms | +138.5 ms (-30.4 [-35.4, -26.4]) |
 | `--help` | +54.2 ms | +54.4 ms (+0.2 [-24.3, 21.6]) |
 
+## SQL over the whole store
+
+`llm_calls`, `tool_calls`, `steps` and `turns` are stacks of window functions over each session's
+events. A `coding.sh sql` query over the whole store built them from every event, every time: on a
+store of 300,000 events, `turns` took 11 seconds, past the default timeout. The index now keeps
+their rows per session ([Stored rows](reference/query.md#stored-rows)). The first such query
+stores them, later ones read them, and a write to a session drops only that session's rows.
+
+Desk, Windows 11, Node 24.20, Dec 7, 2026. Before is the built `cli.mjs` of the commit before this
+change, after is this change's, both on one copy of a synthetic store of 301,545 events in 800
+sessions. Each row is 12 pairs that alternate which build runs first: the median of each build,
+and after over before with the 95% interval of the paired log ratios. Warm rows ran with every
+session's rows stored. First query rows started with none stored and a 300-second timeout, so
+the query stored them all.
+
+| Query | Before | After | After / before |
+| --- | --- | --- | --- |
+| Warm: count of `tool_calls` | 8.02 s | 0.33 s | 0.042 [0.040, 0.045] |
+| Warm: `tool_calls` by tool | 9.09 s | 0.36 s | 0.041 [0.039, 0.044] |
+| Warm: sums over `steps` | 9.94 s | 0.33 s | 0.034 [0.033, 0.035] |
+| Warm: costliest 10 `turns` | 12.87 s | 0.31 s | 0.025 [0.023, 0.026] |
+| Warm: `llm_calls` by model | 2.17 s | 0.34 s | 0.166 [0.150, 0.185] |
+| Warm: `tool_calls` of one session | 1.055 s | 1.063 s | 1.007 [1.001, 1.013] |
+| Warm: `sessions` by agent | 0.263 s | 0.267 s | 1.022 [1.010, 1.034] |
+| First query: count of `tool_calls` | 6.83 s | 8.80 s | 1.222 [1.133, 1.318] |
+| First query: costliest 10 `turns` | 11.03 s | 12.51 s | 1.134 [1.117, 1.151] |
+
+The query on one session reads the live view; it pays 8 ms for the query plan that tells it so.
+The `sessions` query names none of the four views.
+
+At the default 10-second timeout, from a store with none stored, the first count of `tool_calls`
+took 8.78 s against 6.74 s before (1.30 [1.29, 1.31], 12 pairs) and stored every session. The
+next ones took 0.33 to 0.36 s. The first `turns` query ran past the timeout on both builds. This
+change stored 499 of the 800 sessions before it was stopped, so the second query answered in
+4.7 s and the third in 0.33 s. Before, every `turns` query ran past the timeout.
+
+The stored rows took 40 MB of the 627 MB index. Writes pay for the triggers only on sessions with
+stored rows. In one transaction, 20,000 inserted events took 783 ms with no triggers, 788 ms into
+sessions with no stored rows (1.01 [0.99, 1.04]) and 880 ms into 50 sessions with stored rows
+(1.15 [1.06, 1.24]). Most of that is the first event written to each of the 50, which deletes the
+session's stored rows; the events after it cost one primary-key lookup.
+
 ## Hook
 
 Agents run the hook on every tool call, so its cost adds to every step. Outside Windows the hook
