@@ -596,6 +596,66 @@ function parseWorkBy(raw: string | undefined): WorkGroupBy | undefined {
   return v as WorkGroupBy;
 }
 
+/** The longest string cell the sql tool returns: a longer one is cut, so one wide column does not fill a page. */
+export const SQL_CELL_MAX = 2_000;
+/** The sql tool's timeoutMs: the CLI's default (10 s) and the longest its timeout hint suggests (60 s). */
+const SQL_TIMEOUT_MS = { default: 10_000, max: 60_000 };
+
+/**
+ * sql: `coding.sh sql` over MCP. The query runs once, read-only, in a child process (query/sql.ts) on its
+ * own connection, so it does not block ingest; each page is a slice of its rows.
+ */
+async function sqlPages(a: Obj, c: ToolCtx): Promise<(limit: number) => Obj> {
+  const schema = a.schema === true;
+  const text = strArg(a, "query");
+  if (schema && text) throw new ToolError("Pass query or schema: true, not both.", { reason: "invalid_argument" });
+  if (!schema && !text) throw new ToolError("Pass query (one SELECT or WITH statement), or schema: true to list the tables, views and columns.", { reason: "invalid_argument" });
+  const [{ SCHEMA_SQL }, { SCHEMA_FOOTER, schemaLines, schemaOf }, { refusedWrite, runSql, SqlFailed, SqlRejected, SqlTimeout }, { fileUrlPath, parseStoreUrl }] = await Promise.all([
+    import("../query/relations.ts"),
+    import("../query/schema.ts"),
+    import("../query/sql.ts"),
+    import("../store/factory.ts"),
+  ]);
+  const ctx = await c.store();
+  const url = ctx.config.store.index;
+  const { scheme, rest } = parseStoreUrl(url);
+  if (scheme !== "sqlite" || rest === ":memory:") {
+    throw new ToolError(`sql reads the SQLite index; this store is ${maskStoreUrl(url)}. Query that database with its own client and a read-only role.`, { reason: "unsupported_store" });
+  }
+  const limit = numArg(a, "limit", 100);
+  const timeoutMs = numArg(a, "timeoutMs", SQL_TIMEOUT_MS.default);
+  let r: Awaited<ReturnType<typeof runSql>>;
+  try {
+    r = await runSql(fileUrlPath(rest), schema ? SCHEMA_SQL : text!, { limit: schema ? Number.MAX_SAFE_INTEGER : limit, timeoutMs });
+  } catch (e) {
+    if (e instanceof SqlRejected) throw new ToolError(e.message, { reason: "read_only" });
+    if (e instanceof SqlTimeout) throw new ToolError(`${e.message}. Narrow the query, or pass a larger timeoutMs (at most ${SQL_TIMEOUT_MS.max}).`, { reason: "timeout" });
+    if (e instanceof SqlFailed) {
+      if (refusedWrite(e)) throw new ToolError(`${e.message}: sql is read-only.`, { reason: "read_only" });
+      throw new ToolError(`SQLite: ${e.message}. List the tables, views and columns with schema: true.`, { reason: "sql_error" });
+    }
+    throw e;
+  }
+  if (schema) {
+    const page = { schema: [...schemaLines(schemaOf(r)), SCHEMA_FOOTER].join("\n") };
+    return () => page;
+  }
+  let cut = false;
+  const rows = r.rows.map((row) =>
+    row.map((v) => {
+      if (typeof v !== "string" || v.length <= SQL_CELL_MAX) return v;
+      cut = true;
+      return `${v.slice(0, SQL_CELL_MAX)}…`;
+    }),
+  );
+  const note = cut ? `Text cells over ${SQL_CELL_MAX.toLocaleString("en-US")} characters end in …; select substr(column, ${SQL_CELL_MAX + 1}, ${SQL_CELL_MAX}) for the next part.` : undefined;
+  return (n) => {
+    const page: Obj = { columns: r.columns, rows: rows.slice(0, n), truncated: r.truncated || n < rows.length };
+    if (note) page.note = note;
+    return page;
+  };
+}
+
 /**
  * work: the queue `coding.sh work --json` prints, read once; each page is a slice of its items.
  * A stale index judges waits and stalls as of its last ingest, as the CLI does.
@@ -968,6 +1028,24 @@ function toolDefs(): PagedTool[] {
         if (ignored) r.note = ignored;
         return r;
       },
+    },
+    {
+      name: "sql",
+      title: "Run SQL",
+      description:
+        "One read-only SELECT or WITH on the SQLite index: sessions, events and the views session_state, turns, llm_calls, tool_calls, file_changes, tests, subagents. schema: true lists columns and join keys. For questions the other tools don't answer.",
+      inputSchema: input({
+        query: { type: "string", description: "One SELECT or WITH statement." },
+        schema: { type: "boolean", description: "List tables, views, columns and join keys instead." },
+        limit: LIMIT(100, 500),
+        timeoutMs: { type: "integer", minimum: 100, maximum: SQL_TIMEOUT_MS.max, default: SQL_TIMEOUT_MS.default, description: "Stop the query after this many ms." },
+      }),
+      outputSchema: out({ columns: arr(S), rows: arr({ type: "array" }), truncated: B, schema: S }),
+      annotations: READ,
+      async run(a, c) {
+        return (await sqlPages(a, c))(numArg(a, "limit", 100));
+      },
+      pages: sqlPages,
     },
     {
       name: "improve",

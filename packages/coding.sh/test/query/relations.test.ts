@@ -13,7 +13,7 @@ import { generationEvent } from "../../src/integrations/gateway/enrich.ts";
 import { decodeLogsJson } from "../../src/otel/json.ts";
 import { mapLogs, TraceSessionMap } from "../../src/otel/map.ts";
 import { BASE_RELATIONS, DERIVED, NOT_PERSON_GLOBS } from "../../src/query/relations.ts";
-import { runSql, runUnchecked, SqlFailed } from "../../src/query/sql.ts";
+import { refusedWrite, runSql, runUnchecked, SqlFailed } from "../../src/query/sql.ts";
 import type { AgentEvent, Session } from "../../src/schema/index.ts";
 import { FIXTURES, loadSpool, local, PKG_ROOT, testCtx, tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
 import { fixture as otelFixture } from "../otel/_encode.ts";
@@ -319,9 +319,9 @@ describe("derived views on hand-written edge cases", () => {
     assert.ok(readFileSync(db).equals(before));
   });
 
-  test("past the lexical check, the connection refuses writes through the views", async () => {
+  test("past the lexical check, the connection refuses writes through the views, and the CLI and MCP tool call them writes", async () => {
     for (const q of ["insert into tool_calls (session_id) values ('x')", "update turns set prompt = 'x'", "delete from llm_calls"]) {
-      await assert.rejects(runUnchecked(db, q, OPTS), (e: unknown) => e instanceof SqlFailed && /because it is a view/.test(e.message), q);
+      await assert.rejects(runUnchecked(db, q, OPTS), (e: unknown) => e instanceof SqlFailed && /because it is a view/.test(e.message) && refusedWrite(e), q);
     }
     for (const q of [
       "drop view tool_calls",
@@ -329,8 +329,9 @@ describe("derived views on hand-written edge cases", () => {
       "create temp trigger t instead of insert on tool_calls begin select 1; end",
       "create temp table t (a)",
     ]) {
-      await assert.rejects(runUnchecked(db, q, OPTS), (e: unknown) => e instanceof SqlFailed && /readonly/.test(e.message), q);
+      await assert.rejects(runUnchecked(db, q, OPTS), (e: unknown) => e instanceof SqlFailed && /readonly/.test(e.message) && refusedWrite(e), q);
     }
+    await assert.rejects(runUnchecked(db, "select nope from tool_calls", OPTS), (e: unknown) => e instanceof SqlFailed && !refusedWrite(e), "a bad column is not a write");
     const [r] = await rows(db, `SELECT count(*) AS n FROM tool_calls`);
     assert.equal(r!.n, 9, "the views are as they were");
   });

@@ -437,6 +437,20 @@ Besides the [tables](#tables), every query can read the [derived views](#derived
 `session_state`, `turns`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and `subagents`.
 They are built from `sessions` and `events` for each query and are not stored in the index.
 
+The MCP server's `sql` tool runs the same query for an agent. Its `query-agent-sessions` skill
+says when to use it, with worked queries that join the views.
+
+| Argument or field | What it is |
+|---|---|
+| `query` | One `SELECT` or `WITH` statement. |
+| `limit` | Rows returned: 100 by default, 500 at most. |
+| `timeoutMs` | Milliseconds before the query is stopped: 10,000 by default, 60,000 at most. |
+| `schema` | With `true`, the list `--schema` prints, as text in `schema`, in place of rows. |
+| `columns`, `rows`, `truncated` | The answer. A text cell over 2,000 characters is cut, and a `note` says so. |
+
+A write, a syntax error or a timeout is a tool error whose reason is `read_only`, `sql_error` or
+`timeout`.
+
 ## `coding.sh export`
 
 Streams sessions, events, labels or scores as JSONL (the default) or CSV to stdout or `--out <file>`.

@@ -100,6 +100,7 @@ describe("handshake (legacy era)", () => {
       "session_replay",
       "session_tree",
       "sessions_list",
+      "sql",
       "status",
       "subagents",
       "usage",
@@ -570,7 +571,7 @@ describe("modern era (2026-07-28)", () => {
     try {
       assert.equal(client.era, "2026-07-28");
       assert.equal(client.serverInfo?.name, "coding.sh");
-      assert.equal((await client.listTools()).length, 27);
+      assert.equal((await client.listTools()).length, 28);
       const r = await client.callTool("session_get", { sessionId: SEED.b });
       assert.equal((r.structuredContent as { session: { agent: string } }).session.agent, "codex");
     } finally {

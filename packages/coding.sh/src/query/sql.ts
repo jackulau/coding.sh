@@ -119,6 +119,11 @@ export class SqlFailed extends Error {
   }
 }
 
+/** True when the SQLite error is a refused write: the read-only connection, query_only, or a write to a view. */
+export function refusedWrite(e: SqlFailed): boolean {
+  return /readonly|read-only|query_only|not authorized|because it is a view/i.test(e.message);
+}
+
 // CommonJS source for the query child (`node -e`): works from src/ and from the bundled dist/ alike.
 // The job arrives as JSON on stdin; the answer leaves as one JSON line on stdout.
 const CHILD = `
