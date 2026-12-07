@@ -9,7 +9,7 @@ import type { IndexStore, Score } from "../../src/core/types.ts";
 import { compileWhere } from "../../src/query/compile.ts";
 import { leafMatches, matchesEvent, matchesSession } from "../../src/query/match.ts";
 import { facetCounts, findEvents, findSessions, searchWhere, sessionMatcher } from "../../src/query/run.ts";
-import { FACET_KEYS, keyDocs, needsScores, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, withoutKey, type Node } from "../../src/query/where.ts";
+import { FACET_KEYS, fullFilePath, keyDocs, needsScores, parseWhere, printWhere, QueryError, QueryUnsupported, scopesSubagents, withoutKey, type Node } from "../../src/query/where.ts";
 import { searchTerms } from "../../src/store/common.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { loadSqlite, SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -401,8 +401,10 @@ describe("event results and indexed keys (V-2, V-6)", () => {
   test("the indexed event keys never scan the events table", async () => {
     const { DatabaseSync } = await loadSqlite();
     const db = new DatabaseSync(join(dir, "index.db"), { readOnly: true });
+    // The file keys call the function the store defines on its own connection (store/sqlite.ts).
+    db.function("coding_sh_file_path", { deterministic: true }, (path, cwd) => fullFilePath(path, cwd) ?? null);
     try {
-      for (const q of ["tool:Bash", "tool:Bash ok:false", "ok:false", "kind:tool.end", "mcp:github", "tool:Bash agent:codex", "-tool:Bash"]) {
+      for (const q of ["tool:Bash", "tool:Bash ok:false", "ok:false", "kind:tool.end", "mcp:github", "tool:Bash agent:codex", "-tool:Bash", "file:app.ts", "file:src/*.ts", "file:app.ts tool:Edit", "file.read:package.json", "-file:app.ts"]) {
         const c = compileWhere(parseWhere(q).root!, "session");
         const e = compileWhere(parseWhere(q).root!, "event");
         const plans = {

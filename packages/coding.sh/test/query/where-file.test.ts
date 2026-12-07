@@ -128,6 +128,13 @@ describe("file: and file.read: on the shared fixture", () => {
     // A relative value matches at a folder boundary, and exact text is case-sensitive.
     ["file:pp.ts", []],
     ["file:rc/app.ts", []],
+    // A relative wildcard starts at a folder boundary too.
+    ["file:pp*", []],
+    ["file:rc/*.ts", []],
+    ["file:app*", ["s1", "s4"]],
+    // A folder takes /*: the bare name is a file of that name.
+    ["file:src", []],
+    ["file:src/*", ["s1", "s3", "s4"]],
     ["file:demo/src/app.ts", ["s1", "s4"]],
     ["file:SRC/app.ts", []],
     ["file:SRC/*.ts", ["s1", "s3", "s4"]],
@@ -163,6 +170,12 @@ describe("file: and file.read: on the shared fixture", () => {
     ["-file.read:*", ["s1", "s3", "s4", "s5"]],
     ["file:README.md OR file.read:package.json", ["s1", "s2"]],
     ["file:*.md file.read:*", []],
+    // As query.md says: two file keys in one group match one event, and a double negation asks for
+    // a session with both; a quoted path takes /; ok: is on the call's end, never beside file.read.
+    ["file:app.ts file:README.md", []],
+    ["-(-file:app.ts) -(-file:README.md)", ["s1"]],
+    ['file:"C:/Users/me/proj/src/*.ts"', ["s3"]],
+    ["file.read:package.json ok:true", []],
   ];
   for (const [q, ids] of want) {
     test(q, async () => {

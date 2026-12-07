@@ -145,7 +145,7 @@ async function gen(path, nEvents, nSessions, memory, files) {
         ev("tool.start", { tool, toolUseId: tid, input, ...(mcp ? { server: mcp } : {}) });
         if (files && (tool === "Edit" || tool === "Write")) {
           const path = changes++ % 3 ? input.file_path : input.file_path.slice(cwd.length + 1);
-          batch.push({ id: `${id}-f${changes}`, v: 0, sessionId: id, ts, agent, model, cwd, kind: "file.change", payload: { path, op: tool === "Write" ? "add" : "modify" }, turnId: `${id}-t${turns}` });
+          batch.push({ id: `${id}-f${changes}`, v: 0, sessionId: id, ts, agent, model, cwd, kind: "file.change", payload: { path, op: tool === "Write" ? "add" : "modify", tool, toolUseId: tid }, turnId: `${id}-t${turns}` });
         }
         const ok = rnd() > 0.06;
         toolCalls++;
@@ -174,7 +174,7 @@ async function gen(path, nEvents, nSessions, memory, files) {
         else if (r < 0.45) call("Bash", { command: `cat ${file}`, description: "read the notes" });
         else if (r < 0.6) {
           call("Edit", { file_path: file, old_string: mtext(400), new_string: mtext(600) });
-          mev("file.change", { path: file, op: "modify" });
+          mev("file.change", { path: file, op: "modify", tool: "Edit", toolUseId: `mu${m - 1}` });
         } else if (r < 0.65) call("Skill", { skill: mpick(["pdf", "review", "deploy"]) });
         // A .md file that is no memory file: the audit has to read the call to tell.
         else call("Write", { file_path: `${cwd}/docs/${mpick(WORDS)}.md`, content: mtext(4000) });
