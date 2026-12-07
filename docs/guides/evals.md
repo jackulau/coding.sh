@@ -483,6 +483,8 @@ than agents working alone. Each part maps onto what coding.sh already has:
 
 Mined cases carry deterministic `difficulty` (`easy`, `medium`, or `hard`), `turns`, `toolCalls`, and `filesChanged` metadata derived from session stats, plus a `difficulty:<level>` tag. `--exclude-flagged` drops failure flags while keeping colon tags and context notes (`compaction`, `step-retried`, `resumed`).
 
+`dataset mine` (with or without `--proof-steps`) and `dataset pairs` redact session text as capture redacts it, with secrets always on: the prompt, reply and title of a mined case, and the prompt, chosen and rejected text of a pair. They redact before a case is made, so its id and the duplicate checks see the redacted text.
+
 `coding.sh dataset stats <name>` reports version, case counts by split, kind, tag, and difficulty, input length min/median/max, and near-duplicate pair count at `--near-threshold` (default `0.8`, selectable `--dedupe-method`). `coding.sh dataset filter <src> --out <dst>` writes a new immutable child dataset filtered by `--split`, `--tag`, `--difficulty`, `--min-chars`, `--max-chars`, `--dedupe-near`, `--dedupe-method`, and `--limit`.
 
 `coding.sh dataset pairs <name>` mines redacted DPO/RLHF preference pairs (`prompt`, `chosen`, `rejected`) from sessions sharing a similar prompt (`--similarity`, `--dedupe-method`). Pairs rank by `--score <name>` (with optional `--min-margin`) or objective session outcomes (passing tests and clean finishes over failing or flagged runs), saving into a versioned dataset and optionally exporting JSONL with `--out <file>`.
