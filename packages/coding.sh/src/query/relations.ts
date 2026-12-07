@@ -1,8 +1,9 @@
 // The derived relations every `coding.sh sql` query can read: session_state, turns, steps,
 // llm_calls, tool_calls, file_changes, tests and subagents. Each is a TEMP VIEW over `events`
 // (session_state reads `sessions` too) that the query child creates before it turns query_only
-// on, so nothing is written to the index and no migration is needed. The views live in the
-// connection's temp schema and go away with it.
+// on. The views live in the connection's temp schema and go away with it. The child may also keep
+// the rows of llm_calls, tool_calls, steps and turns in derived_* tables of the index, which the
+// schema listing leaves out (derived-cache.ts); the views return the same rows either way.
 //
 // Turns are numbered by the person's prompts, as core/turn-stats.ts counts them (wait-stats.ts
 // promptBy "person"): a user.message on the session's own thread (not a subagent's prompt
@@ -692,5 +693,5 @@ export const BASE_RELATIONS: Readonly<Record<string, { grain: string; keys: stri
 /** Lists every table and view of the index with its columns; FTS shadow tables and SQLite's own are left out. */
 export const SCHEMA_SQL = `SELECT m.name AS relation, m.type AS type, p.name AS column, p.type AS column_type
 FROM sqlite_schema m, pragma_table_info(m.name) p
-WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite%' AND m.name NOT GLOB 'events_fts_*'
+WHERE m.type IN ('table', 'view') AND m.name NOT LIKE 'sqlite%' AND m.name NOT GLOB 'events_fts_*' AND m.name NOT GLOB 'derived_*'
 ORDER BY m.name, p.cid`;

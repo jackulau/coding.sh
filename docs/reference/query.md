@@ -530,13 +530,15 @@ coding.sh sql --schema
 | `--schema` | | List every table and view a query can read, with its columns, what one row is and its keys. With `--json`: `{relations: [{name, type, derived, grain, keys, joins, columns}]}`. |
 
 Only one statement that starts with `SELECT` or `WITH` is accepted; anything that writes exits 2.
-The index is opened read-only, with `PRAGMA query_only` on. `sql` reads only the SQLite index:
+The query's connection is read-only, with `PRAGMA query_only` on. Before a query over the whole
+store runs, a second connection writes the [stored rows](#stored-rows) it reads. `sql` reads only
+the SQLite index:
 with a Postgres or ClickHouse store, use `coding.sh export` or the database's own client.
 
 Besides the [tables](#tables), every query can read the [derived views](#derived-views):
 `session_state`, `turns`, `steps`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and
-`subagents`. They are built from `sessions` and `events` for each query and are not stored in the
-index.
+`subagents`. They are built from `sessions` and `events`. A query over the whole store reads
+`llm_calls`, `tool_calls`, `steps` and `turns` from [stored rows](#stored-rows).
 
 The MCP server's `sql` tool runs the same query for an agent. Its `query-agent-sessions` skill
 says when to use it, with worked queries that join the views.
@@ -839,8 +841,9 @@ coding.sh sql --schema
 ## Derived views
 
 Every `coding.sh sql` query can also read eight views built from `sessions` and `events`. Each is
-a temporary view on the query's own connection: nothing is written to the index, and they are
-read-only like the tables. `coding.sh sql --schema` lists them with their columns.
+a temporary view on the query's own connection, and they are read-only like the tables. Four of
+them keep [stored rows](#stored-rows) in the index. `coding.sh sql --schema` lists them with
+their columns.
 
 They join in a chain, from a session down to what one tool call did:
 
@@ -930,8 +933,33 @@ sessions <- turns <- steps <- llm_calls, tool_calls <- file_changes, tests
 A filter on `session_id`, with `=` or an `IN` list of ids, reads only those sessions' events
 through `events_session_ts`. A query over the whole store reads every event of the kinds a view
 needs through `events_kind_ts`, and `turns` reads every event. `session_state` reads each
-session's own events through `events_session_ts` either way. On a large store, give such a query
-more time with `--timeout`.
+session's own events through `events_session_ts` either way.
+
+On a large store, `llm_calls`, `tool_calls`, `steps` and `turns` read [stored rows](#stored-rows)
+instead. Give a query over the other views more time with `--timeout`.
+
+### Stored rows
+
+`llm_calls`, `tool_calls`, `steps` and `turns` cost the most over the whole store: each sorts
+every event of a session several times. The index keeps their rows for each session in tables
+whose names start with `derived_`. `--schema` does not list them.
+
+- A query that names one of the four, and whose plan reads `events` other than by `session_id`,
+  first stores the rows of the sessions that have none yet. It then reads the stored rows.
+- A query filtered on `session_id` reads the live view and stores nothing.
+- Rows are stored on a second connection, in batches of about 10,000 events.
+- The first batch of each view is timed. Before each later batch the query estimates when it would
+  end, and stores the batch only if it would still end within 85% of its timeout.
+- A query that would time out even when read live stores batches until 85% of its timeout, then
+  times out. The batches it stored stay, and the next query goes on from there.
+- Sessions with no stored rows, up to 2,000, are read from the live view in the same query. With
+  more, or with none stored yet, the whole view is read live.
+- Triggers on `events` and `sessions` drop a session's stored rows when one of its events is
+  written or its parent changes. The next such query stores them again.
+- The stored rows carry a stamp of the view definitions and the SQLite version. When either
+  changes, the next such query drops them all and starts again.
+- On a store of 300,000 events in 800 sessions the stored rows took 40 MB, 6% of the index. A
+  query for the 10 costliest `turns` took 0.31 s with them and 12.9 s without.
 
 ### `session_state`
 
