@@ -517,7 +517,7 @@ coding.sh sql --schema
 | `--csv` | | Print CSV instead of a table. |
 | `--json` | | One document: `{columns, rows, rowCount, truncated}`. |
 | `--limit` | 1000 | Rows returned. A note on stderr says when rows were cut. |
-| `--timeout` | 10 | Seconds before the query is stopped. |
+| `--timeout` | 10 | Seconds before the query is stopped. A stopped query exits 1 and prints the same command with a longer timeout, at least 60. |
 | `--schema` | | List every table and view a query can read, with its columns, what one row is and its keys. With `--json`: `{relations: [{name, type, derived, grain, keys, joins, columns}]}`. |
 
 Only one statement that starts with `SELECT` or `WITH` is accepted; anything that writes exits 2.

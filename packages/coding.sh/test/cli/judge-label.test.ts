@@ -229,6 +229,30 @@ describe("judge label", () => {
     assert.match(text.stderr, /Stopped at --max-usd \$4\.00: the next call would pass it, so 2 sessions were left unlabelled/);
   });
 
+  test("Ctrl-C during a call stops the run, keeps the labels made and says how to finish", async () => {
+    const items = [oneTurn("s1", "task one"), oneTurn("s2", "task two"), oneTurn("s3", "task six")];
+    await sb.seed(
+      items.map((x) => x.session),
+      items.flatMap((x) => x.events),
+    );
+    // The first call answers; Ctrl-C lands while the second is in flight, which rejects as fetch does.
+    const ctl = new AbortController();
+    const model = fake();
+    const answer = model.complete.bind(model);
+    model.complete = async (req) => {
+      if (model.reqs.length === 0) return answer(req);
+      ctl.abort();
+      throw new DOMException("This operation was aborted", "AbortError");
+    };
+    const r = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), "max-usd": 1 }, json: true, signal: ctl.signal });
+    assert.equal(r.error?.reason, "canceled", String(r.error));
+    assert.equal(r.error.exitCode, 130);
+    assert.equal(r.error.message, "Canceled after 1 session was labelled; their scores are stored");
+    // main() prints the error of an interrupted command only when it names a next step.
+    assert.match(r.error.next.join("\n"), /again/);
+    assert.deepEqual(await sql(sb, "SELECT count(*) FROM scores WHERE name = 'kind'"), [[1]]);
+  });
+
   test("a rerun on the same text is served from the cache, and changed text is labelled again", async () => {
     const items = [oneTurn("s1", "first"), oneTurn("s2", "second")];
     await sb.seed(

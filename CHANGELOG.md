@@ -81,6 +81,7 @@ grouped by area, with links to the docs for the details.
 - **Capture.** A running `coding.sh proxy` stores a message block, system prompt or tools list again when a `purge` or `gc` deleted it after the proxy stored it. Before, its later calls could point at the deleted blob and not read back. `gc` and `purge` now mark the index before they delete blobs. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/architecture.md#efficiency))
 - **Sessions.** Previews that end in `[truncated N bytes]`, as the Aider, Gemini CLI, Goose and other adapters store them, are read back whole by `export --evidence`, by the failed tool outputs `show` prints, and by `show --json` for a prompt, reply or tool output. In `show --json` a cut string inside an object tool input stays a preview. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#evidence-folders))
 - **Export.** `eval export --format atif` now redacts every string it writes, including a model call's provider, stop reason and error, an MCP tool's server, and the repo root, head and branch. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#session-to-eval))
+- **Query.** `coding.sh sql` stopped by `--timeout` now prints the same query and flags with a longer timeout, quoted for your shell, so the next step runs as printed. Before, it printed a placeholder query. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#codingsh-sql))
 
 ## [0.1.8] - 2026-11-28
 
