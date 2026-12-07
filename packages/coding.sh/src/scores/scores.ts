@@ -277,8 +277,20 @@ export async function addScore(index: IndexStore, body: unknown, o: AddScoreOpti
   return { score, created: !prev, changed: true };
 }
 
-/** Stores a config. Another config with the same name is a clash (409): one config per score name. */
-export async function addScoreConfig(index: IndexStore, body: unknown, now: number): Promise<{ config: ScoreConfig; created: boolean }> {
+/** Stored labels in a category a new config dropped: how many, and from which source. */
+export interface StrandedCategory {
+  category: string;
+  count: number;
+  /** The count by source, in SCORE_SOURCES order, e.g. { human: 10, judge: 2 }. */
+  sources: Partial<Record<ScoreSource, number>>;
+}
+
+/**
+ * Stores a config. Another config with the same name is a clash (409): one config per score name.
+ * When it replaces a categorical config with one that drops categories, `stranded` counts the
+ * stored scores of that name still in each dropped category, most first. Absent when there are none.
+ */
+export async function addScoreConfig(index: IndexStore, body: unknown, now: number): Promise<{ config: ScoreConfig; created: boolean; stranded?: StrandedCategory[] }> {
   const store = requireScores(index);
   const config = parseScoreConfig(body, now);
   const all = await store.listScoreConfigs();
@@ -291,7 +303,27 @@ export async function addScoreConfig(index: IndexStore, body: unknown, now: numb
     if (JSON.stringify(sortKeys(x)) === JSON.stringify(sortKeys(y))) return { config: prev, created: false };
   }
   await store.putScoreConfig(config);
-  return { config, created: !prev };
+  const stranded = prev ? await strandedBy(store, prev, config) : [];
+  return stranded.length ? { config, created: !prev, stranded } : { config, created: !prev };
+}
+
+/** The categories `prev` had and `next` drops, with the stored categorical scores of the name in each. */
+async function strandedBy(store: Required<Pick<IndexStore, "listScores">>, prev: ScoreConfig, next: ScoreConfig): Promise<StrandedCategory[]> {
+  if (prev.name !== next.name || !prev.categories || !next.categories) return [];
+  const kept = new Set(next.categories);
+  const dropped = prev.categories.filter((c) => !kept.has(c));
+  if (!dropped.length) return [];
+  const byCategory = new Map<string, StrandedCategory>(dropped.map((category) => [category, { category, count: 0, sources: {} }]));
+  for (const s of await store.listScores({ name: next.name })) {
+    const row = s.dataType === "categorical" && typeof s.value === "string" ? byCategory.get(s.value) : undefined;
+    if (!row) continue;
+    row.count++;
+    row.sources[s.source] = (row.sources[s.source] ?? 0) + 1;
+  }
+  const used = [...byCategory.values()].filter((x) => x.count > 0).sort((a, b) => b.count - a.count || dropped.indexOf(a.category) - dropped.indexOf(b.category));
+  // Sources in SCORE_SOURCES order, whatever order the store lists scores in.
+  for (const x of used) x.sources = Object.fromEntries(SCORE_SOURCES.filter((src) => x.sources[src]).map((src) => [src, x.sources[src]]));
+  return used;
 }
 
 function sortKeys(o: Obj): Obj {

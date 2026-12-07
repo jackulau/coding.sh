@@ -318,6 +318,45 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.match(bad.error.message, /--by must be version or month, got "day"/);
   });
 
+  test("labels in a category the score config dropped: score config counts them, and judge agreement warns", async () => {
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await judge(sb);
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      for (const s of sessions) {
+        const value = s.id.startsWith("b") ? "bug" : s.id.startsWith("f") ? "feature" : "question";
+        await addScore(index, { target: "session", targetId: s.id, name: "kind", dataType: "categorical", value }, { by: "ana", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+    const config = (categories: string) => runCmd(score, sb, { action: "config", positionals: ["kind"], flags: { type: "categorical", categories: [categories] } });
+
+    const before = await agreement(sb, ["kind"]);
+    assert.equal(before.json.offConfig, undefined, "no config, nothing to check against");
+    const all = await config("bug,feature,question");
+    assert.equal(all.error, undefined, String(all.error));
+    assert.doesNotMatch(all.stderr, /no longer has/);
+    const kept = await agreement(sb, ["kind"], {}, false);
+    assert.doesNotMatch(kept.stderr, /no longer has/);
+
+    // Dropping question strands the judge's 4 labels and the person's 4.
+    const dropped = await config("bug,feature");
+    assert.equal(dropped.error, undefined, String(dropped.error));
+    assert.match(dropped.stderr, /8 labels named kind are in categories this config no longer has: question \(8: 4 from people, 4 from the judge\)\./);
+    assert.match(dropped.stderr, /review create kind-relabel --where .?score\.kind:question.? --config kind\n/);
+    const r = await agreement(sb, ["kind"]);
+    assert.deepEqual(r.json.offConfig, [{ value: "question", human: 4, judge: 4 }]);
+    assert.equal(r.json.reasons.at(-1), "4 compared sessions have labels outside the categories of the score config kind: question (4 from people, 4 from the judge); relabel them, or add the category back to the config");
+    assert.deepEqual([r.json.n, r.json.kappa, r.json.verdict, r.json.categories], [before.json.n, before.json.kappa, before.json.verdict, before.json.categories], "the numbers do not move");
+    const text = await agreement(sb, ["kind"], {}, false);
+    assert.ok(
+      text.stderr.includes("! Compared labels of kind have values its score config no longer has: question (4 from people, 4 from the judge). They still count toward the verdict. Relabel them in the config's categories, or add the category back with score config."),
+      text.stderr,
+    );
+  });
+
   test("a store without scores refuses with unsupported_store", async () => {
     registerIndexStore("noscores", () => {
       const index: IndexStore = new MemoryIndexStore();

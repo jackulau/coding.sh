@@ -2063,6 +2063,9 @@ A config fixes one score name's type and allowed values. `GET` lists them sorted
 
 - One config per name: another id with the same name is a 409.
 - Posting a config again replaces it (201 when new, 200 otherwise).
+- When a new `categorical` config drops categories that stored scores of its name still use, the
+  reply adds `stranded`: `[{"category":"flaky","count":12,"sources":{"human":10,"judge":2}}]`, most
+  first. It is absent otherwise, and the stored config has no such field.
 - Configs are shared by every project, so a project-scoped key can read them but gets 403 on a POST.
 
 ```sh

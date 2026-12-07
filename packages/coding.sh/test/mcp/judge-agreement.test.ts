@@ -135,6 +135,23 @@ describe("judge_agreement and review_queues", () => {
     assert.deepEqual(await call("judge_agreement", { name: "kind", where: "id:b0*" }), await cli({ where: "id:b0*" }));
   });
 
+  test("labels outside the score config: offConfig and a reason, as the CLI prints them, and the output still validates", async () => {
+    const config = async (categories: string) => {
+      const r = await runCmd(score, sb, { action: "config", positionals: ["kind"], flags: { type: "categorical", categories: [categories] } });
+      assert.equal(r.error, undefined, String(r.error));
+    };
+    await config("bug,abstained");
+    try {
+      const r = await call("judge_agreement", { name: "kind" });
+      assert.deepEqual(r.offConfig, [{ value: "feature", human: 8, judge: 10 }]);
+      assert.equal(r.reasons.at(-1), "10 compared sessions have labels outside the categories of the score config kind: feature (8 from people, 10 from the judge); relabel them, or add the category back to the config");
+      assert.deepEqual(r, await cli());
+    } finally {
+      await config("bug,feature,abstained");
+    }
+    assert.equal((await call("judge_agreement", { name: "kind" })).offConfig, undefined);
+  });
+
   test("errors the model can act on: no such label, no turn labels, an empty scope, a bad where", async () => {
     await assert.rejects(call("judge_agreement", { name: "nope" }), (e) => e instanceof ToolError && /No sessions have a judge label named "nope"/.test(e.message) && e.error?.reason === "not_found");
     await assert.rejects(call("judge_agreement", { name: "kind", grain: "turn" }), (e) => e instanceof ToolError && /No turns have a judge label named "kind"/.test(e.message) && e.error?.reason === "not_found");

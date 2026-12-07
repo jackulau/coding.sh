@@ -6,13 +6,15 @@
 //   coding.sh score config helpfulness --type numeric --min 0 --max 5
 import { parseSince, positiveInt, UsageError } from "../cli/args.ts";
 import { autoIngest, list, num, readIngest, resolveSession, str, withContext } from "../cli/common.ts";
+import { cliCommand } from "../cli/next-steps.ts";
 import { ago, CliError, plural } from "../cli/output.ts";
 import type { CommandContext } from "../cli/types.ts";
 import type { Context } from "../core/context.ts";
 import { shortener } from "../core/session-ref.ts";
 import { FileEvalStore } from "../datasets/store.ts";
-import type { Score, ScoreConfig, ScoreDataType, ScoreFilter, ScoreTarget } from "../core/types.ts";
-import { addScore, addScoreConfig, listScoreConfigs, listScores, SCORE_DATA_TYPES, SCORE_TARGETS, ScoreError, whoami } from "./scores.ts";
+import { scoreClauseText } from "../query/where.ts";
+import type { Score, ScoreConfig, ScoreDataType, ScoreFilter, ScoreSource, ScoreTarget } from "../core/types.ts";
+import { addScore, addScoreConfig, listScoreConfigs, listScores, SCORE_DATA_TYPES, SCORE_TARGETS, ScoreError, whoami, type StrandedCategory } from "./scores.ts";
 
 /** ScoreError → the CLI's errors: bad input exits 2, the rest 1. */
 export function cliError(e: unknown): unknown {
@@ -177,12 +179,40 @@ async function config(c: CommandContext, ctx: Context): Promise<number> {
   if (description !== undefined) body.description = description;
   const r = await addScoreConfig(ctx.index, body, Date.now()).catch((e) => Promise.reject(cliError(e)));
   if (c.out.json) {
-    c.out.data({ config: r.config, created: r.created });
+    c.out.data(r.stranded ? { config: r.config, created: r.created, stranded: r.stranded } : { config: r.config, created: r.created });
     return 0;
   }
   c.out.print(r.config.id);
   c.out.ok(`${r.created ? "Created" : "Saved"} config ${r.config.name} (${describe(r.config)})`);
+  if (r.stranded) await strandedNote(c, ctx, r.config.name, r.stranded);
   return 0;
+}
+
+/** Labels left in categories the new config dropped: how many in each, and a review queue of the sessions they are on. */
+async function strandedNote(c: CommandContext, ctx: Context, name: string, stranded: readonly StrandedCategory[]): Promise<void> {
+  const total = stranded.reduce((n, x) => n + x.count, 0);
+  const from = (x: StrandedCategory) => {
+    const sources = (Object.entries(x.sources) as [ScoreSource, number][]).map(([source, n]) => `${n} from ${SOURCE_WORDS[source]}`);
+    return sources.length === 1 ? sources[0] : `${x.count}: ${sources.join(", ")}`;
+  };
+  const one = total === 1;
+  c.out.warn(
+    `${plural(total, "label")} named ${name} ${one ? "is in a category" : "are in categories"} this config no longer has: ${stranded.map((x) => `${x.category} (${from(x)})`).join(", ")}. ` +
+      `Relabel ${one ? "it" : "them"} in the config's categories, or add ${stranded.length === 1 ? "the category" : "the categories"} back.`,
+  );
+  const where = stranded.map((x) => scoreClauseText(name, x.category)).join(" OR ");
+  c.out.next("Review the sessions they are on and relabel them", cliCommand(ctx.env, ["review", "create", await relabelQueue(ctx, name), "--where", where, "--config", name]));
+}
+
+const SOURCE_WORDS: Record<ScoreSource, string> = { human: "people", judge: "the judge", code: "code", api: "the API", monitor: "monitors" };
+
+/** A review queue name no queue has yet, in the names `review create` takes: <name>-relabel, then <name>-relabel-2 and on. */
+async function relabelQueue(ctx: Context, name: string): Promise<string> {
+  const base = `${name.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 54) || "label"}-relabel`;
+  const taken = new Set((await ctx.index.listReviewQueues?.())?.map((q) => q.name) ?? []);
+  let queue = base;
+  for (let i = 2; taken.has(queue); i++) queue = `${base}-${i}`;
+  return queue.length <= 64 ? queue : base;
 }
 
 function describe(x: ScoreConfig): string {

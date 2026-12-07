@@ -154,6 +154,37 @@ describe("coding.sh score", () => {
     assert.match(again.stderr, /Updated helpfulness = 1/);
     assert.doesNotMatch(again.stderr, /replaced/);
   });
+
+  test("config: dropping categories that labels use says how many and how to find them; --json has stranded only then", () => {
+    const set = (categories: string, ...flags: string[]) => ok(["score", "config", "failure-mode", "--type", "categorical", "--categories", categories, ...flags]);
+    assert.doesNotMatch(set("flaky,timeout,other").stderr, /no longer has/);
+    ok(["score", "add", "sess-aaaa1111", "failure-mode", "flaky"]);
+    ok(["score", "add", "sess-bbbb2222", "failure-mode", "flaky", "--source", "judge"]);
+    ok(["score", "add", "event:evt-1", "failure-mode", "timeout"]);
+    // Unchanged or widened: nothing new, and no stranded field.
+    const same = JSON.parse(set("flaky,timeout,other", "--json").stdout);
+    assert.deepEqual(Object.keys(same), ["config", "created"]);
+    const wider = set("flaky,timeout,other,docs");
+    assert.doesNotMatch(wider.stderr, /no longer has|relabel/i);
+
+    const dropped = set("other,docs");
+    assert.equal(dropped.stdout, "failure-mode\n");
+    assert.match(dropped.stderr, /Saved config failure-mode \(categorical: other, docs\)/);
+    assert.match(dropped.stderr, /3 labels named failure-mode are in categories this config no longer has: flaky \(2: 1 from people, 1 from the judge\), timeout \(1 from people\)\. Relabel them in the config's categories, or add the categories back\./);
+    const where = "score.failure-mode:flaky OR score.failure-mode:timeout";
+    const step = new RegExp(`(coding\\.sh|codingsh) review create failure-mode-relabel --where ['"]${where.replace(/\./g, "\\.")}['"] --config failure-mode`);
+    assert.match(dropped.stderr, step);
+    // The step runs as printed: a queue of the sessions the labels are on, then the next name is free.
+    assert.equal(JSON.parse(ok(["review", "create", "failure-mode-relabel", "--where", where, "--config", "failure-mode", "--json"]).stdout).total, 2);
+    set("flaky,timeout,other,docs");
+    const doc = JSON.parse(set("flaky,docs", "--json").stdout);
+    assert.deepEqual(Object.keys(doc), ["config", "created", "stranded"]);
+    assert.deepEqual(doc.stranded, [{ category: "timeout", count: 1, sources: { human: 1 } }]);
+    set("flaky,timeout,docs");
+    const one = set("flaky,docs");
+    assert.match(one.stderr, /1 label named failure-mode is in a category this config no longer has: timeout \(1 from people\)\. Relabel it in the config's categories, or add the category back\./);
+    assert.match(one.stderr, /review create failure-mode-relabel-2 --where ['"]?score\.failure-mode:timeout['"]? --config failure-mode/);
+  });
 });
 
 describe("MCP score tools", () => {
