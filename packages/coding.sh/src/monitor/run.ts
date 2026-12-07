@@ -191,7 +191,7 @@ class Nothing extends Error {}
 
 async function candidates(index: IndexStore, def: MonitorDef, after: number): Promise<Session[]> {
   let q: Query = {};
-  if (def.where) q = parseWhere(def.where);
+  if (def.where) q = parseWhere(def.where, { refs: false });
   const filter: SessionFilter = { since: after - LOOKBACK_MS };
   if (!scopesSubagents(q.root)) filter.parentSessionId = null;
   const { sessions } = await findSessions(index, { ...q, sort: undefined, limit: undefined }, { filter, limit: SCAN_LIMIT });

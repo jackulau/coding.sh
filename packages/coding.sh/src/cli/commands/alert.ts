@@ -108,7 +108,7 @@ async function add(c: CommandContext, file: string): Promise<number> {
   const notify = parseTarget(notifyRaw);
   const noData = str(c.flags["no-data"]) as NoDataPolicy | undefined;
   if (noData !== undefined && !(NO_DATA_POLICIES as readonly string[]).includes(noData)) throw new UsageError(`--no-data must be one of ${NO_DATA_POLICIES.join(", ")}`, { reason: "invalid_value" });
-  whereFlag(c); // a bad query fails now, not at the first check
+  whereFlag(c, { refs: false }); // a bad query fails now, not at the first check; a stored query names no view
   const where = str(c.flags.where);
   const by = str(c.flags.by) as "agent" | undefined;
 

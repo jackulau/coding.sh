@@ -52,6 +52,7 @@ import { indexDoc, WORK_ITEM_ID, WorkApiError, workAck, workAckBatch, workList, 
 import { indexAge } from "../core/ingest-health.ts";
 import { ScoreError, whoami } from "../scores/scores.ts";
 import { checkViewName, removeView, saveView, viewStore, ViewError } from "../query/views.ts";
+import { resolveWhereRefs } from "../query/refs.ts";
 import { completeItem, completeItemMulti, getItem, getQueue, listQueues, nextItem, queueStatus, ReviewError, skipItem } from "../scores/review.ts";
 
 /** Where /api/star keeps its state: this machine's coding.sh home. `now` is for tests. */
@@ -184,12 +185,12 @@ class HttpError extends Error {
   }
 }
 
-/** `?where=`: the query language (src/query), parsed; a bad one is a 400 with its offset. */
-function whereParam(q: URLSearchParams): Query | undefined {
+/** `?where=`: the query language (src/query), parsed, with each view:<name> resolved; a bad one is a 400 with its offset. */
+async function whereParam(q: URLSearchParams, index: IndexStore): Promise<Query | undefined> {
   const raw = q.get("where")?.trim();
   if (!raw) return undefined;
   try {
-    return parseWhere(raw);
+    return await resolveWhereRefs(index, parseWhere(raw));
   } catch (e) {
     throw queryHttpError(e);
   }
@@ -1074,7 +1075,7 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       const agent = q.get("agent") || undefined;
       const project = projectParam(ctx, q);
       const f = facetParams(q);
-      const where = whereParam(q);
+      const where = await whereParam(q, ctx.index);
       if (where) {
         // The other list filters join the query as session clauses; search applies it at event level.
         const hits = await searchWhere(ctx.index, text, withFacets(where, f, scopeParam(q) === "top"), { limit, ...(agent ? { agent } : {}), ...(project !== undefined ? { project } : {}) }).catch((e) => Promise.reject(queryHttpError(e)));
@@ -1098,7 +1099,7 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       // Autocomplete: only values starting with what was typed.
       const prefix = q.get("prefix") ?? "";
       if (prefix.length > 200) throw new HttpError(400, "prefix is too long");
-      const where = whereParam(q) ?? {};
+      const where = (await whereParam(q, ctx.index)) ?? {};
       const opts = { filter, limit: intParam(q, "limit", 20, 1, 200), ...(prefix ? { prefix } : {}) };
       const facets = await facetCounts(ctx.index, where, keys, opts).catch((e) => Promise.reject(queryHttpError(e)));
       // scores=N: also the N most scored categorical and boolean scores, counted the same way
@@ -1131,7 +1132,7 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
         await visibleSession(ctx, hit.sessionId).catch(() => Promise.reject(new HttpError(404, "event not found")));
         return sendJsonCompressed(req, res, hit);
       }
-      const where = whereParam(q) ?? {};
+      const where = (await whereParam(q, ctx.index)) ?? {};
       const limit = intParam(q, "limit", 50, 1, 200);
       const cursor = q.get("cursor") || undefined;
       if (cursor !== undefined && cursor.length > 80) throw new HttpError(400, "cursor is malformed");
@@ -1506,7 +1507,7 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       get();
       if (id !== undefined) throw new HttpError(404, "not found");
       const project = projectParam(ctx, q);
-      return sendJsonCompressed(req, res, await computeStats(ctx.index, scopeParam(q) === "top", project, facetParams(q), whereParam(q)).catch((e) => Promise.reject(queryHttpError(e))));
+      return sendJsonCompressed(req, res, await computeStats(ctx.index, scopeParam(q) === "top", project, facetParams(q), await whereParam(q, ctx.index)).catch((e) => Promise.reject(queryHttpError(e))));
     }
 
     case "metrics": {
@@ -1517,7 +1518,7 @@ async function routeApi(req: IncomingMessage, res: ServerResponse, url: URL, ctx
       const spec = metricsParams(q);
       const filter: MetricsSpec["filter"] = scopeParam(q) === "top" ? { parentSessionId: null } : {};
       if (project !== undefined) filter.project = project;
-      const where = whereParam(q);
+      const where = await whereParam(q, ctx.index);
       return sendJsonCompressed(
         req,
         res,
@@ -1829,7 +1830,7 @@ async function listSessions(index: IndexStore, q: URLSearchParams, project?: str
   else if (scopeParam(q) === "top") filter.parentSessionId = null;
   const text = (q.get("q") ?? "").trim().toLowerCase();
   if (text.length > 500) throw new HttpError(400, "q is too long");
-  const where = whereParam(q);
+  const where = await whereParam(q, index);
   if (where) {
     if (cursor) throw new HttpError(400, "cursor does not apply with where; page with offset");
     // A query pages by offset (its order may be a stat, not the keyset cursor's start time).

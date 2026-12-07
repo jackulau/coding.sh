@@ -284,7 +284,7 @@ export function parseInvariantsToml(text: string, source: string, origin: Invari
       const trimmed = t.applies.trim();
       if (trimmed) {
         try {
-          const parsed = parseWhere(trimmed);
+          const parsed = parseWhere(trimmed, { refs: false });
           if (parsed.sort || parsed.limit !== undefined) {
             throw new InvariantConfigError(`${ctx}: applies cannot use sort: or limit: directives`, source);
           }
@@ -375,7 +375,7 @@ export function parseInvariantsToml(text: string, source: string, origin: Invari
           );
         }
         try {
-          const parsed = parseWhere(expect);
+          const parsed = parseWhere(expect, { refs: false });
           if (parsed.sort || parsed.limit !== undefined) {
             throw new InvariantConfigError(`${ctx}: expect cannot use sort: or limit: directives`, source);
           }
