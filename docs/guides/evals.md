@@ -1541,18 +1541,20 @@ coding.sh judge label outcome --where 'agent:codex' --grain turn --categories do
 
 The second command prints counts per category, then four commands to run next. The third lists
 the sessions with the most common label. The fourth gives sessions, failures and cost per label,
-one row each with its trend ([Count by a score](../reference/query.md#count-by-a-score)):
+one row each with its trend ([Count by a score](../reference/query.md#count-by-a-score)). Here it
+is run with `--provider mock` on two sessions; the mock answers the first category. Each printed
+command is quoted for your shell, so in sh the SQL's own single quotes are written `'\''`:
 
 ```text
-Labelled 12 sessions as task-type: 12 model calls, 0 cached, $0.0381 of $2.00
-  bug        5
-  feature    4
-  refactor   2
-  question   1
+Labelled 2 sessions as task-type: 2 model calls, 0 cached, $0.0000 of $2.00
+  bug        2
+  feature    0
+  refactor   0
+  question   0
   abstained  0
 
 Count the labels by model:
-  coding.sh sql "SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = 'session' AND s.name = 'task-type' AND s.source = 'judge' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2"
+  coding.sh sql 'SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = '\''session'\'' AND s.name = '\''task-type'\'' AND s.source = '\''judge'\'' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2'
 Check labels by hand:
   coding.sh score list --name task-type --source judge
 List the sessions labelled bug:
