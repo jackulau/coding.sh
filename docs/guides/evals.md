@@ -1697,7 +1697,7 @@ instead of making another. With the 30 labelled, the report reads:
 Agreement on task-type, by session: 30 compared of 40 judged, 1 person
   agreement  72%
   kappa      0.54 (95% CI 0.33 to 0.75)
-  Weighted: the sample takes the same number from each category, so each item counts JUDGED / JUDGE times.
+  Weighted: each item counts JUDGED / JUDGE times, so the numbers stand for every item the judge labelled.
 
 CATEGORY  JUDGED  JUDGE  PERSON  PRECISION  RECALL
 bug       20      11     12      91%        89%

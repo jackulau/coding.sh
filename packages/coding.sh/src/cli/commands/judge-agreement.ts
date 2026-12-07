@@ -196,7 +196,7 @@ async function render(c: CommandContext, ctx: Context, r: AgreementReport): Prom
   out.print(`  agreement  ${pct(r.agreement)}`);
   const ci = r.kappaCI ? ` (${Math.round(r.kappaCI.level * 100)}% CI ${fixed(r.kappaCI.lo)} to ${fixed(r.kappaCI.hi)})` : "";
   out.print(`  kappa      ${r.kappa === undefined ? "undefined" : fixed(r.kappa)}${ci}`);
-  if (r.weighted) out.print("  Weighted: the sample takes the same number from each category, so each item counts JUDGED / JUDGE times.");
+  if (r.weighted) out.print("  Weighted: each item counts JUDGED / JUDGE times, so the numbers stand for every item the judge labelled.");
   out.print("");
   out.table(
     ["CATEGORY", "JUDGED", "JUDGE", "PERSON", "PRECISION", "RECALL"],

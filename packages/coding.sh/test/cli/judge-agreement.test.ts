@@ -168,7 +168,7 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.match(text.stdout, /^ {2}agreement {2}87%$/m);
     assert.match(text.stdout, /^ {2}kappa {6}0\.75 \(95% CI 0\.75 to 0\.75\)$/m);
     assert.match(text.stdout, /^CATEGORY\s+JUDGED\s+JUDGE\s+PERSON\s+PRECISION\s+RECALL\nbug\s+18\s+4\s+4\s+100%\s+100%\nfeature\s+8\s+4\s+8\s+100%\s+67%\nquestion\s+4\s+4\s+0\s+0%\s+-\n/m);
-    assert.match(text.stdout, /^ {2}Weighted: the sample takes the same number from each category, so each item counts JUDGED \/ JUDGE times\.$/m);
+    assert.match(text.stdout, /^ {2}Weighted: each item counts JUDGED \/ JUDGE times, so the numbers stand for every item the judge labelled\.$/m);
     assert.match(text.stdout, /^ {2}question -> feature +4 {2}e\.g\. session q0[1-4]/m);
     assert.match(text.stdout, /Trusted: kappa 0\.75 is at or above 0\.6, on 12 sessions \(at least 10\)/);
 

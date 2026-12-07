@@ -7,8 +7,9 @@
 // that rare categories get items. Each compared item then stands for N/n items of its judge
 // category (N: the judge's labels in that category in scope, n: the compared ones), and
 // agreement, κ and recall are weighted by it; the bootstrap resamples within each category.
-// With every judged item compared, or a simple random sample, the weights are equal and
-// change nothing.
+// With every judged item compared the weights are equal and change nothing. A simple random
+// sample has about equal weights, so weighting it by category (post-stratification) changes
+// little.
 //
 // Several people: each person's latest label per item, then the most common value that is
 // not "abstained". A tie is left out (excluded.tied), and so is an item every person marked
