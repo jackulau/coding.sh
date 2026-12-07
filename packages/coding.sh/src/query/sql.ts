@@ -7,8 +7,11 @@
 // progress handler or interrupt.
 //
 // Before query_only goes on, the child creates the derived views (relations.ts) in the
-// connection's temp schema. The index file is not written; the views go with the connection.
+// connection's temp schema. A query that reads llm_calls, tool_calls, steps or turns over many
+// sessions also fills and reads their stored rows (derived-cache.ts): the only writes to the index,
+// made on a second connection, to the derived_* tables.
 import { spawn } from "node:child_process";
+import { CACHE_CHILD, cachedRefs, cacheJob } from "./derived-cache.ts";
 import { viewStatements } from "./relations.ts";
 
 /** Keywords that start a write, schema change or connection change. REPLACE is allowed as the replace() function. */
@@ -22,10 +25,10 @@ export class SqlRejected extends Error {
 }
 
 /**
- * Throws SqlRejected unless `sql` is one SELECT/WITH statement with no write keyword
- * outside string literals, quoted identifiers and comments.
+ * The words of `sql` outside string literals, quoted identifiers and comments, upper case, each
+ * with the character after it. Throws SqlRejected on an unterminated string or a second statement.
  */
-export function checkReadOnlySql(sql: string): void {
+function sqlWords(sql: string): { word: string; next: string }[] {
   const words: { word: string; next: string }[] = [];
   let ended = false;
   let i = 0;
@@ -81,6 +84,15 @@ export function checkReadOnlySql(sql: string): void {
     }
     i++;
   }
+  return words;
+}
+
+/**
+ * Throws SqlRejected unless `sql` is one SELECT/WITH statement with no write keyword
+ * outside string literals, quoted identifiers and comments.
+ */
+export function checkReadOnlySql(sql: string): void {
+  const words = sqlWords(sql);
   const first = words[0]?.word;
   if (first !== "SELECT" && first !== "WITH") throw new SqlRejected(`only SELECT and WITH queries are allowed${first ? ` (got ${first})` : ""}`);
   for (const w of words) {
@@ -102,6 +114,8 @@ export interface SqlOptions {
   limit: number;
   /** Abandon the query after this long. */
   timeoutMs: number;
+  /** Fill and read the stored rows of the costly derived views (default true); false reads the live views only. */
+  cache?: boolean;
 }
 
 export class SqlTimeout extends Error {
@@ -132,7 +146,9 @@ const cell = (v) => (typeof v === "bigint" ? (Number.isSafeInteger(Number(v)) ? 
 let input = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (d) => (input += d));
+${CACHE_CHILD}
 process.stdin.on("end", () => {
+  const started = Date.now();
   let answer;
   try {
     const job = JSON.parse(input);
@@ -141,6 +157,7 @@ process.stdin.on("end", () => {
     db.exec("PRAGMA cache_size = -16000");
     db.exec("PRAGMA temp_store = MEMORY");
     for (const v of job.views) db.exec(v);
+    cacheUse(db, job, started);
     db.exec("PRAGMA query_only = ON");
     const st = db.prepare(job.sql);
     const arrays = typeof st.setReturnArrays === "function";
@@ -180,6 +197,15 @@ export async function runSql(path: string, sql: string, o: SqlOptions): Promise<
  * Tests use it to show those guards on their own.
  */
 export function runUnchecked(path: string, sql: string, o: SqlOptions): Promise<SqlResult> {
+  let refs: string[] = [];
+  if (o.cache !== false) {
+    try {
+      refs = cachedRefs(sqlWords(sql).map((w) => w.word));
+    } catch {
+      // Not lexable: the query runs on the live views and SQLite reports the error.
+    }
+  }
+  const cache = refs.length ? cacheJob(refs, o.timeoutMs) : undefined;
   const child = spawn(process.execPath, ["--no-warnings", "--input-type=commonjs", "-e", CHILD], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
   return new Promise<SqlResult>((resolve, reject) => {
     let out = "";
@@ -216,6 +242,6 @@ export function runUnchecked(path: string, sql: string, o: SqlOptions): Promise<
       }),
     );
     child.stdin.on("error", () => {});
-    child.stdin.end(JSON.stringify({ path, sql, limit: o.limit, views: VIEWS }));
+    child.stdin.end(JSON.stringify({ path, sql, limit: o.limit, views: VIEWS, cache }));
   });
 }

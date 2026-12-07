@@ -105,6 +105,18 @@ function refFieldSql(f: BlobRefField): string {
   return `SELECT j.value FROM ${f.table}, json_each(${f.table}.doc, ${path}) AS j WHERE json_type(${f.table}.doc, ${path}) = '${type}' AND j.type = 'text'`;
 }
 
+/**
+ * Drops the stored rows of the derived views (query/derived-cache.ts): its triggers first, then its
+ * tables. A migration runs without them, so it never pays for the triggers or depends on them, and
+ * the next query that needs the rows stores them again.
+ */
+export function dropDerivedCache(db: DatabaseSync): void {
+  const named = (type: string): string[] =>
+    (db.prepare("SELECT name FROM main.sqlite_schema WHERE type = ? AND name GLOB 'derived_*'").all(type) as { name: string }[]).map((r) => r.name);
+  for (const name of named("trigger")) db.exec(`DROP TRIGGER main."${name.replaceAll('"', '""')}"`);
+  for (const name of named("table")) db.exec(`DROP TABLE main."${name.replaceAll('"', '""')}"`);
+}
+
 /** Exported for migration tests only. */
 export const MIGRATIONS: Migration[] = [
   {
@@ -1094,6 +1106,7 @@ export class SqliteIndexStore implements IndexStore {
     let ok = false;
     let rewrote = false;
     try {
+      if (from < SQLITE_SCHEMA_VERSION) dropDerivedCache(this.db);
       const record = this.db.prepare("INSERT INTO migrations (version, applied_at) VALUES (?, ?)");
       for (const m of MIGRATIONS) {
         if (m.version <= from) continue;
