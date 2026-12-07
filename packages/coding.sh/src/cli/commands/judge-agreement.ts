@@ -17,7 +17,7 @@
 import type { Context } from "../../core/context.ts";
 import { shortener } from "../../core/session-ref.ts";
 import type { IndexStore, SessionFilter } from "../../core/types.ts";
-import { agreement, readLabels, type AgreementBy, type AgreementOptions, type AgreementReport, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
+import { agreement, readLabels, weakCategories, weakCategoryText, type AgreementBy, type AgreementOptions, type AgreementReport, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
 import { ABSTAINED } from "../../judge/label.ts";
 import { findSessions } from "../../query/run.ts";
 import { resolveWhereRefs } from "../../query/refs.ts";
@@ -326,11 +326,13 @@ async function render(c: CommandContext, ctx: Context, r: AgreementReport): Prom
   if (r.outside) out.print(`People gave values the judge never gave: ${r.outside.map((x) => `${x.value} (${x.count})`).join(", ")}. They count as disagreements: add them to the categories, or define them so the judge can pick them.`);
   out.print("");
   const k = r.kappa === undefined ? "undefined" : fixed(r.kappa);
+  // κ clears the threshold, but a category the person mostly contradicts keeps it from trusted.
+  const weak = r.verdict === "not-trusted" && r.kappa !== undefined && r.kappa >= r.threshold ? weakCategories(r.categories) : [];
   const verdict =
     r.verdict === "trusted"
       ? `${out.style("✓", "green")} Trusted: kappa ${k} is at or above ${r.threshold}, on ${r.n} ${items} (at least ${r.minN})`
       : r.verdict === "not-trusted"
-        ? `${out.style("✗", "red")} Not trusted: kappa ${k} is below ${r.threshold}; the counts by label are not yet a stand-in for yours`
+        ? `${out.style("✗", "red")} Not trusted: kappa ${k} ${weak.length ? `is at or above ${r.threshold}, but ${weak.map(weakCategoryText).join(", and ")}` : `is below ${r.threshold}`}; the counts by label are not yet a stand-in for yours`
         : r.verdict === "too-few"
           ? `${out.style("!", "yellow")} Too few to tell: ${r.n} ${items} have both labels, and the threshold (kappa ${r.threshold}) needs at least ${r.minN}`
           : `${out.style("!", "yellow")} Can't tell: kappa is undefined, since the judge and the people each used one category only`;
