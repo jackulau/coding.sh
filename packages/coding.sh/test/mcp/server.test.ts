@@ -90,7 +90,9 @@ describe("handshake (legacy era)", () => {
       "harness_changes",
       "harness_compare",
       "improve",
+      "judge_agreement",
       "latency",
+      "review_queues",
       "score_add",
       "score_add_batch",
       "score_list",
@@ -571,7 +573,7 @@ describe("modern era (2026-07-28)", () => {
     try {
       assert.equal(client.era, "2026-07-28");
       assert.equal(client.serverInfo?.name, "coding.sh");
-      assert.equal((await client.listTools()).length, 28);
+      assert.equal((await client.listTools()).length, 30);
       const r = await client.callTool("session_get", { sessionId: SEED.b });
       assert.equal((r.structuredContent as { session: { agent: string } }).session.agent, "codex");
     } finally {

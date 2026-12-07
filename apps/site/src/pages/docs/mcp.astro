@@ -31,6 +31,8 @@ const TOOLS: [string, string][] = [
   ["score_list", "Typed scores on sessions, events, cases and runs, newest first, with target, name, source and by filters."],
   ["score_add", "Score a session, event, case or run: a number, true or false, or a category. Scoring the same thing again replaces it."],
   ["score_add_batch", "Store up to 100 scores in one call, each checked as score_add checks one. If one is invalid, none is stored."],
+  ["review_queues", "Review queues with items done, skipped and left."],
+  ["judge_agreement", "How far a judge label agrees with people's labels: judge agreement --json."],
   ["work", "What needs you across agents, as coding.sh work --json gives it: each item with its reason, next step, phases and supersededBy, paged with limit and cursor, and the index's age. With all, running and done items too. With id (a work id, its prefix or a session id), the one item coding.sh work show names."],
   ["status", "Health of coding.sh: version, available update, the store URL with any password shown as ***, recent captures, pending spool, last error, the index's age, 5h and weekly plan usage. Its work field holds what needs you: the count per bucket and the top 5 items, each with a reason and a next step."],
 ];
@@ -103,7 +105,7 @@ const gemini = `// ~/.gemini/settings.json
     The entry points at the installed CLI by absolute path, so agents started from a dock or an IDE find it. <code>coding.sh uninstall</code>
     removes it, and restores a config file nobody touched since init byte for byte.
   </p>
-  <p>Every call reads fresh data: the server ingests new hook events before it answers. There is no <code>coding.sh ingest</code> step.</p>
+  <p>Every call ingests new hook events first, so there is no <code>coding.sh ingest</code> step.</p>
 
   <h2 id="tools">Tools</h2>
   <div class="doc-table">
@@ -131,7 +133,7 @@ const gemini = `// ~/.gemini/settings.json
     <code>session_replay</code> is not marked read-only, since its <code>fork</code> calls a model.
   </p>
   <p>
-    A tool answer stays under 25,000 characters: it has fewer rows and a <code>limitUsed</code> field. A tool with a <code>cursor</code> argument also returns <code>nextCursor</code>, which starts at the
+    A tool answer stays under 25,000 characters: it has fewer rows and a <code>limitUsed</code> field. A tool with a <code>cursor</code> argument also returns <code>nextCursor</code>, at the
     first row left out. Rows are dropped, not cut. With <code>tail</code>, <code>session_get</code> pages the other way: its
     <code>nextCursor</code> gives the entries before the page, back to the first.
   </p>
@@ -146,8 +148,8 @@ const gemini = `// ~/.gemini/settings.json
     grows. Paging stops at the window's start, and the answer says <code>eventsTruncated</code>.
   </p>
   <p>
-    A tool error is a result with <code>isError: true</code> and the message as its text. An error has no <code>structuredContent</code>, because that must match
-    the tool's <code>outputSchema</code>, which describes an answer. A reason and next step for a program, where the tool has
+    A tool error is a result with <code>isError: true</code> and the message as its text. It has no <code>structuredContent</code>, because
+    the <code>outputSchema</code> describes an answer. A reason and next step for a program, where the tool has
     them, are in <code>_meta["sh.coding/error"]</code>.
   </p>
   <p>
@@ -155,7 +157,7 @@ const gemini = `// ~/.gemini/settings.json
     <code>cursor</code>. A diff or file over 16 KB is cut when the replay is built, and flagged <code>diffTruncated</code> or <code>contentTruncated</code>.
   </p>
   <p>
-    An answer is cut only when one row, or the rest of the answer, is still too long. Then the room is shared out: short text stays whole, the longest is
+    An answer is cut only when one row, or the rest, is still too long. Then short text stays whole, the longest is
     cut, and a long list keeps its first items. Ids and paths are never cut.
   </p>
   <p>

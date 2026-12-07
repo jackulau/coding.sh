@@ -79,6 +79,7 @@ const BASE_INSTRUCTIONS = [
   "For a question no tool answers (per turn, per edit, a join), sql runs one read-only query; schema: true lists its tables and views.",
   "In an experiment session, call exp_session_note with the hypothesis before each run and the reading after it; exp_session_summary returns the timeline.",
   "To build evals for the user, call eval_init (a suite in evals/<name>/ from failed sessions, a skill's trigger prompts, or cases you write), then tell them its run command.",
+  "To check whether a judge label agrees with the user's own labels, call judge_agreement; review_queues shows how many items each hand-labelling queue has left.",
   "eval_from_session, eval_init, score_add and exp_session_note write; ask the user before calling eval_from_session or eval_init with confirm: true.",
   ANSWERS,
 ].join(" ");
