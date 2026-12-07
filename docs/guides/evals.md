@@ -1532,8 +1532,9 @@ coding.sh judge label outcome --where 'agent:codex' --grain turn --categories do
   --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1
 ```
 
-The second command prints counts per category, then three commands to run next. The third lists
-the sessions with the most common label:
+The second command prints counts per category, then four commands to run next. The third lists
+the sessions with the most common label. The fourth gives sessions, failures and cost per label,
+one row each with its trend ([Count by a score](../reference/query.md#count-by-a-score)):
 
 ```text
 Labelled 12 sessions as task-type: 12 model calls, 0 cached, $0.0381 of $2.00
@@ -1549,6 +1550,8 @@ Check labels by hand:
   coding.sh score list --name task-type --source judge
 List the sessions labelled bug:
   coding.sh sessions --where score.task-type@judge:bug
+Sessions, failures and cost per label over the last 30 days:
+  coding.sh stats --by score:task-type@judge
 ```
 
 The model reads the item's first prompt, its last reply, and a trace of prompts, replies, failed

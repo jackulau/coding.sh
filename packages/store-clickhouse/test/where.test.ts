@@ -121,6 +121,12 @@ describe("clickhouse --where compiler", () => {
     assert.equal(facetRows("tool", () => "", "S", "E", ""), "SELECT tool AS fv, session_id AS sid FROM E FINAL WHERE session_id IN (SELECT id FROM S FINAL )");
   });
 
+  it("refuses a score facet: it keeps no scores", () => {
+    for (const key of ["score.failure", "score.helpful@judge"]) {
+      assert.throws(() => facetRows(key, () => "", "S", "E", ""), (e: Error) => e instanceof QueryUnsupported && e.reason === "unsupported_store" && e.message.includes(`count sessions per ${key}`), key);
+    }
+  });
+
   it("is:flagged leaves out tags and the notes compaction, step-retried and resumed", () => {
     assert.equal(IS_SQL.flagged, "arrayExists(f -> position(f, ':') = 0 AND NOT has(['compaction', 'step-retried', 'resumed'], f), flags)");
   });

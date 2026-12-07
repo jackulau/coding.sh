@@ -43,7 +43,7 @@ import {
   USAGE_GROUPS,
 } from "./data.ts";
 import { sessionDigest } from "./digest.ts";
-import { facetCounts, searchWhere } from "../query/run.ts";
+import { facetCounts, scoreFacetRef, searchWhere } from "../query/run.ts";
 import { andQuery, FACET_KEYS, parseWhere, QueryError, QueryUnsupported, scopesSubagents, timeBounds, type Node, type Query } from "../query/where.ts";
 import { viewQuery, ViewError } from "../query/views.ts";
 import { fitAnswer, pageIndex, pageRange, pageStep } from "./replay-page.ts";
@@ -294,6 +294,17 @@ function queryToolError(e: unknown): unknown {
   if (e instanceof QueryError) return new ToolError(`Invalid where at character ${e.offset + 1}: ${e.message}.${e.next.length ? ` ${e.next.join("; ")}` : ""}`, { reason: e.reason, offset: e.offset });
   if (e instanceof QueryUnsupported) return new ToolError(e.message, { reason: e.reason });
   return e;
+}
+
+/** A sessions_list facets key: a facet key or score.<name>[@<source>]. */
+function facetKeyArg(k: string): void {
+  try {
+    if (scoreFacetRef(k) || FACET_KEYS.includes(k)) return;
+  } catch (e) {
+    if (e instanceof RangeError) throw new ToolError(`facets: ${e.message}`, { reason: "bad_value" });
+    throw e;
+  }
+  throw new ToolError(`facets: can't count ${JSON.stringify(k)}; use ${FACET_KEYS.join(", ")} or score.<name>`, { reason: "bad_value" });
 }
 
 function viewToolError(e: unknown): unknown {
@@ -811,7 +822,7 @@ function toolDefs(): PagedTool[] {
         flagged: { type: "boolean", description: "Only sessions with any failure flag." },
         where: WHERE,
         view: { type: "string", description: "A saved view (views list); ANDed with where." },
-        facets: { type: "array", items: { type: "string", enum: [...FACET_KEYS] }, description: "Also count matching sessions per value of these keys." },
+        facets: { type: "array", items: { anyOf: [{ enum: [...FACET_KEYS] }, { type: "string", pattern: "^score\\." }] }, description: "Also count matching sessions per value of these keys (score.<name>[@source] too)." },
         includeSubagents: { type: "boolean", default: false, description: "Also list subagent sessions. A where naming id:, parent: or is:child picks them itself." },
         project: PROJECT,
         limit: LIMIT(20, 100),
@@ -833,6 +844,7 @@ function toolDefs(): PagedTool[] {
         const offset = cursorArg(a);
         const limit = numArg(a, "limit", 20);
         const keys = Array.isArray(a.facets) ? a.facets.filter((k): k is string => typeof k === "string") : [];
+        for (const k of keys) facetKeyArg(k);
         try {
           const p = await pageSessions(ctx.index, q, offset, limit);
           const [facets, hidden, viols] = await Promise.all([

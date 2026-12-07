@@ -101,6 +101,9 @@ describe("judge label", () => {
     assert.match(r.json.next[1], /score list --name kind/);
     // The third step slices by the most common label, and that query finds the labelled sessions.
     assert.match(r.json.next[2], /sessions --where .?score\.kind@judge:bug.?$/);
+    // The last step splits sessions, failures and cost by the label.
+    assert.match(r.json.next[3], /stats --by .?score:kind@judge.?$/);
+    assert.equal(r.json.next.length, 4);
     assert.deepEqual(await matching(sb, "score.kind@judge:bug"), ["s1", "s2", "s3"]);
     assert.deepEqual(await matching(sb, "score.kind:feature"), []);
 

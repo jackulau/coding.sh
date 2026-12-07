@@ -1,7 +1,7 @@
 // coding.sh sessions [--agent --repo --since --flag --limit --empty] [--where <query>] [--view <name>] [--facets [keys]]
 import type { IndexStore, SessionFilter } from "../../core/types.ts";
 import { failureFlags, FLAGS, isEmptySession } from "../../core/sessions.ts";
-import { facetCounts, findSessions } from "../../query/run.ts";
+import { facetCounts, findSessions, scoreFacetRef } from "../../query/run.ts";
 import { andQuery, FACET_KEYS, scopesSubagents, type Node, type Query } from "../../query/where.ts";
 import { parsePlace, placeNode } from "../../mcp/data.ts";
 import { userHome } from "../../core/paths.ts";
@@ -19,13 +19,21 @@ import { noSessionsNext } from "../first-session.ts";
 /** `--facets` alone counts these (tool only where the store indexes events). */
 const DEFAULT_FACETS = ["agent", "model", "repo", "flag", "skill", "tool"];
 
-/** `--facets agent,model`: the keys, checked against the facet keys. */
+/** `--facets agent,model,score.failure`: the keys, checked against the facet keys and score.<name>[@<source>]. */
 function facetKeys(v: unknown, eventIndex: boolean): string[] | undefined {
   if (v === undefined || v === false) return undefined;
   if (v === true) return DEFAULT_FACETS.filter((k) => eventIndex || k !== "tool");
   const keys = String(v).split(",").map((k) => k.trim()).filter(Boolean);
-  const bad = keys.filter((k) => !FACET_KEYS.includes(k));
-  if (bad.length || !keys.length) throw new UsageError(`--facets: can't count ${bad.join(", ") || "nothing"}; use ${FACET_KEYS.join(", ")}`, { reason: "bad_flag" });
+  for (const k of keys) {
+    try {
+      scoreFacetRef(k);
+    } catch (e) {
+      if (e instanceof RangeError) throw new UsageError(`--facets: ${e.message}`, { reason: "bad_flag" });
+      throw e;
+    }
+  }
+  const bad = keys.filter((k) => !FACET_KEYS.includes(k) && !k.startsWith("score."));
+  if (bad.length || !keys.length) throw new UsageError(`--facets: can't count ${bad.join(", ") || "nothing"}; use ${FACET_KEYS.join(", ")} or score.<name>`, { reason: "bad_flag" });
   return keys;
 }
 

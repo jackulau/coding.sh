@@ -7,8 +7,8 @@
 import type { EventPage, EventQueryOpts, FacetCount, IndexStore, QueryOpts, Score, SearchHit, SearchOpts } from "../core/types.ts";
 import { loadTrialSets } from "../core/trials.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
-import { matchesEvent, matchesSession, sortSessions, type MatchContext, type ScoresOf } from "./match.ts";
-import { assertTextHasTerms, FACET_KEYS, KEYS, needsEvents, needsScores, QueryUnsupported, scoreNames, usesTrial, withoutKey, type Node, type Query } from "./where.ts";
+import { matchesEvent, matchesSession, scoreRefMatches, scoreValueText, sortSessions, type MatchContext, type ScoresOf } from "./match.ts";
+import { andQuery, assertTextHasTerms, FACET_KEYS, KEYS, needsEvents, needsScores, parseScoreKey, printScoreRef, QueryError, QueryUnsupported, scoreNames, usesTrial, withoutKey, withoutScore, type Node, type Query, type ScoreRef } from "./where.ts";
 
 /** Most sessions the scan fallback reads per query. */
 export const QUERY_SCAN_CAP = 20_000;
@@ -177,7 +177,12 @@ export async function facetCounts(index: IndexStore, q: Query, keys: readonly st
   const out: Record<string, FacetCount[]> = {};
   const limit = o.limit ?? 20;
   for (const key of keys) {
-    if (!FACET_KEYS.includes(key)) throw new RangeError(`can't count ${key}: facets work on ${FACET_KEYS.join(", ")}`);
+    const ref = scoreFacetRef(key);
+    if (ref) {
+      out[key] = await scoreFacet(index, q, ref, { ...o, limit });
+      continue;
+    }
+    if (!FACET_KEYS.includes(key)) throw new RangeError(`can't count ${key}: facets work on ${FACET_KEYS.join(", ")} and score.<name>`);
     const sub = withoutKey(q, key);
     if (index.queryFacets) {
       out[key] = await index.queryFacets(sub, key, { ...o, limit });
@@ -196,14 +201,71 @@ export async function facetCounts(index: IndexStore, q: Query, keys: readonly st
       }
       if (rows.length < 500) break;
     }
-    const typed = o.prefix ? asciiLower(o.prefix) : "";
-    out[key] = [...counts]
-      .filter(([value]) => !typed || asciiLower(value).startsWith(typed))
-      .map(([value, count]) => ({ value, count }))
-      .sort((a, b) => b.count - a.count || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0))
-      .slice(0, limit);
+    out[key] = ranked(counts, o.prefix, limit);
   }
   return out;
+}
+
+/** Counts most first (ties by value), only the values starting with what was typed. */
+function ranked(counts: ReadonlyMap<string, number>, prefix: string | undefined, limit: number): FacetCount[] {
+  const typed = prefix ? asciiLower(prefix) : "";
+  return [...counts]
+    .filter(([value]) => !typed || asciiLower(value).startsWith(typed))
+    .map(([value, count]) => ({ value, count }))
+    .sort((a, b) => b.count - a.count || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0))
+    .slice(0, limit);
+}
+
+/** The score a `score.<name>[@<source>]` facet key counts, else undefined; a bad name or source is a RangeError. */
+export function scoreFacetRef(key: string): ScoreRef | undefined {
+  try {
+    return parseScoreKey(key);
+  } catch (e) {
+    if (!(e instanceof QueryError)) throw e;
+    // The where hints (e.g. score.helpful:true) name clauses; only a rewrite of the key fits here.
+    const fix = e.next.filter((n) => n.startsWith("write "));
+    throw new RangeError(`can't count ${key}: ${e.message.startsWith(`${key}: `) ? e.message.slice(key.length + 2) : e.message}${fix.length ? ` (${fix.join("; ")})` : ""}`);
+  }
+}
+
+/**
+ * The values each session has for a score, each once: from scores on the session and on its events
+ * (a turn), as score.<name> clauses match them. A category, true or false, or a number as text.
+ * Throws QueryUnsupported on a store that keeps no scores.
+ */
+export async function scoreValuesBySession(index: IndexStore, ref: ScoreRef): Promise<Map<string, string[]>> {
+  if (!index.listScores) {
+    throw new QueryUnsupported(`Counting sessions per value of ${printScoreRef(ref)} needs scores: this ${index.kind} store does not keep scores. Use the SQLite store.`);
+  }
+  const sets = new Map<string, Set<string>>();
+  for (const sc of await index.listScores(ref.source ? { name: ref.name, source: ref.source } : { name: ref.name })) {
+    if (!scoreRefMatches(ref, sc)) continue;
+    const v = scoreValueText(sc);
+    if (v === undefined) continue;
+    const set = sets.get(sc.sessionId!);
+    if (set) set.add(v);
+    else sets.set(sc.sessionId!, new Set([v]));
+  }
+  const out = new Map<string, string[]>();
+  for (const [id, set] of sets) out.set(id, [...set]);
+  return out;
+}
+
+/**
+ * Sessions per value of a score: the sessions that match the query (without its own top-level
+ * clauses on this score and source) and have such a score. A session with several values counts
+ * once in each.
+ */
+async function scoreFacet(index: IndexStore, q: Query, ref: ScoreRef, o: QueryOpts & { limit: number }): Promise<FacetCount[]> {
+  const values = await scoreValuesBySession(index, ref);
+  if (!values.size) return [];
+  const has: Node = { t: "cmp", key: "score", op: ":", values: [], at: 0, score: ref };
+  // Only the clauses: the query's sort: and limit: order and cut the list, not the counts.
+  const sub = withoutScore(q, ref);
+  const found = await findSessions(index, andQuery(sub.root ? { root: sub.root } : {}, has), o.filter ? { filter: o.filter } : {});
+  const counts = new Map<string, number>();
+  for (const s of found.sessions) for (const v of values.get(s.id) ?? []) counts.set(v, (counts.get(v) ?? 0) + 1);
+  return ranked(counts, o.prefix, o.limit);
 }
 
 /** ASCII-only lower case, as SQLite's LIKE folds case. */

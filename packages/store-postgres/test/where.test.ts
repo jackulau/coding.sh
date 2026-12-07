@@ -113,6 +113,12 @@ describe("postgres --where compiler", () => {
     assert.match(facetSource("tool", () => "$1", "S", "E").from, /^E e JOIN S s ON s\.id = e\.session_id$/);
   });
 
+  it("refuses a score facet: it keeps no scores", () => {
+    for (const key of ["score.failure", "score.helpful@judge"]) {
+      assert.throws(() => facetSource(key, () => "$1", "S", "E"), (e: Error) => e instanceof QueryUnsupported && e.reason === "unsupported_store" && e.message.includes(`count sessions per ${key}`), key);
+    }
+  });
+
   it("is:flagged leaves out tags and the notes compaction, step-retried and resumed", () => {
     assert.equal(IS_SQL.flagged, "EXISTS (SELECT 1 FROM json_array_elements_text(s.flags::json) AS f(v) WHERE strpos(f.v, ':') = 0 AND f.v NOT IN ('compaction', 'step-retried', 'resumed'))");
   });
