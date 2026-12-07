@@ -22,6 +22,7 @@ export const SKILL_LIMITS = { files: 512, bytes: 16 * 1024 * 1024, skillMdBytes:
 const SOURCES: Record<string, () => Promise<{ default: string }>> = {
   "build-agent-evals/SKILL.md": () => import("../../skills/build-agent-evals/SKILL.md"),
   "improve-agent-setup/SKILL.md": () => import("../../skills/improve-agent-setup/SKILL.md"),
+  "query-agent-sessions/SKILL.md": () => import("../../skills/query-agent-sessions/SKILL.md"),
   "review-agent-session/SKILL.md": () => import("../../skills/review-agent-session/SKILL.md"),
   "review-agent-session/references/flags.md": () => import("../../skills/review-agent-session/references/flags.md"),
   "trim-agent-setup/SKILL.md": () => import("../../skills/trim-agent-setup/SKILL.md"),

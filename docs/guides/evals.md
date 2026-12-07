@@ -1451,6 +1451,90 @@ boolean config, and 1 to 9 pick a category. No key acts while a box has focus. A
 refuses shows its message next to the control and keeps what you typed. The tab is hidden when the
 server has no review queues.
 
+### Labelling sessions with a model
+
+`judge label` asks a model to put each session a [query](../reference/query.md) matches into one of
+your categories. With `--grain turn` it labels each turn of those sessions instead. Each answer is a
+categorical score named after the label, with source `judge`, so it shows in `score list` and the
+[`scores` view](../reference/query.md#scores).
+
+```sh
+coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --dry-run
+coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --max-usd 2
+coding.sh judge label outcome --where 'agent:codex' --grain turn --categories done,partial,stuck \
+  --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1
+```
+
+The second command prints counts per category, then two commands to run next:
+
+```text
+Labelled 12 sessions as task-type: 12 model calls, 0 cached, $0.0381 of $2.00
+  bug        5
+  feature    4
+  refactor   2
+  question   1
+  abstained  0
+
+Count the labels by model:
+  coding.sh sql "SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = 'session' AND s.name = 'task-type' AND s.source = 'judge' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2"
+Check labels by hand:
+  coding.sh score list --name task-type --source judge
+```
+
+The model reads the item's first prompt, its last reply, and a trace of prompts, replies, failed
+tool calls and errors. All of it goes through your [redact patterns](privacy.md#redaction) first. A field
+is cut at 8,000 characters, one event at 2,000 and the trace at 30,000. `--prompt` says what to
+decide.
+
+A last line says how the item ended. For a session: whether an end was recorded, tool calls, tool
+errors, tests and failure flags. For a turn: its tool calls, the failed ones, and whether the agent
+replied.
+
+A session label targets the session. A turn label targets the turn's opening `user.message` event,
+the `prompt_event_id` of the [`turns` view](../reference/query.md#turns). A turn with no prompt is
+skipped. `--grain turn` needs the SQLite store. A rerun replaces each score instead of adding one. The model's short reason is the score
+comment, redacted again.
+
+The model must answer exactly one category. An answer off the list, or a reply with no category, is
+stored as `abstained` and counted. Its comment says what the model answered. `abstained` can't be
+one of your categories. When a score config with the label's name exists, it must be categorical
+and allow every category and `abstained`; otherwise the command exits 2 and prints the `score
+config` command that fixes it.
+
+`--max-usd` is required unless you pass `--dry-run`. Before each call the command estimates its
+cost: four characters a token and 200 reply tokens, priced from the price table. Once replies come
+back, it scales the input count by the most a reply's reported input tokens ran over it, and counts
+the longest reply seen. A model with no price uses $3 per million input tokens and $15 per million
+output tokens.
+
+The run stops before a call whose estimate would pass the cap. It reports how many items were left
+unlabelled and exits 1. Labels already made stay stored and cached, so a rerun with a higher cap
+picks up the rest.
+
+`--dry-run` prints the item count, how many are cached and the estimated cost, and calls no model.
+With no API key set, it prices the provider you name, or else Anthropic's default model.
+
+Verdicts go in the judge cache. The key is the label name, the sorted categories, the prompt, the
+provider, model and params, and a hash of the exact text the model reads. A rerun on unchanged text
+costs nothing; changed text is labelled again.
+
+`--sample N` labels a seeded random N, not the first N. Each item is ranked by a hash of `--seed`
+(default 0) and its id, so the same seed picks the same items.
+
+`--provider` picks `anthropic`, `openai`, `gateway`, `gemini` or `mock`. Without it, the first of
+`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AI_GATEWAY_API_KEY` and `GEMINI_API_KEY` that is set picks
+it. `--model` picks the model. The `mock` provider answers the first category offline. It costs
+nothing and is not cached.
+
+Only this command calls the model; the hook never does. `--where` has no keys for score values, so
+filter and count labels with [`coding.sh sql`](../reference/query.md#scores):
+
+```sh
+coding.sh sql "SELECT target_id, comment FROM scores WHERE name = 'task-type' AND string_value = 'bug'"
+```
+
+All flags are in the [CLI reference](../reference/cli.md#codingsh-judge-label).
+
 ## Judges
 
 Judges call Anthropic with `ANTHROPIC_API_KEY` or OpenAI with `OPENAI_API_KEY`, and

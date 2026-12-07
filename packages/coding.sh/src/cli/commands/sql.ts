@@ -6,8 +6,9 @@
 // them with their own client.
 import { loadConfig } from "../../core/config.ts";
 import { csvRow } from "../../query/csv.ts";
-import { BASE_RELATIONS, DERIVED, SCHEMA_SQL } from "../../query/relations.ts";
-import { checkReadOnlySql, runSql, SqlFailed, SqlRejected, SqlTimeout, type SqlResult } from "../../query/sql.ts";
+import { SCHEMA_SQL } from "../../query/relations.ts";
+import { SCHEMA_FOOTER, schemaLines, schemaOf, type Relation } from "../../query/schema.ts";
+import { checkReadOnlySql, refusedWrite, runSql, SqlFailed, SqlRejected, SqlTimeout, type SqlResult } from "../../query/sql.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, oneLine, readIngest, withContext } from "../common.ts";
@@ -57,8 +58,7 @@ export async function run(c: CommandContext): Promise<number> {
   } catch (e) {
     if (e instanceof SqlTimeout) throw new CliError(e.message, { reason: "timeout", next: ["Narrow the query, or allow longer:", "coding.sh sql --timeout 60 \"…\""] });
     if (e instanceof SqlFailed) {
-      const write = /readonly|read-only|query_only|not authorized|because it is a view/i.test(e.message);
-      throw write ? new UsageError(`${e.message}: coding.sh sql is read-only`, { reason: "read_only" }) : new CliError(`SQLite: ${e.message}`, { reason: "sql_error", next: ["List the tables, views and columns:", "coding.sh sql --schema"] });
+      throw refusedWrite(e) ? new UsageError(`${e.message}: coding.sh sql is read-only`, { reason: "read_only" }) : new CliError(`SQLite: ${e.message}`, { reason: "sql_error", next: ["List the tables, views and columns:", "coding.sh sql --schema"] });
     }
     throw e;
   }
@@ -88,57 +88,14 @@ export async function run(c: CommandContext): Promise<number> {
   return 0;
 }
 
-/** One table or view a query can read, as `--schema` prints it. */
-interface Relation {
-  name: string;
-  type: "table" | "view";
-  /** Built from events for each query (relations.ts), not kept in the index. */
-  derived: boolean;
-  grain?: string;
-  keys?: string[];
-  joins?: string[];
-  columns: { name: string; type: string; desc?: string }[];
-}
-
-/** Where a relation is listed: the join chain first (session, turn, step, call, change), then the rest by name. */
-const FIRST = ["sessions", "session_state", "turns", "steps", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"];
-
-/** The relations: the index's tables and views from SCHEMA_SQL's rows, and the derived views. */
-function schemaOf(r: SqlResult): Relation[] {
-  const byName = new Map<string, Relation>();
-  for (const [name, type, column, columnType] of r.rows as [string, string, string, string][]) {
-    let rel = byName.get(name);
-    if (!rel) {
-      // A table with no entry in BASE_RELATIONS (one a newer index added) has no grain or keys; JSON leaves them out.
-      const meta = BASE_RELATIONS[name];
-      rel = { name, type: type === "view" ? "view" : "table", derived: false, grain: meta?.grain, keys: meta?.keys.slice(), columns: [] };
-      byName.set(name, rel);
-    }
-    rel.columns.push({ name: column, type: columnType ?? "" });
-  }
-  for (const d of DERIVED) {
-    byName.set(d.name, { name: d.name, type: "view", derived: true, grain: d.grain, keys: [...d.keys], joins: [...d.joins], columns: d.columns.map((x) => ({ ...x })) });
-  }
-  const rank = (name: string): number => (FIRST.includes(name) ? FIRST.indexOf(name) : FIRST.length);
-  return [...byName.values()].sort((a, b) => rank(a.name) - rank(b.name) || a.name.localeCompare(b.name));
-}
-
 function printSchema(c: CommandContext, relations: Relation[]): void {
   const { out } = c;
   if (out.json) {
     out.data({ relations });
     return;
   }
-  for (const rel of relations) {
-    out.print(`${out.style(rel.name, "bold")}  ${rel.derived ? "derived view" : rel.type}`);
-    if (rel.grain) out.print(`  ${rel.grain}. Keys: ${rel.keys!.join(", ")}.`);
-    if (rel.joins?.length) out.print(`  Joins: ${rel.joins.join("; ")}.`);
-    const nameWidth = Math.max(...rel.columns.map((x) => x.name.length));
-    const typeWidth = Math.max(...rel.columns.map((x) => x.type.length));
-    for (const x of rel.columns) out.print(`    ${x.name.padEnd(nameWidth)}  ${x.type.padEnd(typeWidth)}  ${x.desc ?? ""}`.trimEnd());
-    out.print();
-  }
-  out.dim("Derived views are built from events for each query; docs/reference/query.md has their joins and worked queries.");
+  for (const line of schemaLines(relations, (name) => out.style(name, "bold"))) out.print(line);
+  out.dim(SCHEMA_FOOTER);
 }
 
 /** Column names as JSON keys: a repeated name gets `:2`, `:3`, … */
