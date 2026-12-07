@@ -15,6 +15,8 @@
 //                               End state line counts a tool error or a failed call, or lists a flag, else 0.9
 //  - discover note            → {"note"}: the prompt's End state line, each count as "no" or "some" (judge discover)
 //  - discover grouping        → {"categories"}: mock-1, mock-2, … one per distinct note, largest first, up to the cap the prompt states
+//  - extract field            → {"value", "abstain": false, "reason"} (judge extract): yes/no is true (false with answer "no"), a number is
+//                               the low end of the range the prompt states (else 1, or the high end when that is under 1), text is "mock value"
 //
 // Its name and model are "mock", so its judge versions never collide with (or
 // inherit calibration from) a real model's.
@@ -72,6 +74,19 @@ function mockGroups(user: string): { name: string; definition: string; notes: nu
     .map(([note, notes], i) => ({ name: `mock-${i + 1}`, definition: `The items whose mock note reads: ${note.replace(/^mock note: /, "")}`, notes }));
 }
 
+/** A judge extract value of the schema's value type: yes/no, a number in the prompt's range, or text. */
+function mockField(schema: Record<string, unknown> | undefined, user: string, yes: boolean): unknown {
+  const props = schema?.properties as Record<string, { type?: unknown }> | undefined;
+  const type = props?.value?.type;
+  if (type === "boolean") return yes;
+  if (type !== "number") return "mock value";
+  const range = /^Answer type: a number(.*)$/m.exec(user)?.[1] ?? "";
+  const lo = /(?:from|at least) (\S+?)[.,]?(?:\s|$)/.exec(range)?.[1];
+  if (lo !== undefined && Number.isFinite(Number(lo))) return Number(lo);
+  const hi = /at most (\S+?)[.,]?(?:\s|$)/.exec(range)?.[1];
+  return hi !== undefined && Number.isFinite(Number(hi)) ? Math.min(1, Number(hi)) : 1;
+}
+
 export function mockProvider(opts: MockProviderOpts = {}): ChatProvider {
   const answer: MockAnswer = opts.answer ?? "yes";
   if (answer !== "yes" && answer !== "no") throw new TypeError(`mock provider: answer must be "yes" or "no"`);
@@ -89,6 +104,7 @@ export function mockProvider(opts: MockProviderOpts = {}): ChatProvider {
       else if (wants(req.jsonSchema, "category")) body = wants(req.jsonSchema, "confidence") ? { category: firstCategory(req.jsonSchema), reason: REASON, confidence: mockConfidence(req.user) } : { category: firstCategory(req.jsonSchema), reason: REASON };
       else if (wants(req.jsonSchema, "note")) body = { note: mockNote(req.user) };
       else if (wants(req.jsonSchema, "categories")) body = { categories: mockGroups(req.user) };
+      else if (wants(req.jsonSchema, "value") && wants(req.jsonSchema, "abstain")) body = { value: mockField(req.jsonSchema, req.user, yes), abstain: false, reason: REASON };
       else if (wants(req.jsonSchema, "score") && !wants(req.jsonSchema, "pass")) body = { score: yes ? 10 : 1, reason: REASON };
       else body = { score: yes ? 1 : 0, pass: yes, reason: REASON, citations: [] };
       return { text: JSON.stringify(body), model: "mock", stopReason: "end_turn" };

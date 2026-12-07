@@ -334,7 +334,7 @@ export interface ItemRef {
  */
 export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number }> {
   const cmd = `judge ${c.action ?? "label"}`;
-  const verb = c.action === "discover" ? "sample" : "label";
+  const verb = c.action === "discover" ? "sample" : c.action === "extract" ? "extract from" : "label";
   let found: Session[];
   try {
     const q = parseWhere(plan.where, { now: now() });
