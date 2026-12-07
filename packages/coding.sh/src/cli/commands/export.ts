@@ -127,14 +127,14 @@ function clearEvidence(dir: string): void {
   }
 }
 
-/** The command as the user ran it with --force added, each word quoted for the shell. `fallback`: the words when the argv is not known. */
 /** A file another program holds open (Windows refuses to replace it) as an error that says so. */
 function inUse(e: unknown, dir: string, again: string): unknown {
-  const code = (e as NodeJS.ErrnoException | undefined)?.code;
+  const code = e instanceof Error && "code" in e ? e.code : undefined;
   if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") return e;
   return new CliError(`Can't replace the export in ${dir}: another program has one of its files open`, { reason: "file_in_use", next: ["Close it, then run again:", again] });
 }
 
+/** The command as the user ran it with --force added, each word quoted for the shell. `fallback`: the words when the argv is not known. */
 function forceCommand(c: CommandContext, fallback: string[]): string {
   const words = (c.argv ?? ["export", ...fallback]).filter((w) => w !== "--force");
   return ["coding.sh", ...words.map(shellQuote), "--force"].join(" ");
