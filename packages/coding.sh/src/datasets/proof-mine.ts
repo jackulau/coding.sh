@@ -94,6 +94,8 @@ export interface MineProofStepsOpts {
   limit?: number;
   existing?: readonly Case[];
   shingleSize?: number;
+  /** Redacts every text field of a case (default: the built-in secret rules). */
+  redact?: Redactor;
 }
 
 export interface MineProofStepsReport {
@@ -585,7 +587,7 @@ export async function mineProofSteps(opts: MineProofStepsOpts): Promise<MineProo
 
   const langSet = opts.proofLangs?.length ? new Set<ProofLang>(opts.proofLangs) : undefined;
   const deduper = new CaseDeduper(opts.dedupeNear, opts.shingleSize ?? DEFAULT_SHINGLE_SIZE, opts.existing, opts.dedupeMethod ?? DEFAULT_DEDUPE_METHOD);
-  const redactor = createRedactor();
+  const redactor = opts.redact ?? createRedactor();
   const droppedBy: Partial<Record<ProofMineDropReason, number>> = {};
   const duplicates: NearDedupeDrop[] = [];
   let matched = 0;
