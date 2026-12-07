@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 import { claudeCode } from "../../src/adapters/claude-code.ts";
 import { applyPricing, pricesFor } from "../../src/core/pricing.ts";
+import { createRedactor } from "../../src/core/redact.ts";
 import { buildSession } from "../../src/core/sessions.ts";
 import { parseToml } from "../../src/core/toml.ts";
 import type { AgentEvent, EvalTask, Session } from "../../src/core/types.ts";
@@ -13,6 +14,7 @@ import { ATIF_VERSION, atifFromStore, toAtif, type AtifTrajectory } from "../../
 import { exportHarbor, harborTaskName } from "../../src/eval/task.ts";
 import { assertGolden, collect, FIXTURES, testCtx } from "../adapters/_helpers.ts";
 import { BUGGY, FakeSnapshots, MemBlobs, MemIndex, tempDir } from "../helpers-eval.ts";
+import { validateAtif } from "./_atif.ts";
 
 const SID = "11111111-2222-4333-8444-555555555555";
 const CHILD = `${SID}:sub:abc123`;
@@ -33,73 +35,6 @@ function sessions(events: readonly AgentEvent[]): { root: Session; child: Sessio
   const root: Session = { id: SID, agent: "claude-code", agentVersion: "2.1.300", model: "claude-opus-4-5", cwd: "/work/demo", startedAt: Math.min(...events.filter((e) => e.sessionId === SID).map((e) => e.ts)), stats, flags: ["compaction"] };
   const child: Session = { id: CHILD, agent: "claude-code", agentVersion: "2.1.300", startedAt: events.find((e) => e.sessionId === CHILD)!.ts, stats: { ...stats, turns: 1 }, flags: [], parent: { sessionId: SID, subagentId: "abc123", type: "Explore" } };
   return { root, child };
-}
-
-// Field lists of the ATIF-v1.8 models (harbor-framework/harbor src/harbor/models/trajectories, all extra="forbid").
-const FIELDS = {
-  trajectory: ["schema_version", "session_id", "trajectory_id", "agent", "steps", "notes", "final_metrics", "continued_trajectory_ref", "extra", "subagent_trajectories"],
-  agent: ["name", "version", "model_name", "tool_definitions", "extra"],
-  step: ["step_id", "timestamp", "source", "model_name", "reasoning_effort", "message", "reasoning_content", "tool_calls", "observation", "metrics", "is_copied_context", "llm_call_count", "extra"],
-  toolCall: ["tool_call_id", "function_name", "arguments", "extra"],
-  observation: ["results"],
-  result: ["source_call_id", "content", "subagent_trajectory_ref", "extra"],
-  ref: ["trajectory_id", "session_id", "trajectory_path", "extra"],
-  metrics: ["prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd", "prompt_token_ids", "completion_token_ids", "logprobs", "extra"],
-  final: ["total_prompt_tokens", "total_completion_tokens", "total_cached_tokens", "total_cost_usd", "total_steps", "extra"],
-};
-
-/** A TypeScript port of the pydantic models' checks: allowed keys, required fields, types and the model validators. */
-function validateAtif(t: AtifTrajectory, at = "trajectory"): string[] {
-  const errs: string[] = [];
-  const keys = (o: object, allowed: string[], where: string) => {
-    for (const k of Object.keys(o)) if (!allowed.includes(k)) errs.push(`${where}.${k}: not an ATIF field`);
-    for (const [k, v] of Object.entries(o)) if (v === null) errs.push(`${where}.${k}: null (omit it)`);
-  };
-  keys(t, FIELDS.trajectory, at);
-  if (!/^ATIF-v1\.[0-8]$/.test(t.schema_version)) errs.push(`${at}.schema_version`);
-  keys(t.agent, FIELDS.agent, `${at}.agent`);
-  if (typeof t.agent.name !== "string" || typeof t.agent.version !== "string") errs.push(`${at}.agent: name and version are required`);
-  if (!Array.isArray(t.steps) || !t.steps.length) errs.push(`${at}.steps: at least one`);
-  for (const [i, s] of t.steps.entries()) {
-    const w = `${at}.steps[${i}]`;
-    keys(s, FIELDS.step, w);
-    if (s.step_id !== i + 1) errs.push(`${w}.step_id: expected ${i + 1}`);
-    if (!["system", "user", "agent"].includes(s.source)) errs.push(`${w}.source`);
-    if (typeof s.message !== "string") errs.push(`${w}.message: required`);
-    if (s.timestamp !== undefined && Number.isNaN(Date.parse(s.timestamp))) errs.push(`${w}.timestamp`);
-    if (s.source !== "agent") for (const f of ["model_name", "reasoning_effort", "reasoning_content", "tool_calls", "metrics"] as const) if ((s as unknown as Record<string, unknown>)[f] !== undefined) errs.push(`${w}.${f}: agent steps only`);
-    if (s.llm_call_count === 0 && s.metrics) errs.push(`${w}: metrics with llm_call_count 0`);
-    const ids = new Set<string>();
-    for (const [j, c] of (s.tool_calls ?? []).entries()) {
-      keys(c, FIELDS.toolCall, `${w}.tool_calls[${j}]`);
-      if (typeof c.tool_call_id !== "string" || typeof c.function_name !== "string" || !c.arguments || typeof c.arguments !== "object" || Array.isArray(c.arguments)) errs.push(`${w}.tool_calls[${j}]: shape`);
-      ids.add(c.tool_call_id);
-    }
-    if (s.observation) {
-      keys(s.observation, FIELDS.observation, `${w}.observation`);
-      for (const [j, r] of s.observation.results.entries()) {
-        keys(r, FIELDS.result, `${w}.observation.results[${j}]`);
-        if (r.source_call_id !== undefined && !ids.has(r.source_call_id)) errs.push(`${w}.observation.results[${j}].source_call_id: not a tool_call_id of this step`);
-        for (const ref of r.subagent_trajectory_ref ?? []) {
-          keys(ref, FIELDS.ref, `${w}.observation.results[${j}].subagent_trajectory_ref`);
-          if (!ref.trajectory_id && !ref.trajectory_path) errs.push(`${w}: unresolvable subagent ref`);
-        }
-      }
-    }
-    if (s.metrics) {
-      keys(s.metrics, FIELDS.metrics, `${w}.metrics`);
-      for (const [k, v] of Object.entries(s.metrics)) if (k !== "extra" && k !== "cost_usd" && !Number.isInteger(v)) errs.push(`${w}.metrics.${k}: int`);
-    }
-  }
-  if (t.final_metrics) keys(t.final_metrics, FIELDS.final, `${at}.final_metrics`);
-  const subIds = new Set<string>();
-  for (const [i, sub] of (t.subagent_trajectories ?? []).entries()) {
-    if (!sub.trajectory_id) errs.push(`${at}.subagent_trajectories[${i}].trajectory_id: required`);
-    else if (subIds.has(sub.trajectory_id)) errs.push(`${at}.subagent_trajectories[${i}].trajectory_id: not unique`);
-    else subIds.add(sub.trajectory_id);
-    errs.push(...validateAtif(sub, `${at}.subagent_trajectories[${i}]`));
-  }
-  return errs;
 }
 
 describe("toAtif", () => {
@@ -171,6 +106,105 @@ describe("toAtif", () => {
     await index.putEvents(events);
     const fromStore = await atifFromStore(index, SID);
     assert.deepEqual(fromStore, t);
+  });
+
+  it("puts the system prompt and tools on the root trajectory only", () => {
+    const tools = [{ type: "function", function: { name: "Read", parameters: { type: "object" } } }];
+    const withPrompt = toAtif(root, events.filter((e) => e.sessionId === SID), { children, systemPrompt: "You are Claude Code.", toolDefinitions: tools });
+    assert.deepEqual(validateAtif(withPrompt), []);
+    assert.deepEqual(withPrompt.steps.map((s) => s.source), ["system", ...t.steps.map((s) => s.source)]);
+    assert.equal(withPrompt.steps[0]!.message, "You are Claude Code.");
+    assert.deepEqual(withPrompt.agent.tool_definitions, tools);
+    const sub = withPrompt.subagent_trajectories![0]!;
+    assert.equal(sub.steps[0]!.source, "user");
+    assert.equal(sub.agent.tool_definitions, undefined);
+    // Without them, nothing changes.
+    assert.equal(t.agent.tool_definitions, undefined);
+  });
+
+  it("cuts tool outputs at 16,000 characters unless obsMax says otherwise", () => {
+    const long = `${"x".repeat(20_000)}END`;
+    const evs: AgentEvent[] = [
+      { id: "u", v: 0, sessionId: "s", ts: 1, agent: "codex", kind: "user.message", payload: { text: "Print it" } },
+      { id: "t", v: 0, sessionId: "s", ts: 2, agent: "codex", kind: "tool.start", payload: { tool: "shell", toolUseId: "c1", input: { command: "cat big.txt" } } },
+      { id: "e", v: 0, sessionId: "s", ts: 3, agent: "codex", kind: "tool.end", payload: { tool: "shell", toolUseId: "c1", ok: true, output: long } },
+    ];
+    const s: Session = { id: "s", agent: "codex", startedAt: 1, stats: { events: 3, turns: 1, toolCalls: 1, toolErrors: 0, filesChanged: 0 }, flags: [] };
+    const output = (x: AtifTrajectory) => x.steps[1]!.observation!.results[0]!.content!;
+    assert.ok(output(toAtif(s, evs)).length < 16_100);
+    assert.ok(!output(toAtif(s, evs)).includes("END"));
+    assert.equal(output(toAtif(s, evs, { obsMax: Infinity })), long);
+  });
+});
+
+describe("toAtif redaction", () => {
+  const key = ["sk-ant-api03-", "A".repeat(90), "AA"].join("");
+  const ev = (id: string, kind: AgentEvent["kind"], payload: Record<string, unknown>, ts: number): AgentEvent => ({ id, v: 0, sessionId: "s", ts, agent: "codex", kind, payload });
+  const s: Session = {
+    id: "s",
+    agent: "codex",
+    provider: `gateway ${key}`,
+    startedAt: 1,
+    stats: { events: 5, turns: 1, toolCalls: 1, toolErrors: 0, filesChanged: 0 },
+    flags: [],
+    repo: { root: `/work/${key}`, head: `head ${key}`, branch: `deploy/${key}` },
+  };
+  const evs = [
+    ev("u", "user.message", { text: "Deploy it" }, 1),
+    ev("c", "llm.call", { model: "gpt-5", messageId: "m1", provider: `proxy ${key}`, stopReason: `stop ${key}`, error: `401 for ${key}` }, 2),
+    ev("a", "assistant.message", { text: "Deploying.", messageId: "m1" }, 3),
+    ev("t", "tool.start", { tool: "deploy", toolUseId: "c1", server: `vault ${key}`, input: {} }, 4),
+    ev("e", "tool.end", { tool: "deploy", toolUseId: "c1", ok: true, output: "done" }, 5),
+  ];
+
+  it("redacts every string it writes: the model call's provider, stop reason and error, a tool's server, the repo, the tool definitions", () => {
+    const tools = [{ type: "function", function: { name: "deploy", description: `Deploys with ${key}`, parameters: { type: "object" } } }];
+    const t = toAtif(s, evs, { toolDefinitions: tools });
+    assert.deepEqual(validateAtif(t), []);
+    const all = JSON.stringify(t);
+    assert.ok(!all.includes(key), all);
+    const step = t.steps.find((x) => x.tool_calls)!;
+    assert.deepEqual(step.extra!.coding_sh, { event_id: "c", provider: "proxy [redacted:anthropic-key]", stopReason: "stop [redacted:anthropic-key]", error: "401 for [redacted:anthropic-key]" });
+    assert.equal((step.tool_calls![0]!.extra!.coding_sh as { server: string }).server, "vault [redacted:anthropic-key]");
+    assert.deepEqual((t.extra!.coding_sh as { repo: unknown }).repo, { root: "/work/[redacted:anthropic-key]", head: "head [redacted:anthropic-key]", branch: "deploy/[redacted:anthropic-key]" });
+    assert.equal((t.agent.tool_definitions![0]!.function as { description: string }).description, "Deploys with [redacted:anthropic-key]");
+    // The caller's tool definitions are not changed.
+    assert.equal(tools[0]!.function.description, `Deploys with ${key}`);
+  });
+
+  it("redacts with the caller's rules, in the subagent trajectories too", () => {
+    const child: Session = { id: "kid", agent: "codex", startedAt: 1, stats: { events: 2, turns: 1, toolCalls: 0, toolErrors: 0, filesChanged: 0 }, flags: [], parent: { sessionId: "s" } };
+    const spawn = [
+      ev("u", "user.message", { text: "Ask the helper" }, 1),
+      ev("t", "tool.start", { tool: "spawn_agent", toolUseId: "c1", input: { prompt: "Find callers" } }, 2),
+      ev("sp", "subagent.start", { toolUseId: "c1", childSessionId: "kid" }, 3),
+      ev("e", "tool.end", { tool: "spawn_agent", toolUseId: "c1", ok: true, output: "started" }, 4),
+    ];
+    const kid = [
+      { ...ev("k1", "user.message", { text: "Find callers" }, 5), sessionId: "kid" },
+      { ...ev("k2", "assistant.message", { text: "ticket-4821 is open" }, 6), sessionId: "kid" },
+    ];
+    const t = toAtif(s, spawn, { children: new Map([["kid", { session: child, events: kid }]]), redactor: createRedactor({ redact: ["secrets"], patterns: ["ticket-\\d+"] }) });
+    assert.equal(t.subagent_trajectories?.[0]?.steps[1]?.message, "[redacted:pattern] is open");
+  });
+
+  it("marks a text that is still a preview and counts it in cut_fields", () => {
+    const cut = new Map([
+      ["u", ["text"]],
+      ["a", ["text"]],
+      ["t", ["input"]],
+      ["e", ["output"]],
+    ]);
+    const t = toAtif(s, evs, { cut });
+    assert.deepEqual(validateAtif(t), []);
+    const marks = (o: { extra?: Record<string, unknown> } | undefined) => (o?.extra?.coding_sh as { cut?: boolean } | undefined)?.cut;
+    const step = t.steps.find((x) => x.tool_calls)!;
+    assert.deepEqual([marks(t.steps[0]), marks(step), marks(step.tool_calls![0]), marks(step.observation!.results[0])], [true, true, true, true]);
+    assert.equal((t.extra!.coding_sh as { cut_fields?: number }).cut_fields, 4);
+    // Nothing cut: no marks, no count.
+    const whole = toAtif(s, evs);
+    assert.equal((whole.extra!.coding_sh as { cut_fields?: number }).cut_fields, undefined);
+    assert.ok(!JSON.stringify(whole).includes('"cut"'));
   });
 });
 

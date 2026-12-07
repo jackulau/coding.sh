@@ -50,9 +50,10 @@ const BUDGET = {
     "/docs/agents/": 28.6 * KB,
     // The query reference gains a row with each flag. In the 2026-11-26 build it is 26,624 bytes
     // without the proof part of the test-tamper row, right at the 26KB other pages get, and 26,699
-    // with it. About 10% over. The file and file.read keys and their "File paths" section bring it
-    // to 29,285 bytes in the 2026-12-06 build; 31KB is about 8% over that.
-    "/docs/query/": 31 * KB,
+    // with it. About 10% over. The 2026-12-06 build adds the File paths section (file and file.read
+    // keys) and the export trajectories section (formats, skip reasons, manifest): 31,623 bytes,
+    // from 28,658 without them. About 10% over.
+    "/docs/query/": 34 * KB,
     // The SDK reference is generated from both TypeScript and Python SDK sources and gains rows
     // with each trace/client option. Adding promptName/promptVersion (TS) and prompt_name/
     // prompt_version (Python) moves it just over the 26KB default with the GitHub star pill.
