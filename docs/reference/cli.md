@@ -1975,13 +1975,19 @@ coding.sh dataset add <NAME> [options]
 |---|---|---|
 | `--case <JSON|FILE>` |  | Case as JSON or a JSON file: {"input":…,"expected":…} (repeatable) |
 | `--session <ID>` |  | Case from a captured session (repeatable) Takes a comma list too (a,b). |
+| `--where <QUERY>` |  | A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions and sessions already in the dataset are skipped; at most 1000 new sessions per add. |
+| `--sample <N>` |  | With --where: add a seeded random N of the matching sessions instead of all. |
+| `--seed <N>` | `0` | With --sample: sample seed. |
 | `--split <SPLIT>` |  | Split for the added cases (default: stable hash of the case id, 60/20/20) One of: `train`, `dev`, `test`. |
 | `--kind <KIND>` |  | Kind for the added cases: bad fails before the fix, guard and control pass before and after. One of: `bad`, `guard`, `control`. |
 | `--note <TEXT>` |  | Version note. |
+| `--dry-run` |  | Show the exact changes without writing anything. |
+| `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
 ```sh
 coding.sh dataset add smoke --case '{"input":"2+2","expected":"4"}'
 coding.sh dataset add labelled --session <ID> --split test
+coding.sh dataset add failures --where 'has:score.failure' --sample 50 --dry-run
 coding.sh dataset add prompt-fix --kind control --case '{"input":"What is 2+2?","expected":"4"}'
 ```
 

@@ -145,4 +145,6 @@ LIMIT 20
 - Before you trust a count, open two or three sessions per category with `session_get` and check
   the label.
 - Then offer the next step: the improve-agent-setup skill finds the AGENTS.md line for the top
-  category, and build-agent-evals turns its sessions into eval cases.
+  category, and build-agent-evals turns its sessions into eval cases. `coding.sh dataset add
+  <name> --where 'has:score.failure' --dry-run` previews them as cases that keep their session
+  labels, so `exp run` gives a pass rate per category.

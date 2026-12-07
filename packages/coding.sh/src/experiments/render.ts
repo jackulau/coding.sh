@@ -5,6 +5,7 @@ import { isoMs } from "../core/dates.ts";
 import type { CalibrationStatus, Case, ExperimentResult, SeqSummary } from "../datasets/types.ts";
 import { CASE_KINDS } from "../datasets/types.ts";
 import type { KindComparisonReport } from "../datasets/kinds.ts";
+import { byCount } from "../datasets/labels.ts";
 import { infraKinds, infraKindsText, infraStopText, voidText } from "../jobs/retry.ts";
 import { calibrationBadge } from "../judge/render.ts";
 import { llmLine, llmTotals, renderLlmReplay } from "../llmcache/report.ts";
@@ -159,6 +160,11 @@ export function renderExperiment(r: ExperimentResult, opts: RenderOpts & { verif
       return x ? [`${k} ${pct(x.passRate.p)} ${paint(`(${x.passed}/${x.n - (x.ungraded ?? 0)})`, "dim", color)}`] : [];
     });
     out.push(`kinds   ${cells.join("  ")}`);
+  }
+  // One line per case label, its values with the most cases first (src/datasets/labels.ts).
+  for (const [key, values] of Object.entries(s.labels ?? {})) {
+    const cells = byCount(values, (x) => x.cases).map(([v, x]) => `${v} ${pct(x.passRate.p)} ${paint(`(${x.passed}/${x.n - (x.ungraded ?? 0)})`, "dim", color)}`);
+    out.push(`label   ${key}: ${cells.join("  ")}`);
   }
   // Task errors that were infrastructure are reported on the infra line, not as task errors.
   const taskErrors = s.errors - (s.infra ?? 0);

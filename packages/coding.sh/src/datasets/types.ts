@@ -176,6 +176,8 @@ export interface CaseRun {
   caseId: string;
   /** The case's kind, stamped when the run is recorded; absent for an ordinary case. */
   kind?: CaseKind;
+  /** The case's labels as `name@source` → value (src/datasets/labels.ts), stamped when the run is recorded; absent when it has none. */
+  labels?: Record<string, string>;
   trial: number;
   output?: unknown;
   error?: string;
@@ -306,9 +308,11 @@ export interface ExperimentSummary {
   seq?: SeqSummary;
   /** Pass rate per case kind; absent when no case has a kind. */
   kinds?: Partial<Record<CaseKind, KindSummary>>;
+  /** Pass rate per value of each case label (`name@source` → value → share); absent when no case has a label. */
+  labels?: Record<string, Record<string, KindSummary>>;
 }
 
-/** One case kind's share of an experiment (src/datasets/kinds.ts). */
+/** One case kind's (or label value's) share of an experiment (src/datasets/kinds.ts). */
 export interface KindSummary {
   cases: number;
   /** Case × trial runs. */
