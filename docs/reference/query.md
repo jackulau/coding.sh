@@ -219,6 +219,14 @@ with `bad_value`, and the message shows both ways to read it.
 `score.helpful` alone, with no operator, is a search word: write `has:score.helpful` for any value.
 `score.helpful=true` fails with `bad_operator`.
 
+When `sessions` finds nothing and no score has a name the query reads (from that source, when it
+names one), it says so and lists the names there are, with the nearest one:
+
+```text
+  No sessions
+  No score is named "task-typ"; did you mean score.task-type? Scores here: score.task-type, score.helpful
+```
+
 To count sessions per value, use `--facets score.<name>` or `stats --by score:<name>`
 ([Count by a score](#count-by-a-score)).
 
@@ -492,7 +500,8 @@ flaky-test     1
 - A session with several values, such as one per turn, counts once in each.
 - A boolean score counts under `true` and `false`. A numeric score counts per value, so `0.5` and
   `1` are two rows.
-- A name no score has gives no rows, not an error.
+- A name no score has gives no rows, not an error. `sessions` then says no score has it and lists
+  the names there are.
 - The facet drops the query's top-level `score.<name>` clauses with the same `@<source>`, or with
   none. So `--facets score.failure --where score.failure:timeout` still shows every category. A
   clause on another source stays, and so does a negated one.

@@ -23,6 +23,8 @@ import type {
   ScoreConfig,
   ScoreDeleteFilter,
   ScoreFilter,
+  ScoreNameCount,
+  ScoreSource,
   SearchHit,
   SearchOpts,
   QueryOpts,
@@ -1852,6 +1854,11 @@ export class SqliteIndexStore implements IndexStore {
     let sql = `SELECT * FROM scores ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ts DESC, id DESC`;
     if (f.limit !== undefined) sql += " LIMIT ?", params.push(Math.max(0, Math.floor(f.limit)));
     return (this.db.prepare(sql).all(...params) as Row[]).map(rowToScore);
+  }
+
+  async scoreNames(): Promise<ScoreNameCount[]> {
+    const rows = this.stmt("SELECT name, source, count(*) AS n FROM scores GROUP BY name, source ORDER BY n DESC, name, source").all() as Row[];
+    return rows.map((r) => ({ name: String(r.name), source: r.source as ScoreSource, count: Number(r.n) }));
   }
 
   async deleteScores(f: ScoreDeleteFilter): Promise<number> {

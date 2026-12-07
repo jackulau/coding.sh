@@ -20,6 +20,7 @@ import type {
   ScoreConfig,
   ScoreDeleteFilter,
   ScoreFilter,
+  ScoreNameCount,
   SearchHit,
   SearchOpts,
   SessionFilter,
@@ -422,6 +423,17 @@ export class MemoryIndexStore implements IndexStore {
       )
       .sort((a, b) => b.ts - a.ts || cmp(b.id, a.id));
     return (f.limit === undefined ? rows : rows.slice(0, Math.max(0, Math.floor(f.limit)))).map(clone);
+  }
+
+  async scoreNames(): Promise<ScoreNameCount[]> {
+    const byKey = new Map<string, ScoreNameCount>();
+    for (const s of this.scores.values()) {
+      const key = JSON.stringify([s.name, s.source]);
+      const row = byKey.get(key);
+      if (row) row.count++;
+      else byKey.set(key, { name: s.name, source: s.source, count: 1 });
+    }
+    return [...byKey.values()].sort((a, b) => b.count - a.count || cmp(a.name, b.name) || cmp(a.source, b.source));
   }
 
   async deleteScores(f: ScoreDeleteFilter): Promise<number> {

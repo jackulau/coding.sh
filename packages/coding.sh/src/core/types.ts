@@ -266,6 +266,13 @@ export interface ScoreFilter {
   limit?: number;
 }
 
+/** IndexStore.scoreNames row: a score name, one source it comes from, and how many scores have both. */
+export interface ScoreNameCount {
+  name: string;
+  source: ScoreSource;
+  count: number;
+}
+
 /** IndexStore.deleteScores filter. At least one field must be set; every set field narrows. */
 export interface ScoreDeleteFilter {
   id?: string;
@@ -581,6 +588,8 @@ export interface IndexStore {
    */
   putScore?(score: Score): Promise<void>;
   listScores?(filter?: ScoreFilter): Promise<Score[]>;
+  /** Each score name and source with its count of scores, the most first, then by name and source. */
+  scoreNames?(): Promise<ScoreNameCount[]>;
   /** Deletes scores matching every set field of `filter` and returns how many rows were removed. Throws when every field is undefined. */
   deleteScores?(filter: ScoreDeleteFilter): Promise<number>;
   /** Upsert by id. Sorted by name, then id. */
