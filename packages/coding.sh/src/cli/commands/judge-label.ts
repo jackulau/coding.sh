@@ -21,7 +21,9 @@
 // confidence under the threshold or none at all; both models are asked for one. The
 // stored score's judge version is the version of the model that gave the label.
 // --max-usd caps all passes together. --agreement-sample <N> also sends a seeded N of
-// the items to the stronger model, confident or not, and reports how often the two agree.
+// the items to the stronger model, confident or not, and reports how often the two agree. It
+// names each item they disagree on by its session's short ref (and turn number at --grain
+// turn), and a next step opens the first with `show` (`show --turn` for a turn).
 //
 // --examples <N> shows the model N items people already labelled under the name (anywhere in
 // the store, at the run's grain), picked evenly across the categories with --seed, each with
@@ -41,6 +43,7 @@ import { createRedactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
 import { localDate } from "../../core/outline.ts";
 import { isEmptySession } from "../../core/sessions.ts";
+import { printedRefs } from "../../core/session-ref.ts";
 import { readTextFile } from "../../core/text-file.ts";
 import type { AgentEvent, Score, Session, SessionFilter } from "../../core/types.ts";
 import { turnEvents } from "../../datasets/dataset.ts";
@@ -314,6 +317,8 @@ interface Disagreement {
   first: string;
   firstConfidence?: number;
   second: string;
+  /** At --grain turn: the turn's number in its session, as `show --turn` takes it. */
+  turn?: number;
 }
 
 /**
@@ -826,6 +831,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           else {
             const d: Disagreement = { target: item.target, targetId: item.targetId, sessionId: item.sessionId, first: firstLabel.value, second: second.value };
             if (firstLabel.confidence !== undefined) d.firstConfidence = firstLabel.confidence;
+            if (item.turn !== undefined) d.turn = item.turn;
             disagreements.push(d);
           }
         }
@@ -905,6 +911,14 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         commands: checkCommands(env, checkPlan),
       },
     ];
+    // The sessions of the items the two models disagree on: the text names each by its short ref
+    // (the ids are read only then), and the step opens the first by the ref a list prints.
+    const disagreed = await printedRefs(ctx.index, { short: out.json ? [] : disagreements.slice(0, SHOWN_DISAGREEMENTS).map((d) => d.sessionId), whole: disagreements.slice(0, 1).map((d) => d.sessionId) });
+    const firstOff = disagreements[0];
+    if (firstOff) {
+      const turn = firstOff.turn !== undefined ? ["--turn", String(firstOff.turn)] : [];
+      steps.push({ label: `Read the first ${what} the two models disagree on:`, commands: [cliCommand(env, ["show", disagreed.whole(firstOff.sessionId), ...turn])] });
+    }
     // The most common category as a --where clause: the sessions with it, or with a turn that has it.
     const top = [...counts].filter(([k, n]) => k !== ABSTAINED && n > 0).sort((a, b) => b[1] - a[1])[0]?.[0];
     if (top !== undefined) steps.push({ label: `List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`, commands: [cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")])] });
@@ -989,7 +1003,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
               : `Agreement on a seeded ${plural(checkSet.size, what)}: no confident first label was checked`,
           );
           if (agreement.unsure) out.print(`  and to ${agreement.unsureAgree} of the ${agreement.unsure} unsure ones it relabelled`);
-          for (const d of disagreements.slice(0, SHOWN_DISAGREEMENTS)) out.print(`  ${d.target === "session" ? d.targetId : `${d.sessionId} ${d.targetId}`}: ${d.first}${d.firstConfidence !== undefined ? ` (${d.firstConfidence})` : ""}, ${m} says ${d.second}`);
+          for (const d of disagreements.slice(0, SHOWN_DISAGREEMENTS)) out.print(`  ${disagreed.short(d.sessionId)}${d.target === "session" ? "" : d.turn !== undefined ? `, turn ${d.turn}` : ` ${d.targetId}`}: ${d.first}${d.firstConfidence !== undefined ? ` (${d.firstConfidence})` : ""}, ${m} says ${d.second}`);
           if (disagreements.length > SHOWN_DISAGREEMENTS) out.print(`  and ${disagreements.length - SHOWN_DISAGREEMENTS} more (--json lists them all)`);
           if (agreement.skipped) out.note(`${plural(agreement.skipped, what)} of the agreement sample went unchecked: the check would have passed --max-usd.`);
         }

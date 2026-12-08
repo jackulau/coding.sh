@@ -1482,10 +1482,11 @@ since a person picks each label's new category.
 Adding `abstained` doesn't count as adding a category, and the recode step never offers it as a
 place to move labels to: it is the value `judge label` stores for an answer off the list.
 
-Relabel them in the queue, or add the category back. A person's new label on a session replaces
-their old one, and `judge label` run again replaces the judge's. `--json` and
-`POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged or wider
-config says nothing new.
+Relabel them in the queue, or add the category back. When every one of those labels is on a turn
+(a prompt event), the step adds `--grain turn` and the queue holds those turns. A person's new label
+on a session or a turn replaces their old one, and `judge label` run again replaces the judge's.
+`--json` and `POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged
+or wider config says nothing new.
 
 #### Merging categories with recode
 
@@ -2004,9 +2005,10 @@ model alone.
 `--agreement-sample N` checks the threshold. The stronger model also labels a seeded N of the items
 (by `--seed`), whatever their confidence. The report says how often it gave the same label as a
 confident first label, with a 95% Wilson interval, and lists up to five that differ (`--json` lists
-them all). A confident label stays the first model's: the check only measures. A low rate means
-wrong labels get through as confident. Raise `--escalate-below`, or label with the stronger model
-alone.
+them all). Each names its session by its short ref, and its turn number at `--grain turn`. A next
+step opens the first one with `show`, or with `show --turn N` for a turn. A confident label stays
+the first model's: the check only measures. A low rate means wrong labels get through as confident.
+Raise `--escalate-below`, or label with the stronger model alone.
 
 Here it is with the mock on six sessions from the claude-code test fixtures, four of them flagged.
 With a confidence asked for, the mock answers 0.5 when the item's end state counts a tool error or
