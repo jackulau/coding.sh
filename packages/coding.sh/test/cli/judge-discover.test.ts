@@ -11,6 +11,8 @@ import { discover, labelCap } from "../../src/cli/commands/judge-discover.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import * as reviewCmd from "../../src/cli/commands/review.ts";
+import * as showCmd from "../../src/cli/commands/show.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { findCommand } from "../../src/cli/registry.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { LABEL_SYSTEM } from "../../src/judge/label.ts";
@@ -82,12 +84,19 @@ async function sql(sb: Sandbox, query: string): Promise<unknown[][]> {
 }
 
 /**
- * Runs a printed judge, score or review step: its words, unquoted, parsed with the command's flags as the CLI parses them.
+ * Runs a printed judge, score, review or show step: its words, unquoted, parsed with the command's flags as the CLI parses them.
  * `code` is the exit it must give: judge agreement exits 1 for a judge it does not trust yet.
  */
 async function runPrinted(cmd: string, code = 0): Promise<Ran> {
   const words = (cmd.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((w) => w.replace(/^(['"])(.*)\1$/, "$2"));
-  const at = words.findIndex((w) => w === "judge" || w === "score" || w === "review");
+  const at = words.findIndex((w) => w === "judge" || w === "score" || w === "review" || w === "show");
+  if (words[at] === "show") {
+    const { flags, positionals } = parseArgs(words.slice(at + 1), findCommand("show")!.flags ?? []);
+    const r = await runCmd(showCmd, sb, { positionals, flags, json: true });
+    assert.equal(r.error, undefined, `${cmd}\n${String(r.error)}`);
+    assert.equal(r.code, code, cmd);
+    return r;
+  }
   const [group, action] = [words[at]!, words[at + 1]!];
   const specs = findCommand(group)!.actions!.find((a) => a.name === action)!.flags ?? [];
   const { flags, positionals } = parseArgs(words.slice(at + 2), specs);
@@ -125,6 +134,8 @@ describe("judge discover", () => {
       ],
     );
     assert.match(r.json.categories[0].definition, /some tool errors/);
+    // Each session example names the command that reads it, with no --turn.
+    for (const c of r.json.categories) for (const e of c.examples) assert.equal(e.command, cliCommand(sb.env, ["show", e.sessionId]));
     assert.deepEqual(
       r.json.notes.map((n: { targetId: string; category: string }) => [n.targetId, n.category]),
       [
@@ -149,6 +160,7 @@ describe("judge discover", () => {
     assert.match(text.stdout, /^2 categories from 5 notes on failure: 6 model calls, 0 cached, \$0\.0000 of \$1\.00\n/);
     assert.match(text.stdout, /\n {2}mock-1 {2}3 {2}The items whose mock note reads: ended; some tool calls; some tool errors\n {13}e\.g\. s1, s3, s4\n/);
     assert.match(text.stdout, /\n {2}other {3}0 {2}Fits none of the other categories\.\n/);
+    assert.ok(text.stdout.includes(`\n\nRead an example of mock-1:\n  ${cliCommand(sb.env, ["show", "s1"])}\n\nLabel all 5 sessions`), text.stdout);
     assert.match(text.stdout, /Label all 5 sessions the query matches with these categories, estimated \$0\.0000 \(add --dry-run to check the cost first\):\n {2}\S+ judge label failure --where agent:claude-code --categories "?mock-1,mock-2,other"? --provider mock --max-usd 0\.01\n/);
     assert.match(text.stderr, /The estimate prices each noted session's label call and scales the mean to all 5; --max-usd is twice it, rounded up to a cent\./);
   });
@@ -200,6 +212,8 @@ describe("judge discover", () => {
     await seed(sb, [oneTurn("s1", "a", 2), oneTurn("s2", "b"), oneTurn("s3", "c", 1)]);
     const found = await run(sb, undefined, { provider: "mock", "max-usd": 1 });
     assert.equal(found.code, 0);
+    // The saved file carries each example's show command; judge label reads the categories past it.
+    assert.equal(found.json.categories[0].examples[0].command, cliCommand(sb.env, ["show", "s1"]));
     writeFileSync(join(sb.env.HOME!, "categories.json"), JSON.stringify(found.json));
 
     const model: Fake = fake({ note: () => ({ category: "mock-1", reason: "it fits" }) });
@@ -402,6 +416,33 @@ describe("judge discover", () => {
     const text = await run(sb, undefined, { provider: "mock", grain: "turn", "max-usd": 1 }, { json: false });
     assert.match(text.stdout, /e\.g\. s1 turn 1\n/);
     assert.match(text.stdout, /Label all 2 turns the query matches/);
+    // The step that reads an example opens its turn, and --json names the same command.
+    const read = cliCommand(sb.env, ["show", "s1", "--turn", "1"]);
+    assert.ok(text.stdout.includes(`\nRead an example of ${r.json.categories[0].name}:\n  ${read}\n`), text.stdout);
+    assert.equal(r.json.categories[0].examples[0].command, read);
+    const shown = await runPrinted(read);
+    assert.equal(shown.json.turn, 1);
+    assert.deepEqual(
+      shown.json.events.map((e: { id: string }) => e.id),
+      ["s1-e1", "s1-e2", "s1-e3"],
+    );
+  });
+
+  test("examples print by the short ref show opens, never the whole UUID", async () => {
+    const ids = ["a02db658-1c2d-4e3f-8a9b-0c1d2e3f4a5b", "a02db659-1c2d-4e3f-8a9b-0c1d2e3f4a5b", "7f3e9d21-4b5c-4d6e-9f80-a1b2c3d4e5f6"];
+    await seed(sb, [oneTurn(ids[0]!, "a", 2), oneTurn(ids[1]!, "b", 1), oneTurn(ids[2]!, "c")]);
+    const r = await run(sb, undefined, { provider: "mock", "max-usd": 1 }, { json: false });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 0);
+    // The first two share 7 characters, so each takes 8; the third is unique in 8.
+    assert.match(r.stdout, /\n {13}e\.g\. a02db658, a02db659\n/);
+    assert.match(r.stdout, /\n {13}e\.g\. 7f3e9d21\n/);
+    for (const id of ids) assert.doesNotMatch(r.stdout, new RegExp(id));
+    const read = cliCommand(sb.env, ["show", "a02db658"]);
+    assert.ok(r.stdout.includes(`\nRead an example of mock-1:\n  ${read}\n`), r.stdout);
+    // The ref opens the session it names.
+    const shown = await runPrinted(read);
+    assert.equal(shown.json.session.id, ids[0]);
   });
 
   test("--dry-run prints the count and the estimate and calls no model", async () => {
@@ -636,7 +677,7 @@ describe("judge discover --notes", () => {
       r.json.notes.map((n: { targetId: string; turn: number }) => [n.targetId, n.turn]),
       [["s1-e3", 2]],
     );
-    assert.deepEqual(r.json.categories[0].examples, [{ target: "event", targetId: "s1-e3", sessionId: "s1", turn: 2 }]);
+    assert.deepEqual(r.json.categories[0].examples, [{ target: "event", targetId: "s1-e3", sessionId: "s1", turn: 2, command: cliCommand(sb.env, ["show", "s1", "--turn", "2"]) }]);
     const sessions = await run(sb, model, { notes: "note", "max-usd": 1 });
     assert.equal(sessions.error?.reason, "not_found");
     assert.match(sessions.error.message, /1 note named note is on events in these sessions: --grain turn groups/);

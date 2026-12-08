@@ -1482,10 +1482,11 @@ since a person picks each label's new category.
 Adding `abstained` doesn't count as adding a category, and the recode step never offers it as a
 place to move labels to: it is the value `judge label` stores for an answer off the list.
 
-Relabel them in the queue, or add the category back. A person's new label on a session replaces
-their old one, and `judge label` run again replaces the judge's. `--json` and
-`POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged or wider
-config says nothing new.
+Relabel them in the queue, or add the category back. When every one of those labels is on a turn
+(a prompt event), the step adds `--grain turn` and the queue holds those turns. A person's new label
+on a session or a turn replaces their old one, and `judge label` run again replaces the judge's.
+`--json` and `POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged
+or wider config says nothing new.
 
 #### Merging categories with recode
 
@@ -1690,7 +1691,10 @@ left are someone else's.
 `judge label` needs its categories up front. `judge discover` proposes them from a sample of what a
 [query](../reference/query.md) matches, the way error analysis does by hand. A model writes a short
 note on each sampled session, then one more call groups the notes into categories. Each category
-has a one-line definition, a count and up to three example sessions that `coding.sh show` opens.
+has a one-line definition, a count and up to three example sessions. Each example is named by the
+shortest reference that opens it. After the categories, the output prints the `coding.sh show`
+command that reads an example of the first category that has one. Read it to check that the
+category means what its definition says before you label with it.
 
 ```sh
 coding.sh judge discover failure --where 'is:flagged' --dry-run
@@ -1706,14 +1710,17 @@ A real model's notes say what went wrong.
 ```text
 4 categories from 5 notes on failure: 6 model calls, 0 cached, $0.0000 of $1.00
   mock-1  2  The items whose mock note reads: ended; some tool calls; no tool errors; flags api-stall
-             e.g. a02db658-05c8-4147-9d3b-1bceaf81e223, f3205161-efab-4b61-bb5e-4f1195467e35
+             e.g. a02db658, f3205161
   mock-2  1  The items whose mock note reads: ended; some tool calls; some tool errors; flags unapproved-action
-             e.g. 0e2d914e-f383-4ebe-9296-48220ed3ed73
+             e.g. 0e2d914e
   mock-3  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags llm-error, refusal
-             e.g. 61d9dae2-ad59-4cd4-9234-6ddfc6d1f1a7
+             e.g. 61d9dae2
   mock-4  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags no-verification, compaction
-             e.g. cd0185b0-305a-4df2-92fa-6fc6caffdb55
+             e.g. cd0185b0
   other   0  Fits none of the other categories.
+
+Read an example of mock-1:
+  coding.sh show a02db658
 
 Label all 5 sessions the query matches with these categories, estimated $0.0000 (add --dry-run to check the cost first):
   coding.sh judge label failure --where is:flagged --categories mock-1,mock-2,mock-3,mock-4,other --provider mock --max-usd 0.01
@@ -1762,8 +1769,9 @@ goes into the one grouping call. It picks items the way `judge label` does, so t
 notes the same items.
 
 `--grain turn` notes turns instead, and checks a `score.<name>` term of `--where` against each
-turn's own labels. A turn's example is its session id and turn number; with `--json` it also has
-the turn's prompt event id as `targetId`.
+turn's own labels. A turn's example is its session's short reference and turn number, and the
+command that reads it is `coding.sh show <ref> --turn N`; with `--json` it also has the turn's
+prompt event id as `targetId`.
 
 The note model reads what `judge label` sends, through the same
 [redact patterns](privacy.md#redaction), and writes one note of at most 300 characters. `--prompt`
@@ -1776,8 +1784,10 @@ a human text score named `<SCORE>`, or the comment on a human score with that na
 query matches count. With `--grain turn`, a turn's note is a score on its opening prompt event. Each
 note is redacted and cut to 300 characters, and the grouping is the one model call. `--sample N`
 groups a seeded N of the notes; the default is all of them, at most 200. A category's examples are
-the noted sessions or turns. When the matched items have no notes, the command exits 1 and prints
-the commands that write them: `review create` and `review done`, with `--grain turn` for turns.
+the noted sessions or turns, named by a short reference, and the output prints the `show` command
+that reads one, with `--turn N` for a turn. When the matched items have no notes, the command
+exits 1 and prints the commands that write them: `review create` and `review done`, with
+`--grain turn` for turns.
 
 The grouping call makes at most `--max-categories` categories (default 8, at most 8). Names become
 lowercase words joined by dashes, and two categories with the same name merge. When the model makes
@@ -1792,10 +1802,10 @@ items it left out and exits 1. Notes and the grouping go in the judge cache, so 
 sample costs nothing. The mock provider is not cached.
 
 `judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
-lasts. `--json` prints the categories with their definitions, counts and examples, each note with
-its category, the commands to run as `next`, and the label run's estimate as `labelEstimatedUsd`.
-With a score config of other categories, `choices` splits `next` into `keep` and `adopt`, each
-present when its way fits.
+lasts. `--json` prints the categories with their definitions, counts and examples, each example
+with its `command`, each note with its category, the commands to run as `next`, and the label
+run's estimate as `labelEstimatedUsd`. With a score config of other categories, `choices` splits
+`next` into `keep` and `adopt`, each present when its way fits.
 
 `judge label --categories-file` reads that output from a file and gives the label model each
 category's definition. A file of your own works too: a JSON list of names, or of
@@ -1995,9 +2005,10 @@ model alone.
 `--agreement-sample N` checks the threshold. The stronger model also labels a seeded N of the items
 (by `--seed`), whatever their confidence. The report says how often it gave the same label as a
 confident first label, with a 95% Wilson interval, and lists up to five that differ (`--json` lists
-them all). A confident label stays the first model's: the check only measures. A low rate means
-wrong labels get through as confident. Raise `--escalate-below`, or label with the stronger model
-alone.
+them all). Each names its session by its short ref, and its turn number at `--grain turn`. A next
+step opens the first one with `show`, or with `show --turn N` for a turn. A confident label stays
+the first model's: the check only measures. A low rate means wrong labels get through as confident.
+Raise `--escalate-below`, or label with the stronger model alone.
 
 Here it is with the mock on six sessions from the claude-code test fixtures, four of them flagged.
 With a confidence asked for, the mock answers 0.5 when the item's end state counts a tool error or
@@ -2308,8 +2319,28 @@ The verdict uses the same thresholds as `judge calibrate`:
 The command exits 0 only when the label is trusted, so a script can gate on it.
 
 When the label is not trusted, the report names the pairs of categories confused most, either way
-round, and how to list the items behind the top pair: `sessions --where` for sessions, a `sql`
-query for turns. Read a few. Two categories the person can't tell apart either should be one.
+round, and how to read the items behind the top pair in the comparison's `--where`: a
+`sessions --where` query for sessions, and `show <session> --turn N` for each example turn. At
+`--grain turn` the report names each example by its session and turn:
+
+```text
+Confused most (the judge said, a person said):
+  question -> feature    4  e.g. session 06b689f6, turn 2
+  bug -> feature         3  e.g. session 2c9f7a16, turn 1
+
+✗ Not trusted: kappa 0.56 is below 0.6; count by the estimates above, not by the judge's labels
+  Confused most: feature and question (4), bug and feature (3). Merge each pair into one category, or sharpen their definitions in the categories file.
+
+  Read 3 of the 4 turns the judge called question and a person called feature:
+    coding.sh show 06b689f6-3c2e-4a91-b7d4-8f1e5a0c9b23 --turn 2
+    coding.sh show 2c9f7a16-b0d3-4e58-a6c1-4d8e2f9b7a50 --turn 2
+    coding.sh show 9e62f4c5-1a8d-4b37-a0e9-5c2b7d4f1a36 --turn 2
+```
+
+A pair keeps up to three examples. When the turns can't be numbered, as off the SQLite store, the
+report names each example by its event, and the step is a `sql` query over every judged turn.
+
+Read a few. Two categories the person can't tell apart either should be one.
 Otherwise write a one-line definition of each in a categories file, label again with
 `--categories-file`, and compare again; the rerun replaces the judge's labels. The file keeps the
 score config's category names, since `judge label` refuses one the config lacks.

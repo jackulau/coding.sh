@@ -9,7 +9,8 @@ import { ToolError } from "../../src/mcp/protocol.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { join } from "node:path";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
-import { cli, ok, seed, session, T0 } from "../query/_seed.ts";
+import { shellWords } from "../cli/_cmd.ts";
+import { cli, event, ok, seed, session, T0 } from "../query/_seed.ts";
 
 let env: TmpEnv;
 
@@ -184,6 +185,60 @@ describe("coding.sh score", () => {
     const one = set("flaky,docs");
     assert.match(one.stderr, /1 label named failure-mode is in a category this config no longer has: timeout \(1 from people\)\. Relabel it in the config's categories, or add the category back\./);
     assert.match(one.stderr, /review create failure-mode-relabel-2 --where ['"]?score\.failure-mode:timeout['"]? --config failure-mode/);
+  });
+});
+
+describe("score config: dropping categories that turn labels use queues the turns", () => {
+  let turnEnv: TmpEnv;
+  // sh quoting, whatever the platform, so shellWords reads the printed line back.
+  const SH = { SHELL: "/bin/sh", MSYSTEM: undefined, npm_command: undefined };
+  // Two sessions of two turns each: the user.message events e1 and e3 open the turns.
+  const SESSIONS = ["t1", "t2"].map((id, i) => session(id, { agent: "opencode", startedAt: T0 + i * 1000, stats: { events: 4, turns: 2, toolCalls: 0, toolErrors: 0, filesChanged: 0, usage: { inputTokens: 100, outputTokens: 20, costUsd: 0.01 } } }));
+  const EVENTS = ["t1", "t2"].flatMap((id) => [1, 2, 3, 4].map((n) => event(id, n, n % 2 ? { agent: "opencode", payload: { text: `${id} asks ${n}` } } : { agent: "opencode", kind: "assistant.message", payload: { text: "done" } })));
+  /** The printed `coding.sh review create` step, as the words a shell reads. */
+  const step = (stderr: string) => {
+    const lines = stderr.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith("coding.sh review create "));
+    assert.equal(lines.length, 1, stderr);
+    return shellWords(lines[0]!).slice(1);
+  };
+  const set = (categories: string) => ok(["score", "config", "step", "--type", "categorical", "--categories", categories], SH);
+
+  before(async () => {
+    turnEnv = tmpEnv();
+    await seed(turnEnv.dataHome, { sessions: SESSIONS, events: EVENTS });
+  });
+  after(() => turnEnv.restore());
+
+  test("the review step adds --grain turn, runs as printed, and review done replaces each label", () => {
+    set("ask,fix,other");
+    for (const id of ["t1-e1", "t2-e1"]) ok(["score", "add", `event:${id}`, "step", "ask"]);
+    const dropped = set("fix,other");
+    assert.match(dropped.stderr, /2 labels named step are in categories this config no longer has: ask \(2 from people\)/);
+    assert.match(dropped.stderr, /review the turns they are on and relabel them/);
+    const args = step(dropped.stderr);
+    assert.deepEqual(args, ["review", "create", "step-relabel", "--where", "score.step:ask", "--config", "step", "--grain", "turn"]);
+    // The step runs as printed: a queue of the two turns, each on its prompt event.
+    assert.equal(JSON.parse(ok([...args, "--json"]).stdout).total, 2);
+    const seen: string[] = [];
+    for (;;) {
+      const it = JSON.parse(ok(["review", "next", "step-relabel", "--json"]).stdout).next;
+      if (!it) break;
+      assert.equal(it.target, "event");
+      seen.push(it.targetId);
+      ok(["review", "done", "step-relabel", String(it.item), "fix"]);
+    }
+    assert.deepEqual(seen.sort(), ["t1-e1", "t2-e1"]);
+    // Each person's label on a turn is replaced, not added beside: no ask is left.
+    const labels = (json(["score", "list", "--name", "step"]).items as Score[]).map((s) => [s.target, s.targetId, s.value, s.source]).sort();
+    assert.deepEqual(labels, [["event", "t1-e1", "fix", "human"], ["event", "t2-e1", "fix", "human"]]);
+
+    // A label on a session beside one on a turn: the queue of sessions, which holds both.
+    set("ask,fix,other");
+    ok(["score", "add", "event:t1-e3", "step", "ask"]);
+    ok(["score", "add", "session:t2", "step", "ask"]);
+    const mixed = set("fix,other");
+    assert.match(mixed.stderr, /review the sessions they are on and relabel them/);
+    assert.deepEqual(step(mixed.stderr), ["review", "create", "step-relabel-2", "--where", "score.step:ask", "--config", "step"]);
   });
 });
 

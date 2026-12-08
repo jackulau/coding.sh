@@ -3,8 +3,9 @@
 // turn, the turns) the query matches. Open coding: one model call per item writes
 // a short note on it. Axial coding: one more call groups the notes into at most
 // --max-categories categories, each with a one-line definition
-// (src/judge/discover.ts). It prints each category's count and example sessions,
-// and the judge label command that applies the categories to every item the query
+// (src/judge/discover.ts). It prints each category's count and example sessions, by
+// the short ref `show` opens, the `show` command that reads one (with --turn N for a
+// turn), and the judge label command that applies the categories to every item the query
 // matches. When a score config of the name allows other categories, that command would
 // stop, so it prints two ways instead: label with the config's categories, or add the
 // found ones to the config, label with them, and recode people's labels. A way that
@@ -30,6 +31,7 @@
 // is held back from --max-usd, so the run does not write notes it can't group.
 import { createRedactor, type Redactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
+import { shortener } from "../../core/session-ref.ts";
 import type { AgentEvent, IndexStore, ScoreConfig } from "../../core/types.ts";
 import { FileJudgeCache, type CachedVerdict } from "../../judge/cache.ts";
 import {
@@ -92,13 +94,19 @@ export interface DiscoverExample {
   turn?: number;
 }
 
+/** A category's example, with the command that reads it. */
+export interface CategoryExample extends DiscoverExample {
+  /** `coding.sh show <ref>`, with `--turn N` for a turn: the session's short ref, which opens it. */
+  command: string;
+}
+
 export interface DiscoveredCategory {
   name: string;
   definition: string;
   /** Notes in it. */
   count: number;
   /** Up to three of its items, in sample order. */
-  examples: DiscoverExample[];
+  examples: CategoryExample[];
 }
 
 /** A way to label every match: the commands in order, and the label run's estimate. */
@@ -150,9 +158,9 @@ function exampleOf(item: LabelItem): DiscoverExample {
   return e;
 }
 
-/** An example as printed: the session id, and the turn number for a turn. */
-function shownExample(e: DiscoverExample): string {
-  return e.turn !== undefined ? `${e.sessionId} turn ${e.turn}` : e.sessionId;
+/** An example as printed: the session's short ref (`ref`), and the turn number for a turn. */
+function shownExample(e: DiscoverExample, ref: (id: string) => string): string {
+  return e.turn !== undefined ? `${ref(e.sessionId)} turn ${e.turn}` : ref(e.sessionId);
 }
 
 /** --notes: the score name the people's notes are under, or undefined without the flag. */
@@ -450,14 +458,20 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     }
 
     const categories: DiscoveredCategory[] = [];
+    // Each example is named by its session's shortest ref among every stored id, which `show` opens.
+    let ref: (id: string) => string = (id) => id;
     if (groups) {
+      ref = await shortener(ctx.index);
       const category = (name: string, definition: string, notes: readonly number[]): DiscoveredCategory => {
         // An item named once, though it may carry more than one of the notes (--notes).
-        const examples = new Map<string, DiscoverExample>();
+        const examples = new Map<string, CategoryExample>();
         for (const i of notes) {
           if (examples.size === EXAMPLES) break;
           const item = written[i]!.item;
-          if (!examples.has(item.targetId)) examples.set(item.targetId, exampleOf(item));
+          if (examples.has(item.targetId)) continue;
+          const e = exampleOf(item);
+          const turn = e.turn !== undefined ? ["--turn", String(e.turn)] : [];
+          examples.set(item.targetId, { ...e, command: cliCommand(env, ["show", ref(e.sessionId), ...turn]) });
         }
         return { name, definition: redactor.string(definition), count: notes.length, examples: [...examples.values()] };
       };
@@ -622,7 +636,14 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
       const indent = " ".repeat(2 + width + 2 + countWidth + 2);
       for (const x of categories) {
         out.print(`  ${x.name.padEnd(width)}  ${String(x.count).padStart(countWidth)}  ${x.definition}`);
-        if (x.examples.length) out.print(`${indent}e.g. ${x.examples.map(shownExample).join(", ")}`);
+        if (x.examples.length) out.print(`${indent}e.g. ${x.examples.map((e) => shownExample(e, ref)).join(", ")}`);
+      }
+      // Reading an example checks that a category means what its definition says, before labelling with it.
+      const read = categories.find((x) => x.examples.length);
+      if (read) {
+        out.print("");
+        out.print(`Read an example of ${read.name}:`);
+        out.print(`  ${read.examples[0]!.command}`);
       }
     }
     if (stopped) {
