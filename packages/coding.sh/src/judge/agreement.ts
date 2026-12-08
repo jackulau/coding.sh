@@ -170,6 +170,33 @@ export function humanVote(values: readonly string[]): { value: string } | { none
   return winners.length === 1 ? { value: winners[0]![0] } : { none: "tied" };
 }
 
+/**
+ * The people's label of each item, as the comparison reads it: each person's newest label, then
+ * the most common value that is not "abstained" (humanVote). An item with a tie, or that every
+ * person marked "abstained", has none. The comment is the newest one among the labels with that
+ * value. judge label --examples picks its examples from these.
+ */
+export function peopleLabels(humanScores: readonly Score[]): Map<string, { value: string; sessionId?: string; comment?: string }> {
+  const byItem = new Map<string, Score[]>();
+  for (const s of latest(humanScores, (x) => `${x.targetId}\0${x.by}`).values()) {
+    const list = byItem.get(s.targetId) ?? [];
+    list.push(s);
+    byItem.set(s.targetId, list);
+  }
+  const out = new Map<string, { value: string; sessionId?: string; comment?: string }>();
+  for (const [targetId, labels] of byItem) {
+    const vote = humanVote(labels.map(text));
+    if ("none" in vote) continue;
+    const r: { value: string; sessionId?: string; comment?: string } = { value: vote.value };
+    const sessionId = labels.find((s) => s.sessionId !== undefined)?.sessionId;
+    if (sessionId !== undefined) r.sessionId = sessionId;
+    const said = labels.filter((s) => text(s) === vote.value && s.comment?.trim()).sort((a, b) => b.ts - a.ts || (b.id < a.id ? -1 : b.id > a.id ? 1 : 0))[0];
+    if (said?.comment) r.comment = said.comment;
+    out.set(targetId, r);
+  }
+  return out;
+}
+
 /** Weighted Cohen's κ from category indices; NaN when there is no weight or p_e is 1. */
 function kappaOf(js: ArrayLike<number>, hs: ArrayLike<number>, ws: ArrayLike<number>, k: number, pick?: ArrayLike<number>): { po: number; pe: number; kappa: number } {
   const row = new Float64Array(k);
