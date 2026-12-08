@@ -271,10 +271,16 @@ describe("cli refine loop", () => {
     assert.equal(same.status, 2);
     assert.match(same.stderr, /same harness files as the repo/);
 
-    const cap = await cli(e, ["refine", "test", draft(e, "ok", `${BASE}${TEST_RULE}\n`), "--max-cost", "0.0001"]);
+    const ok = draft(e, "ok", `${BASE}${TEST_RULE}\n`);
+    const cap = await cli(e, ["refine", "test", ok, "--max-cost", "0.0001"]);
     assert.equal(cap.status, 1);
     assert.match(cap.stderr, /Estimated cost .* is over the <\$0\.01 left of --max-cost/);
     assert.equal(hits.length, before);
+    // The step is your command again with a --limit, as your shell runs it: no ellipsis to fill in.
+    const rerun = `${cliCommand(e.env, ["refine", "test", ok, "--max-cost", "0.0001"])} --limit `;
+    const step = cap.stderr.split(/\r?\n/).map((l) => l.trim()).find((l) => l.startsWith(rerun));
+    assert.ok(step && /^\d+$/.test(step.slice(rerun.length)), `expected "${rerun}N" in:\n${cap.stderr}`);
+    assert.ok(!cap.stderr.includes(String.fromCharCode(0x2026)), "no ellipsis to fill in");
 
     const notKept = await cli(e, ["refine", "apply"]);
     assert.equal(notKept.status, 1);

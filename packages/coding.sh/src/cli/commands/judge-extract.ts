@@ -17,7 +17,8 @@
 //
 // Spend: as judge label. --max-usd caps it (required unless --dry-run); answers are
 // cached by the field's version and the input hash, so a rerun on the same text costs
-// nothing. The value and the comment go through the redactor before they are stored.
+// nothing. A run the cap stops prints that rerun, with the cap raised by what the rest
+// should cost. The value and the comment go through the redactor before they are stored.
 import { createRedactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
 import type { AgentEvent } from "../../core/types.ts";
@@ -46,7 +47,7 @@ import { printScoreRef, scoreClauseText } from "../../query/where.ts";
 import { addScore, defaultScoreId, hasScores, listScoreConfigs } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, num, readIngest, str, withContext } from "../common.ts";
-import { cliCommand } from "../next-steps.ts";
+import { cliCommand, rerunWith } from "../next-steps.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { checkCommands, checkQueue, openQueue, type CheckPlan } from "./judge-agreement.ts";
@@ -89,6 +90,28 @@ function readPlan(c: CommandContext): Plan {
   if (maxChars !== undefined && maxChars > MAX_TEXT_CHARS) throw new UsageError(`--max-chars is at most ${MAX_TEXT_CHARS}, the longest text score, got ${maxChars}`, { reason: "invalid_argument" });
   if (type === "text") plan.maxChars = maxChars ?? DEFAULT_MAX_CHARS;
   return plan;
+}
+
+/**
+ * This judge extract command's arguments, from its flags: the same field on the same items
+ * (--sample keeps its --seed). A rerun run in-process, with no command line, is built from them.
+ */
+function extractArgs(c: CommandContext, plan: Plan): string[] {
+  const args = ["judge", "extract", plan.name, "--where", plan.where, "--type", plan.type, "--prompt", plan.prompt];
+  if (plan.min !== undefined) args.push("--min", String(plan.min));
+  if (plan.max !== undefined) args.push("--max", String(plan.max));
+  if (c.flags["max-chars"] !== undefined && plan.maxChars !== undefined) args.push("--max-chars", String(plan.maxChars));
+  if (plan.grain === "turn") args.push("--grain", "turn");
+  if (plan.sample !== undefined) {
+    args.push("--sample", String(plan.sample));
+    if (plan.seed !== 0) args.push("--seed", String(plan.seed));
+  }
+  for (const flag of ["provider", "model"]) {
+    const v = str(c.flags[flag]);
+    if (v !== undefined) args.push(`--${flag}`, v);
+  }
+  args.push("--max-usd", String(plan.maxUsd));
+  return args;
 }
 
 interface Answer {
@@ -181,6 +204,8 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
     let cached = 0;
     let estimated = 0;
     let left = 0;
+    // What the rest would cost: each call an item left unanswered still needs, as estimated when it didn't fit.
+    let leftUsd = 0;
     let stopped = false;
     let removed = 0;
     const answers: Answer[] = [];
@@ -189,7 +214,7 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
       new CliError(`Canceled after ${plural(values.length, what)} ${values.length === 1 ? "was" : "were"} answered; their scores are stored`, {
         reason: "canceled",
         exitCode: 130,
-        next: ["Run the same command again for the rest (answers already made are cached and cost nothing)"],
+        next: ["Run the same command again for the rest (answers already made are cached and cost nothing):", cliCommand(env, c.argv ?? extractArgs(c, plan))],
       });
     // Whether a call of this cost fits under --max-usd. Once one doesn't, the run makes no more calls.
     const fits = (cost: number): boolean => {
@@ -241,8 +266,10 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
         continue;
       }
       if (!answer) {
-        if (!fits(est.cost(chars))) {
+        const cost = est.cost(chars);
+        if (!fits(cost)) {
           left++;
+          leftUsd += cost;
           continue;
         }
         answer = await ask(user, hash);
@@ -305,7 +332,15 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
     }
     const scored = new Set(answers.filter((a) => !a.abstained).map((a) => a.targetId));
     steps.push(statsStep(env, plan, oldestStart(refs, scored), now(), "value"));
+    // A run --max-usd stopped: the command that answers the rest, the user's own with the cap raised
+    // by what the rest should cost. Answers already made are cached, so they cost nothing on it.
+    let rest: { items: number; estimatedUsd: number; maxUsd: number; command: string } | undefined;
+    if (stopped) {
+      const cap = Math.ceil((plan.maxUsd! + leftUsd) * 100) / 100;
+      rest = { items: left, estimatedUsd: leftUsd, maxUsd: cap, command: rerunWith(c, extractArgs(c, plan), "max-usd", cap.toFixed(2)) };
+    }
     const next = steps.flatMap((st) => st.commands);
+    if (rest) next.unshift(rest.command);
 
     if (out.json) {
       out.data({
@@ -327,6 +362,7 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
         maxUsd: plan.maxUsd,
         stopped,
         left,
+        rest,
         summary,
         scores: answers,
         next,
@@ -343,9 +379,10 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
         for (const t of top) out.print(`  ${t.n}  ${JSON.stringify(t.value.length > 60 ? `${t.value.slice(0, 60)}...` : t.value)}`);
         if ((summary.distinct as number) > top.length) out.print(`  and ${(summary.distinct as number) - top.length} more distinct values (--json lists every answer)`);
       }
-      if (stopped) out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left unanswered. Raise --max-usd and run again; answers already made are cached.`);
+      if (rest) out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left unanswered (about ${usd(rest.estimatedUsd)} more). Answers already made are cached.`);
       if (abstained) out.note(`${plural(abstained, what)} got no answer: the model abstained, or its answer did not fit the field (--json says why). No score is stored for them.`);
       if (removed) out.note(`Removed ${plural(removed, "earlier answer")} of ${plan.name} on ${removed === 1 ? "an item" : "items"} abstained this time.`);
+      if (rest) out.next("Answer the rest", rest.command);
       if (values.length) {
         out.print("");
         for (const st of steps) {
