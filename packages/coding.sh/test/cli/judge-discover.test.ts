@@ -6,15 +6,17 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import { parseArgs } from "../../src/cli/args.ts";
 import { discover, labelCap } from "../../src/cli/commands/judge-discover.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
 import * as reviewCmd from "../../src/cli/commands/review.ts";
+import { findCommand } from "../../src/cli/registry.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { LABEL_SYSTEM } from "../../src/judge/label.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
 import { runSql } from "../../src/query/sql.ts";
 import * as scoreCmd from "../../src/scores/cli.ts";
-import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
+import { mkSession, runCmd, sandbox, type Ran, type Sandbox } from "./_cmd.ts";
 
 const T0 = Date.parse("2026-11-01T10:00:00Z");
 
@@ -114,6 +116,8 @@ describe("judge discover", () => {
       ],
     );
     assert.equal(r.json.next.length, 1);
+    // No score config of the name, so one way to label.
+    assert.equal(r.json.choices, undefined);
     // The mock costs nothing, so the label run is estimated at nothing and capped at a cent, not at this run's --max-usd.
     assert.equal(r.json.labelEstimatedUsd, 0);
     assert.match(r.json.next[0], /judge label failure --where agent:claude-code --categories "?mock-1,mock-2,other"? --provider mock --max-usd 0\.01$/);
@@ -656,5 +660,162 @@ describe("judge discover --notes", () => {
     const r = await runCmd({ run: (c) => discover(c) }, sb, { action: "discover", positionals: ["failure"], flags: { where: "x", "dry-run": true, notes: "not a name" } });
     assert.equal(r.error?.reason, "invalid_argument");
     assert.match(r.error.message, /--notes takes the score name/);
+  });
+});
+
+describe("judge discover: a score config of the name with other categories", () => {
+  /** Runs a printed judge label or score step: its words, unquoted, parsed with the command's flags as the CLI parses them. */
+  async function runPrinted(cmd: string): Promise<Ran> {
+    const words = (cmd.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((w) => w.replace(/^(['"])(.*)\1$/, "$2"));
+    const at = words.findIndex((w) => w === "judge" || w === "score");
+    const [group, action] = [words[at]!, words[at + 1]!];
+    const specs = findCommand(group)!.actions!.find((a) => a.name === action)!.flags!;
+    const { flags, positionals } = parseArgs(words.slice(at + 2), specs);
+    const r = await runCmd(group === "judge" ? { run: (c) => label(c) } : scoreCmd, sb, { action, positionals, flags, json: true });
+    assert.equal(r.error, undefined, `${cmd}\n${String(r.error)}`);
+    assert.equal(r.code, 0, cmd);
+    return r;
+  }
+
+  async function categorical(categories: string, flags: Flags = {}): Promise<void> {
+    const r = await runCmd(scoreCmd, sb, { action: "config", positionals: ["failure"], flags: { type: "categorical", categories: [categories], ...flags }, json: true });
+    assert.equal(r.error, undefined, String(r.error));
+  }
+
+  // The mock notes s1, s3 and s4 (tool errors) as mock-1, s2 and s5 as mock-2.
+  const five = () => [oneTurn("s1", "a", 2), oneTurn("s2", "b"), oneTurn("s3", "c", 1), oneTurn("s4", "d", 4), oneTurn("s5", "e")];
+  const q = `["']?`;
+
+  test("prints two ways that each run: label with the config's categories, or widen it, label and move people's labels", async () => {
+    await seed(sb, five());
+    await categorical("wrong-tool,gave-up,looped,abstained", { description: "Why the run failed", id: "failure-v1" });
+    await scoreAdd(sb, "session:s1", "failure", "wrong-tool");
+    await scoreAdd(sb, "session:s2", "failure", "gave-up");
+    await scoreAdd(sb, "session:s3", "failure", "wrong-tool");
+
+    const r = await run(sb, undefined, { provider: "mock", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 0);
+    // One command to keep the config's categories, three to adopt the found ones.
+    assert.equal(r.json.next.length, 4);
+    const keep = r.json.next.slice(0, 1);
+    const adopt = r.json.next.slice(1);
+    assert.deepEqual(r.json.choices, { keep, adopt });
+    // Keep: the label command with the config's categories and the same flags.
+    assert.match(keep[0], new RegExp(`judge label failure --where agent:claude-code --categories ${q}wrong-tool,gave-up,looped${q} --provider mock --max-usd 0\\.01$`));
+    // Adopt: widen the config (its categories first, its description and id kept), label with the found ones,
+    // then move people's labels. looped holds none, so the recode leaves it out.
+    assert.match(adopt[0], new RegExp(`score config failure --type categorical --categories ${q}wrong-tool,gave-up,looped,abstained,mock-1,mock-2,other${q} --description ${q}Why the run failed${q} --id failure-v1$`));
+    assert.match(adopt[1], new RegExp(`judge label failure --where agent:claude-code --categories ${q}mock-1,mock-2,other${q} --provider mock --max-usd 0\\.01$`));
+    assert.match(adopt[2], new RegExp(`score recode failure --map ${q}wrong-tool=<CATEGORY>,gave-up=<CATEGORY>${q} --dry-run$`));
+
+    const text = await run(sb, undefined, { provider: "mock", "max-usd": 1 }, { json: false });
+    assert.equal(text.code, 0);
+    const cmds = (xs: string[]) => xs.map((x) => `  ${x}\n`).join("");
+    assert.ok(
+      text.stdout.includes(
+        "\nThe score config failure allows wrong-tool, gave-up, looped and abstained, not mock-1, mock-2 or other. Label all 5 sessions the query matches one of two ways (add --dry-run to check the cost first).\n" +
+          `Keep its categories, estimated $0.0000:\n${cmds(keep)}` +
+          "Or adopt the new ones, estimated $0.0000: add them to the config, which keeps every category it has, label with them, then move the 3 labels from people in wrong-tool and gave-up, with one of mock-1, mock-2 or other for each <CATEGORY>:\n" +
+          cmds(adopt),
+      ),
+      text.stdout,
+    );
+    assert.match(text.stderr, /pass the file as --categories-file in place of --categories when you adopt the new ones\./);
+
+    // Each printed command runs. Keep: the mock answers the first category.
+    const kept = await runPrinted(keep[0]);
+    assert.equal(kept.json.labelled, 5);
+    assert.equal(kept.json.counts["wrong-tool"], 5);
+    // Adopt: widening strands no label and keeps the config's description and id.
+    const widened = await runPrinted(adopt[0]);
+    assert.equal(widened.json.stranded, undefined);
+    assert.equal(widened.json.created, false);
+    assert.deepEqual(widened.json.config.categories, ["wrong-tool", "gave-up", "looped", "abstained", "mock-1", "mock-2", "other"]);
+    assert.equal(widened.json.config.id, "failure-v1");
+    assert.equal(widened.json.config.description, "Why the run failed");
+    const labelled = await runPrinted(adopt[1]);
+    assert.equal(labelled.json.labelled, 5);
+    assert.equal(labelled.json.counts["mock-1"], 5);
+    // The recode, with a category picked for the placeholder, moves people's three labels and no judge label.
+    const recoded = await runPrinted(adopt[2].replaceAll("<CATEGORY>", "mock-1"));
+    assert.equal(recoded.json.outcome, "planned");
+    assert.deepEqual(
+      recoded.json.moved.map((x: { from: string; to: string; count: number }) => [x.from, x.to, x.count]),
+      [
+        ["wrong-tool", "mock-1", 2],
+        ["gave-up", "mock-1", 1],
+      ],
+    );
+  });
+
+  test("a config with one category besides abstained: one way, which widens it and labels; no labels from people, so no recode", async () => {
+    await seed(sb, five());
+    await categorical("wrong-tool");
+    const r = await run(sb, undefined, { provider: "mock", "max-usd": 1 });
+    assert.equal(r.code, 0);
+    assert.equal(r.json.next.length, 2);
+    const adopt = r.json.next;
+    assert.deepEqual(r.json.choices, { adopt });
+    assert.match(adopt[0], new RegExp(`score config failure --type categorical --categories ${q}wrong-tool,mock-1,mock-2,other,abstained${q}$`));
+
+    const text = await run(sb, undefined, { provider: "mock", "max-usd": 1 }, { json: false });
+    assert.ok(
+      text.stdout.includes(
+        "\nThe score config failure allows wrong-tool, not mock-1, mock-2, other or abstained. Label all 5 sessions the query matches this way (add --dry-run to check the cost first).\n" +
+          `Adopt the new ones, estimated $0.0000: add them to the config, which keeps every category it has, then label with them:\n  ${adopt[0]}\n  ${adopt[1]}\n`,
+      ),
+      text.stdout,
+    );
+
+    assert.equal((await runPrinted(adopt[0])).json.stranded, undefined);
+    assert.equal((await runPrinted(adopt[1])).json.labelled, 5);
+  });
+
+  test("found categories the config allows: one runnable command, after adding abstained when the config lacks it", async () => {
+    await seed(sb, five());
+    await categorical("mock-1,mock-2,other,flaky");
+    const r = await run(sb, undefined, { provider: "mock", "max-usd": 1 });
+    assert.equal(r.code, 0);
+    assert.equal(r.json.choices, undefined);
+    assert.equal(r.json.next.length, 2);
+    assert.match(r.json.next[0], new RegExp(`score config failure --type categorical --categories ${q}mock-1,mock-2,other,flaky,abstained${q}$`));
+    assert.match(r.json.next[1], new RegExp(`judge label failure --where agent:claude-code --categories ${q}mock-1,mock-2,other${q} --provider mock --max-usd 0\\.01$`));
+    const text = await run(sb, undefined, { provider: "mock", "max-usd": 1 }, { json: false });
+    assert.ok(
+      text.stdout.includes(
+        "\nLabel all 5 sessions the query matches with these categories, estimated $0.0000 (add --dry-run to check the cost first); first add abstained, the value an answer off the list gets, to the score config failure:\n" +
+          `  ${r.json.next[0]}\n  ${r.json.next[1]}\n`,
+      ),
+      text.stdout,
+    );
+    assert.equal((await runPrinted(r.json.next[0])).json.stranded, undefined);
+    assert.equal((await runPrinted(r.json.next[1])).json.labelled, 5);
+
+    // With abstained in the config, the label command alone runs.
+    const again = await run(sb, undefined, { provider: "mock", "max-usd": 1 });
+    assert.equal(again.json.choices, undefined);
+    assert.equal(again.json.next.length, 1);
+    assert.equal((await runPrinted(again.json.next[0])).json.labelled, 5);
+  });
+
+  test("judge label's error names a score config command that keeps the config's categories, description and id", async () => {
+    await seed(sb, five());
+    await categorical("wrong-tool,gave-up,abstained", { description: "Why the run failed", id: "failure-v1" });
+    await scoreAdd(sb, "session:s1", "failure", "wrong-tool");
+    const labelCmd = { run: (c: Parameters<typeof label>[0]) => label(c) };
+    const flags = { where: "agent:claude-code", categories: ["mock-1", "mock-2"], provider: "mock", "max-usd": 1 };
+    const refused = await runCmd(labelCmd, sb, { action: "label", positionals: ["failure"], flags, json: true });
+    assert.equal(refused.error?.reason, "invalid_value");
+    assert.equal(refused.error.exitCode, 2);
+    assert.match(refused.error.message, /does not allow "mock-1", "mock-2"; its categories are wrong-tool, gave-up, abstained/);
+    assert.match(refused.error.next[1], new RegExp(`score config failure --type categorical --categories ${q}wrong-tool,gave-up,abstained,mock-1,mock-2${q} --description ${q}Why the run failed${q} --id failure-v1$`));
+    // It strands no label, and the same label command then runs.
+    const widened = await runPrinted(refused.error.next[1]);
+    assert.equal(widened.json.stranded, undefined);
+    assert.equal(widened.json.config.id, "failure-v1");
+    const labelled = await runCmd(labelCmd, sb, { action: "label", positionals: ["failure"], flags, json: true });
+    assert.equal(labelled.error, undefined, String(labelled.error));
+    assert.equal(labelled.json.labelled, 5);
   });
 });
