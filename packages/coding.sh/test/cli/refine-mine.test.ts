@@ -8,6 +8,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import type { EvalTask } from "../../src/core/types.ts";
 import { importTaskDir } from "../../src/eval/task.ts";
 import { putSession, sessionEvents } from "../helpers-decision.ts";
@@ -120,5 +121,72 @@ describe("refine mine", () => {
     const none = cli(bare, "refine", "mine", "--min-support", "2", "--repo", bare);
     assert.equal(none.status, 0, none.stdout + none.stderr);
     assert.match(none.stderr, /No pattern seen in 2\+ sessions over 2\+ days \(0 sessions since/);
+  });
+});
+
+describe("refine mine --limit", () => {
+  let lroot = "";
+  let lrepo = "";
+  let lenv: NodeJS.ProcessEnv = {};
+  const run = (...args: string[]) => {
+    const r = spawnSync(process.execPath, ["--no-warnings", CLI, ...args], { cwd: lrepo, env: lenv, encoding: "utf8", timeout: 120_000 });
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, lines: r.stderr.split(/\r?\n/).map((l) => l.trim()) };
+  };
+
+  before(async () => {
+    lroot = realpathSync(mkdtempSync(join(tmpdir(), "csh-refine-mine-limit-")));
+    const lhome = join(lroot, "home");
+    lrepo = join(lroot, "repo");
+    for (const d of [lhome, lrepo]) mkdirSync(d);
+    lenv = { PATH: process.env.PATH, HOME: lhome, USERPROFILE: lhome, CODING_SH_HOME: join(lhome, ".coding.sh"), XDG_CONFIG_HOME: join(lhome, ".config"), XDG_DATA_HOME: join(lhome, ".local", "share"), NO_COLOR: "1", CODING_SH_NO_UPDATE_CHECK: "1" };
+    assert.equal(spawnSync("git", ["init", "-q"], { cwd: lrepo, env: lenv }).status, 0);
+    const { openContext } = await import("../../src/core/context.ts");
+    const ctx = await openContext({ env: lenv, cwd: lrepo });
+    try {
+      // Three sessions over two days, each failing the same two ways: two patterns.
+      const t0 = Date.now() - 3 * DAY;
+      for (const [k, day] of [[0, 0], [1, 0], [2, 1]] as const) {
+        const sid = `limit-s${k}`;
+        await putSession(
+          ctx.index,
+          sessionEvents(sid, { cwd: lrepo, startedAt: t0 + day * DAY + k * 60_000 }, [
+            ["session.start", {}],
+            ["user.message", { text: "Fix the build." }],
+            ["tool.start", { tool: "Bash", toolUseId: `${sid}-a`, input: { command: "npx tsc --noEmit" } }],
+            ["tool.end", { tool: "Bash", toolUseId: `${sid}-a`, ok: false, output: `src/a.ts(${k + 4},2): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.` }],
+            ["tool.start", { tool: "Bash", toolUseId: `${sid}-b`, input: { command: "npm run build" } }],
+            ["tool.end", { tool: "Bash", toolUseId: `${sid}-b`, ok: false, output: `src/b.ts(${k + 9},1): error TS2304: Cannot find name 'widget'.` }],
+          ]),
+        );
+      }
+    } finally {
+      await ctx.close();
+    }
+  });
+  after(() => {
+    if (lroot) rmSync(lroot, { recursive: true, force: true });
+  });
+
+  it("says how many patterns --limit left out and names the rerun that shows them all", () => {
+    const r = run("refine", "mine", "--limit", "1");
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stderr, /1 of 2 patterns in 3 sessions since/);
+    assert.ok(r.lines.includes(cliCommand(lenv, ["refine", "mine", "--limit", "2"])), r.stderr);
+
+    // The short alias is replaced, not kept beside the new --limit.
+    const short = run("refine", "mine", "-n", "1");
+    assert.ok(short.lines.includes(cliCommand(lenv, ["refine", "mine", "--limit", "2"])), short.stderr);
+
+    const doc = JSON.parse(run("refine", "mine", "--limit", "1", "--json").stdout) as Mined & { supported: number };
+    assert.deepEqual([doc.findings.length, doc.supported], [1, 2]);
+  });
+
+  it("with every pattern shown, says no more than the count", () => {
+    const r = run("refine", "mine");
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    assert.match(r.stderr, /2 patterns in 3 sessions since/);
+    assert.doesNotMatch(r.stderr, / of 2 patterns|See all/);
+    const doc = JSON.parse(run("refine", "mine", "--json").stdout) as Mined & { supported: number };
+    assert.deepEqual([doc.findings.length, doc.supported], [2, 2]);
   });
 });
