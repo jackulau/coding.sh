@@ -84,6 +84,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `judge discover` names each category's examples by a short ref that opens the session, and prints the command that reads one: `coding.sh show <ref>`, with `--turn N` for a turn. `--json` adds `command` to each example. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#finding-categories-with-a-model))
 - **Evals.** `judge label --agreement-sample` names each item the two models disagree on by its session's short ref, and its turn number at `--grain turn`, and prints the `show` command that opens the first one. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#sending-unsure-labels-to-a-stronger-model))
 - **Evals.** When the judge is not trusted, the step `judge agreement` prints to read the items the judge and a person disagreed on stays in the `--where` scope, and at `--grain turn` it opens each example turn with `show --turn` instead of printing a SQL query. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
+- **Evals.** When the judge is trusted at `--grain turn`, the step `judge agreement` prints to read the largest category opens three of its turns with `show --turn`, within `--where`, instead of printing a SQL query over every judged turn. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 
 ### Fixed
 
