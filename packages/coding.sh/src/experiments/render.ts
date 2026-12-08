@@ -466,6 +466,7 @@ export function renderComparison(c: Comparison, opts: RenderOpts & { a?: Experim
   };
   if (c.kinds) out.push("", ...renderKinds(c.kinds, color));
   for (const [key, values] of Object.entries(c.labels ?? {})) out.push("", ...renderLabel(key, values, c.cluster, color));
+  if (c.labels && c.labelsChanged) out.push(paint(`${c.labelsChanged} ${c.labelsChanged === 1 ? "case has" : "cases have"} other labels in B than in A: split by B's`, "dim", color));
   if (opts.matrix && c.turnover.matrix) out.push("", ...renderMatrix(c.turnover, color));
   if (multi && c.turnover.lost.length) {
     const lost = new Set(c.turnover.lost);

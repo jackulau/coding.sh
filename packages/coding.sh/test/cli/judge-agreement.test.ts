@@ -17,7 +17,7 @@ import { findCommand } from "../../src/cli/registry.ts";
 import type { AgentEvent, IndexStore, Session } from "../../src/core/types.ts";
 import type { ChatProvider } from "../../src/judge/providers.ts";
 import * as score from "../../src/scores/cli.ts";
-import { addScore } from "../../src/scores/scores.ts";
+import { addScore, listScores } from "../../src/scores/scores.ts";
 import { registerIndexStore } from "../../src/store/factory.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -200,8 +200,8 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.equal(sj.json.verdict, "not-trusted");
     assert.deepEqual(sj.json.confused, [{ categories: ["feature", "question"], count: 4 }]);
     assert.match(sj.json.next[0], /sessions --where .?score\.kind@judge:question score\.kind@human:feature.?$/);
-    assert.match(sj.json.next[1], /judge label kind --where .?has:score\.kind@judge.? --categories-file categories\.json --max-usd 1$/);
-    assert.match(strict.stderr, /and label again\. Keep the category names of the kind score config, or add new ones to it with score config first\. Add --dry-run to see the count and the cost first:\n.*judge label kind --where /);
+    assert.match(sj.json.next[1], /judge label kind --where .?has:score\.kind@judge.? --categories .?bug,feature,question.? --max-usd 1$/);
+    assert.match(strict.stderr, /Then label again with the categories of the kind score config\. To sharpen their definitions, pass a categories file with --categories-file in place of --categories: judge discover --json writes one, or write one by hand\. Keep the category names of the kind score config, or add new ones to it with score config first\. Add --dry-run to see the count and the cost first:\n.*judge label kind --where /);
 
     // --where scopes both sides to the sessions it matches: the crash sessions are all bug.
     const scoped = await agreement(sb, ["kind"], { where: "title:crash" });
@@ -358,7 +358,7 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     const text = await agreement(sb, ["kind"], { "min-n": 10 }, false);
     assert.equal(text.code, 0);
     assert.ok(
-      text.stderr.includes(`The judge's labels of kind come from 2 versions: ${nov.judgeVersion} on 18 sessions, ${dec.judgeVersion} on 12 sessions (newest). Only the newest run's labels count toward the verdict. To count them all, label the rest again as the newest run did; to see how each version agrees, add --by version.`),
+      text.stderr.includes(`The judge's labels of kind come from 2 versions: ${nov.judgeVersion} on 18 sessions, ${dec.judgeVersion} on 12 sessions (newest). Only the newest run's labels count toward the verdict. A run with --examples leaves the items it shows the model out of the run on purpose, so they keep an older label; to see how each version agrees, add --by version.`),
       text.stderr,
     );
     assert.match(text.stdout, /^Agreement on kind, by session: 12 compared of 12 judged, 1 person$/m);
@@ -638,7 +638,7 @@ describe("judge agreement: a second check queue leaves out what a person labelle
   });
 });
 
-describe("judge agreement: the steps after not trusted run as printed", () => {
+describe("judge agreement: the printed steps run as printed", () => {
   /** A person's labels under `name`: on sessions, or on turns' prompt events. */
   async function humanLabels(name: string, target: "session" | "event", labels: readonly (readonly [string, string])[]): Promise<void> {
     const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
@@ -662,19 +662,30 @@ describe("judge agreement: the steps after not trusted run as printed", () => {
     return dir;
   }
 
+  /** A folder with nothing in it: a printed step needs no file of its own. */
+  function emptyDir(): string {
+    const dir = join(sb.root, "empty");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
   /**
    * Runs a printed step in this process, with `extra` after its words: the words as sh passes them
    * (each test sets SHELL, so the steps are printed for sh on every platform), parsed with the
    * command's flags as the CLI parses them. judge label runs in `cwd`, with the fake model.
    */
-  async function runPrinted(line: string, extra: string[] = [], cwd?: string) {
-    const [bin, cmd, ...args] = [...shellWords(line), ...extra];
-    assert.equal(bin, "coding.sh", line);
+  async function runPrinted(line: string | readonly string[], extra: string[] = [], cwd?: string) {
+    const [bin, cmd, ...args] = [...(typeof line === "string" ? shellWords(line) : line), ...extra];
+    assert.equal(bin, "coding.sh", String(line));
     if (cmd === "sql" || cmd === "sessions") {
       const { flags, positionals } = parseArgs(args, findCommand(cmd)!.flags!);
       return runCmd(cmd === "sql" ? sqlCmd : sessionsCmd, sb, { flags, positionals, json: true });
     }
-    assert.deepEqual([cmd, args[0]], ["judge", "label"], line);
+    if (cmd === "score") {
+      const { flags, positionals } = parseArgs(args.slice(1), findCommand("score")!.actions!.find((a) => a.name === args[0])!.flags!);
+      return runCmd(score, sb, { action: args[0]!, flags, positionals, json: true });
+    }
+    assert.deepEqual([cmd, args[0]], ["judge", "label"], String(line));
     const { flags, positionals } = parseArgs(args.slice(1), findCommand("judge")!.actions!.find((a) => a.name === "label")!.flags!);
     const r: { cwd?: string } = cwd ? { cwd } : {};
     return runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", flags, positionals, json: true, ...r });
@@ -698,7 +709,15 @@ describe("judge agreement: the steps after not trusted run as printed", () => {
     // po = 26/30, pe = (18*18 + 8*12)/900, kappa = 0.75: not trusted at 0.8.
     const all = await agreement(sb, ["kind"], { threshold: 0.8 });
     assert.equal(all.json.verdict, "not-trusted");
-    assert.deepEqual(shellWords(all.json.next[1]), ["coding.sh", "judge", "label", "kind", "--where", "has:score.kind@judge", "--categories-file", "categories.json", "--max-usd", "1"]);
+    assert.deepEqual(shellWords(all.json.next[1]), ["coding.sh", "judge", "label", "kind", "--where", "has:score.kind@judge", "--categories", "bug,feature,question", "--max-usd", "1"]);
+    const allText = await agreement(sb, ["kind"], { threshold: 0.8 }, false);
+    assert.match(allText.stderr, /Then label again with the categories of the kind score config. To sharpen their definitions, pass a categories file with --categories-file in place of --categories: judge discover --json writes one, or write one by hand./);
+    // As the label says: a categories file in place of --categories, in the config's category names.
+    const words = shellWords(all.json.next[1]);
+    words.splice(words.indexOf("--categories"), 2, "--categories-file", "categories.json");
+    const filed = await runPrinted(words, ["--dry-run"], workDir());
+    assert.equal(filed.error, undefined, String(filed.error));
+    assert.deepEqual([filed.json.dryRun, filed.json.matched], [true, 30]);
     const scoped = await agreement(sb, ["kind"], { threshold: 0.8, where: "agent:claude-code" });
     assert.equal(scoped.json.verdict, "not-trusted");
     assert.deepEqual(shellWords(scoped.json.next[1]).slice(4, 6), ["--where", "has:score.kind@judge agent:claude-code"]);
@@ -712,7 +731,7 @@ describe("judge agreement: the steps after not trusted run as printed", () => {
     assert.deepEqual([or.json.verdict, or.json.judged, or.json.n], ["not-trusted", 22, 22]);
     const [read, relabel] = or.json.next;
     assert.deepEqual(shellWords(relabel).slice(4, 6), ["--where", `has:score.kind@judge (${where})`]);
-    const dry = await runPrinted(relabel, ["--dry-run"], workDir());
+    const dry = await runPrinted(relabel, ["--dry-run"], emptyDir());
     assert.equal(dry.error, undefined, String(dry.error));
     assert.equal(dry.code, 0);
     assert.deepEqual([dry.json.dryRun, dry.json.grain, dry.json.matched], [true, "session", 22]);
@@ -721,7 +740,7 @@ describe("judge agreement: the steps after not trusted run as printed", () => {
     const limited = await agreement(sb, ["kind"], { where: `(${where}) limit:40` });
     assert.deepEqual([limited.json.verdict, limited.json.judged], ["not-trusted", 22]);
     assert.deepEqual(shellWords(limited.json.next[1]).slice(4, 6), ["--where", `has:score.kind@judge (${where}) limit:40`]);
-    const dryLimited = await runPrinted(limited.json.next[1], ["--dry-run"], workDir());
+    const dryLimited = await runPrinted(limited.json.next[1], ["--dry-run"], emptyDir());
     assert.equal(dryLimited.code, 0);
     assert.equal(dryLimited.json.matched, 22);
 
@@ -778,8 +797,8 @@ describe("judge agreement: the steps after not trusted run as printed", () => {
     assert.equal(picked.json.matched, 3);
 
     // The relabel step labels every judged turn again.
-    assert.deepEqual(shellWords(relabel), ["coding.sh", "judge", "label", "kind", "--where", "has:score.kind@judge", "--categories-file", "categories.json", "--grain", "turn", "--max-usd", "1"]);
-    const dry = await runPrinted(relabel, ["--dry-run"], workDir());
+    assert.deepEqual(shellWords(relabel), ["coding.sh", "judge", "label", "kind", "--where", "has:score.kind@judge", "--categories", "bug,feature,question", "--grain", "turn", "--max-usd", "1"]);
+    const dry = await runPrinted(relabel, ["--dry-run"], emptyDir());
     assert.equal(dry.error, undefined, String(dry.error));
     assert.equal(dry.code, 0);
     assert.deepEqual([dry.json.dryRun, dry.json.grain, dry.json.matched], [true, "turn", 16]);
@@ -813,10 +832,171 @@ describe("judge agreement: the steps after not trusted run as printed", () => {
     assert.equal(r.error, undefined, String(r.error));
     assert.deepEqual([r.json.verdict, r.json.judged], ["not-trusted", 16]);
     const relabel = r.json.next[1];
-    assert.deepEqual(shellWords(relabel), ["coding.sh", "judge", "label", "kind", "--where", "has:score.kind@judge", "--categories-file", "categories.json", "--grain", "turn", "--max-usd", "1"]);
+    assert.deepEqual(shellWords(relabel), ["coding.sh", "judge", "label", "kind", "--where", "has:score.kind@judge", "--categories", "bug,feature,question", "--grain", "turn", "--max-usd", "1"]);
     // The 16 judged turns, not the 24 turns of the sessions that hold them.
-    const dry = await runPrinted(relabel, ["--dry-run"], workDir());
+    const dry = await runPrinted(relabel, ["--dry-run"], emptyDir());
     assert.equal(dry.error, undefined, String(dry.error));
     assert.deepEqual([dry.json.dryRun, dry.json.grain, dry.json.matched], [true, "turn", 16]);
+  });
+
+  /** What a session of seedData is: the judge's label, and a person's in these tests. */
+  const kindOf = (id: string) => (id.startsWith("b") ? "bug" : id.startsWith("f") ? "feature" : "question");
+
+  /** The targets of the judge's labels under `name`, sorted. */
+  async function judgedIds(name: string, target: "session" | "event"): Promise<string[]> {
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      return [...new Set((await listScores(index, { name, source: "judge", target })).map((s) => s.targetId))].sort();
+    } finally {
+      await index.close();
+    }
+  }
+
+  test("a score config without abstained: the relabel step adds it first, and both steps run as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await judge(sb);
+    // A config made by hand after the run, without abstained: judge label refuses to label under it.
+    const made = await runCmd(score, sb, { action: "config", positionals: ["kind"], flags: { type: "categorical", categories: ["bug,feature,question"] } });
+    assert.equal(made.error, undefined, String(made.error));
+    await humanLabels("kind", "session", sessions.map((s) => [s.id, s.id.startsWith("b") ? "bug" : "feature"] as const));
+
+    const r = await agreement(sb, ["kind"], { threshold: 0.8 });
+    assert.equal(r.json.verdict, "not-trusted");
+    const [, first, relabel] = r.json.next;
+    assert.deepEqual(shellWords(first), ["coding.sh", "score", "config", "kind", "--type", "categorical", "--categories", "bug,feature,question,abstained"]);
+    assert.deepEqual(shellWords(relabel), ["coding.sh", "judge", "label", "kind", "--where", "has:score.kind@judge", "--categories", "bug,feature,question", "--max-usd", "1"]);
+    const text = await agreement(sb, ["kind"], { threshold: 0.8 }, false);
+    assert.match(text.stderr, /Then label again with the categories of the kind score config \(first add abstained to the score config: judge label needs it there\)\./);
+    const refused = await runPrinted(relabel, ["--dry-run"], emptyDir());
+    // Without the first step, judge label refuses.
+    assert.equal(refused.error?.reason, "invalid_value");
+    assert.match(refused.error.message, /does not allow "abstained"/);
+    const added = await runPrinted(first);
+    assert.equal(added.error, undefined, String(added.error));
+    const dry = await runPrinted(relabel, ["--dry-run"], emptyDir());
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.deepEqual([dry.code, dry.json.dryRun, dry.json.matched], [0, true, 30]);
+  });
+
+  test("values only people gave: the text says to add them to the categories only when the score config lacks them", async () => {
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    // The judge labels the 26 sessions that are not how-it-works ones: bug or feature, never question.
+    const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "-title:how", categories: ["bug", "feature", "question"], "max-usd": 1 }, json: true });
+    assert.equal(judged.error, undefined, String(judged.error));
+    assert.equal(judged.json.labelled, 26);
+    // To a person, three widget sessions are a question.
+    await humanLabels("kind", "session", sessions.filter((s) => !s.id.startsWith("q")).map((s) => [s.id, ["f01", "f02", "f03"].includes(s.id) ? "question" : kindOf(s.id)] as const));
+    const outside = "People gave values the judge never gave: question (3). They count as disagreements: ";
+
+    // No score config: question is in no categories yet.
+    const before = await agreement(sb, ["kind"], {}, false);
+    assert.ok(before.stdout.includes(`${outside}add them to the categories, or define them so the judge can pick them.`), before.stdout);
+    // The score config has question: the text says to pass it, not to add it.
+    await config();
+    const after = await agreement(sb, ["kind"], {}, false);
+    assert.ok(after.stdout.includes(`${outside}the kind score config has it already, so label again with it in --categories, defined so the judge can pick it.`), after.stdout);
+    assert.ok(!after.stdout.includes("add them to the categories"), after.stdout);
+  });
+
+  test("sessions: when a person labelled every judged session, the step labels more with the judge, and runs as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await config();
+    // The judge labels a seeded 15 of the 30 sessions, and a person labels all 15.
+    const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: ["bug", "feature", "question"], sample: 15, "max-usd": 1 }, json: true });
+    assert.equal(judged.error, undefined, String(judged.error));
+    const ids = await judgedIds("kind", "session");
+    assert.equal(ids.length, 15);
+    await humanLabels("kind", "session", ids.map((id) => [id, kindOf(id)] as const));
+
+    // The check's review queue would find no session to pick, so the step labels the 15 others with the judge.
+    const r = await agreement(sb, ["kind"]);
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.n], ["too-few", 15]);
+    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)), [["coding.sh", "judge", "label", "kind", "--where", "-has:score.kind@judge", "--categories", "bug,feature,question", "--dry-run"]]);
+    const dry = await runPrinted(r.json.next[0], [], emptyDir());
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.equal(dry.code, 0);
+    assert.deepEqual([dry.json.dryRun, dry.json.grain, dry.json.matched], [true, "session", 15]);
+    const text = await agreement(sb, ["kind"], {}, false);
+    assert.match(text.stderr, /A person labelled every session the judge put in a category\. Label more sessions with the judge first, with the categories of the kind score config\. This shows the count and the cost/);
+    assert.ok(!text.stderr.includes("review create"), text.stderr);
+
+    // A scope stays in the step, before the term that leaves out the judged sessions.
+    const scoped = await agreement(sb, ["kind"], { where: "agent:claude-code" });
+    assert.deepEqual(shellWords(scoped.json.next[0]).slice(4, 6), ["--where", "agent:claude-code -has:score.kind@judge"]);
+    const dryScoped = await runPrinted(scoped.json.next[0], [], emptyDir());
+    assert.deepEqual([dryScoped.code, dryScoped.json.matched], [0, 15]);
+  });
+
+  test("turns: when a person labelled every judged turn, the step labels the other turns with the judge, and runs as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    // 8 sessions of two turns: a crash (bug), then a widget (feature, t1 to t4) or the cache (question, t5 to t8).
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    const ev = (id: string, n: number, kind: AgentEvent["kind"], text: string): AgentEvent => ({ id: `${id}-e${n}`, v: 0, sessionId: id, ts: T0 + n * 1000, agent: "claude-code", kind, payload: { text } });
+    for (let i = 1; i <= 8; i++) {
+      const id = `t${i}`;
+      sessions.push(mkSession(id, T0 + i * 60_000));
+      events.push(ev(id, 1, "user.message", `fix the crash in module ${i}`), ev(id, 2, "assistant.message", "done"));
+      events.push(ev(id, 3, "user.message", i <= 4 ? `build a widget for page ${i}` : `how does the cache work in module ${i}`), ev(id, 4, "assistant.message", "done"));
+    }
+    await sb.seed(sessions, events);
+    await config();
+    // The judge labels a seeded 6 of the 16 turns, and a person labels those 6 as the judge did.
+    const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: ["bug", "feature", "question"], grain: "turn", sample: 6, "max-usd": 1 }, json: true });
+    assert.equal(judged.error, undefined, String(judged.error));
+    const ids = await judgedIds("kind", "event");
+    assert.equal(ids.length, 6);
+    await humanLabels("kind", "event", ids.map((id) => [id, id.endsWith("-e1") ? "bug" : Number(id.slice(1, id.indexOf("-"))) <= 4 ? "feature" : "question"] as const));
+
+    const r = await agreement(sb, ["kind"], { grain: "turn" });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.n], ["too-few", 6]);
+    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)), [["coding.sh", "judge", "label", "kind", "--where", "-has:score.kind@judge", "--categories", "bug,feature,question", "--grain", "turn", "--dry-run"]]);
+    // The 10 turns the judge did not label, the other turns of their sessions too.
+    const dry = await runPrinted(r.json.next[0], [], emptyDir());
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.deepEqual([dry.code, dry.json.dryRun, dry.json.grain, dry.json.matched], [0, true, "turn", 10]);
+  });
+
+  test("sessions: when the judge and a person labelled every session, the step says nothing is left and prints no command", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await judge(sb);
+    await config();
+    await humanLabels("kind", "session", sessions.map((s) => [s.id, kindOf(s.id)] as const));
+
+    const r = await agreement(sb, ["kind"], { "min-n": 100 });
+    assert.deepEqual([r.json.verdict, r.json.n], ["too-few", 30]);
+    assert.equal(r.json.next, undefined, "no command runs");
+    const text = await agreement(sb, ["kind"], { "min-n": 100 }, false);
+    assert.match(text.stderr, /A person labelled every session the judge put in a category, and the judge labelled every session: nothing is left to label\. Capture more sessions, then compare again\./);
+    assert.ok(!/judge label kind|review create/.test(text.stderr), text.stderr);
+    const scoped = await agreement(sb, ["kind"], { "min-n": 100, where: "title:crash" }, false);
+    assert.match(scoped.stderr, /and the judge labelled every session in the sessions "title:crash" matches: nothing is left to label\. Capture more sessions, or widen --where, then compare again\./);
+  });
+
+  test("a run with --examples after one without: the warning says the examples keep their older label on purpose", async () => {
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await config();
+    await humanLabels("kind", "session", sessions.map((s) => [s.id, kindOf(s.id)] as const));
+    await judge(sb);
+    // The same labels, with 2 of the person's shown to the model: a new version, without those 2.
+    const shown = await runCmd({ run: (c) => label(c, { provider: byPrompt, now: () => Date.now() + 60_000 }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: ["bug", "feature", "question"], examples: 2, "max-usd": 1 }, json: true });
+    assert.equal(shown.error, undefined, String(shown.error));
+
+    const r = await agreement(sb, ["kind"]);
+    assert.equal(r.json.versions.length, 2);
+    assert.deepEqual([r.json.judged, r.json.excluded], [28, { olderVersion: 2 }]);
+    const text = await agreement(sb, ["kind"], {}, false);
+    assert.match(text.stderr, /Only the newest run's labels count toward the verdict\. A run with --examples leaves the items it shows the model out of the run on purpose, so they keep an older label; to see how each version agrees, add --by version\./);
+    assert.ok(!text.stderr.includes("label the rest again"), text.stderr);
   });
 });

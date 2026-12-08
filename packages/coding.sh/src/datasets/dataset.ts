@@ -456,7 +456,12 @@ export function caseFromSession(session: Session, events: readonly AgentEvent[],
   const sorted = inOrder(events);
   const firstUser = sorted.find((e) => e.kind === "user.message" && eventText(e) !== undefined);
   if (!firstUser) throw new DatasetError(`session ${session.id} has no user message to use as input`);
-  return harvest(session, firstUser, lastReply(sorted), { opts, id: `s_${shortHash({ session: session.id, input: eventText(firstUser) })}`, what: `session ${session.id}` });
+  return harvest(session, firstUser, lastReply(sorted), { opts, id: sessionCaseId(session.id, eventText(firstUser)!), what: `session ${session.id}` });
+}
+
+/** The id caseFromSession gives a session's case: from the session and the case's input, the first prompt's text. */
+export function sessionCaseId(sessionId: string, input: string): string {
+  return `s_${shortHash({ session: sessionId, input })}`;
 }
 
 /** A turn of a session: its number, its opening prompt event, and the next turn's prompt event (the turn ends before it). */
