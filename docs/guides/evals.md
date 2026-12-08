@@ -3786,9 +3786,11 @@ its own.
 
 **Cost.** Before it runs, `--dry-run` prints the cases and an estimate: model calls, judge calls,
 input tokens and dollars. `--max-cost 2` refuses to start when the estimate is over $2, and stops
-the run if the spend passes it. A stopped or interrupted run keeps its finished trials, and
-`--resume` picks up the rest. Responses and verdicts are cached under the data directory, so a rerun
-with unchanged files makes no calls and costs nothing. Only an edited arm is asked again.
+the run if the spend passes it. When it refuses, it prints your command again with a `--limit` that
+$2 pays for at the estimate's average cost per case. A stopped or interrupted run keeps its
+finished trials, and `--resume` picks up the rest. Responses and verdicts are cached under the data
+directory, so a rerun with unchanged files makes no calls and costs nothing. Only an edited arm is
+asked again.
 `--no-cache` asks the model again anyway, and `--trials 3` asks each case three times.
 
 **Watch mode.** `coding.sh exp ab --watch` runs once, then reruns whenever B's files change and
