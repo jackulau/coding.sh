@@ -20,7 +20,7 @@ import { FileEvalStore } from "../../datasets/store.ts";
 import { parsePlace, TOTALS_SCAN_CAP, type Place } from "../../mcp/data.ts";
 import { findSessions } from "../../query/run.ts";
 import { liveApplies, readLedger, refineDir, type LedgerEntry } from "../../refine/ledger.ts";
-import { parseAge, parseSinceWhen, UsageError } from "../args.ts";
+import { parseSinceWhen, UsageError } from "../args.ts";
 import {
   agentScope,
   agentsFlag,
@@ -37,7 +37,7 @@ import {
   withContext,
 } from "../common.ts";
 import { noSessionsNext } from "../first-session.ts";
-import { cliCommand, widerSince } from "../next-steps.ts";
+import { cliCommand, evalInitSince, widerSince } from "../next-steps.ts";
 import { bytes, plural, usd, type Output, type Style } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { withRepo } from "./sessions.ts";
@@ -51,20 +51,6 @@ const STATUS_STYLE: Record<RefinementStatus, Style> = {
 };
 
 const pct = (x: number | null): string => (x === null ? "-" : `${(x * 100).toFixed(x > 0 && x < 0.1 ? 1 : 0)}%`);
-
-/**
- * The --since for the `eval init` step: eval init takes a duration only (parseAge), so a date,
- * today or yesterday becomes the days back to it, rounded up, and the suite reads at least the
- * window impact counted.
- */
-function evalInitSince(sinceRaw: string, since: number, now: number): string {
-  try {
-    parseAge(sinceRaw, "since");
-    return sinceRaw;
-  } catch {
-    return `${Math.ceil((now - since) / 86_400_000)}d`;
-  }
-}
 
 function readScopedLedgers(home: string, env: NodeJS.ProcessEnv, place: Place | undefined): LedgerEntry[] {
   const refineRoot = join(home, "refine");

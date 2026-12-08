@@ -516,6 +516,28 @@ describe("cli improve", () => {
     assert.equal(nextStep(none.stderr, "Look in every repo:"), cliCommand(w.env, ["improve", "--since", "1h", "--agent", "codex", "--headless", "--repo", "all"]));
   });
 
+  it("the eval init step keeps the --since and --repo given, and leaves --agent out", async () => {
+    const w = await world("scoped-eval", { afterFlagged: 2 });
+    const step = (args: string[]) => {
+      const r = cli(w, ["improve", ...args]);
+      assert.equal(r.status, 0, r.stderr);
+      return / Turn the flagged sessions it read into an eval you can rerun: (.+)$/m.exec(r.stderr)?.[1];
+    };
+    const scoped = step(["--since", "40d", "--agent", "claude-code"]);
+    assert.equal(scoped, cliCommand(w.env, ["eval", "init", "--sessions", "--since", "40d"]));
+    assert.doesNotMatch(scoped ?? "", /--agent/);
+    assert.equal(step(["--since", "40d", "--repo", "all"]), cliCommand(w.env, ["eval", "init", "--sessions", "--since", "40d", "--repo", "all"]));
+    // No flags given: improve and eval init both read 14 days of this repo.
+    assert.equal(step([]), cliCommand(w.env, ["eval", "init", "--sessions"]));
+    // A date (local midnight), which eval init does not take, becomes the days back to it, rounded up.
+    const d = new Date(Date.now() - 10 * 86_400_000);
+    const tenDaysBack = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const dated = step(["--since", tenDaysBack]) ?? "";
+    const days = Number(/^coding\.sh eval init --sessions --since (\d+)d$/.exec(dated)?.[1]);
+    // 11 days, give or take a daylight saving shift in between.
+    assert.ok(days >= 10 && days <= 12, dated);
+  });
+
   it("the printed improve fix fixes the issue ranked first under --agent and --headless, not the one ranked first without them", async () => {
     const w = await world("scoped-fix", { afterFlagged: 2 });
     // Headless Codex runs (codex exec) that retry a failing build: left out by default, and the only sessions under --agent codex --headless.

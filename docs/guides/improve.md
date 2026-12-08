@@ -35,7 +35,9 @@ Did your last changes help?
 ```
 
 Each issue has a count, a severity, the newest example and the commands for the next step.
-`coding.sh show <id>` opens the example session.
+`coding.sh show <id>` opens the example session. The last step, `coding.sh eval init --sessions`,
+turns the flagged sessions into an eval and keeps the `--since` and `--repo` you gave `improve`; a
+date in `--since` becomes the days back to it, since `eval init` takes a duration.
 
 `coding.sh sessions` ends with this step when it lists flagged sessions. It passes on your
 `--since`, `--agent` and `--repo`; `--where` and `--flag` have no `improve` equivalent.
