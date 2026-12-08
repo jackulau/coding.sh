@@ -45,7 +45,8 @@ import { autoIngest, num, readIngest, str, withContext } from "../common.ts";
 import { cliCommand } from "../next-steps.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
-import { findItems, itemOf, pickProvider, readItemsPlan, type ItemsPlan, type LabelDeps } from "./judge-label.ts";
+import { checkCommands, checkQueue, openQueue, type CheckPlan } from "./judge-agreement.ts";
+import { findItems, itemOf, oldestStart, pickProvider, readItemsPlan, statsStep, type ItemsPlan, type LabelDeps } from "./judge-label.ts";
 
 const OFFLINE = "Or try it offline with the mock provider (it answers yes, the low end of the range, or the text mock value): --provider mock";
 /** Most distinct text values the report lists. */
@@ -114,6 +115,22 @@ function summarize(type: FieldType, values: readonly FieldValue[]): Record<strin
 
 /** A number for the report: at most three decimals. */
 const short = (x: number) => String(Math.round(x * 1000) / 1000);
+
+/** How many items the check of a number field asks a person to score. */
+const NUMBER_CHECK_SAMPLE = 30;
+
+/**
+ * How far the judge's numbers named `name` are from people's, on the items both scored: how
+ * many (n), the mean absolute difference, and the mean signed one (judge minus people; above 0,
+ * the judge reads higher). An item can hold judge numbers from more than one writer (judge
+ * extract writes as "judge"; another tool may write its own): only the newest counts, as in
+ * `judge agreement`. Several people's numbers on one item count as their mean.
+ */
+export function numberGapSql(name: string): string {
+  const lit = `'${name.replace(/'/g, "''")}'`;
+  const judge = `SELECT target, target_id, value, row_number() OVER (PARTITION BY target, target_id ORDER BY ts DESC, id DESC) AS r FROM scores WHERE name = ${lit} AND source = 'judge' AND data_type = 'numeric'`;
+  return `SELECT count(*) AS n, round(avg(abs(j.value - h.value)), 3) AS mean_abs_diff, round(avg(j.value - h.value), 3) AS mean_diff FROM (${judge}) j JOIN (SELECT target, target_id, avg(value) AS value FROM scores WHERE name = ${lit} AND source = 'human' AND data_type = 'numeric' GROUP BY target, target_id) h ON h.target = j.target AND h.target_id = j.target_id WHERE j.r = 1`;
+}
 
 export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<number> {
   const { out, env } = c;
@@ -272,15 +289,45 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
     const abstained = answers.length - values.length;
     const summary = summarize(plan.type, values);
     const ref = printScoreRef({ name: plan.name, source: "judge" });
-    const steps: { label: string; command: string }[] = [];
+    const steps: { label: string; commands: string[] }[] = [];
     const withTurn = plan.grain === "turn" ? "with a turn " : "";
-    if (plan.type === "yes-no") steps.push({ label: `List the sessions ${withTurn}where ${plan.name} is yes:`, command: cliCommand(env, ["sessions", "--where", `${ref}:true`]) });
+    if (plan.type === "yes-no") steps.push({ label: `List the sessions ${withTurn}where ${plan.name} is yes:`, commands: [cliCommand(env, ["sessions", "--where", `${ref}:true`])] });
     else if (plan.type === "text") {
       const top = (summary.top as { value: string }[] | undefined)?.[0]?.value;
-      if (top !== undefined && top.length <= 80) steps.push({ label: `List the sessions ${withTurn}where ${plan.name} is ${JSON.stringify(top)}:`, command: cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")]) });
-    } else steps.push({ label: `List the sessions ${withTurn}that have ${plan.name}:`, command: cliCommand(env, ["sessions", "--where", `has:${ref}`]) });
-    steps.push({ label: `Sessions, failures and cost per value over the last 30 days:`, command: cliCommand(env, ["stats", "--by", `score:${plan.name}@judge`]) });
-    const next = steps.map((s) => s.command);
+      if (top !== undefined && top.length <= 80) steps.push({ label: `List the sessions ${withTurn}where ${plan.name} is ${JSON.stringify(top)}:`, commands: [cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")])] });
+    } else steps.push({ label: `List the sessions ${withTurn}that have ${plan.name}:`, commands: [cliCommand(env, ["sessions", "--where", `has:${ref}`])] });
+    // A yes/no or number field: a person answers a sample too, and the steps compare the two.
+    if (values.length && plan.type !== "text") {
+      // A check already under way (a review queue for this field with items left) goes on; otherwise a new one.
+      const open = await openQueue(ctx.index, plan.name, plan.grain);
+      const queue = await checkQueue(ctx.index, plan.name);
+      const check = `Check the answers against your own before you trust them: ${open !== undefined ? `answer the rest of the ${open} queue` : plan.type === "yes-no" ? "answer a sample by hand, the same number of each answer" : "score a sample by hand"}, then `;
+      if (plan.type === "yes-no") {
+        const checkPlan: CheckPlan = { name: plan.name, grain: plan.grain, categories: ["true", "false"], config: config !== undefined, queue, boolean: true };
+        if (open !== undefined) checkPlan.open = open;
+        steps.push({ label: `${check}compare:`, commands: checkCommands(env, checkPlan) });
+      } else {
+        const commands: string[] = [];
+        if (!config) {
+          const bounds: string[] = [];
+          if (plan.min !== undefined) bounds.push("--min", String(plan.min));
+          if (plan.max !== undefined) bounds.push("--max", String(plan.max));
+          commands.push(cliCommand(env, ["score", "config", plan.name, "--type", "numeric", ...bounds]));
+        }
+        if (open !== undefined) commands.push(cliCommand(env, ["review", "next", open]));
+        else {
+          const where = `has:${ref} -has:${printScoreRef({ name: plan.name, source: "human" })}`;
+          const turn = plan.grain === "turn" ? ["--grain", "turn"] : [];
+          commands.push(cliCommand(env, ["review", "create", queue, ...turn, "--where", where, "--config", plan.name, "--sample", String(NUMBER_CHECK_SAMPLE)]));
+          commands.push(cliCommand(env, ["review", "next", queue]));
+        }
+        commands.push(cliCommand(env, ["sql", numberGapSql(plan.name)]));
+        steps.push({ label: `${check}see how far the judge's numbers are from yours:`, commands });
+      }
+    }
+    const scored = new Set(answers.filter((a) => !a.abstained).map((a) => a.targetId));
+    steps.push(statsStep(env, plan, oldestStart(refs, scored), now(), "value"));
+    const next = steps.flatMap((st) => st.commands);
 
     if (out.json) {
       out.data({
@@ -325,7 +372,7 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
         out.print("");
         for (const st of steps) {
           out.print(st.label);
-          out.print(`  ${st.command}`);
+          for (const command of st.commands) out.print(`  ${command}`);
         }
       }
     }

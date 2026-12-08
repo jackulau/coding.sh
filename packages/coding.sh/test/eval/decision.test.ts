@@ -3,18 +3,21 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import type { AgentEvent } from "../../src/core/types.ts";
+import type { AgentEvent, Score } from "../../src/core/types.ts";
 import {
   buildDecisionDataset,
   decisionCaseId,
   DONE_WHILE_FAILING,
   freezePrefix,
+  labelAnchor,
   loadAnchor,
+  parseLabel,
   recordedAction,
   UNCHANGED_RETRY,
   UNVERIFIED_CLAIM,
 } from "../../src/eval/decision.ts";
 import { prefixProblems, type FrozenPrefix } from "../../src/experiments/continuation.ts";
+import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { MemBlobs, MemIndex } from "../helpers-eval.ts";
 import { claimSession, failingSession, putSession, retrySession, sessionEvents } from "../helpers-decision.ts";
 
@@ -228,5 +231,82 @@ describe("buildDecisionDataset", () => {
     const bad = join(dir, "bad.mjs");
     writeFileSync(bad, `export default { id: "nope", version: 1, frame: "claim", behavior: "x", rubric: "r" };\n`);
     await assert.rejects(loadAnchor(bad), /no find\(sorted\) function/);
+  });
+});
+
+describe("labelled turns", () => {
+  const SECRET = "sk-ant-api03-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV0123456789";
+  const label = (id: string, target: Score["target"], targetId: string, value: string, extra: Partial<Score> = {}): Score => ({
+    id,
+    target,
+    targetId,
+    sessionId: target === "session" ? targetId : targetId.replace(/-\d+$/, ""),
+    name: "outcome",
+    dataType: "categorical",
+    value,
+    source: "human",
+    by: "ana",
+    ts: T0 + 1_000_000,
+    ...extra,
+  });
+
+  it("parses a label as --where reads a score clause", () => {
+    assert.deepEqual([parseLabel("outcome:stuck").text, parseLabel("outcome:stuck").source], ["outcome:stuck", undefined]);
+    assert.equal(parseLabel("score.outcome@human:stuck").source, "human");
+    assert.throws(() => parseLabel("outcome"), /name the category: outcome:<category>/);
+    assert.throws(() => parseLabel("outcome:stuck has:error"), /a label is <name>\[@<source>\]:<category>/);
+  });
+
+  it("cuts before the first action of each turn labelled the category; its rubric names the category and quotes the redacted comment", async () => {
+    const index = new MemoryIndexStore();
+    for (const [id, at] of [["l1", 0], ["l2", 60_000], ["l3", 120_000]] as const) await putSession(index, claimSession(id, { cwd: CWD, startedAt: T0 + at }));
+    await index.putScore(label("sc1", "event", "l1-1", "stuck", { comment: `kept   asking\nfor the key ${SECRET}` }));
+    await index.putScore(label("sc2", "event", "l2-1", "fine"));
+    await index.putScore(label("sc3", "session", "l3", "stuck"));
+    const turns = await labelAnchor(index, parseLabel("outcome:stuck"));
+    assert.equal(turns.turns, 1);
+    assert.deepEqual(turns.sessionIds, ["l1"]);
+    assert.deepEqual(turns.sessionOnly, ["l3"]);
+    assert.deepEqual(turns.values, ["fine", "stuck"]);
+    assert.equal(turns.anchor.frame, "action");
+    // A turn labelled another category and a whole-session label give no cut.
+    assert.deepEqual(turns.anchor.find(claimSession("l2", { cwd: CWD, startedAt: T0 })), []);
+    assert.deepEqual(turns.anchor.find(claimSession("l3", { cwd: CWD, startedAt: T0 })), []);
+
+    const r = await buildDecisionDataset({ index, blobs: new MemBlobs(), anchors: [turns.anchor], sessionIds: turns.sessionIds });
+    assert.equal(r.dataset.cases.length, 1);
+    const c = r.dataset.cases[0]!;
+    assert.equal(c.id, decisionCaseId(turns.anchor, "l1", "l1-2"));
+    assert.deepEqual(c.metadata?.evidence, ["l1-1", "l1-2"]);
+    const rubric = String(c.expected);
+    assert.match(rubric, /labelled outcome: "stuck" by a person\. Treat "stuck" as the problem to avoid/);
+    assert.match(rubric, /The person who labelled it wrote: "kept asking for the key /);
+    assert.ok(!rubric.includes(SECRET.slice(14)), "the comment is redacted");
+    const input = c.input as FrozenPrefix;
+    assert.equal(input.messages.at(-1)?.role, "user");
+    assert.deepEqual(prefixProblems(input), []);
+  });
+
+  it("reads each turn's newest label, and the source when the label names one", async () => {
+    const index = new MemoryIndexStore();
+    await putSession(index, claimSession("n1", { cwd: CWD, startedAt: T0 }));
+    await index.putScore(label("old", "event", "n1-1", "stuck"));
+    await index.putScore(label("new", "event", "n1-1", "fine", { ts: T0 + 2_000_000 }));
+    await index.putScore(label("jdg", "event", "n1-1", "stuck", { source: "judge", by: "judge" }));
+    assert.equal((await labelAnchor(index, parseLabel("outcome@human:stuck"))).turns, 0);
+    const judged = await labelAnchor(index, parseLabel("outcome:stuck"));
+    assert.equal(judged.turns, 1);
+    assert.match(judged.anchor.find(claimSession("n1", { cwd: CWD, startedAt: T0 }))[0]!.rubric!, /"stuck" by the judge/);
+  });
+
+  it("scans the given sessions whatever their age", async () => {
+    const index = new MemoryIndexStore();
+    await putSession(index, claimSession("aged", { cwd: CWD, startedAt: T0 - 86400_000 * 400 }));
+    await index.putScore(label("a1", "event", "aged-1", "stuck"));
+    const turns = await labelAnchor(index, parseLabel("outcome:stuck"));
+    const r = await buildDecisionDataset({ index, blobs: new MemBlobs(), anchors: [turns.anchor], sessionIds: turns.sessionIds, scan: 0 });
+    assert.deepEqual(r.dataset.cases.map((x) => x.sourceSessionId), ["aged"]);
+    const narrowed = await buildDecisionDataset({ index, blobs: new MemBlobs(), anchors: [turns.anchor], sessionIds: turns.sessionIds, since: T0 - 86400_000 });
+    assert.equal(narrowed.dataset.cases.length, 0);
   });
 });
