@@ -5,13 +5,16 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import { UsageError } from "../../src/cli/args.ts";
+import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { byModelSql, label } from "../../src/cli/commands/judge-label.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
-import { LABEL_CONFIDENCE_SYSTEM, LABEL_SYSTEM } from "../../src/judge/label.ts";
+import { examplesSystem, LABEL_CONFIDENCE_SYSTEM, LABEL_SYSTEM } from "../../src/judge/label.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
 import { findSessions } from "../../src/query/run.ts";
 import { runSql } from "../../src/query/sql.ts";
 import { parseWhere } from "../../src/query/where.ts";
+import { addScore, addScoreConfig } from "../../src/scores/scores.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
 
@@ -754,5 +757,287 @@ describe("judge label --escalate-to", () => {
       else assert.ok(res.error, JSON.stringify(flags));
       assert.match(res.error.message, message);
     }
+  });
+});
+
+describe("judge label --examples", () => {
+  /** What a person labelled kind: h1 to h3 a bug, h4 and h5 a feature, h6 a question. */
+  const PEOPLE: Record<string, string> = { h1: "bug", h2: "bug", h3: "bug", h4: "feature", h5: "feature", h6: "question" };
+  const HOUR = 3_600_000;
+
+  interface ByHand {
+    target: "session" | "event";
+    targetId: string;
+    value: string;
+    comment?: string;
+    by?: string;
+  }
+
+  async function byHand(labels: readonly ByHand[]): Promise<void> {
+    const index = await SqliteIndexStore.open(dbPath(sb));
+    try {
+      for (const l of labels) {
+        const input: Record<string, string> = { target: l.target, targetId: l.targetId, name: "kind", dataType: "categorical", value: l.value };
+        if (l.comment) input.comment = l.comment;
+        await addScore(index, input, { by: l.by ?? "ana", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+  }
+
+  /** The sessions in PEOPLE with their labels and a comment on each, `extra` sessions, and u1 to u4 on model-b with no label. */
+  async function seedLabelled(extra: readonly string[] = []): Promise<void> {
+    const items = [...[...Object.keys(PEOPLE), ...extra].map((id) => oneTurn(id, `prompt of ${id}`)), ...["u1", "u2", "u3", "u4"].map((id) => oneTurn(id, `prompt of ${id}`, { model: "model-b" }))];
+    await sb.seed(
+      items.map((x) => x.session),
+      items.flatMap((x) => x.events),
+    );
+    await byHand(Object.entries(PEOPLE).map(([id, value]) => ({ target: "session", targetId: id, value, comment: `why ${id} is a ${value}` })));
+  }
+
+  function runAt(provider: ChatProvider, flags: Record<string, string | number | boolean | string[]>, at: number) {
+    return runCmd({ run: (c) => label(c, { provider, now: () => at }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), ...flags }, json: true });
+  }
+
+  function textRun(flags: Record<string, string | number | boolean | string[]>) {
+    return runCmd({ run: (c) => label(c, { provider: fake() }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), ...flags } });
+  }
+
+  const agreement = () => runCmd(judgeCmd, sb, { action: "agreement", positionals: ["kind"], flags: { "min-n": 1 }, json: true });
+
+  async function judged(): Promise<string[]> {
+    return (await sql(sb, "SELECT target_id FROM scores WHERE name = 'kind' AND source = 'judge' ORDER BY target_id")).map((row) => String(row[0]));
+  }
+
+  test("every prompt shows people's labels and comments inside the examples tags, and the examples are not labelled", async () => {
+    await seedLabelled();
+    const model = fake();
+    const r = await run(sb, model, { "max-usd": 1, examples: 3 });
+    assert.equal(r.error, undefined, String(r.error));
+    const ex = r.json.examples;
+    assert.deepEqual([ex.asked, ex.shown, ex.available, ex.leftOut, ex.seed], [3, 3, 6, 3, 0]);
+    // One from each category: each has at least one.
+    assert.deepEqual(
+      ex.items.map((x: { value: string }) => x.value),
+      ["bug", "feature", "question"],
+    );
+    for (const x of ex.items) assert.deepEqual([x.target, x.sessionId, PEOPLE[x.targetId]], ["session", x.targetId, x.value]);
+    const shown: string[] = ex.items.map((x: { targetId: string }) => x.targetId);
+
+    assert.equal(r.json.matched, 10);
+    assert.equal(r.json.labelled, 7);
+    assert.equal(model.reqs.length, 7);
+    for (const req of model.reqs) {
+      assert.equal(req.system, examplesSystem(LABEL_SYSTEM));
+      const open = req.user.indexOf("<examples>");
+      const close = req.user.indexOf("</examples>");
+      assert.ok(open > 0 && close > open, req.user);
+      for (const id of shown) {
+        const at = req.user.indexOf(`<input>\nprompt of ${id}\n</input>`);
+        assert.ok(at > open && at < close, `${id} is shown inside the tags`);
+        assert.ok(req.user.includes(`The person's label: ${PEOPLE[id]}\nThe person's comment: why ${id} is a ${PEOPLE[id]}\n</example>`), req.user);
+        assert.ok(!req.user.slice(close).includes(`prompt of ${id}`), `${id} is not the item`);
+      }
+      assert.ok(req.user.slice(close).startsWith("</examples>\n\nThe session to label:\n\nThe material is one session.\n\n<input>\nprompt of "), req.user);
+    }
+    const rest = [...Object.keys(PEOPLE), "u1", "u2", "u3", "u4"].filter((id) => !shown.includes(id)).sort();
+    assert.deepEqual(await judged(), rest);
+
+    // judge agreement compares the three labelled items that were not examples; the examples have no judge label.
+    const a = await agreement();
+    assert.equal(a.error, undefined, String(a.error));
+    assert.deepEqual([a.json.judged, a.json.n, a.json.excluded], [7, 3, { noJudge: 3 }]);
+
+    // The text report says what the model sees and how many items were left out.
+    const text = await textRun({ "dry-run": true, examples: 3 });
+    assert.equal(text.error, undefined, String(text.error));
+    assert.match(text.stderr, /The model sees 3 examples people labelled \(bug 1, feature 1, question 1\) with each session\. 3 of the 10 sessions --where matches are examples, left out of the run\./);
+  });
+
+  test("an older judge label on an example does not count in judge agreement", async () => {
+    await seedLabelled();
+    const first = await runAt(fake(), { "max-usd": 1 }, T0 + HOUR);
+    assert.equal(first.json.labelled, 10);
+    const second = await runAt(fake(), { "max-usd": 1, examples: 3 }, T0 + 2 * HOUR);
+    assert.equal(second.error, undefined, String(second.error));
+    assert.equal(second.json.labelled, 7);
+    assert.notEqual(second.json.judgeVersion, first.json.judgeVersion);
+    // Every item the run could label has the new label: there is nothing to label again.
+    assert.equal(second.json.olderVersion, undefined);
+    const shown: string[] = second.json.examples.items.map((x: { targetId: string }) => x.targetId);
+    const rows = await sql(sb, "SELECT target_id, judge_version FROM scores WHERE name = 'kind' AND source = 'judge' ORDER BY target_id");
+    assert.equal(rows.length, 10);
+    for (const [id, version] of rows) assert.equal(version, shown.includes(String(id)) ? first.json.judgeVersion : second.json.judgeVersion, String(id));
+
+    // The examples' labels are from the older run: judge agreement leaves them out.
+    const a = await agreement();
+    assert.equal(a.error, undefined, String(a.error));
+    assert.deepEqual([a.json.judged, a.json.n, a.json.excluded], [7, 3, { olderVersion: 3 }]);
+  });
+
+  test("the same seed picks the same examples and version, other picks another version, and --sample picks from the rest", async () => {
+    await seedLabelled();
+    const dry = (flags: Record<string, string | number | boolean>) => run(sb, fake(), { "dry-run": true, ...flags });
+    const plain = await dry({});
+    const byPick = new Map<string, string>();
+    for (const seed of [0, 1, 2, 3, 4, 5]) {
+      const r = await dry({ examples: 2, seed });
+      assert.equal(r.error, undefined, String(r.error));
+      const again = await dry({ examples: 2, seed });
+      assert.deepEqual(again.json.examples, r.json.examples);
+      assert.equal(again.json.judgeVersion, r.json.judgeVersion);
+      assert.notEqual(r.json.judgeVersion, plain.json.judgeVersion);
+      const ids = r.json.examples.items.map((x: { targetId: string }) => x.targetId).join(",");
+      assert.equal(byPick.get(ids) ?? r.json.judgeVersion, r.json.judgeVersion, "the same picks, the same version");
+      byPick.set(ids, r.json.judgeVersion);
+    }
+    assert.ok(byPick.size > 1, "the seeds pick different examples");
+    assert.equal(new Set(byPick.values()).size, byPick.size, "other picks, another version");
+
+    // --sample draws from the 8 sessions that are not examples.
+    const sampled = await textRun({ "dry-run": true, examples: 2, sample: 3, seed: 1 });
+    assert.equal(sampled.error, undefined, String(sampled.error));
+    assert.match(sampled.stdout, /^3 sessions to label as kind \(a seeded sample of 8, seed 1\)/m);
+    // With all six people's labels shown, a sample of 4 is the four sessions nobody labelled.
+    const rest = await run(sb, fake(), { "max-usd": 1, examples: 6, sample: 4 });
+    assert.equal(rest.error, undefined, String(rest.error));
+    assert.deepEqual(await judged(), ["u1", "u2", "u3", "u4"]);
+  });
+
+  test("picks are spread across the categories; ties, abstentions and values off the list are no examples", async () => {
+    await seedLabelled(["h7", "h8", "h9"]);
+    await byHand([
+      { target: "session", targetId: "h7", value: "bug", by: "ana" },
+      { target: "session", targetId: "h7", value: "feature", by: "bo" },
+      { target: "session", targetId: "h8", value: "abstained" },
+      { target: "session", targetId: "h9", value: "chore" },
+    ]);
+    const counts = (r: { json?: { examples: { items: { value: string }[] } } }) => Object.fromEntries(CATS.split(",").map((k) => [k, r.json!.examples.items.filter((x) => x.value === k).length]));
+    const five = await run(sb, fake(), { "dry-run": true, examples: 5 });
+    assert.equal(five.error, undefined, String(five.error));
+    assert.deepEqual(counts(five), { bug: 2, feature: 2, question: 1 });
+    assert.equal(five.json.examples.available, 6);
+
+    // Asked for more than people labelled: the model sees all six, and the run says so.
+    const eight = await run(sb, fake(), { "dry-run": true, examples: 8 });
+    assert.deepEqual([eight.json.examples.asked, eight.json.examples.shown], [8, 6]);
+    assert.deepEqual(counts(eight), { bug: 3, feature: 2, question: 1 });
+    const text = await textRun({ "dry-run": true, examples: 8 });
+    assert.match(text.stderr, /--examples 8: only 6 sessions have a person's kind label in one of the categories, so the model sees 6/);
+  });
+
+  test("with no person's label it exits 2 and names the steps that make them; over 20 is a usage error", async () => {
+    const items = [oneTurn("s1", "fix the crash"), oneTurn("s2", "add a page")];
+    await sb.seed(
+      items.map((x) => x.session),
+      items.flatMap((x) => x.events),
+    );
+    // A person's label off the list is no example either.
+    await byHand([{ target: "session", targetId: "s1", value: "chore" }]);
+    const model = fake();
+    const none = await run(sb, model, { "max-usd": 1, examples: 2 });
+    assert.equal(none.error?.reason, "not_found");
+    assert.equal(none.error.exitCode, 2);
+    assert.match(none.error.message, /no session has a person's kind label in bug, feature, question/);
+    // An error prints one step: the line names them all, and --json's data has every command.
+    assert.deepEqual(none.error.next, ["Label some sessions by hand, then run this again: add the score config kind, then create the review queue kind-check, then label its sessions with review next kind-check. The first step:", none.error.data.steps[0]]);
+    const steps: string[] = none.error.data.steps;
+    assert.equal(steps.length, 3);
+    assert.match(steps[0]!, /score config kind --type categorical --categories .?bug,feature,question,abstained.?$/);
+    assert.match(steps[1]!, /review create kind-check --where .?agent:claude-code.? --config kind --sample \d+$/);
+    assert.match(steps[2]!, /review next kind-check$/);
+    assert.equal(model.reqs.length, 0);
+    assert.deepEqual(await judged(), []);
+
+    // With the config in place, the first step is the queue.
+    const index = await SqliteIndexStore.open(dbPath(sb));
+    try {
+      await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "feature", "question", "abstained"] }, T0);
+    } finally {
+      await index.close();
+    }
+    const configured = await run(sb, model, { "max-usd": 1, examples: 2 });
+    assert.equal(configured.error?.next[0], "Label some sessions by hand, then run this again: create the review queue kind-check, then label its sessions with review next kind-check. The first step:");
+    assert.match(configured.error.next[1], /review create kind-check --where .?agent:claude-code.? --config kind --sample \d+$/);
+
+    // Once the judge has labelled, the steps are the check judge label prints: a queue stratified by its label.
+    await run(sb, fake(), { "max-usd": 1 });
+    const after = await run(sb, model, { "max-usd": 1, examples: 2 });
+    assert.equal(after.error?.exitCode, 2);
+    assert.deepEqual(after.error.data.steps.length, 2);
+    assert.match(after.error.next[1], /review create kind-check --where (['"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample \d+ --stratify kind$/);
+    assert.match(after.error.data.steps[1], /review next kind-check$/);
+    assert.equal(model.reqs.length, 0);
+
+    const tooMany = await run(sb, model, { "max-usd": 1, examples: 21 });
+    assert.ok(tooMany.error instanceof UsageError, String(tooMany.error));
+    assert.match(tooMany.error.message, /--examples is at most 20, got 21/);
+    const zero = await run(sb, model, { "max-usd": 1, examples: 0 });
+    assert.ok(zero.error instanceof UsageError, String(zero.error));
+    assert.match(zero.error.message, /--examples must be a whole number from 1/);
+  });
+
+  test("the dry-run estimate and the --max-usd check count the examples in every call", async () => {
+    await seedLabelled();
+    // The scope is the four sessions nobody labelled: the examples come from outside it.
+    const scope = { where: "model:model-b" };
+    const plain = await run(sb, fake(), { ...scope, "dry-run": true });
+    const shown = await run(sb, fake(), { ...scope, "dry-run": true, examples: 6 });
+    assert.equal(shown.error, undefined, String(shown.error));
+    assert.deepEqual([plain.json.calls, shown.json.calls, shown.json.examples.shown, shown.json.examples.leftOut], [4, 4, 6, 0]);
+    // Each call's estimate counts its reply too, which the examples do not change.
+    assert.ok(shown.json.estimatedUsd > plain.json.estimatedUsd * 1.2, `${shown.json.estimatedUsd} vs ${plain.json.estimatedUsd}`);
+
+    // A cap just above what the run without examples spent stops the run with them before its last call.
+    const fits = fake();
+    const plainRun = await run(sb, fits, { ...scope, "max-usd": 1 });
+    assert.deepEqual([fits.reqs.length, plainRun.json.stopped], [4, false]);
+    const cap = plainRun.json.spentUsd * 1.01;
+    const model = fake();
+    const capped = await run(sb, model, { ...scope, "max-usd": cap, examples: 6 });
+    assert.equal(capped.error, undefined, String(capped.error));
+    assert.equal(capped.json.stopped, true);
+    assert.ok(model.reqs.length < 4, String(model.reqs.length));
+    assert.ok(capped.json.spentUsd <= cap, `${capped.json.spentUsd} vs ${cap}`);
+  });
+
+  test("--grain turn shows turns people labelled on their prompt events", async () => {
+    const two = (id: string) => ({
+      session: mkSession(id, T0, { model: "model-a" }),
+      events: [ev(id, 1, "user.message", { text: `first prompt of ${id}` }), ev(id, 2, "assistant.message", { text: "done" }), ev(id, 3, "user.message", { text: `second prompt of ${id}` }), ev(id, 4, "assistant.message", { text: "done again" })],
+    });
+    const items = ["t1", "t2", "t3"].map(two);
+    await sb.seed(
+      items.map((x) => x.session),
+      items.flatMap((x) => x.events),
+    );
+    await byHand([
+      { target: "event", targetId: "t1-e3", value: "bug", comment: "the second turn fixed a crash" },
+      { target: "event", targetId: "t2-e1", value: "feature", comment: "asked for a page" },
+      // A label on a whole session is no turn's label: it is not an example at --grain turn.
+      { target: "session", targetId: "t3", value: "question", comment: "a whole session" },
+    ]);
+    const model = fake();
+    const r = await run(sb, model, { "max-usd": 1, grain: "turn", examples: 3 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual(
+      r.json.examples.items.map((x: Record<string, string>) => [x.target, x.targetId, x.sessionId, x.value]),
+      [
+        ["event", "t1-e3", "t1", "bug"],
+        ["event", "t2-e1", "t2", "feature"],
+      ],
+    );
+    assert.deepEqual([r.json.examples.shown, r.json.examples.leftOut], [2, 2]);
+    assert.equal(model.reqs.length, 4);
+    for (const req of model.reqs) {
+      const close = req.user.indexOf("</examples>");
+      const turn2 = req.user.indexOf("The material is one turn 2 of a session.\n<input>\nsecond prompt of t1\n</input>\n<output>\ndone again\n</output>");
+      const turn1 = req.user.indexOf("The material is one turn 1 of a session.\n<input>\nfirst prompt of t2\n</input>\n<output>\ndone\n</output>");
+      assert.ok(turn2 > 0 && turn2 < close && turn1 > 0 && turn1 < close, req.user);
+      assert.ok(req.user.includes("The person's label: bug\nThe person's comment: the second turn fixed a crash\n</example>"));
+      assert.doesNotMatch(req.user, /a whole session/);
+    }
+    assert.deepEqual(await judged(), ["t1-e1", "t2-e3", "t3-e1", "t3-e3"]);
   });
 });

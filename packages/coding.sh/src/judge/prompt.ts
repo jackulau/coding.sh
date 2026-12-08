@@ -83,7 +83,8 @@ export interface RenderLimits {
   maxTraceChars?: number;
 }
 
-function clip(s: string, max: number): string {
+/** `s` cut to `max` characters, keeping the start and the end and saying how many were left out. */
+export function clip(s: string, max: number): string {
   if (s.length <= max) return s;
   const head = Math.floor(max * 0.7);
   const tail = max - head;
