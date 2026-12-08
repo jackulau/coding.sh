@@ -2116,8 +2116,8 @@ Confused most (the judge said, a person said):
   Read the sessions the judge called question and a person called feature:
     coding.sh sessions --where 'score.task-type@judge:question score.task-type@human:feature'
 
-  Then sharpen the definitions in a categories file (judge discover --json writes one) and label again:
-    coding.sh judge label task-type --where '<QUERY>' --categories-file categories.json --max-usd 1
+  Then sharpen the definitions in a categories file (judge discover --json writes one) and label again. Keep the category names of the task-type score config, or add new ones to it with score config first. Add --dry-run to see the count and the cost first:
+    coding.sh judge label task-type --where has:score.task-type@judge --categories-file categories.json --max-usd 1
 ```
 
 How to read it:
@@ -2152,9 +2152,13 @@ The verdict uses the same thresholds as `judge calibrate`:
 The command exits 0 only when the label is trusted, so a script can gate on it.
 
 When the label is not trusted, the report names the pairs of categories confused most, either way
-round, and the sessions behind the top pair. Read a few. Two categories the person can't tell apart
-either should be one. Otherwise write a one-line definition of each in a categories file, label
-again with `--categories-file`, and compare again; the rerun replaces the judge's labels.
+round, and how to list the items behind the top pair: `sessions --where` for sessions, a `sql`
+query for turns. Read a few. Two categories the person can't tell apart either should be one.
+Otherwise write a one-line definition of each in a categories file, label again with
+`--categories-file`, and compare again; the rerun replaces the judge's labels. The file keeps the
+score config's category names, since `judge label` refuses one the config lacks. The printed
+`judge label` keeps the comparison's `--where`. On turns it labels every turn of each session with
+a judged turn, so add `--dry-run` to see the count first.
 
 Some labels are left out, and the report says which:
 

@@ -16,12 +16,12 @@
 // dropped a category keeps the labels in it), it warns and names each value with its counts.
 import type { Context } from "../../core/context.ts";
 import { shortener } from "../../core/session-ref.ts";
-import type { IndexStore, SessionFilter } from "../../core/types.ts";
-import { agreement, readLabels, weakCategories, weakCategoryText, type AgreementBy, type AgreementOptions, type AgreementReport, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
+import type { IndexStore, ScoreSource, SessionFilter } from "../../core/types.ts";
+import { agreement, readLabels, weakCategories, weakCategoryText, type AgreementBy, type AgreementOptions, type AgreementReport, type ConfusionPair, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
 import { ABSTAINED } from "../../judge/label.ts";
 import { findSessions } from "../../query/run.ts";
 import { resolveWhereRefs } from "../../query/refs.ts";
-import { parseWhere, printScoreRef, scopesSubagents, scoreClauseText } from "../../query/where.ts";
+import { andQuery, parseWhere, printScoreRef, printWhere, scopesSubagents, scoreClauseText, type Query } from "../../query/where.ts";
 import { QUEUE_NAME_RE, queueConfigs } from "../../scores/review.ts";
 import { hasScores, listScoreConfigs, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
@@ -145,7 +145,7 @@ export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv,
   const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
   const open = await openQueue(index, name, grain);
   if (open !== undefined) plan.open = open;
-  const next = nextSteps(env, report, plan);
+  const next = nextSteps(env, report, plan, where !== undefined ? parseWhere(where, { now: req.now ?? Date.now() }) : undefined);
   // Labels from more than one run: the report on each version shows which one drifted.
   if (report.versions && !req.by) {
     const args = ["judge", "agreement", name, "--by", "version"];
@@ -232,15 +232,17 @@ async function sessionsMatching(index: IndexStore, where: string, now: number): 
   return new Set((await findSessions(index, q, findOpts)).sessions.map((s) => s.id));
 }
 
-/** What to do after the report: when κ is low, read the confused items and sharpen or merge categories; with too few, label more. */
-function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan): NextStep[] {
+/**
+ * What to do after the report: when κ is low, read the items behind the top confusion, then
+ * sharpen or merge categories and label again; with too few, label more. `scope` is the
+ * comparison's --where, parsed. Every step runs as printed.
+ */
+function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, scope: Query | undefined): NextStep[] {
   const steps: NextStep[] = [];
   if (r.verdict === "not-trusted") {
     const top = r.confusions[0];
-    if (top && r.grain === "session") {
-      steps.push({ label: `Read the sessions the judge called ${top.judge} and a person called ${top.human}:`, commands: [cliCommand(env, ["sessions", "--where", `${scoreClauseText(r.name, top.judge, "judge")} ${scoreClauseText(r.name, top.human, "human")}`])] });
-    }
-    steps.push({ label: "Then sharpen the definitions in a categories file (judge discover --json writes one) and label again:", commands: [`${cliCommand(env, ["judge", "label", r.name])} --where '<QUERY>' --categories-file categories.json${r.grain === "turn" ? " --grain turn" : ""} --max-usd 1`] });
+    if (top) steps.push(confusedStep(env, r, top));
+    steps.push(relabelStep(env, r, plan, scope));
   } else if (r.verdict === "too-few" || r.verdict === "undefined") {
     const items = r.grain === "session" ? "sessions" : "turns";
     const label =
@@ -254,6 +256,44 @@ function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan):
     steps.push({ label, commands: checkCommands(env, plan) });
   }
   return steps;
+}
+
+/** Read the items the judge called one category and a person another: the sessions by query, or the turns by SQL (a turn's labels are on its prompt event). */
+function confusedStep(env: NodeJS.ProcessEnv, r: AgreementReport, top: ConfusionPair): NextStep {
+  if (r.grain === "turn") return { label: `Read the turns the judge called ${top.judge} and a person called ${top.human}:`, commands: [cliCommand(env, ["sql", confusedTurnsSql(r.name, top.judge, top.human)])] };
+  return { label: `Read the sessions the judge called ${top.judge} and a person called ${top.human}:`, commands: [cliCommand(env, ["sessions", "--where", `${scoreClauseText(r.name, top.judge, "judge")} ${scoreClauseText(r.name, top.human, "human")}`])] };
+}
+
+/**
+ * The turns whose prompt event has a judge label `judge` and a person's label `human` under
+ * `name`, as one SELECT on the turns view. It returns prompt_event_id, so saved with sql --save
+ * it picks those turns as sql:<name> in judge label --grain turn or review create --grain turn.
+ */
+function confusedTurnsSql(name: string, judge: string, human: string): string {
+  const lit = (s: string) => `'${s.replace(/'/g, "''")}'`;
+  const labelled = (source: ScoreSource, value: string) => `prompt_event_id IN (SELECT target_id FROM scores WHERE target = 'event' AND name = ${lit(name)} AND source = ${lit(source)} AND string_value = ${lit(value)})`;
+  return `SELECT session_id, turn, prompt_event_id, prompt FROM turns WHERE ${labelled("judge", judge)} AND ${labelled("human", human)} ORDER BY session_id, turn`;
+}
+
+/**
+ * Label again with sharper definitions, on the items the judge labelled in the comparison's
+ * scope: has:score.<name>@judge AND-joined to the scope as parsed (andQuery), so an OR or a
+ * negation in it keeps its meaning. The scope's sort: and limit: stay: judge label then takes the
+ * first N judged sessions in that order, which hold every judged session the comparison read.
+ *
+ * At turn grain judge label reads the has: term per session (only a top-level sql:<name> picks
+ * turns), so the command labels every turn of each session with a judged turn: the same turns
+ * when the first run labelled whole sessions, more when it labelled a --sample. The label says to
+ * check the count with --dry-run first.
+ */
+function relabelStep(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, scope: Query | undefined): NextStep {
+  const judged = parseWhere(`has:${printScoreRef({ name: r.name, source: "judge" })}`).root!;
+  const where = printWhere(andQuery({ ...scope, root: judged }, scope?.root));
+  const args = ["judge", "label", r.name, "--where", where, "--categories-file", "categories.json"];
+  if (r.grain === "turn") args.push("--grain", "turn");
+  args.push("--max-usd", "1");
+  const names = plan.config ? ` Keep the category names of the ${r.name} score config, or add new ones to it with score config first.` : "";
+  return { label: `Then sharpen the definitions in a categories file (judge discover --json writes one) and label again.${names} Add --dry-run to see the count and the cost first:`, commands: [cliCommand(env, args)] };
 }
 
 /** --by: one row for each judge version or month, oldest first. */
