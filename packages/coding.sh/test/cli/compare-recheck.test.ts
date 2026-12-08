@@ -105,10 +105,19 @@ describe("compare item gate recheck command", () => {
   it("drops task picking, resume, reuse and the report-only flags", () => {
     const typed = parse(["base", "candidate", "--sample", "4", "--seed", "9", "--sequential", "--carry", "~/.claude/projects", "--dry-run", "--resume", "--failing", "exp_01", "--failing-mode", "majority", "--promote", "--gamma", "0.8"]);
     assert.deepEqual(recheckArgs(typed.flags, ["base", "candidate"], ["t1"], 2), ["compare", "base", "candidate", "--task", "t1", "--k", "2"]);
-    const picked = parse(["base", "candidate", "--pick", "3", "--pick-by", "irt", "--budget", "20", "--cost-per-run", "0.5"]);
+    const picked = parse(["base", "candidate", "--pick", "3", "--pick-by", "irt", "--cost-per-run", "0.5"]);
     assert.deepEqual(recheckArgs(picked.flags, ["base", "candidate"], ["t1"], 2), ["compare", "base", "candidate", "--task", "t1", "--k", "2"]);
     const stored = parse(["--experiment", "exp_01ABCDEFGHJK", "--retry-errors"]);
     assert.deepEqual(recheckArgs(stored.flags, ["base", "candidate"], ["t1"], 2), ["compare", "base", "candidate", "--task", "t1", "--k", "2"]);
+  });
+
+  it("keeps the spend cap --budget set as --max-cost, and an explicit --max-cost over it", () => {
+    const budget = parse(["base", "candidate", "--budget", "20", "--cost-per-run", "0.5"]);
+    const argv = recheckArgs(budget.flags, ["base", "candidate"], ["t1"], 2);
+    assert.deepEqual(argv, ["compare", "base", "candidate", "--max-cost", "20", "--task", "t1", "--k", "2"]);
+    assert.equal(parse(argv.slice(1)).flags["max-cost"], 20);
+    const both = parse(["base", "candidate", "--budget", "20", "--max-cost", "5"]);
+    assert.deepEqual(recheckArgs(both.flags, ["base", "candidate"], ["t1"], 2), ["compare", "base", "candidate", "--max-cost", "5", "--task", "t1", "--k", "2"]);
   });
 
   it("prints a bare --gateway when no gateway was named", () => {

@@ -502,6 +502,7 @@ async function bundleRef(ctx: Context, b: HarnessBundle): Promise<string> {
  * The flags an item gate recheck keeps, in the order it prints them: those that change how a
  * trial runs or is judged. It drops task picking (--task, --tag, --failing, --sample, --pick,
  * --budget), --experiment, --resume, --reuse, --dry-run, --yes, --sequential and the report flags.
+ * --budget is also the spend cap when --max-cost is not given, so it stays as --max-cost.
  */
 const RECHECK_FLAGS = ["gateway", "trial-timeout", "retries", "stop-after-infra", "concurrency", "max-cost", "otel", "isolation", "repair", "repair-signal", "false-alarm", "seed", "repair-verdict", "item-gate"] as const;
 
@@ -512,7 +513,7 @@ const RECHECK_FLAGS = ["gateway", "trial-timeout", "retries", "stop-after-infra"
 export function recheckArgs(flags: Readonly<Record<string, FlagValue>>, armArgs: readonly string[], ids: readonly string[], k: number): string[] {
   const kept: string[] = [];
   for (const name of RECHECK_FLAGS) {
-    const v = flags[name];
+    const v = name === "max-cost" ? (flags["max-cost"] ?? flags.budget) : flags[name];
     // --seed needs --sample or --false-alarm, and the recheck drops --sample.
     if (name === "seed" && flags["false-alarm"] === undefined) continue;
     if (v === true) kept.push(`--${name}`);
