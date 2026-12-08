@@ -733,15 +733,15 @@ describe("judge agreement: the printed steps run as printed", () => {
    * Runs a printed step in this process, with `extra` after its words: the words as sh passes them
    * (each test sets SHELL, so the steps are printed for sh on every platform), parsed with the
    * command's flags as the CLI parses them. judge label runs in `cwd`, with the fake model; exp ab
-   * runs in `cwd` too.
+   * runs in `cwd` too. With `json` false, sql, sessions and show print text.
    */
-  async function runPrinted(line: string | readonly string[], extra: string[] = [], cwd?: string) {
+  async function runPrinted(line: string | readonly string[], extra: string[] = [], cwd?: string, json = true) {
     const [bin, cmd, ...args] = [...(typeof line === "string" ? shellWords(line) : line), ...extra];
     assert.equal(bin, "coding.sh", String(line));
     const at: { cwd?: string } = cwd ? { cwd } : {};
     if (cmd === "sql" || cmd === "sessions" || cmd === "show") {
       const { flags, positionals } = parseArgs(args, findCommand(cmd)!.flags!);
-      return runCmd(cmd === "sql" ? sqlCmd : cmd === "sessions" ? sessionsCmd : showCmd, sb, { flags, positionals, json: true });
+      return runCmd(cmd === "sql" ? sqlCmd : cmd === "sessions" ? sessionsCmd : showCmd, sb, { flags, positionals, json });
     }
     if (cmd === "exp") {
       const { flags, positionals } = parseArgs(args.slice(1), findCommand(cmd)!.actions!.find((a) => a.name === args[0])!.flags ?? []);
@@ -1274,49 +1274,84 @@ describe("judge agreement: the printed steps run as printed", () => {
     ]);
   });
 
-  test("trusted, turns: SQL counts and reads the turns, the dataset and the label take --grain turn, and each runs as printed", async () => {
-    sb.env.SHELL = "/bin/sh";
-    // 8 sessions of three turns: a crash (bug), a widget (feature, t1 to t4) or the cache
-    // (question, t5 to t8), then thanks. The judge labels the first two turns of each (16).
+  /**
+   * 8 sessions of three turns, t1 to t8: a crash (bug), a widget (feature, t1 to t4) or the cache
+   * (question, t5 to t8), then thanks. With `others`, that many more, o1 on, whose second turn is a
+   * widget, in repo b, and t1 to t8 in repo a.
+   */
+  function threeTurns(others = 0): { sessions: Session[]; events: AgentEvent[] } {
     const sessions: Session[] = [];
     const events: AgentEvent[] = [];
     const ev = (id: string, n: number, kind: AgentEvent["kind"], text: string): AgentEvent => ({ id: `${id}-e${n}`, v: 0, sessionId: id, ts: T0 + n * 1000, agent: "claude-code", kind, payload: { text } });
-    for (let i = 1; i <= 8; i++) {
-      const id = `t${i}`;
-      sessions.push(mkSession(id, T0 + i * 60_000));
+    const repo = (name: string) => (others ? { repo: { root: `/work/${name}`, head: "" } as Session["repo"] } : {});
+    const add = (id: string, i: number, second: string, inRepo: string) => {
+      sessions.push(mkSession(id, T0 + sessions.length * 60_000, repo(inRepo)));
       events.push(ev(id, 1, "user.message", `fix the crash in module ${i}`), ev(id, 2, "assistant.message", "done"));
-      events.push(ev(id, 3, "user.message", i <= 4 ? `build a widget for page ${i}` : `how does the cache work in module ${i}`), ev(id, 4, "assistant.message", "done"));
+      events.push(ev(id, 3, "user.message", second), ev(id, 4, "assistant.message", "done"));
       events.push(ev(id, 5, "user.message", `thanks, that is all ${i}`), ev(id, 6, "assistant.message", "done"));
-    }
-    await sb.seed(sessions, events);
+    };
+    for (let i = 1; i <= 8; i++) add(`t${i}`, i, i <= 4 ? `build a widget for page ${i}` : `how does the cache work in module ${i}`, "a");
+    for (let i = 1; i <= others; i++) add(`o${i}`, 8 + i, `build a widget for page ${8 + i}`, "b");
+    return { sessions, events };
+  }
+
+  /** The judge labels the first two turns of each session as kind, as a saved query picks them. */
+  async function judgeEarlyTurns(): Promise<void> {
     const saved = await runCmd(sqlCmd, sb, { flags: { save: "early" }, positionals: ["SELECT session_id, turn, prompt_event_id FROM turns WHERE turn <= 2"] });
     assert.equal(saved.error, undefined, String(saved.error));
     const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "sql:early", categories: ["bug", "feature", "question"], grain: "turn", "max-usd": 1 }, json: true });
     assert.equal(judged.error, undefined, String(judged.error));
+  }
+
+  /** A person's labels of the first two turns of t1 to t8, the same as the judge's. */
+  const earlyTurnLabels = (sessions: readonly Session[]) => sessions.filter((s) => s.id.startsWith("t")).flatMap((s, i) => [[`${s.id}-e1`, "bug"], [`${s.id}-e3`, i < 4 ? "feature" : "question"]] as const);
+
+  test("trusted, turns: SQL counts the turns, show --turn opens 3 of the largest category, the dataset and the label take --grain turn, and each runs as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    // The judge labels the first two turns of each session (16): 8 bug turns, 4 feature, 4 question.
+    const { sessions, events } = threeTurns();
+    await sb.seed(sessions, events);
+    await judgeEarlyTurns();
     await config();
     // A person agrees with the judge on every judged turn.
-    await humanLabels("kind", "event", sessions.flatMap((s, i) => [[`${s.id}-e1`, "bug"], [`${s.id}-e3`, i < 4 ? "feature" : "question"]] as const));
+    await humanLabels("kind", "event", earlyTurnLabels(sessions));
 
     const r = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10 });
     assert.equal(r.error, undefined, String(r.error));
     assert.deepEqual([r.json.verdict, r.json.grain, r.json.n, r.json.kappa], ["trusted", "turn", 16, 1]);
     // 16 checks with no misses: the CI's lower bound is about 0.67, so no review step.
     assert.ok(r.json.kappaCI.lo >= 0.6, JSON.stringify(r.json.kappaCI));
-    assert.equal(r.json.next.length, 5, r.json.next.join("\n"));
+    // Five steps: the count, the read (a show command for each of 3 turns), the dataset, exp ab and the label.
+    assert.equal(r.json.next.length, 7, r.json.next.join("\n"));
     const words = r.json.next.map((x: string) => shellWords(x));
     assert.deepEqual(words[0].slice(0, 2), ["coding.sh", "sql"]);
-    assert.deepEqual(words[1].slice(0, 2), ["coding.sh", "sql"]);
-    assert.deepEqual(words[2], ["coding.sh", "dataset", "add", "kind-bug", "--where", "score.kind@judge:bug", "--grain", "turn", "--sample", "50", "--dry-run"]);
-    assert.deepEqual(words[3], ["coding.sh", "exp", "ab", "--label", "kind@judge:bug", "--dry-run"]);
-    assert.deepEqual(words[4], ["coding.sh", "judge", "label", "kind", "--where", "-has:score.kind@judge", "--categories", "bug,feature,question", "--grain", "turn", "--dry-run"]);
-    const [count, read, add, ab, rest] = r.json.next;
+    // 3 of the 8 bug turns, each the first turn of its session, in session order.
+    const shows: string[] = r.json.next.slice(1, 4);
+    const ids: string[] = words.slice(1, 4).map((w: string[]) => w[2]!);
+    for (const [i, w] of words.slice(1, 4).entries()) assert.deepEqual(w, ["coding.sh", "show", ids[i], "--turn", "1"]);
+    assert.deepEqual(ids, [...new Set(ids)].sort());
+    assert.ok(ids.every((id: string) => /^t[1-8]$/.test(id)), ids.join(" "));
+    assert.deepEqual(words[4], ["coding.sh", "dataset", "add", "kind-bug", "--where", "score.kind@judge:bug", "--grain", "turn", "--sample", "50", "--dry-run"]);
+    assert.deepEqual(words[5], ["coding.sh", "exp", "ab", "--label", "kind@judge:bug", "--dry-run"]);
+    assert.deepEqual(words[6], ["coding.sh", "judge", "label", "kind", "--where", "-has:score.kind@judge", "--categories", "bug,feature,question", "--grain", "turn", "--dry-run"]);
+    const [count, , , , add, ab, rest] = r.json.next;
+    const readText = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10 }, false);
+    assert.match(readText.stderr, new RegExp(`\\n {2}Read 3 of the 8 turns the judge called bug, the largest category:\\n${shows.map((x) => ` {4}${literal(x)}\\n`).join("")}`));
 
     const counted = await runPrinted(count);
     assert.equal(counted.error, undefined, String(counted.error));
     assert.deepEqual(counted.json.rows, [{ category: "bug", turns: 8 }, { category: "feature", turns: 4 }, { category: "question", turns: 4 }]);
-    const rows = await runPrinted(read);
-    assert.equal(rows.error, undefined, String(rows.error));
-    assert.deepEqual(rows.json.rows.map((x: { prompt_event_id: string }) => x.prompt_event_id), sessions.map((s) => `${s.id}-e1`));
+    // Each printed command opens that session's first turn, the crash, of its three.
+    for (const [i, cmd] of shows.entries()) {
+      const shown = await runPrinted(cmd);
+      assert.equal(shown.error, undefined, String(shown.error));
+      assert.deepEqual([shown.json.session.id, shown.json.turn], [ids[i], 1]);
+      assert.deepEqual(shown.json.events.map((e: { id: string }) => e.id), [`${ids[i]}-e1`, `${ids[i]}-e2`]);
+      assert.match(shown.json.events[0].payload.text, /^fix the crash/);
+      const shownText = await runPrinted(cmd, [], undefined, false);
+      assert.equal(shownText.error, undefined, String(shownText.error));
+      assert.match(shownText.stdout, /Turn 1 of 3/);
+    }
     const dry = await runPrinted(add);
     assert.equal(dry.error, undefined, String(dry.error));
     assert.deepEqual([dry.code, dry.json.outcome, dry.json.where.grain, dry.json.dataset.cases], [0, "dry-run", "turn", 8]);
@@ -1354,17 +1389,49 @@ describe("judge agreement: the printed steps run as printed", () => {
       await new Promise((done) => model.close(done));
     }
 
-    // In a scope, the dataset and label steps keep to it; the SQL ones and exp ab say they read every judged turn.
+    // In a scope, the read, dataset and label steps keep to it; the SQL count and exp ab say they read every judged turn.
     const text = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10, where: "agent:claude-code" }, false);
     assert.match(text.stderr, /Count the turns in each of the judge's categories \(every judged turn: sql takes no --where\):/);
-    assert.match(text.stderr, /Read the turns the judge called bug, the largest category \(every judged turn: sql takes no --where\):/);
+    assert.match(text.stderr, /Read 3 of the 8 turns the judge called bug, the largest category in the sessions "agent:claude-code" matches:/);
     assert.match(text.stderr, /Edit AGENTS\.md or another instructions file, a rule or a skill, then replay the turns the judge called bug \(every one, in any repo: exp ab takes no --where\) with and without the edit\. This shows the decision points and the cost; without --dry-run it runs them:/);
     const scoped = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10, where: "agent:claude-code" });
-    assert.deepEqual(shellWords(scoped.json.next[2]).slice(4, 6), ["--where", "score.kind@judge:bug agent:claude-code"]);
-    assert.deepEqual(shellWords(scoped.json.next[3]), ["coding.sh", "exp", "ab", "--label", "kind@judge:bug", "--dry-run"]);
-    assert.deepEqual(shellWords(scoped.json.next[4]).slice(4, 6), ["--where", "agent:claude-code -has:score.kind@judge"]);
+    assert.deepEqual(scoped.json.next.slice(1, 4), shows);
+    assert.deepEqual(shellWords(scoped.json.next[4]).slice(4, 6), ["--where", "score.kind@judge:bug agent:claude-code"]);
+    assert.deepEqual(shellWords(scoped.json.next[5]), ["coding.sh", "exp", "ab", "--label", "kind@judge:bug", "--dry-run"]);
+    assert.deepEqual(shellWords(scoped.json.next[6]).slice(4, 6), ["--where", "agent:claude-code -has:score.kind@judge"]);
     const unscoped = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10 }, false);
     assert.match(unscoped.stderr, /then replay the turns the judge called bug, in any repo, with and without the edit\./);
+  });
+
+  test("trusted, turns, in a scope: the read step opens turns of the largest category in the scope only, and says so", async () => {
+    sb.env.SHELL = "/bin/sh";
+    // t1 to t8 in repo a and o1 to o8 in repo b. The judge labels the first two turns of each: 8
+    // bug turns in each repo. A person agrees on every judged turn in repo a.
+    const { sessions, events } = threeTurns(8);
+    await sb.seed(sessions, events);
+    await judgeEarlyTurns();
+    await config();
+    await humanLabels("kind", "event", earlyTurnLabels(sessions));
+
+    const r = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10, where: "repo:a" });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.judged, r.json.n], ["trusted", 16, 16]);
+    const shows: string[] = r.json.next.filter((x: string) => shellWords(x)[1] === "show");
+    assert.equal(shows.length, 3, r.json.next.join("\n"));
+    const text = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10, where: "repo:a" }, false);
+    assert.match(text.stderr, new RegExp(`\\n {2}Read 3 of the 8 turns the judge called bug, the largest category in the sessions "repo:a" matches:\\n${shows.map((x) => ` {4}${literal(x)}\\n`).join("")}`));
+    // Each opens a bug turn of a session in repo a.
+    for (const cmd of shows) {
+      const shown = await runPrinted(cmd);
+      assert.equal(shown.error, undefined, String(shown.error));
+      assert.equal(shown.json.session.repo, "/work/a", cmd);
+      assert.equal(shown.json.turn, 1);
+      assert.match(shown.json.events[0].payload.text, /^fix the crash/);
+    }
+
+    // Without --where, the step picks from the 16 bug turns of both repos.
+    const all = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10 }, false);
+    assert.match(all.stderr, /\n {2}Read 3 of the 16 turns the judge called bug, the largest category:\n/);
   });
 
   test("trusted, yes/no turn labels: no exp ab step, which judges a turn on avoiding a category", async () => {
@@ -1393,11 +1460,18 @@ describe("judge agreement: the printed steps run as printed", () => {
     const r = await agreement(sb, ["ran-tests"], { grain: "turn", "min-n": 10 });
     assert.equal(r.error, undefined, String(r.error));
     assert.deepEqual([r.json.verdict, r.json.grain, r.json.n], ["trusted", "turn", 16]);
-    // Count, read and the dataset of the true turns; the label step has no command for yes/no labels.
-    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)[1]), ["sql", "sql", "dataset"], r.json.next.join("\n"));
-    assert.deepEqual(shellWords(r.json.next[2]).slice(3, 6), ["ran-tests-true", "--where", "score.ran-tests@judge:true"]);
+    // Count, read 3 of the true turns and make them a dataset; the label step has no command for yes/no labels.
+    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)[1]), ["sql", "show", "show", "show", "dataset"], r.json.next.join("\n"));
+    assert.deepEqual(shellWords(r.json.next[4]).slice(3, 6), ["ran-tests-true", "--where", "score.ran-tests@judge:true"]);
     const text = await agreement(sb, ["ran-tests"], { grain: "turn", "min-n": 10 }, false);
+    assert.match(text.stderr, /Read 3 of the 10 turns the judge called true, the largest category:/);
     assert.ok(!/exp ab|replay the turns/.test(text.stderr), text.stderr);
+    // Each opens a turn the judge called true: one of the first 10 sessions.
+    for (const cmd of r.json.next.slice(1, 4)) {
+      const shown = await runPrinted(cmd);
+      assert.equal(shown.error, undefined, String(shown.error));
+      assert.match(shown.json.session.id, /^y(0\d|10)$/, cmd);
+    }
   });
 
   test("too few, in a scope: the check's queue picks only in it, the comparison keeps it, the config takes every category, and each step runs as printed", async () => {
