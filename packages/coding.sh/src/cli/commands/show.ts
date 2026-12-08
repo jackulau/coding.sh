@@ -18,7 +18,7 @@ import { isAgentPromptMark } from "../../core/waiting.ts";
 import { pageTree, subagentsOf, type TreeNode } from "../../core/tree.ts";
 import { checkpointRunsText, weightsEventText, weightsSummaryText } from "../../core/weights.ts";
 import { keptOf, mapWhole, wholeText, withWholePayload } from "../../core/whole-payload.ts";
-import type { AgentEvent, Session } from "../../core/types.ts";
+import type { AgentEvent, ScoreSource, Session } from "../../core/types.ts";
 import type { CheckpointRun } from "../../experiments/checkpoints.ts";
 import type { DurableStats, Usage, WaitKind } from "../../schema/index.ts";
 import { positiveInt, UsageError } from "../args.ts";
@@ -498,15 +498,20 @@ export function startedText(ts: number, now = Date.now()): string {
 }
 
 /** The top-level fields of `show --json` (a session, or a model call), for --fields. */
-const SHOW_FIELDS = ["session", "snapshot", "eventCount", "turn", "turnEventCount", "events", "phases", "days", "subagentCount", "subagents", "subagentsTruncated", "subagentsRest", "skills", "comments", "pending", "call", "request", "response"];
+const SHOW_FIELDS = ["session", "snapshot", "eventCount", "turn", "turnEventCount", "events", "phases", "days", "subagentCount", "subagents", "subagentsTruncated", "subagentsRest", "skills", "comments", "scores", "turnScores", "pending", "call", "request", "response"];
 
 /** Sessions with more events than this show as phases unless --all or --limit is given. */
 const DEFAULT_LIMIT = 200;
 
-/** One turn of a session for --turn: its number, the last turn's number, its events in time order, and every event of the session. */
+/**
+ * One turn of a session for --turn: its number, the last turn's number, its prompt event (the
+ * target of the turn's scores, as judge label and review store them), its events in time order,
+ * and every event of the session.
+ */
 interface ShownTurn {
   n: number;
   last: number;
+  promptId: string;
   events: AgentEvent[];
   ids: Set<string>;
   all: AgentEvent[];
@@ -538,7 +543,7 @@ async function sessionTurn(c: CommandContext, ctx: Context, s: Session, n: numbe
   }
   const all = await ctx.index.listEvents(s.id);
   const events = turnEvents(all, ref.targetId, ref.nextPromptId);
-  return { n, last: refs.at(-1)!.turn ?? n, events, ids: new Set(events.map((e) => e.id)), all };
+  return { n, last: refs.at(-1)!.turn ?? n, promptId: ref.targetId, events, ids: new Set(events.map((e) => e.id)), all };
 }
 
 export async function run(c: CommandContext): Promise<number> {
@@ -599,6 +604,9 @@ export async function run(c: CommandContext): Promise<number> {
     // The experiments that ran each weights file the session recorded as a checkpoint (exp run --weights with the same hash).
     const runs = await ranIn(ctx.index, s, c.env);
     const comments = await sessionComments(ctx.index, s);
+    // The scores on the session, and with --turn those on the turn's prompt event.
+    const scores = await sessionScores(ctx.index, s, "session", s.id);
+    const turnScores = turn ? await sessionScores(ctx.index, s, "event", turn.promptId) : undefined;
     if (out.json) {
       // A phased session answers with its phases, as the text does; --all or --limit lists the events.
       const listed = turn ? events : phased ? [] : ((all ? full : events) ?? []);
@@ -622,6 +630,8 @@ export async function run(c: CommandContext): Promise<number> {
       if (subagents.next !== undefined) Object.assign(doc, { subagentsTruncated: true, subagentsRest: `coding.sh tree ${(await shortener(ctx.index))(s.id)} --json` });
       doc.skills = skills?.used ?? [];
       doc.comments = comments;
+      if (scores.items.length) doc.scores = scores.items;
+      if (turnScores?.items.length) doc.turnScores = turnScores.items;
       if (runs.length) doc.checkpointExperiments = runs;
       Object.assign(doc, pendingField(backlog));
       out.data(fields ? pickFields(doc, fields) : doc);
@@ -692,6 +702,7 @@ export async function run(c: CommandContext): Promise<number> {
       for (const x of onSession) printComment(out, x, 2);
       out.print();
     }
+    await printScores(out, c.env, "Scores", scores, async () => `session:${(await shortener(ctx.index))(s.id)}`);
     const onSteps = comments.filter((x) => x.target !== "session");
     let unplaced = onSteps;
     if (d?.steps.length) {
@@ -701,6 +712,7 @@ export async function run(c: CommandContext): Promise<number> {
     }
     if (turn) {
       out.print(out.style(`Turn ${turn.n} of ${turn.last}`, "bold"));
+      if (turnScores) await printScores(out, c.env, "Scores on this turn", turnScores, async () => `event:${turn.promptId}`);
       // Comments on steps outside the turn are not about it.
       unplaced = printEvents(out, s, await withFullFailedOutputs(events, ctx.blobs), undefined, derails, onSteps.filter((x) => turn.ids.has(x.targetId)));
       if (!all && turn.events.length > limit) out.note(`Showing the first ${limit} of the turn's ${turn.events.length.toLocaleString("en-US")} events; pass --limit for more or --all for every event`);
@@ -787,6 +799,74 @@ export async function sessionComments(index: IndexStore, s: Session): Promise<Sh
     .filter((x) => typeof x.value === "string" && (x.target !== "session" || x.targetId === s.id))
     .map((x) => ({ id: x.id, target: x.target, targetId: x.targetId, text: x.value as string, by: x.by, ts: x.ts }))
     .sort((a, b) => a.ts - b.ts);
+}
+
+/** A score on the session or on a turn's prompt, as show lists it. Comments are listed apart (sessionComments). */
+export interface ShowScore {
+  name: string;
+  value: number | boolean | string;
+  source: ScoreSource;
+  by: string;
+  ts: number;
+  /** The reason a judge or monitor gave, or a note the scorer added. */
+  comment?: string;
+}
+
+/** The scores on one target, and how many scores `score list` finds on it (comments too). */
+export interface ShowScores {
+  items: ShowScore[];
+  stored: number;
+}
+
+/** A Scores block lists this many; a note names the command that lists the rest. */
+const SHOWN_SCORES = 10;
+/** What `score list` lists without --limit (scores/cli.ts). */
+const SCORE_LIST_LIMIT = 50;
+/** A reason longer than this is cut on its line. */
+const SCORE_REASON_CHARS = 300;
+
+const byText = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * The scores on the session (target session) or on one of its events (target event), comments
+ * left out: by name, then source, then newest first. None from a store that keeps no scores.
+ */
+export async function sessionScores(index: IndexStore, s: Session, target: "session" | "event", targetId: string): Promise<ShowScores> {
+  if (!index.listScores) return { items: [], stored: 0 };
+  const all = await index.listScores({ sessionId: s.id, target, targetId });
+  const items = all
+    .filter((x) => !(x.name === "comment" && typeof x.value === "string"))
+    .sort((a, b) => byText(a.name, b.name) || byText(a.source, b.source) || b.ts - a.ts || byText(b.id, a.id))
+    .map((x) => {
+      const shown: ShowScore = { name: x.name, value: x.value, source: x.source, by: x.by, ts: x.ts };
+      if (x.comment) shown.comment = x.comment;
+      return shown;
+    });
+  return { items, stored: all.length };
+}
+
+/**
+ * A titled block, one line per score: "kind  bug  judge, 5m ago: the reason". The source and who
+ * scored print once when they are the same word, as for judge and monitor scores. The first 10;
+ * a note names the `score list` command for `target` that lists them all. Nothing when there are none.
+ */
+async function printScores(out: Output, env: NodeJS.ProcessEnv, title: string, list: ShowScores, target: () => Promise<string>): Promise<void> {
+  if (!list.items.length) return;
+  out.print(out.style(title, "bold"));
+  const rows = list.items.slice(0, SHOWN_SCORES).map((x) => ({ x, name: clean(x.name), value: oneLine(clean(String(x.value)), 60) }));
+  const nameW = Math.max(...rows.map((r) => r.name.length));
+  const valueW = Math.max(...rows.map((r) => r.value.length));
+  for (const { x, name, value } of rows) {
+    const reason = oneLine(clean(x.comment ?? ""), SCORE_REASON_CHARS);
+    const who = x.by === x.source ? x.source : `${x.source} ${clean(x.by)}`;
+    out.print(`  ${name.padEnd(nameW)}  ${value.padEnd(valueW)}  ${out.style(`${who}, ${ago(x.ts)}${reason ? ":" : ""}`, "faint")}${reason ? ` ${reason}` : ""}`);
+  }
+  if (list.items.length > SHOWN_SCORES) {
+    const args = ["score", "list", "--target", await target()];
+    if (list.stored > SCORE_LIST_LIMIT) args.push("--limit", String(list.stored));
+    out.note(`Showing ${SHOWN_SCORES} of ${list.items.length} scores; ${cliCommand(env, args)} lists them all`);
+  }
+  out.print();
 }
 
 /** "jack, 5m ago: text", the text's later lines indented under its first. */

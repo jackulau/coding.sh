@@ -68,6 +68,7 @@ grouped by area, with links to the docs for the details.
 - **Sessions.** `coding.sh show <session> --turn N` lists one turn of a session under its header, numbered as `review next` and the `turns` view number turns. `--json` adds `turn` and `turnEventCount`. A turn the session lacks exits with `not_found` and the turn count. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/cli.md#codingsh-show))
 - **Evals.** `judge agreement` on a number field lists the items where the judge and people differ most, in the `--where` scope, as `furthest` in `--json`, and its step opens the session that differs most. With too few items, the check queue and the comparison step keep `--where`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#number-fields))
 - **Evals.** In a queue of turns, `review next` prints `coding.sh show <session> --turn N` to read the turn, not its whole session. `--json` from `review next`, `done` and `skip` adds `read`, the command that reads the item. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
+- **Sessions.** `coding.sh show` lists the scores on a session under Scores, and `show --turn N` the scores on that turn under Scores on this turn, each with its value, who scored it, when, and the reason the judge gave. A block lists 10 and names the `score list` command for the rest. `--json` adds `scores` and `turnScores`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/explore.md#read-one-session))
 
 ### Changed
 
