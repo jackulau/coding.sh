@@ -94,7 +94,7 @@ export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
  * `terms` AND-joined to a scope as parsed (andQuery), the terms first: an OR or a negation in the
  * scope keeps its meaning, and its sort: and limit: stay.
  */
-function inScope(terms: string, scope: Query | undefined): string {
+export function inScope(terms: string, scope: Query | undefined): string {
   return printWhere(andQuery({ ...scope, root: parseWhere(terms).root! }, scope?.root));
 }
 

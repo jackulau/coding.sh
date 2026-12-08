@@ -2414,15 +2414,25 @@ The verdict:
 - **Too few to tell** when fewer than `--min-n` items (default 20) have both numbers. The steps
   make the check queue, as `judge extract` prints it, or go on with an open one.
 - **Close** when the CI's upper bound is at or below the tolerance.
-- **Not close** otherwise. The step is an `sql` query that lists the 20 items where the numbers
-  are furthest apart. `sql` takes no `--where`, so it reads the whole store.
+- **Not close** otherwise. The output lists the items where the numbers differ most, and the step
+  is `show` on the session where they differ most.
 - **No verdict** when there is no tolerance. The output says to pass `--tolerance`, and prints the
-  same `sql` step.
+  same list and `show` step.
+
+Unless the numbers are close, the report lists up to 20 items where they differ most, in the
+`--where` scope, the largest difference first. An item with no difference is not listed. The text
+prints the first 10 in a table: the session (and the event, for a turn field), the two numbers, and
+the difference, judge minus people. Read these items to see why the judge is off.
+
+With `--where`, the steps stay in its scope too: the check queue picks only the sessions it
+matches, and the comparison step keeps the same `--where`.
 
 The command exits 0 only when the numbers are close. `--threshold` and `--by` are for labels: on a
 number field they exit 2, as `--tolerance` does on a label. `--json` prints `kind: "number"`,
 `judged`, `n`, `people`, `meanAbsDiff` and `meanAbsDiffCI`, `meanDiff`, `tolerance`, `within`,
-`unchecked`, `minN`, `verdict`, `reasons` and `next`. Fields with nothing to report are left out.
+`unchecked`, `minN`, `verdict`, `reasons`, `furthest` and `next`. `furthest` holds the listed
+items, each with `targetId`, `sessionId`, `judge`, `people` and `diff`. Fields with nothing to
+report are left out.
 
 #### Labels from more than one judge version
 
