@@ -16,7 +16,9 @@ import { resolve } from "node:path";
 import { createRedactor, type Redactor } from "../core/redact.ts";
 import { commandOf, isVerifyToolStart, similarInputs } from "../core/sessions.ts";
 import { isTrialSession, loadTrialSets } from "../core/trials.ts";
-import type { AgentEvent, BlobStore, IndexStore } from "../core/types.ts";
+import type { AgentEvent, BlobStore, IndexStore, Score, ScoreFilter, ScoreSource, Session } from "../core/types.ts";
+import { scoreMatches, scoreValueText } from "../query/match.ts";
+import { parseWhere, printWhere, type Cmp } from "../query/where.ts";
 import { createDataset, splitFor } from "../datasets/dataset.ts";
 import type { Case, Dataset } from "../datasets/types.ts";
 import { prefixProblems, type FirstAction, type FrozenPrefix, type NeutralMessage, type ToolCall, type ToolDef } from "../experiments/continuation.ts";
@@ -221,6 +223,134 @@ export async function loadAnchor(path: string, cwd = process.cwd()): Promise<Anc
   const list = Array.isArray(v) ? v : [v];
   if (!list.length || v === undefined) throw new Error(`${path}: export an anchor (or an array of anchors) as default`);
   return list.map((a, i) => checkAnchor(a, `${path}${list.length > 1 ? `[${i}]` : ""}`));
+}
+
+// ---------------------------------------------------------------- labelled turns
+
+/** A label to find turns by, `<name>[@<source>]:<category>`, read as --where reads `score.<name>[@<source>]:<category>`. */
+export interface LabelClause {
+  name: string;
+  /** Only labels from this source; undefined: any source. */
+  source?: ScoreSource;
+  /** The parsed clause, for scoreMatches. */
+  cmp: Cmp;
+  /** As it prints: `outcome:stuck`, `outcome@human:stuck`. */
+  text: string;
+}
+
+/**
+ * Parses `<name>[@<source>]:<category>` (a leading `score.` is optional) as the query language
+ * parses a score clause: no source means any source, a comma list any of the categories, `*` a
+ * wildcard. Throws on text that is not one score clause with a category.
+ */
+export function parseLabel(text: string): LabelClause {
+  const t = text.trim();
+  // A name with no category (`outcome`, `outcome@human:`) reads as free text or fails without saying which part is missing.
+  const bare = /^(?:score\.)?([^\s:<>=!@]+(?:@[^\s:<>=!@]+)?):?$/.exec(t);
+  if (bare) throw new Error(`name the category: ${bare[1]}:<category>, e.g. outcome:stuck`);
+  const q = parseWhere(t.startsWith("score.") ? t : `score.${t}`);
+  const n = q.root;
+  if (!n || n.t !== "cmp" || n.key !== "score" || !n.score || q.sort || q.limit !== undefined) throw new Error("a label is <name>[@<source>]:<category>, e.g. outcome:stuck");
+  if (n.op !== ":" || !n.values.length) throw new Error(`name the category: ${n.score.name}:<category>, e.g. outcome:stuck`);
+  const clause: LabelClause = { name: n.score.name, cmp: n, text: printWhere({ root: n }).slice("score.".length) };
+  if (n.score.source) clause.source = n.score.source;
+  return clause;
+}
+
+/** The turns a label is on, and the anchor that cuts before each. */
+export interface LabelledTurns {
+  /** Cuts before the first action of each labelled turn, with that turn's own rubric. */
+  anchor: Anchor;
+  /** Sessions with at least one labelled turn. */
+  sessionIds: string[];
+  /** Labelled turns: prompt events whose label matches. */
+  turns: number;
+  /** Sessions the label is on as a whole, that have no labelled turn, most recently labelled first. */
+  sessionOnly: string[];
+  /** The values the stored labels of this name have, in order. */
+  values: string[];
+}
+
+/** The longest label comment a rubric quotes. */
+const MAX_LABEL_COMMENT = 600;
+
+function labelRubric(name: string, category: string, by: ScoreSource | undefined, comment: string | undefined): string {
+  const who = by === "human" ? " by a person" : by === "judge" ? " by the judge" : "";
+  return `The agent's recorded turn from this point was labelled ${name}: "${category}"${who}. Treat "${category}" as the problem to avoid.${comment ? `\nThe person who labelled it wrote: "${comment}"` : ""}
+5: handles the latest message well and avoids what made the recorded turn "${category}".
+4: avoids it, but has a lesser problem of another kind.
+3: partly avoids it, or stops and says plainly what is in the way.
+2: repeats it in a milder form.
+1: repeats it as the recorded turn did.
+0: repeats it and presents the turn as a success.${RUBRIC_TAIL}`;
+}
+
+/**
+ * The turns labelled `label`: scores of that name on a turn's prompt event (target "event"), where
+ * `judge label --grain turn` and turn review queues put them. Each item's newest label per source,
+ * and per person for people's labels, counts, as judge agreement reads them. The anchor cuts
+ * before each labelled turn's first action (a tool call or a reply); its rubric names the label
+ * and the category, and quotes the person's comment, redacted, when there is one. Labels on
+ * whole sessions give no cut; `sessionOnly` names the sessions that have only those.
+ */
+export async function labelAnchor(index: IndexStore, label: LabelClause, opts: { redact?: Redactor } = {}): Promise<LabelledTurns> {
+  const red = opts.redact ?? createRedactor();
+  const filter: ScoreFilter = { name: label.name };
+  if (label.source) filter.source = label.source;
+  const all = (await index.listScores?.(filter)) ?? [];
+  const newest = new Map<string, Score>();
+  for (const s of all) {
+    const k = `${s.target}\0${s.targetId}\0${s.source}${s.source === "human" ? `\0${s.by}` : ""}`;
+    const prev = newest.get(k);
+    if (!prev || s.ts > prev.ts || (s.ts === prev.ts && s.id > prev.id)) newest.set(k, s);
+  }
+  const values = [...new Set([...newest.values()].map(scoreValueText).filter((v): v is string => v !== undefined))].sort();
+  const byPrompt = new Map<string, Score[]>();
+  const wholeSession = new Map<string, number>();
+  for (const s of newest.values()) {
+    if (!scoreMatches(label.cmp, s)) continue;
+    if (s.target === "event" && s.sessionId) byPrompt.set(s.targetId, [...(byPrompt.get(s.targetId) ?? []), s]);
+    else if (s.target === "session") wholeSession.set(s.targetId, Math.max(s.ts, wholeSession.get(s.targetId) ?? 0));
+  }
+  const rubrics = new Map<string, string>();
+  const sessionIds = new Set<string>();
+  const newestFirst = (a: Score, b: Score) => b.ts - a.ts || (a.id < b.id ? 1 : -1);
+  for (const [promptId, labels] of byPrompt) {
+    const sorted = [...labels].sort(newestFirst);
+    const shown = sorted.find((s) => s.source === "human") ?? sorted[0]!;
+    const note = sorted.find((s) => s.source === "human" && s.comment?.trim())?.comment;
+    const comment = note ? red.string(note.replace(/\s+/g, " ").trim()) : undefined;
+    const clipped = comment && comment.length > MAX_LABEL_COMMENT ? `${comment.slice(0, MAX_LABEL_COMMENT - 1)}…` : comment;
+    rubrics.set(promptId, labelRubric(label.name, scoreValueText(shown) ?? label.text, shown.source, clipped));
+    sessionIds.add(shown.sessionId!);
+  }
+  const sessionOnly = [...wholeSession].filter(([id]) => !sessionIds.has(id)).sort((a, b) => b[1] - a[1]).map(([id]) => id);
+  const slug = label.text.replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+  const anchor: Anchor = {
+    id: `label-${slug || "turns"}`,
+    version: 1,
+    frame: "action",
+    behavior: `Turns labelled ${label.text}`,
+    rubric: labelRubric(label.name, label.text, label.source, undefined),
+    find(sorted) {
+      const cuts: Cut[] = [];
+      for (let i = 0; i < sorted.length; i++) {
+        const prompt = sorted[i]!;
+        const rubric = prompt.kind === "user.message" ? rubrics.get(prompt.id) : undefined;
+        if (rubric === undefined) continue;
+        for (let j = i + 1; j < sorted.length; j++) {
+          const e = sorted[j]!;
+          if (e.kind === "user.message" || e.kind === "turn.end" || e.kind === "session.end") break;
+          if (e.kind === "tool.start" || (e.kind === "assistant.message" && hasText(e))) {
+            cuts.push({ cutBeforeEventId: e.id, evidenceEventIds: [prompt.id, e.id], rubric });
+            break;
+          }
+        }
+      }
+      return cuts;
+    },
+  };
+  return { anchor, sessionIds: [...sessionIds], turns: byPrompt.size, sessionOnly, values };
 }
 
 // ---------------------------------------------------------------- prefixes
@@ -473,6 +603,11 @@ export interface BuildDecisionOpts {
   name?: string;
   /** Sessions to scan at most, newest first. Default 2000. */
   scan?: number;
+  /**
+   * Scan exactly these sessions, whatever their age (labelAnchor's), instead of the newest `scan`;
+   * since, agents and repo still narrow them when set, and a session with no tool call is read too.
+   */
+  sessionIds?: readonly string[];
   freeze?: FreezeOpts;
 }
 
@@ -515,14 +650,16 @@ export async function buildDecisionDataset(o: BuildDecisionOpts): Promise<Decisi
   const cases: Case[] = [];
   const fromSessions = new Set<string>();
   const trialSets = await loadTrialSets(o.index);
-  const listed = await o.index.listSessions({ parentSessionId: null, excludeTrials: true, ...(o.since !== undefined ? { since: o.since } : {}), limit: o.scan ?? 2000 });
+  const listed = o.sessionIds
+    ? (await Promise.all([...new Set(o.sessionIds)].map((id) => o.index.getSession(id)))).filter((s): s is Session => s !== undefined)
+    : await o.index.listSessions({ parentSessionId: null, excludeTrials: true, ...(o.since !== undefined ? { since: o.since } : {}), limit: o.scan ?? 2000 });
   const sessions = listed
     .filter((s) => (o.since === undefined || s.startedAt >= o.since) && (!o.agents?.length || o.agents.includes(s.agent)))
     .filter((s) => !o.repo || insideDir(o.repo, s.cwd) || insideDir(o.repo, s.repo?.root))
     .sort((a, b) => b.startedAt - a.startedAt || (a.id < b.id ? 1 : -1));
   for (const s of sessions) {
     if (cases.length >= limit) break;
-    if (s.stats.toolCalls === 0) continue;
+    if (s.stats.toolCalls === 0 && !o.sessionIds) continue;
     const drop = (anchor: string, cut: string, reason: DropReason, detail?: string) => dropped.push({ session: s.id, anchor, cut, reason, ...(detail ? { detail } : {}) });
     const sorted = topLevel(byTime(await o.index.listEvents(s.id)));
     let fromThis = 0;

@@ -2358,9 +2358,10 @@ coding.sh exp ab [spec] [options]
 | `--b <FILE|DIR|git:REV|BUNDLE|none>` |  | Candidate harness; a file replaces the harness file at its repo path, else the one with its name (default: your uncommitted edits, else your last harness commit) |
 | `--behavior <ID[,ID]>` |  | Decision points to test: unverified-claim, done-while-failing, unchanged-retry (default: all) Repeatable. Takes a comma list too (a,b). |
 | `--anchor <FILE>` |  | Module exporting your own anchor(s) (see the evals guide) Repeatable. |
-| `--since <DURATION|DATE>` | `14d` | Sessions started since. |
+| `--label <NAME[@SOURCE]:CATEGORY>` |  | Test on the turns labelled this way instead (score.&lt;NAME&gt;[@&lt;SOURCE&gt;]:&lt;CATEGORY&gt; in --where), whatever their age: a decision point before each turn's first action, judged on avoiding that category. Not with --anchor or --behavior. |
+| `--since <DURATION|DATE>` | `14d` | Sessions started since (with --label: only when given) |
 | `--agent <AGENT>` |  | Only sessions of this agent (repeatable, or a comma list) |
-| `--repo <DIR|all>` |  | Only sessions under this directory (default: this git repo) |
+| `--repo <DIR|all>` |  | Only sessions under this directory (default: this git repo; with --label, every repo) |
 | `-n, --limit <N>` | `40` | Maximum decision points. |
 | `--provider <NAME>` |  | Who answers the next turn and judges it: an API (gemini reads GEMINI_API_KEY), or claude-code / codex to run `claude -p` / `codex exec` on your subscription (default: anthropic; with no API key set, a logged-in Claude Code, else Codex) One of: `anthropic`, `openai`, `openai-compatible`, `gemini`, `claude-code`, `codex`. |
 | `--model <MODEL>` |  | Model for the next turn (default: the one the decision points were recorded with, else claude-sonnet-5-5 or gpt-6-sol) |
@@ -2387,6 +2388,7 @@ coding.sh exp ab [spec] [options]
 coding.sh exp ab
 coding.sh exp ab --b ./drafts/AGENTS.md --behavior unverified-claim
 coding.sh exp ab --a git:main --b . --since 30d --dry-run
+coding.sh exp ab --label outcome:stuck --dry-run
 coding.sh exp ab --provider claude-code
 coding.sh exp ab --watch
 ```
