@@ -6,12 +6,14 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import * as show from "../../src/cli/commands/show.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
+import { ago } from "../../src/cli/output.ts";
 import type { AgentEvent, Score } from "../../src/core/types.ts";
 import { registerIndexStore } from "../../src/store/factory.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { CLI } from "../_cli.ts";
-import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
+import { mkSession, runCmd, sandbox, shellWords, type Sandbox } from "./_cmd.ts";
 
 const ID = "7a3c9e10-aaaa-4bbb-8ccc-123456789012";
 const T0 = Date.parse("2026-11-01T10:00:00Z");
@@ -32,6 +34,23 @@ const EVENTS = [
 
 const comment = (id: string, targetId: string, value: string): Score => ({ id, target: "event", targetId, sessionId: ID, name: "comment", dataType: "text", value, source: "human", by: "ana", ts: T0 + 60_000 });
 
+const SCORED = T0 + 120_000;
+const score = (id: string, targetId: string, name: string, value: Score["value"], source: Score["source"], by: string, extra: Partial<Score> = {}): Score => ({
+  id,
+  target: targetId === ID ? "session" : "event",
+  targetId,
+  sessionId: ID,
+  name,
+  dataType: typeof value === "boolean" ? "boolean" : typeof value === "number" ? "numeric" : "categorical",
+  value,
+  source,
+  by,
+  ts: SCORED,
+  ...extra,
+});
+/** A reason over 300 characters, on two lines: its line in show is cut to 300 and joined into one. */
+const LONG_REASON = `opening line\nnext ${"x".repeat(400)}`;
+
 before(async () => {
   sb = sandbox();
   await sb.seed([mkSession(ID, T0, { stats: { events: EVENTS.length, turns: 3, toolCalls: 1 } })], EVENTS);
@@ -39,6 +58,13 @@ before(async () => {
   await index.migrate();
   await index.putScore(comment("c-turn1", "e2", "note on the first reply"));
   await index.putScore(comment("c-turn2", "e4", "note on the edit"));
+  // Turn 2's prompt is e3: the judge's label with its reason, and a person's.
+  await index.putScore(score("s-bug", "e3", "kind", "bug", "judge", "judge", { comment: "the edit broke the loader" }));
+  await index.putScore(score("s-fine", "e3", "kind", "fine", "human", "ana"));
+  await index.putScore(score("s-other", "e1", "kind", "other", "judge", "judge", { comment: "a question about the config" }));
+  await index.putScore(score("s-outcome", ID, "outcome", true, "human", "ana"));
+  // Turn 3's prompt holds 11 scores: show lists 10.
+  for (let i = 1; i <= 11; i++) await index.putScore(score(`s-check${i}`, "e7", `check${String(i).padStart(2, "0")}`, i, "code", "ci", i === 1 ? { comment: LONG_REASON } : {}));
   await index.close();
 });
 after(() => sb.cleanup());
@@ -142,8 +168,94 @@ test("show without --turn lists every turn and prints no turn fields", async () 
   assert.equal(r.error, undefined, String(r.error));
   assert.match(r.stdout, /first prompt[\s\S]*second prompt[\s\S]*third reply/);
   assert.doesNotMatch(r.stdout, /^Turn \d/m);
+  assert.doesNotMatch(r.stdout, /Scores on this turn/);
   const json = await runCmd(show, sb, { positionals: [ID], json: true });
   assert.equal(json.json.events.length, EVENTS.length);
   assert.equal("turn" in json.json, false);
   assert.equal("turnEventCount" in json.json, false);
+  assert.equal("turnScores" in json.json, false);
+});
+
+/** The lines of the block under `title`, up to the blank line that ends it. */
+function block(stdout: string, title: string): string[] {
+  const lines = stdout.split("\n");
+  const at = lines.indexOf(title);
+  assert.notEqual(at, -1, `no ${title} block in:\n${stdout}`);
+  const end = lines.indexOf("", at);
+  return lines.slice(at + 1, end);
+}
+
+test("--turn 2 lists the scores on the turn's prompt under its header, with the judge's reason; the session's under Scores", async () => {
+  const r = await runCmd(show, sb, { positionals: [ID], flags: { turn: 2 } });
+  assert.equal(r.error, undefined, String(r.error));
+  const when = ago(SCORED);
+  // By name, then source: the person's label, then the judge's with the reason it gave. Turn 1's is not about this turn.
+  assert.deepEqual(block(r.stdout, "Scores on this turn"), [`  kind  fine  human ana, ${when}`, `  kind  bug   judge, ${when}: the edit broke the loader`]);
+  const lines = r.stdout.split("\n");
+  assert.equal(lines[lines.indexOf("Turn 2 of 3") + 1], "Scores on this turn");
+  assert.doesNotMatch(r.stdout, /other|a question about the config/);
+  assert.deepEqual(block(r.stdout, "Scores"), [`  outcome  true  human ana, ${when}`]);
+  // The session's Scores block comes before the turn.
+  assert.ok(lines.indexOf("Scores") < lines.indexOf("Turn 2 of 3"));
+});
+
+test("--json --turn 2 adds turnScores, the scores on the turn's prompt, and scores, the session's", async () => {
+  const r = await runCmd(show, sb, { positionals: [ID], flags: { turn: 2 }, json: true });
+  assert.equal(r.error, undefined, String(r.error));
+  assert.equal(r.json.turnScores.length, 2);
+  assert.deepEqual(r.json.turnScores, [
+    { name: "kind", value: "fine", source: "human", by: "ana", ts: SCORED },
+    { name: "kind", value: "bug", source: "judge", by: "judge", ts: SCORED, comment: "the edit broke the loader" },
+  ]);
+  assert.deepEqual(r.json.scores, [{ name: "outcome", value: true, source: "human", by: "ana", ts: SCORED }]);
+  // Comments stay in comments.
+  assert.ok(r.json.comments.some((x: { text: string }) => x.text === "note on the edit"));
+  const picked = await runCmd(show, sb, { positionals: [ID], flags: { turn: 2, fields: ["turnScores"] }, json: true });
+  assert.deepEqual(Object.keys(picked.json), ["turnScores"]);
+});
+
+test("a turn with 11 scores lists 10, each on one line, and a note whose command lists them all", async () => {
+  sb.env.SHELL = "/bin/sh";
+  try {
+    const r = await runCmd(show, sb, { positionals: [ID], flags: { turn: 3 } });
+    assert.equal(r.error, undefined, String(r.error));
+    const lines = block(r.stdout, "Scores on this turn");
+    assert.equal(lines.length, 10);
+    assert.deepEqual(lines.map((l) => l.split(/\s+/)[1]), Array.from({ length: 10 }, (_, i) => `check${String(i + 1).padStart(2, "0")}`));
+    assert.doesNotMatch(r.stdout, /check11/);
+    // The reason runs on one line, cut at 300 characters.
+    const reason = lines[0]!.slice(lines[0]!.indexOf(`${ago(SCORED)}: `) + ago(SCORED).length + 2);
+    assert.equal(reason.length, 300);
+    assert.match(reason, /^opening line next x+…$/);
+    const cmd = cliCommand(sb.env, ["score", "list", "--target", "event:e7"]);
+    assert.match(r.stderr, new RegExp(`Showing 10 of 11 scores; ${cmd.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} lists them all`));
+    // The command runs as printed and lists every score on the prompt, the 11th too.
+    const [bin, ...args] = shellWords(cmd);
+    assert.equal(bin, cliCommand(sb.env, []));
+    const listed = cli([...args, "--json"]);
+    assert.equal(listed.status, 0, listed.stdout + listed.stderr);
+    const names = JSON.parse(listed.stdout).items.map((x: { name: string }) => x.name).sort();
+    assert.deepEqual(names, Array.from({ length: 11 }, (_, i) => `check${String(i + 1).padStart(2, "0")}`));
+    // --json lists them all.
+    const json = await runCmd(show, sb, { positionals: [ID], flags: { turn: 3 }, json: true });
+    assert.equal(json.json.turnScores.length, 11);
+    assert.equal(json.json.turnScores[0].comment, LONG_REASON);
+  } finally {
+    delete sb.env.SHELL;
+  }
+});
+
+test("a session with no scores prints no Scores block, and --json has no scores or turnScores", async () => {
+  const bare = sandbox();
+  try {
+    await bare.seed([mkSession(ID, T0, { stats: { events: EVENTS.length, turns: 3, toolCalls: 1 } })], EVENTS);
+    const r = await runCmd(show, bare, { positionals: [ID], flags: { turn: 2 } });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.doesNotMatch(r.stdout, /^Scores/m);
+    const json = await runCmd(show, bare, { positionals: [ID], flags: { turn: 2 }, json: true });
+    assert.equal("scores" in json.json, false);
+    assert.equal("turnScores" in json.json, false);
+  } finally {
+    bare.cleanup();
+  }
 });

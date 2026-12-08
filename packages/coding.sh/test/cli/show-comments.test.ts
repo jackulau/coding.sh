@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import * as show from "../../src/cli/commands/show.ts";
 import { sessionComments } from "../../src/cli/commands/show.ts";
+import { ago } from "../../src/cli/output.ts";
 import type { AgentEvent, Score } from "../../src/core/types.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
@@ -55,7 +56,11 @@ test("show prints the session's comments after its header, and a tool call's com
   assert.match(lines[edit + 1]!, /^ {10}ana, .*: wrong file$/);
   const last = lines.findIndex((l) => /now the tests/.test(l));
   assert.match(lines[last + 1]!, /^ {10}ana, .*: <b>not bold<\/b>$/);
-  assert.doesNotMatch(r.stdout, /fine/);
+  // Another score on the session is not a comment: it prints under Scores, after the comments.
+  assert.doesNotMatch(lines.slice(head, lines.indexOf("", head)).join("\n"), /fine/);
+  const scores = lines.indexOf("Scores");
+  assert.ok(scores > head, r.stdout);
+  assert.equal(lines[scores + 1], `  verdict  fine  human ana, ${ago(T0 + 4000)}`);
 });
 
 test("a comment on a step the listing leaves out prints at the end, naming its step", async () => {
