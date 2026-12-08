@@ -68,6 +68,18 @@ export interface CheckPlan {
   open?: string;
   /** The judge's scores are yes/no (judge extract --type yes-no): the score config is boolean. */
   boolean?: true;
+  /** --threshold and --min-n of judge agreement, when given: the comparison passes them on, and the queue samples at least --min-n items. */
+  threshold?: number;
+  minN?: number;
+}
+
+/** --threshold, --tolerance and --min-n when given, for a step that compares again: its verdict uses the same gate. */
+export function gateArgs(g: { threshold?: number | undefined; tolerance?: number | undefined; minN?: number | undefined }): string[] {
+  const out: string[] = [];
+  if (g.threshold !== undefined) out.push("--threshold", String(g.threshold));
+  if (g.tolerance !== undefined) out.push("--tolerance", String(g.tolerance));
+  if (g.minN !== undefined) out.push("--min-n", String(g.minN));
+  return out;
 }
 
 /**
@@ -76,12 +88,13 @@ export interface CheckPlan {
  * a stratified review queue of sessions, or of turns (--grain turn), then judge agreement. The
  * queue leaves out the items a person labelled already (a queue of turns checks each turn's own
  * labels), so a second pass adds pairs instead of replacing the first labels. With a scope, the
- * queue picks only in it, and the comparison reads only it.
+ * queue picks only in it, and the comparison reads only it. The comparison keeps the plan's
+ * --threshold and --min-n, and the queue samples at least --min-n items.
  */
 export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
   const out: string[] = [];
   if (!p.config) out.push(cliCommand(env, ["score", "config", p.name, ...(p.boolean ? ["--type", "boolean"] : ["--type", "categorical", "--categories", [...(p.configCategories ?? p.categories), ABSTAINED].join(",")])]));
-  const n = checkSampleSize(p.categories.length);
+  const n = Math.max(checkSampleSize(p.categories.length), p.minN ?? 0);
   const turn = p.grain === "turn" ? ["--grain", "turn"] : [];
   if (p.open !== undefined) {
     out.push(cliCommand(env, ["review", "next", p.open]));
@@ -90,7 +103,7 @@ export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
     out.push(cliCommand(env, ["review", "create", p.queue, ...turn, "--where", where, "--config", p.name, "--sample", String(n), "--stratify", p.name]));
     out.push(cliCommand(env, ["review", "next", p.queue]));
   }
-  const compare = ["judge", "agreement", p.name, ...turn];
+  const compare = ["judge", "agreement", p.name, ...turn, ...gateArgs(p)];
   if (p.scope) compare.push("--where", p.scope.where);
   out.push(cliCommand(env, compare));
   return out;
@@ -169,7 +182,8 @@ export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req:
   const read = await readLabels(index, readOpts);
   const { grain } = read;
   if (!read.judge.length) {
-    const other = ["judge", "agreement", name, "--grain", grain === "session" ? "turn" : "session"];
+    // The same comparison at the other grain, with the gate as given: a label's or a number field's.
+    const other = ["judge", "agreement", name, "--grain", grain === "session" ? "turn" : "session", ...gateArgs(req)];
     if (where !== undefined) other.push("--where", where);
     const next = read.otherGrain
       ? [`${name} has ${plural(read.otherGrain, "judge label")} on ${grain === "session" ? "turns" : "sessions"}:`, cliCommand(env, other)]
@@ -194,6 +208,8 @@ export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req:
   const report = agreement(read.judge, read.human, opts);
   if (grain === "turn") await numberTurns(ctx, report);
   const plan: CheckPlan = { name, grain, categories: judgedCategories(report), config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
+  if (req.threshold !== undefined) plan.threshold = req.threshold;
+  if (req.minN !== undefined) plan.minN = req.minN;
   if (read.judge.length && read.judge.every((s) => s.dataType === "boolean")) plan.boolean = true;
   else if (sessions && !plan.config) {
     // A score config applies to the whole store, so its categories are every one the judge used, as the
@@ -217,6 +233,7 @@ export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req:
   if (report.versions && !req.by) {
     const args = ["judge", "agreement", name, "--by", "version"];
     if (grain === "turn") args.push("--grain", "turn");
+    args.push(...gateArgs(req));
     if (where !== undefined) args.push("--where", where);
     next.push({ label: "Compare each judge version:", commands: [cliCommand(env, args)] });
   }
@@ -510,7 +527,8 @@ function labelRestStep(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPl
 
 /**
  * The kappa CI's lower bound is below the threshold: label more items in scope by hand, the same number
- * from each category, and compare again (checkCommands, its queue and comparison in the scope).
+ * from each category, and compare again (checkCommands, its queue and comparison in the scope, the
+ * comparison with the threshold the label names when --threshold gave it).
  * When a person labelled every item the judge put in a category in scope, review create would
  * find none, and the step says so without a command.
  */
