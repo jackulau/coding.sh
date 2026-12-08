@@ -1449,7 +1449,7 @@ To filter sessions by a score, `--where` takes `score.<name>`: `score.helpfulnes
 
 Saving a config again replaces it. Stored scores keep their values. A categorical config that drops
 a category leaves the labels in it, so `score config` counts them per category and source. It
-also prints a `review create` command for the sessions they are on:
+also prints the commands that move them or relabel them:
 
 ```sh
 coding.sh score config failure-mode --type categorical --categories timeout,other
@@ -1458,14 +1458,52 @@ coding.sh score config failure-mode --type categorical --categories timeout,othe
 ```
 ! 12 labels named failure-mode are in categories this config no longer has: flaky (12 from people). Relabel them in the config's categories, or add the category back.
 
-  Review the sessions they are on and relabel them:
+  Merged into another category? Move the 12 labels from people there in place, with one of timeout, other for <CATEGORY>:
+    coding.sh score recode failure-mode --map 'flaky=<CATEGORY>'
+
+  Or review the sessions they are on and relabel them:
     coding.sh review create failure-mode-relabel --where score.failure-mode:flaky --config failure-mode
 ```
+
+The recode step moves people's labels, so it shows only when some are left. When the config also
+adds one category, the step names it. A rename (one dropped category with labels, one new category)
+prints only the recode. A config that adds two or more categories prints only the review queue,
+since a person picks each label's new category.
 
 Relabel them in the queue, or add the category back. A person's new label on a session replaces
 their old one, and `judge label` run again replaces the judge's. `--json` and
 `POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged or wider
 config says nothing new.
+
+#### Merging categories with recode
+
+Open coding often ends with categories that turn out to be one. Here `flaky` and `timeout` become
+`infra`. Save the new config, check the counts with `--dry-run`, then move the labels:
+
+```sh
+coding.sh score config failure-mode --type categorical --categories infra,other
+coding.sh score recode failure-mode --map flaky=infra,timeout=infra --dry-run
+coding.sh score recode failure-mode --map flaky=infra,timeout=infra
+```
+
+```
+✓ Moved 12 labels named failure-mode from flaky to infra
+✓ Moved 5 labels named failure-mode from timeout to infra
+! Left 6 labels named failure-mode where they are: flaky (4 from the judge), timeout (2 from the judge). Only labels from people move unless --source names others.
+
+  The judge chose among the old categories: label those again with the new ones:
+    coding.sh judge label failure-mode --where 'score.failure-mode@judge:flaky OR score.failure-mode@judge:timeout' --categories infra,other --dry-run
+```
+
+`score recode` changes only the value. Each label keeps its id, who gave it, its comment and its
+time, so `score list` and `judge agreement` see the new category. `--map` is repeatable, or takes a
+comma list. Each new category must be in the config, or the command exits 2 and lists the
+categories. An old category that no label is in is reported, not refused.
+
+Only labels from people move by default. The judge chose among the old categories, so its labels
+stay, and the command says how many. Label those sessions again with `judge label`, or move them
+too with `--source judge`. `--dry-run` writes nothing. `--json` prints `outcome` (`planned` or
+`recoded`), `moved` with a count for each pair, and `left` when labels stay.
 
 ### Monitors
 
@@ -2033,7 +2071,7 @@ instead of making another. With the 30 labelled, the report reads:
 ```text
 Agreement on task-type, by session: 30 compared of 40 judged, 1 person
   agreement  72%
-  kappa      0.54 (95% CI 0.33 to 0.75)
+  kappa      0.54 (95% CI 0.29 to 0.72)
   Weighted: each item counts JUDGED / JUDGE times, so the numbers stand for every item the judge labelled.
 
 CATEGORY  JUDGED  JUDGE  PERSON  PRECISION  RECALL
@@ -2061,7 +2099,8 @@ How to read it:
 
 - `agreement` is the share of compared items where the judge and the person gave the same category.
 - `kappa` is Cohen's kappa over every category: agreement corrected for what chance would give.
-  The CI is a percentile bootstrap of 2,000 resamples; with no disagreement, an exact lower bound.
+  The CI is a percentile bootstrap of 2,000 resamples, or of 2,000 draws on a weighted sample;
+  with no disagreement, an exact lower bound.
 - `JUDGED` counts the judge's labels in scope, `JUDGE` and `PERSON` the compared items each put in
   the category.
 - Precision is the share of the judge's items in a category that the person put there too. Recall
@@ -2069,24 +2108,28 @@ How to read it:
 
 When the sample takes more from some categories than their share, as a stratified one does, each
 compared item stands for `JUDGED / JUDGE` items of its judge category. Agreement, kappa and recall
-are weighted that way, and the bootstrap resamples within each category, so the numbers estimate
-the whole labelled set. With every item compared, or a plain random sample, the weights are equal
-and the line is not printed.
+are weighted that way, so the numbers estimate the whole labelled set. With every item compared, or
+a plain random sample, the weights are equal and the line is not printed.
+
+On a weighted sample, each of the CI's 2,000 draws picks how a person would label each judge
+category, given its checks. A category whose few checks all agree still widens the CI.
 
 The verdict uses the same thresholds as `judge calibrate`:
 
 - **Too few to tell** when fewer than `--min-n` items (default 20) have both labels.
 - **Can't tell** when kappa is undefined: the judge and the people each used one category only.
-- **Not trusted** when kappa is below `--threshold` (default 0.6).
+- **Not trusted** when kappa is below `--threshold` (default 0.6), or when a person agrees with
+  fewer than half of a judge category's checks, given 5 or more. Kappa can pass while a small
+  category is mostly wrong.
 - **Trusted** otherwise. When the CI's lower bound is below the threshold, a line says to label
   more items to tighten it.
 
 The command exits 0 only when the label is trusted, so a script can gate on it.
 
-When kappa is low, the report names the pairs of categories confused most, either way round, and
-the sessions behind the top pair. Read a few. Two categories the person can't tell apart either
-should be one. Otherwise write a one-line definition of each in a categories file, label again with
-`--categories-file`, and compare again; the rerun replaces the judge's labels.
+When the label is not trusted, the report names the pairs of categories confused most, either way
+round, and the sessions behind the top pair. Read a few. Two categories the person can't tell apart
+either should be one. Otherwise write a one-line definition of each in a categories file, label
+again with `--categories-file`, and compare again; the rerun replaces the judge's labels.
 
 Some labels are left out, and the report says which:
 
@@ -2102,8 +2145,9 @@ Some labels are left out, and the report says which:
 
 A compared label can also be outside the score config: a [changed config](#changing-a-score-config)
 keeps the labels in the categories it drops. They still count. The command warns and names each
-value, with how many came from people and from the judge. Relabel them, or add the category back
-with `score config`.
+value, with how many came from people and from the judge. Relabel them, move them with
+[`score recode`](#merging-categories-with-recode) after a merge, or add the category back with
+`score config`.
 
 `--where` compares only the sessions a [query](../reference/query.md) matches, for example one
 agent. `--grain turn` compares turn labels, which target each turn's prompt event. For turns the

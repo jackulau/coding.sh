@@ -54,6 +54,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `review create --grain turn` queues single turns, stratified by a turn label, and stores each label on the turn's prompt event. `judge agreement --grain turn` and `judge discover --notes --grain turn` suggest it as the next step. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 - **Query.** `view:<name>` in any `--where` uses a saved view, joined with other terms. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#viewname-in-a-query))
 - **Query.** `sql:<name>` in any `--where` matches the sessions a saved SQL query returns in its `session_id` column. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#sqlname-in-a-query))
+- **Scores.** `score recode <name> --map old=new` moves labels between categories in place. `score config` points to it when you merge categories. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#merging-categories-with-recode))
 
 ### Changed
 
@@ -104,6 +105,7 @@ grouped by area, with links to the docs for the details.
 - **Query.** `coding.sh sql` stopped by `--timeout` now prints the same query and flags with a longer timeout, quoted for your shell, so the next step runs as printed. Before, it printed a placeholder query. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#codingsh-sql))
 - **Datasets.** `dataset mine` now redacts each case's prompt, reply and title before storing it, as `dataset add` does: your `[capture]` rules with secrets always on. Before, it stored them as captured. `mine --proof-steps` now applies your `[capture]` rules too, not only the built-in secret rules. A mined case from a session that held a secret gets a new id. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#mining-and-curating-datasets))
 - **Evals.** The check queue that `judge agreement` and `judge label` suggest leaves out items a person already labelled, so a second pass adds new pairs instead of replacing the first labels. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
+- **Evals.** `judge agreement` no longer reports a zero-width κ interval on a stratified sample, and a judge category that most checks contradict keeps the verdict from trusted. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 
 ## [0.1.8] - 2026-11-28
 

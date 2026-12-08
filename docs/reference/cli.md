@@ -2774,11 +2774,14 @@ coding.sh score <action>
 | [`list`](#codingsh-score-list) | List scores, newest first |
 | [`config`](#codingsh-score-config) | Fix a score name's type and allowed values (prints the config id) |
 | [`configs`](#codingsh-score-configs) | List score configs |
+| [`recode`](#codingsh-score-recode) | Move a categorical score's labels from one category to another in place, after you merge or rename categories |
 
 - Labels are human scores: a pass or fail label is a boolean score, and judge calibrate reads human boolean scores as labels.
 - A value outside its config's range or categories is refused (exit 2). The viewer and serve take the same scores at /api/scores.
 - A stored score keeps its type: a value that reads as another type is refused (exit 2) unless --type is given or the name has a config.
 - An event must be in the store to be scored. Its session is its own: --session with another session is refused (exit 2).
+- recode changes only the value: each label keeps its id, who gave it, its comment and its time. A NEW outside the config's categories is refused (exit 2). An OLD no label is in is reported, not refused.
+- recode leaves judge labels alone unless --source names judge: the judge chose among the old categories. It says how many it left, and how to label those sessions again with judge label.
 
 ### `coding.sh score add`
 
@@ -2866,6 +2869,29 @@ List score configs.
 
 ```text
 coding.sh score configs
+```
+
+### `coding.sh score recode`
+
+Move a categorical score's labels from one category to another in place, after you merge or rename categories.
+
+```text
+coding.sh score recode <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | Score name. |
+
+| Option | Default | Description |
+|---|---|---|
+| `--map <OLD=NEW>` |  | Move the labels in OLD to NEW, which must be one of the config's categories (repeatable, or a comma list: question=feature,docs=feature) |
+| `--source <SOURCE>` | `human` | Only move labels from these sources (repeatable, or a comma list: human,judge) One of: `human`, `judge`, `code`, `api`, `monitor`. |
+| `--dry-run` |  | Show the exact changes without writing anything. |
+
+```sh
+coding.sh score recode task-type --map question=feature --dry-run
+coding.sh score recode failure --map flaky=infra,timeout=infra
 ```
 
 ## `coding.sh review`
