@@ -1795,6 +1795,23 @@ through this loop: discover, label, then count and cost each category. `judge di
 `judge label` are not MCP tools, so the agent gives you each command, or runs it in a shell once
 you agree to its cost.
 
+#### Label the items you noted first
+
+With `--notes`, people have already read the items they noted, so those items are the first check
+of the new categories. The steps put a review queue of them before `judge label`:
+`review create <name>-notes --where '<QUERY> has:score.<SCORE>@human' --config <name>`, then
+`review next <name>-notes`. The queue holds the matched items with a person's score named
+`<SCORE>`. When that name is taken, the next free one is used (`<name>-notes-2`). With more than
+100 of them, the queue takes a sample of 100. After `judge label`, `judge agreement <name>`
+compares the model's labels with the ones people gave in the queue.
+
+With no score config named `<name>`, a `score config` step that makes it comes first, since the
+queue's labels are stored under it. With `--grain turn`, the queue, the label run and the comparison
+are of turns. With a config of other categories, each way has the queue before its `judge label`
+and the comparison at its end. When a person has a label named `<name>` on one of the noted items,
+the steps leave out the queue and the comparison. `--json` puts the same steps in `next`, and the
+number of items the queue holds before the sample as `noted`.
+
 ### Labelling sessions with a model
 
 `judge label` asks a model to put each session a [query](../reference/query.md) matches into one of
