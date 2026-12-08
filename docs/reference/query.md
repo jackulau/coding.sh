@@ -633,8 +633,8 @@ coding.sh sessions --where '-sql:slow-tool-loops agent:codex'
 
 A query that returns `prompt_event_id` beside `session_id` picks turns too. With `--grain turn`,
 `judge label`, `judge extract`, `judge discover`, `review create` and `dataset add` keep only its
-turns when `sql:<name>` stands alone or in the top-level AND; under `-`, `OR` or parentheses it
-filters sessions.
+turns when `sql:<name>` stands alone or in the top-level AND, parentheses around AND terms
+included; under `-` or `OR` it filters sessions.
 
 ```sh
 coding.sh sql --save failing-turns "select session_id, prompt_event_id from turns where tool_errors > 0"

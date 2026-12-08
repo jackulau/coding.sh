@@ -1509,15 +1509,16 @@ export function splitTurnTerms(root: Node | undefined): { session?: Node; turn?:
 
 /**
  * The turns a command that keeps single turns (`--grain turn`) narrows to: the prompt event ids
- * from the top-level `sql:<name>` terms (alone, or terms of the top-level AND) whose saved query
- * returns a prompt_event_id column, intersected when there are several. `from` names those terms,
- * each once. Undefined when there is none; a `sql:` term under `-`, `OR` or in a group stays a
- * session filter.
+ * from the top-level `sql:<name>` terms (alone, or terms of the top-level AND, through any AND
+ * group in it: `a (sql:x b)` is `a sql:x b`) whose saved query returns a prompt_event_id column,
+ * intersected when there are several. `from` names those terms, each once. Undefined when there is
+ * none; a `sql:` term under `-` or `OR` stays a session filter.
  */
 export function turnPicks(root: Node | undefined): { ids: ReadonlySet<string>; from: readonly string[] } | undefined {
   let ids: Set<string> | undefined;
   const from: string[] = [];
-  for (const term of !root ? [] : root.t === "and" ? root.items : [root]) {
+  const terms = (n: Node): Node[] => (n.t === "and" ? n.items.flatMap(terms) : [n]);
+  for (const term of root ? terms(root) : []) {
     if (term.t !== "ids" || !term.turns) continue;
     const prev = ids;
     ids = new Set(prev ? term.turns.filter((x) => prev.has(x)) : term.turns);

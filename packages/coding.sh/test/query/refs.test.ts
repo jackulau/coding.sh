@@ -200,7 +200,7 @@ describe("resolveWhereRefs: sql:<name>", () => {
     assert.deepEqual(ids((await resolve(s, "sql:null-turns")).root).turns, []);
   });
 
-  test("turnPicks: the turns of the top-level sql: terms, intersected; under -, OR or a group it picks none", async () => {
+  test("turnPicks: the turns of the top-level sql: terms, through AND groups, intersected; under - or OR it picks none", async () => {
     const picks = async (q: string) => {
       const r = turnPicks((await resolve(s, q)).root);
       return r && { ids: [...r.ids].sort(), from: r.from };
@@ -212,7 +212,9 @@ describe("resolveWhereRefs: sql:<name>", () => {
     assert.deepEqual(await picks("view:picks"), { ids: ["p1", "p2"], from: ["sql:turns"] });
     // Several intersect, and each names itself once.
     assert.deepEqual(await picks("sql:turns sql:more-turns sql:turns"), { ids: ["p2"], from: ["sql:turns", "sql:more-turns"] });
-    for (const q of ["-sql:turns", "sql:turns OR id:b", "view:turns-or-b", "agent:x (sql:turns id:a)", "sql:codex", "agent:x"]) assert.equal(await picks(q), undefined, q);
+    // An AND group inside the AND is the same AND.
+    assert.deepEqual(await picks("agent:x (sql:turns id:a)"), { ids: ["p1", "p2"], from: ["sql:turns"] });
+    for (const q of ["-sql:turns", "sql:turns OR id:b", "view:turns-or-b", "agent:x (sql:turns OR id:a)", "sql:codex", "agent:x"]) assert.equal(await picks(q), undefined, q);
     assert.equal(turnPicks(undefined), undefined);
   });
 

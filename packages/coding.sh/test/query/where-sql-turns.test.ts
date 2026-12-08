@@ -102,8 +102,11 @@ describe("sql:<name> that returns prompt_event_id, with --grain turn", () => {
     // -sql: keeps both turns of s2; OR keeps every turn of the three sessions.
     assert.equal(label("-sql:failing").items, 2);
     assert.equal(label("sql:failing OR id:s2").items, 6);
-    // A group inside the AND filters sessions: both turns of s1, not the one it picks.
-    assert.equal(label("agent:claude-code (sql:failing id:s1)").items, 2);
+    // An AND group inside the AND is the same AND: the one turn of s1 it picks, as without the parentheses.
+    assert.equal(label("agent:claude-code (sql:failing id:s1)").items, 1);
+    assert.equal(label("agent:claude-code sql:failing id:s1").items, 1);
+    // Under OR inside the AND, it filters sessions: both turns of s1.
+    assert.equal(label("id:s1 (sql:failing OR id:s2)").items, 2);
     assert.equal(extract("sql:failing OR id:s2").items, 6);
     const not = json(["review", "create", "not-picked", "--grain", "turn", "--where", "-sql:failing", "--config", "correct"]);
     assert.equal(not.total, 2);
