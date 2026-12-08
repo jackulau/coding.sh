@@ -2321,13 +2321,16 @@ When the judge is trusted, the steps use its labels, in the comparison's `--wher
    every judged turn.
 3. Make a dataset of up to 50 of them: `dataset add <name>-<category> --sample 50 --dry-run`, with
    `--grain turn` on turns. Without `--dry-run` it adds them.
-4. Label the items the judge has not labelled, with the run's categories:
+4. For turn labels with categories, test an edit to AGENTS.md, a rule or a skill on those turns:
+   `exp ab --label <name>@judge:<category> --dry-run`. It takes no `--where`: it reads every turn
+   the judge put in that category, in any repo. Yes/no labels get no such step.
+5. Label the items the judge has not labelled, with the run's categories:
    `judge label <name> --where '-has:score.<name>@judge' --dry-run`. The step is left out when the
    judge labelled every item.
-5. While the CI's lower bound is below the threshold, label more by hand: `review create`,
+6. While the CI's lower bound is below the threshold, label more by hand: `review create`,
    `review next` and `judge agreement`, in the same scope.
 
-For step 4, pass the flags of the run you checked too (its categories file, `--prompt`, `--model`):
+For step 5, pass the flags of the run you checked too (its categories file, `--prompt`, `--model`):
 other settings make a new judge version, which the comparison did not check. For yes/no labels from
 `judge extract`, the step names the flags to pass and prints no command.
 
@@ -3769,6 +3772,10 @@ coding.sh exp ab --label outcome:stuck
 ```
 
 The dry run's first line counts them: `9 decision points from 7 sessions labelled outcome:stuck`.
+
+`--label <name>@judge:<category>` takes only the turns the judge labelled. When
+[`judge agreement`](#checking-a-label-against-your-own) finds the judge's turn labels trusted, it
+prints this command for the largest category.
 
 `--label <name>[@<source>]:<category>` reads the label as `--where` reads
 `score.<name>[@<source>]:<category>`: with no `@human` or `@judge`, a label from either counts. As
