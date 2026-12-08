@@ -756,6 +756,34 @@ describe("judge label --escalate-to", () => {
     assert.ok(Math.abs(r2.json.spentUsd - 3) < 1e-9, String(r2.json.spentUsd));
   });
 
+  test("a run --max-usd stopped at an agreement check raises the cap by what the skipped checks cost", async () => {
+    await seedTasks(sb, 2);
+    const usage = { inputTokens: 1_000_000, outputTokens: 0 };
+    const sure = () => ({ category: "bug", reason: "x", confidence: 0.9 });
+    // The first labels are made and cached; checking them costs $3 a call on the stronger model.
+    await cascade(sb, fake(sure), fake(undefined, undefined, STRONG), { "max-usd": 1 });
+    const strong = fake(undefined, usage, STRONG);
+    const r = await cascade(sb, fake(sure), strong, { "max-usd": 4, "agreement-sample": 2 });
+    assert.equal(r.code, 1);
+    assert.equal(strong.reqs.length, 1);
+    assert.equal(r.json.left, 0);
+    assert.equal(r.json.agreement.skipped, 1);
+    // $4 and the $3.003 the skipped check should cost, rounded up to the cent: a rerun under the old cap would stop again.
+    assert.equal(r.json.rest.items, 0);
+    assert.ok(Math.abs(r.json.rest.estimatedUsd - 3.003) < 1e-5, String(r.json.rest.estimatedUsd));
+    assert.equal(r.json.rest.maxUsd, 7.01);
+
+    // Another stronger model has no checks cached, so its run stops at the same place.
+    const text = await cascade(sb, fake(sure), fake(undefined, usage, "other-strong-model"), { "max-usd": 4, "agreement-sample": 2 }, { json: false });
+    assert.ok(text.stderr.includes("so 1 agreement check was skipped (about $3.00 more)."), text.stderr);
+
+    const again = fake(undefined, usage, STRONG);
+    const r2 = await cascade(sb, fake(sure), again, { "max-usd": 7.01, "agreement-sample": 2 });
+    assert.equal(r2.code, 0);
+    assert.equal(again.reqs.length, 1);
+    assert.equal(r2.json.agreement.skipped, 0);
+  });
+
   test("--dry-run estimates both passes: an assumed share of uncached first labels, the known ones as they are", async () => {
     await seedTasks(sb, 4);
     const first = fake();

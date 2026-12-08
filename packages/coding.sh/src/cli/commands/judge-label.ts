@@ -713,7 +713,8 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     const escalation = tally();
     const check = tally();
     let left = 0;
-    // What the items left unlabelled would cost: each call they still need, as estimated when it didn't fit.
+    // What the rest would cost: each call an item left unlabelled, or an agreement check skipped, still
+    // needs, as estimated when it didn't fit.
     let leftUsd = 0;
     let stopped = false;
     let unsure = 0;
@@ -836,7 +837,11 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       } else if (cascade && checked) {
         let second = await fromCache(cascade.version, hash);
         if (second) check.cached++;
-        else if (fits(cascade.est.cost(chars))) second = await ask(cascade.model, cascade.est, cascade.version, user, hash, check, `escalation model ${cascade.provider.model}`);
+        else {
+          const cost = cascade.est.cost(chars);
+          if (fits(cost)) second = await ask(cascade.model, cascade.est, cascade.version, user, hash, check, `escalation model ${cascade.provider.model}`);
+          else leftUsd += cost;
+        }
         if (!second) agreement.skipped++;
         else {
           agreement.confident++;
@@ -1030,7 +1035,10 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           if (agreement.skipped) out.note(`${plural(agreement.skipped, what)} of the agreement sample went unchecked: the check would have passed --max-usd.`);
         }
       }
-      if (rest) out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left unlabelled (about ${usd(rest.estimatedUsd)} more). Labels already made are cached.`);
+      if (rest) {
+        const held = left ? `${plural(left, what)} ${left === 1 ? "was" : "were"} left unlabelled` : `${plural(agreement.skipped, "agreement check")} ${agreement.skipped === 1 ? "was" : "were"} skipped`;
+        out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${held} (about ${usd(rest.estimatedUsd)} more). Labels already made are cached.`);
+      }
       if (abstained) out.note(`${plural(abstained, what)} got "${ABSTAINED}": the model's answer was not one of the categories (the score comment says what it said).`);
       if (relabel !== undefined) {
         out.warn(`${plural(older, what)} in scope still ${older === 1 ? "has" : "have"} a ${plan.name} label from an older judge version; judge agreement counts only this run's. Label ${older === 1 ? "it" : "them"} again with this version:`);
