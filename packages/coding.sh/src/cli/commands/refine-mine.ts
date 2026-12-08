@@ -10,6 +10,7 @@ import { taskJsonId } from "../../eval/task.ts";
 import { formatFindings, mineFindings, type MinSupport } from "../../refine/mine.ts";
 import { parseSince, positiveInt, suggest, UsageError } from "../args.ts";
 import { list, str, withContext } from "../common.ts";
+import { rerunWith } from "../next-steps.ts";
 import { plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { gitRoot } from "./exp-ab.ts";
@@ -55,7 +56,7 @@ export async function refineMine(c: CommandContext): Promise<number> {
   return withContext(c, async (ctx) => {
     const r = await mineFindings({ index: ctx.index, since, ...(repo ? { repo, repoTaskIds: await suiteTaskIds(repo) } : {}), ...(agents.length ? { agents } : {}), minSupport, limit });
     if (out.json) {
-      out.data({ since: new Date(since).toISOString(), repo: repo ?? "all", analyzed: r.analyzed, evalRuns: r.evalRuns, minSupport: r.minSupport, belowSupport: r.belowSupport, findings: r.findings, agentsSeen: r.agentsSeen });
+      out.data({ since: new Date(since).toISOString(), repo: repo ?? "all", analyzed: r.analyzed, evalRuns: r.evalRuns, minSupport: r.minSupport, belowSupport: r.belowSupport, supported: r.supported, findings: r.findings, agentsSeen: r.agentsSeen });
       return 0;
     }
     const read = `${plural(r.analyzed, "session")}${r.evalRuns ? ` and ${plural(r.evalRuns, "eval run")}` : ""}`;
@@ -74,8 +75,10 @@ export async function refineMine(c: CommandContext): Promise<number> {
       return 0;
     }
     for (const l of formatFindings(r.findings)) out.print(l);
-    out.note(`${plural(r.findings.length, "pattern")} in ${read} since ${new Date(since).toISOString().slice(0, 10)}${r.belowSupport ? `; ${plural(r.belowSupport, "pattern")} below ${r.minSupport.sessions} sessions over ${r.minSupport.days} days` : ""}`);
+    const cut = r.findings.length < r.supported;
+    out.note(`${cut ? `${r.findings.length} of ${plural(r.supported, "pattern")}` : plural(r.findings.length, "pattern")} in ${read} since ${new Date(since).toISOString().slice(0, 10)}${r.belowSupport ? `; ${plural(r.belowSupport, "pattern")} below ${r.minSupport.sessions} sessions over ${r.minSupport.days} days` : ""}`);
     out.next("Write an edit for the top patterns", "coding.sh refine propose");
+    if (cut) out.next(`See all ${r.supported}`, rerunWith(c, ["refine", "mine"], "limit", String(r.supported), { short: "n" }));
     return 0;
   });
 }

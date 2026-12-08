@@ -37,7 +37,7 @@ import { sortableId } from "../../core/ids.ts";
 import { paint } from "../../experiments/text.ts";
 import { jobConfig } from "../../jobs/config.ts";
 import { JobStore } from "../../jobs/store.ts";
-import { parseAge, positiveInt, UsageError } from "../args.ts";
+import { parseAge, positiveInt, UsageError, type FlagValue } from "../args.ts";
 import { finishedToResume, finishJob, infraStopNote, openJob, resumeField, resumeNote, retryFlag, trialTimeout } from "../jobs.ts";
 import { gateFlags, list, promoteFlags, requireConsent, resolveTask, str, withContext } from "../common.ts";
 import { cliCommand, envLine, envRef, nextStepBin, rerunWithYes } from "../next-steps.ts";
@@ -445,7 +445,9 @@ export async function run(c: CommandContext): Promise<number> {
     const failedList = failedRuns(results, captureRedactor(ctx.config, ctx.env));
     if (out.json) out.data({ experimentId, report, ...(failedList.length ? { failedRuns: failedList } : {}), ...resume, ...(budget ? { budget } : {}), ...(counts ?? {}), ...(selection ? { selection } : {}) });
     else {
-      out.print(formatCompare(report, { color: out.color, arms, taskNames }));
+      // With --experiment the recheck keeps the run flags typed this time, not the stored run's.
+      const recheck = (ids: readonly string[], k: number) => cliCommand(c.env, recheckArgs(c.flags, armArgs, ids, k));
+      out.print(formatCompare(report, { color: out.color, arms, taskNames, recheck }));
       if (report.signals && signalRowsList) out.print(["", formatSignalValidity(report.signals, { repeated: hasRepeatedAttempts(signalRowsList) })].join("\n"));
       const block = renderFailedRuns(failedList, {
         names: (id) => taskNames?.get(id) ?? id,
@@ -494,6 +496,31 @@ async function experimentArms(ctx: Context, env: NodeJS.ProcessEnv, exp: string)
 /** How to name a bundle in a printed command: its name when that finds it, else its id. */
 async function bundleRef(ctx: Context, b: HarnessBundle): Promise<string> {
   return (await ctx.index.getBundle(b.name))?.id === b.id ? b.name : b.id;
+}
+
+/**
+ * The flags an item gate recheck keeps, in the order it prints them: those that change how a
+ * trial runs or is judged. It drops task picking (--task, --tag, --failing, --sample, --pick,
+ * --budget), --experiment, --resume, --reuse, --dry-run, --yes, --sequential and the report flags.
+ * --budget is also the spend cap when --max-cost is not given, so it stays as --max-cost.
+ */
+const RECHECK_FLAGS = ["gateway", "trial-timeout", "retries", "stop-after-infra", "concurrency", "max-cost", "otel", "isolation", "repair", "repair-signal", "false-alarm", "seed", "repair-verdict", "item-gate"] as const;
+
+/**
+ * The arguments of the command an item gate RECHECK prints: compare the same arms on `ids` with
+ * `k` attempts each, with the run flags of this command line (RECHECK_FLAGS) as parsed.
+ */
+export function recheckArgs(flags: Readonly<Record<string, FlagValue>>, armArgs: readonly string[], ids: readonly string[], k: number): string[] {
+  const kept: string[] = [];
+  for (const name of RECHECK_FLAGS) {
+    const v = name === "max-cost" ? (flags["max-cost"] ?? flags.budget) : flags[name];
+    // --seed needs --sample or --false-alarm, and the recheck drops --sample.
+    if (name === "seed" && flags["false-alarm"] === undefined) continue;
+    if (v === true) kept.push(`--${name}`);
+    else if (v === false) kept.push(`--no-${name}`);
+    else if (typeof v === "string" || typeof v === "number") kept.push(`--${name}`, String(v));
+  }
+  return ["compare", ...armArgs, ...kept, ...ids.flatMap((t) => ["--task", t]), "--k", String(k)];
 }
 
 /** A dollar flag: a finite amount above 0 (or at least 0 when `zero` is allowed). */
