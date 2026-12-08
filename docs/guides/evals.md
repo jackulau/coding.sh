@@ -1479,6 +1479,9 @@ adds one category, the step names it. A rename (one dropped category with labels
 prints only the recode. A config that adds two or more categories prints only the review queue,
 since a person picks each label's new category.
 
+Adding `abstained` doesn't count as adding a category, and the recode step never offers it as a
+place to move labels to: it is the value `judge label` stores for an answer off the list.
+
 Relabel them in the queue, or add the category back. A person's new label on a session replaces
 their old one, and `judge label` run again replaces the judge's. `--json` and
 `POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged or wider
@@ -1490,7 +1493,7 @@ Open coding often ends with categories that turn out to be one. Here `flaky` and
 `infra`. Save the new config, check the counts with `--dry-run`, then move the labels:
 
 ```sh
-coding.sh score config failure-mode --type categorical --categories infra,other
+coding.sh score config failure-mode --type categorical --categories infra,other,abstained
 coding.sh score recode failure-mode --map flaky=infra,timeout=infra --dry-run
 coding.sh score recode failure-mode --map flaky=infra,timeout=infra
 ```
@@ -1515,6 +1518,11 @@ Only labels from people move by default. The judge chose among the old categorie
 stay, and the command says how many. Label those sessions again with `judge label`, or move them
 too with `--source judge`. `--dry-run` writes nothing. `--json` prints `outcome` (`planned` or
 `recoded`), `moved` with a count for each pair, and `left` when labels stay.
+
+The label step leaves out `abstained`, which `judge label` stores for an answer off the list and
+refuses as a category. The config must still allow it, so a config without it gets a `score config`
+step that adds it first. When that would take the config past 100 categories, or fewer than two
+categories are left, a note says why and prints no step.
 
 ### Monitors
 
@@ -1719,6 +1727,15 @@ people's labels, from the old categories that hold any: put a new category in pl
 config lacks `abstained`, a command that adds it comes first. A config with fewer than two
 categories besides `abstained` gets only the second way.
 
+A score config allows at most 100 categories. A way that would take the config past that is left
+out, and the output says how many categories it would need: with `--json`, `configFull` has `needs`
+and `max`. When neither way fits, no label command prints: label under another name, or take
+categories out of the config first.
+
+A score config of the name that is not categorical stops the run with exit 2 before any model call,
+with `--dry-run` and `--json` too. The message names the config's type and a name no config has, to
+run under instead.
+
 `--sample N` notes a seeded random N of the matches: 50 by default, at most 200, since every note
 goes into the one grouping call. It picks items the way `judge label` does, so the same `--seed`
 notes the same items.
@@ -1756,7 +1773,8 @@ sample costs nothing. The mock provider is not cached.
 `judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
 lasts. `--json` prints the categories with their definitions, counts and examples, each note with
 its category, the commands to run as `next`, and the label run's estimate as `labelEstimatedUsd`.
-With a score config of other categories, `choices` splits `next` into `keep` and `adopt`.
+With a score config of other categories, `choices` splits `next` into `keep` and `adopt`, each
+present when its way fits.
 
 `judge label --categories-file` reads that output from a file and gives the label model each
 category's definition. A file of your own works too: a JSON list of names, or of

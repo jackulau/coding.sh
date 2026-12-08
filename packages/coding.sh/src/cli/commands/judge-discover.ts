@@ -7,7 +7,9 @@
 // and the judge label command that applies the categories to every item the query
 // matches. When a score config of the name allows other categories, that command would
 // stop, so it prints two ways instead: label with the config's categories, or add the
-// found ones to the config, label with them, and recode people's labels.
+// found ones to the config, label with them, and recode people's labels. A way that
+// would take the config past its 100 categories is left out and named. A config of
+// the name that is not categorical stops the run before any model call.
 //
 // It stores nothing. The notes are a working step on a sample; the labels judge
 // label stores are the result that lasts. Both steps go through the verdict cache,
@@ -49,8 +51,8 @@ import {
 import { ABSTAINED, inputHash, LABEL_SYSTEM, labelPrompt, REPLY_TOKENS, sampleItems, type LabelItem, type LabelQuestion } from "../../judge/label.ts";
 import { estimator, metered } from "../../judge/meter.ts";
 import type { ChatRequest, ChatResponse } from "../../judge/providers.ts";
-import { categoriesCommand } from "../../scores/cli.ts";
-import { hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
+import { labelCategories } from "../../scores/cli.ts";
+import { hasScores, listScoreConfigs, listScores, MAX_CATEGORIES, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, readIngest, str, withContext } from "../common.ts";
 import { cliCommand } from "../next-steps.ts";
@@ -104,10 +106,10 @@ interface LabelWays {
   config: ScoreConfig;
   /** The found categories, and abstained, that the config lacks. */
   lacks: string[];
-  /** Label with the config's categories. Absent when it has fewer than two besides abstained. */
+  /** Label with the config's categories. Absent when it has fewer than two besides abstained, or when it has MAX_CATEGORIES and lacks abstained. */
   keep?: LabelWay;
-  /** Add the found categories to the config, label with them, then move people's labels. */
-  adopt: LabelWay;
+  /** Add the found categories to the config, label with them, then move people's labels. Absent when the config would pass MAX_CATEGORIES. */
+  adopt?: LabelWay;
   /** The config's categories the found ones leave out that hold people's labels, and how many labels. */
   moved: string[];
   people: number;
@@ -115,6 +117,15 @@ interface LabelWays {
 
 /** a, b and c, or a, b or c. */
 const wordList = (xs: readonly string[], last: "and" | "or") => xs.join(", ").replace(/, (?=[^,]*$)/, ` ${last} `);
+
+/** A label name no score config in `taken` has: <name>-category, then <name>-category-2 and on, at most 100 characters as a score name. */
+function freeName(name: string, taken: ReadonlySet<string>): string {
+  for (let i = 1; ; i++) {
+    const suffix = i === 1 ? "-category" : `-category-${i}`;
+    const free = name.slice(0, 100 - suffix.length) + suffix;
+    if (!taken.has(free)) return free;
+  }
+}
 
 function exampleOf(item: LabelItem): DiscoverExample {
   const e: DiscoverExample = { target: item.target, targetId: item.targetId, sessionId: item.sessionId };
@@ -214,6 +225,17 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     await autoIngest(ctx, readIngest(c));
     const what = plan.grain === "session" ? "session" : "turn";
     if (notesFrom !== undefined && !hasScores(ctx.index)) throw new CliError(`the ${ctx.index.kind} store does not keep scores, so it has no notes to group`, { reason: "unsupported_store", next: ["Use the default SQLite store"] });
+    // judge label stores categorical labels only, so under a name whose config is of another type the label run it would print stops: stop here, before any note is paid for.
+    if (hasScores(ctx.index)) {
+      const configs = await listScoreConfigs(ctx.index);
+      const config = configs.find((x) => x.name === plan.name);
+      if (config && config.dataType !== "categorical") {
+        throw new CliError(
+          `The score config ${plan.name} is ${config.dataType}: judge label stores the categories this finds as categorical labels, so it would refuse them under ${plan.name}. Run judge discover again under another name, such as ${freeName(plan.name, new Set(configs.map((x) => x.name)))}.`,
+          { reason: "invalid_value", next: ["See the score configs and the names they take:", cliCommand(env, ["score", "configs"])], exitCode: 2 },
+        );
+      }
+    }
     // With --notes every match is read, and --sample caps the notes instead.
     const every: ItemsPlan = { ...plan };
     delete every.sample;
@@ -421,20 +443,25 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     };
     let labelUsd: number | undefined;
     let ways: LabelWays | undefined;
+    /** How many categories the score config would need for the found ones, when that passes MAX_CATEGORIES: that label run is left out. */
+    let full: number | undefined;
     if (names.length) {
       labelUsd = labelCost(names);
       // judge label stores only what a categorical score config of the name allows: its categories and abstained.
       const config = hasScores(ctx.index) ? (await listScoreConfigs(ctx.index)).find((x) => x.name === plan.name && x.dataType === "categorical") : undefined;
       const have = config?.categories ?? [];
       // Labelling with `cats`: first the score config command that adds what the config lacks, keeping every category it has.
-      const steps = (cats: string[], estimate: number): string[] => {
-        const add = [...cats, ABSTAINED].filter((x) => !have.includes(x));
-        const cmds = [labelCommand(cats, estimate)];
-        if (config && add.length) cmds.unshift(categoriesCommand(env, config, [...have, ...add]));
-        return cmds;
+      // A number instead when the config can't take them: how many categories it would need.
+      const steps = (cats: string[], estimate: number): string[] | number => {
+        const run = config ? labelCategories(env, config, cats) : undefined;
+        if (run?.over !== undefined) return run.over;
+        return run?.first ? [run.first, labelCommand(cats, estimate)] : [labelCommand(cats, estimate)];
       };
-      if (!config || names.every((x) => have.includes(x))) next.push(...steps(names, labelUsd));
-      else {
+      if (!config || names.every((x) => have.includes(x))) {
+        const way = steps(names, labelUsd);
+        if (typeof way === "number") full = way;
+        else next.push(...way);
+      } else {
         // Two ways: label with the config's categories, or widen the config to the found ones and move people's labels to them.
         const kept = have.filter((x) => x !== ABSTAINED);
         // People's labels in the config's categories the found ones leave out.
@@ -446,16 +473,22 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
           }
         }
         const moved = [...old].filter(([, n]) => n > 0).map(([x]) => x);
-        const adopt = { commands: steps(names, labelUsd), usd: labelUsd };
-        // Which new category each old one maps to is the person's choice: <CATEGORY> stands in for it.
-        if (moved.length) adopt.commands.push(cliCommand(env, ["score", "recode", plan.name, "--map", moved.map((x) => `${x}=<CATEGORY>`).join(","), "--dry-run"]));
-        ways = { config, lacks: [...names, ABSTAINED].filter((x) => !have.includes(x)), adopt, moved, people: moved.reduce((n, x) => n + old.get(x)!, 0) };
+        ways = { config, lacks: [...names, ABSTAINED].filter((x) => !have.includes(x)), moved, people: moved.reduce((n, x) => n + old.get(x)!, 0) };
+        const adopt = steps(names, labelUsd);
+        // A config full to MAX_CATEGORIES can't take the found ones: no step is printed that would stop, only how many it would need.
+        if (typeof adopt === "number") full = adopt;
+        else {
+          // Which new category each old one maps to is the person's choice: <CATEGORY> stands in for it.
+          if (moved.length) adopt.push(cliCommand(env, ["score", "recode", plan.name, "--map", moved.map((x) => `${x}=<CATEGORY>`).join(","), "--dry-run"]));
+          ways.adopt = { commands: adopt, usd: labelUsd };
+        }
         // judge label needs two categories.
         if (kept.length >= 2) {
           const usd = labelCost(kept);
-          ways.keep = { commands: steps(kept, usd), usd };
+          const keep = steps(kept, usd);
+          if (typeof keep !== "number") ways.keep = { commands: keep, usd };
         }
-        next.push(...(ways.keep?.commands ?? []), ...adopt.commands);
+        next.push(...(ways.keep?.commands ?? []), ...(ways.adopt?.commands ?? []));
       }
     }
 
@@ -494,7 +527,13 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         next,
       };
       if (labelUsd !== undefined) data.labelEstimatedUsd = labelUsd;
-      if (ways) data.choices = ways.keep ? { keep: ways.keep.commands, adopt: ways.adopt.commands } : { adopt: ways.adopt.commands };
+      if (ways?.keep || ways?.adopt) {
+        const choices: Record<string, string[]> = {};
+        if (ways.keep) choices.keep = ways.keep.commands;
+        if (ways.adopt) choices.adopt = ways.adopt.commands;
+        data.choices = choices;
+      }
+      if (full !== undefined) data.configFull = { needs: full, max: MAX_CATEGORIES };
       out.data(data);
       return stopped ? 1 : 0;
     }
@@ -524,24 +563,36 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
       const all = matched === 1 ? `the ${what}` : `all ${plural(matched, what)}`;
       // A config that lacks abstained, the value an answer off the list gets, has it added first.
       const firstAbstained = `first add ${ABSTAINED}, the value an answer off the list gets, to the score config ${plan.name}`;
+      // A config can't grow past MAX_CATEGORIES: no step is printed that would, only what to do instead.
+      const needs = (n: number) => `the config would need ${n} categories, and a config allows ${MAX_CATEGORIES}`;
+      const instead = "Label under another name, or take categories out of the config first.";
       out.print("");
       if (!ways) {
-        out.print(`Label ${all} the query matches with these categories, estimated ${usd(labelUsd)} (add --dry-run to check the cost first)${next.length > 1 ? `; ${firstAbstained}` : ""}:`);
-        for (const cmd of next) out.print(`  ${cmd}`);
+        if (full !== undefined) out.print(`Labelling ${all} the query matches with these categories needs ${ABSTAINED}, the value an answer off the list gets, in the score config ${plan.name} too: ${needs(full)}. ${instead}`);
+        else {
+          out.print(`Label ${all} the query matches with these categories, estimated ${usd(labelUsd)} (add --dry-run to check the cost first)${next.length > 1 ? `; ${firstAbstained}` : ""}:`);
+          for (const cmd of next) out.print(`  ${cmd}`);
+        }
       } else {
-        out.print(`The score config ${plan.name} allows ${wordList(ways.config.categories ?? [], "and")}, not ${wordList(ways.lacks, "or")}. Label ${all} the query matches ${ways.keep ? "one of two ways" : "this way"} (add --dry-run to check the cost first).`);
+        const count = (ways.keep ? 1 : 0) + (ways.adopt ? 1 : 0);
+        const how = count ? ` Label ${all} the query matches ${count === 2 ? "one of two ways" : "this way"} (add --dry-run to check the cost first).` : "";
+        out.print(`The score config ${plan.name} allows ${wordList(ways.config.categories ?? [], "and")}, not ${wordList(ways.lacks, "or")}.${how}`);
         if (ways.keep) {
           out.print(`Keep its categories, estimated ${usd(ways.keep.usd)}${ways.keep.commands.length > 1 ? `; ${firstAbstained}` : ""}:`);
           for (const cmd of ways.keep.commands) out.print(`  ${cmd}`);
         }
-        const then = ways.people
-          ? `label with them, then move the ${plural(ways.people, "label")} from people in ${wordList(ways.moved, "and")}, with one of ${wordList(names, "or")} for each <CATEGORY>`
-          : "then label with them";
-        out.print(`${ways.keep ? "Or adopt" : "Adopt"} the new ones, estimated ${usd(ways.adopt.usd)}: add them to the config, which keeps every category it has, ${then}:`);
-        for (const cmd of ways.adopt.commands) out.print(`  ${cmd}`);
+        if (ways.adopt) {
+          const then = ways.people
+            ? `label with them, then move the ${plural(ways.people, "label")} from people in ${wordList(ways.moved, "and")}, with one of ${wordList(names, "or")} for each <CATEGORY>`
+            : "then label with them";
+          out.print(`${ways.keep ? "Or adopt" : "Adopt"} the new ones, estimated ${usd(ways.adopt.usd)}: add them to the config, which keeps every category it has, ${then}:`);
+          for (const cmd of ways.adopt.commands) out.print(`  ${cmd}`);
+        } else if (full !== undefined) {
+          out.print(`The new ones don't fit: ${needs(full)}.${ways.keep ? "" : ` ${instead}`}`);
+        }
       }
-      out.note(`The estimate prices each noted ${what}'s label call and scales the mean to all ${matched}; --max-usd is twice it, rounded up to a cent.`);
-      out.note(`To give the label model each category's definition too, save this run with --json (a rerun is cached) and pass the file as --categories-file in place of --categories${ways ? " when you adopt the new ones" : ""}.`);
+      if (next.length) out.note(`The estimate prices each noted ${what}'s label call and scales the mean to all ${matched}; --max-usd is twice it, rounded up to a cent.`);
+      if (!ways || ways.adopt) out.note(`To give the label model each category's definition too, save this run with --json (a rerun is cached) and pass the file as --categories-file in place of --categories${ways ? " when you adopt the new ones" : ""}.`);
     }
     return stopped ? 1 : 0;
   });
