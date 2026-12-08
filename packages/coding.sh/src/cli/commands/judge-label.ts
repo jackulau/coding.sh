@@ -87,7 +87,7 @@ import { wilson } from "../../stats/interval.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, list, num, queryCliError, readIngest, str, withContext } from "../common.ts";
-import { cliCommand, envLine, envRef } from "../next-steps.ts";
+import { cliCommand, envLine, envRef, rerunWith } from "../next-steps.ts";
 import { checkCommands, checkQueue, checkSampleSize, openQueue, type CheckPlan } from "./judge-agreement.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
@@ -451,10 +451,11 @@ async function olderLabels(ctx: Context, name: string, grain: "session" | "turn"
 }
 
 /**
- * This judge label command without --sample (and --agreement-sample, which picks from it): it
- * labels every item in scope. --seed stays only with --examples, whose picks (and so the version) it decides.
+ * This judge label command's arguments, from its flags. `every` leaves out --sample (and
+ * --agreement-sample, which picks from it), so the command labels every item in scope; --seed
+ * then stays only with --examples, whose picks (and so the version) it decides.
  */
-function relabelCommand(c: CommandContext, plan: Plan): string {
+function labelArgs(c: CommandContext, plan: Plan, every = false): string[] {
   const args = ["judge", "label", plan.name, "--where", plan.where];
   if (plan.grain === "turn") args.push("--grain", "turn");
   const file = str(c.flags["categories-file"]);
@@ -468,13 +469,19 @@ function relabelCommand(c: CommandContext, plan: Plan): string {
   if (plan.escalateTo !== undefined) {
     args.push("--escalate-to", plan.escalateTo);
     if (c.flags["escalate-below"] !== undefined) args.push("--escalate-below", String(plan.escalateBelow));
+    if (!every && plan.agreementSample !== undefined) args.push("--agreement-sample", String(plan.agreementSample));
   }
-  if (plan.examples !== undefined) {
-    args.push("--examples", String(plan.examples));
-    if (plan.seed !== 0) args.push("--seed", String(plan.seed));
-  }
+  if (plan.examples !== undefined) args.push("--examples", String(plan.examples));
+  if (!every && plan.sample !== undefined) args.push("--sample", String(plan.sample));
+  const seeded = plan.examples !== undefined || (!every && (plan.sample !== undefined || plan.agreementSample !== undefined));
+  if (seeded && plan.seed !== 0) args.push("--seed", String(plan.seed));
   args.push("--max-usd", String(plan.maxUsd));
-  return cliCommand(c.env, args);
+  return args;
+}
+
+/** This judge label command without --sample: it labels every item in scope (labelArgs). */
+function relabelCommand(c: CommandContext, plan: Plan): string {
+  return cliCommand(c.env, labelArgs(c, plan, true));
 }
 
 /** The item with its events: the whole session, or the turn's slice from its prompt to the next turn's. */
@@ -706,6 +713,8 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     const escalation = tally();
     const check = tally();
     let left = 0;
+    // What the items left unlabelled would cost: each call they still need, as estimated when it didn't fit.
+    let leftUsd = 0;
     let stopped = false;
     let unsure = 0;
     let unsureAbstained = 0;
@@ -721,7 +730,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       new CliError(`Canceled after ${plural(labelled.length, what)} ${labelled.length === 1 ? "was" : "were"} labelled; their scores are stored`, {
         reason: "canceled",
         exitCode: 130,
-        next: ["Run the same command again to label the rest (labels already made are cached and cost nothing)"],
+        next: ["Run the same command again to label the rest (labels already made are cached and cost nothing):", cliCommand(c.env, c.argv ?? labelArgs(c, plan))],
       });
     // Whether a call of this cost fits under --max-usd. Once one doesn't, the run makes no more calls.
     const fits = (cost: number): boolean => {
@@ -793,8 +802,10 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       }
       let firstLabel = hit;
       if (!firstLabel) {
-        if (!fits(est.cost(chars))) {
+        const cost = est.cost(chars);
+        if (!fits(cost)) {
           left++;
+          leftUsd += cost;
           continue;
         }
         firstLabel = await ask(provider, est, version, user, hash, first, "label model");
@@ -806,10 +817,12 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         unsure++;
         if (firstLabel.abstained) unsureAbstained++;
         let second = await fromCache(cascade.version, hash);
+        const cost = cascade.est.cost(chars);
         if (second) escalation.cached++;
-        else if (!fits(cascade.est.cost(chars))) {
+        else if (!fits(cost)) {
           // Its first label is cached; a rerun with a higher --max-usd sends it on.
           left++;
+          leftUsd += cost;
           continue;
         } else second = await ask(cascade.model, cascade.est, cascade.version, user, hash, escalation, `escalation model ${cascade.provider.model}`);
         if (checked) {
@@ -926,7 +939,15 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     // Items in scope still labelled by another run: judge agreement counts only the newest run's labels.
     const older = await olderLabels(ctx, plan.name, plan.grain, all, new Set(cascade ? [version, cascade.version] : [version]));
     const relabel = older ? relabelCommand(c, plan) : undefined;
+    // A run --max-usd stopped: the command that labels the rest, the user's own with the cap raised
+    // by what the rest should cost. Labels already made are cached, so they cost nothing on it.
+    let rest: { items: number; estimatedUsd: number; maxUsd: number; command: string } | undefined;
+    if (stopped) {
+      const cap = Math.ceil((plan.maxUsd! + leftUsd) * 100) / 100;
+      rest = { items: left, estimatedUsd: leftUsd, maxUsd: cap, command: rerunWith(c, labelArgs(c, plan), "max-usd", cap.toFixed(2)) };
+    }
     const next = steps.flatMap((st) => st.commands);
+    if (rest) next.unshift(rest.command);
     const agreed = wilson(agreement.confidentAgree, agreement.confident);
     if (out.json) {
       const data: Record<string, unknown> = {
@@ -947,6 +968,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         stopped,
         left,
       };
+      if (rest) data.rest = rest;
       if (cascade) {
         data.escalation = {
           provider: cascade.provider.name,
@@ -1008,12 +1030,13 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           if (agreement.skipped) out.note(`${plural(agreement.skipped, what)} of the agreement sample went unchecked: the check would have passed --max-usd.`);
         }
       }
-      if (stopped) out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left unlabelled. Raise --max-usd and run again; labels already made are cached.`);
+      if (rest) out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left unlabelled (about ${usd(rest.estimatedUsd)} more). Labels already made are cached.`);
       if (abstained) out.note(`${plural(abstained, what)} got "${ABSTAINED}": the model's answer was not one of the categories (the score comment says what it said).`);
       if (relabel !== undefined) {
         out.warn(`${plural(older, what)} in scope still ${older === 1 ? "has" : "have"} a ${plan.name} label from an older judge version; judge agreement counts only this run's. Label ${older === 1 ? "it" : "them"} again with this version:`);
         out.note(`  ${out.style(relabel, "cyan", "err")}`);
       }
+      if (rest) out.next("Label the rest", rest.command);
       if (labelled.length) {
         out.print("");
         for (const st of steps) {

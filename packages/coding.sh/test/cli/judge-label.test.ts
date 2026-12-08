@@ -247,7 +247,75 @@ describe("judge label", () => {
 
     const text = await runCmd({ run: (c) => label(c, { provider: fake(undefined, { inputTokens: 1_000_000, outputTokens: 0 }) }) }, sb, { action: "label", positionals: ["other"], flags: { where: "agent:claude-code", categories: CATS.split(","), "max-usd": 4 } });
     assert.equal(text.code, 1);
-    assert.match(text.stderr, /Stopped at --max-usd \$4\.00: the next call would pass it, so 2 sessions were left unlabelled/);
+    assert.match(text.stderr, /Stopped at --max-usd \$4\.00: the next call would pass it, so 2 sessions were left unlabelled \(about \$6\.01 more\)\. Labels already made are cached\./);
+    // Run in-process with no command line, the rerun is built from the flags: $4 and the $6.006 the rest should cost, rounded up to the cent.
+    assert.ok(text.stderr.includes(`Label the rest:\n    ${cliCommand(sb.env, ["judge", "label", "other", "--where", "agent:claude-code", "--categories", CATS, "--max-usd", "10.01"])}\n`), text.stderr);
+  });
+
+  test("a run --max-usd stopped names the rerun: the same command, with the cap raised by what the rest should cost", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const items = [oneTurn("s1", "task one"), oneTurn("s2", "task two"), oneTurn("s3", "task six")];
+    await sb.seed(
+      items.map((x) => x.session),
+      items.flatMap((x) => x.events),
+    );
+    // Each call costs $3. Once a reply has shown what the text costs, the next call is estimated at
+    // $3.003: its million input tokens, and 200 reply tokens at $15 a million.
+    const usage = { inputTokens: 1_000_000, outputTokens: 0 };
+    const argv = ["judge", "label", "kind", "--where", "agent:claude-code", "--categories", CATS, "--max-usd", "7"];
+    const r = await runCmd({ run: (c) => label(c, { provider: fake(undefined, usage) }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), "max-usd": 7 }, json: true, argv });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 1);
+    assert.equal(r.json.labelled, 2);
+    assert.equal(r.json.rest.items, 1);
+    assert.ok(Math.abs(r.json.rest.estimatedUsd - 3.003) < 1e-5, String(r.json.rest.estimatedUsd));
+    // $7 and the $3.003 the rest should cost, rounded up to the cent.
+    assert.equal(r.json.rest.maxUsd, 10.01);
+    assert.equal(r.json.rest.command, cliCommand(sb.env, [...argv.slice(0, -2), "--max-usd", "10.01"]));
+    assert.equal(r.json.next[0], r.json.rest.command);
+
+    // The rerun as printed: the two labels made come from the cache, and the third fits under the raised cap.
+    const [, , action, ...args] = shellWords(r.json.rest.command);
+    const { flags, positionals } = parseArgs(args, findCommand("judge")!.actions!.find((a) => a.name === "label")!.flags!);
+    const model = fake(undefined, usage);
+    const again = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action, flags, positionals, json: true });
+    assert.equal(again.error, undefined, String(again.error));
+    assert.equal(again.code, 0);
+    assert.equal(model.reqs.length, 1);
+    assert.equal(again.json.cached, 2);
+    assert.equal(again.json.labelled, 3);
+    assert.equal(again.json.stopped, false);
+    assert.equal(again.json.rest, undefined);
+    assert.match(again.json.next[0], /JOIN sessions/);
+    assert.deepEqual(await sql(sb, "SELECT count(*) FROM scores WHERE name = 'kind'"), [[3]]);
+  });
+
+  test("a run --max-usd stopped before its first label still names the rerun", async () => {
+    const items = [oneTurn("s1", "task one"), oneTurn("s2", "task two"), oneTurn("s3", "task six")];
+    await sb.seed(
+      items.map((x) => x.session),
+      items.flatMap((x) => x.events),
+    );
+    // Even the first call, estimated from its text alone, costs more than a tenth of a cent.
+    const flags = { where: "agent:claude-code", categories: CATS.split(","), "max-usd": 0.001, sample: 3, seed: 2 };
+    const model = fake();
+    const r = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["kind"], flags, json: true });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 1);
+    assert.equal(model.reqs.length, 0);
+    assert.equal(r.json.labelled, 0);
+    assert.equal(r.json.rest.items, 3);
+    assert.ok(r.json.rest.estimatedUsd > 0.001, String(r.json.rest.estimatedUsd));
+    // With no command line the rerun keeps the sample: it labels the same three, not every session in scope.
+    const cap = r.json.rest.maxUsd.toFixed(2);
+    assert.equal(r.json.rest.command, cliCommand(sb.env, ["judge", "label", "kind", "--where", "agent:claude-code", "--categories", CATS, "--sample", "3", "--seed", "2", "--max-usd", cap]));
+
+    const text = await runCmd({ run: (c) => label(c, { provider: fake() }) }, sb, { action: "label", positionals: ["kind"], flags });
+    assert.equal(text.code, 1);
+    assert.match(text.stderr, /so 3 sessions were left unlabelled/);
+    assert.ok(text.stderr.includes(`Label the rest:\n    ${r.json.rest.command}\n`), text.stderr);
+    // The steps about the labels made wait for a label.
+    assert.doesNotMatch(text.stdout, /Count the labels by model/);
   });
 
   test("Ctrl-C during a call stops the run, keeps the labels made and says how to finish", async () => {
@@ -265,12 +333,14 @@ describe("judge label", () => {
       ctl.abort();
       throw new DOMException("This operation was aborted", "AbortError");
     };
-    const r = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), "max-usd": 1 }, json: true, signal: ctl.signal });
+    const argv = ["judge", "label", "kind", "--where", "agent:claude-code", "--categories", CATS, "--max-usd", "1"];
+    const r = await runCmd({ run: (c) => label(c, { provider: model }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), "max-usd": 1 }, json: true, signal: ctl.signal, argv });
     assert.equal(r.error?.reason, "canceled", String(r.error));
     assert.equal(r.error.exitCode, 130);
     assert.equal(r.error.message, "Canceled after 1 session was labelled; their scores are stored");
-    // main() prints the error of an interrupted command only when it names a next step.
-    assert.match(r.error.next.join("\n"), /again/);
+    // main() prints the error of an interrupted command only when it names a next step: here, the command as run.
+    assert.match(r.error.next[0], /again/);
+    assert.equal(r.error.next[1], cliCommand(sb.env, argv));
     assert.deepEqual(await sql(sb, "SELECT count(*) FROM scores WHERE name = 'kind'"), [[1]]);
   });
 
@@ -670,6 +740,10 @@ describe("judge label --escalate-to", () => {
     assert.ok(Math.abs(r.json.escalation.firstPassUsd - 6) < 1e-9, String(r.json.escalation.firstPassUsd));
     assert.ok(Math.abs(r.json.escalation.spentUsd - 3) < 1e-9, String(r.json.escalation.spentUsd));
     assert.ok(r.json.spentUsd <= 10);
+    // The rest is the escalation the cap held back, estimated at $3.003 (200 reply tokens included).
+    assert.equal(r.json.rest.items, 1);
+    assert.ok(Math.abs(r.json.rest.estimatedUsd - 3.003) < 1e-5, String(r.json.rest.estimatedUsd));
+    assert.equal(r.json.rest.maxUsd, 13.01);
 
     // The held-back item's first label is cached: the rerun makes only its escalation call.
     const first2 = fake(unsure, usage);
