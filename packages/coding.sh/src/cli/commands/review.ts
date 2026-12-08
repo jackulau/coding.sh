@@ -6,7 +6,8 @@
 // through addScore, the path `coding.sh score add` takes, so a value that does not fit its config
 // is refused (exit 2). A turn's score is on its opening prompt event, as judge label --grain turn's.
 // A queue with no pending items names what to do with its labels (finishedSteps). next shows the
-// reviewer's own earlier notes on the item (earlierNotes).
+// reviewer's own earlier notes on the item (earlierNotes), and the show that reads it: a turn's
+// with --turn (readCommand).
 import type { Context } from "../../core/context.ts";
 import { createRedactor } from "../../core/redact.ts";
 import type { ReviewItem, ScoreConfig } from "../../core/types.ts";
@@ -16,7 +17,7 @@ import type { Session } from "../../schema/index.ts";
 import { cliError as scoreCliError, labelCategories, readValue } from "../../scores/cli.ts";
 import { completeItem, completeItemMulti, configValues, createQueue, doneArgs, getQueue, listQueues, nextItem, queueConfigs, queueStatus, ReviewError, reviewStore, skipItem, type NextItem, type NextOptions, type QueueTurn } from "../../scores/review.ts";
 import { addScore, hasScores, listScoreConfigs, listScores, ScoreError, whoami } from "../../scores/scores.ts";
-import { positiveInt, shellQuote, UsageError } from "../args.ts";
+import { positiveInt, UsageError } from "../args.ts";
 import { list as listFlag, queryCliError, str, withContext } from "../common.ts";
 import { cliCommand } from "../next-steps.ts";
 import { ago, CliError, plural } from "../output.ts";
@@ -57,8 +58,22 @@ const fail = (raw?: string, config?: string, env?: NodeJS.ProcessEnv) => (e: unk
 /** The `review done` that completes an item, for the user's shell, its placeholder value quoted. */
 const doneCommand = (c: CommandContext, it: NextItem) => cliCommand(c.env, doneArgs(it.queue, it.item, it.configs ?? [{ name: it.config, values: it.values }]));
 
-/** A queue's next item, its command named for the user's shell, and the reviewer's earlier notes on it, as --json prints it. */
-const shown = async (c: CommandContext, ctx: Context, it: NextItem | undefined) => (it ? { ...it, command: doneCommand(c, it), ...(await earlierNotes(ctx, it)) } : null);
+/**
+ * The `show` that reads an item, for the user's shell: its session by `ref`, and for a turn whose
+ * number the turns view gave (NextItem.turn) only that turn's events, with --turn.
+ */
+function readCommand(env: NodeJS.ProcessEnv, ref: string, it: NextItem): string {
+  const args = ["show", ref];
+  if (it.target === "event" && it.turn !== undefined) args.push("--turn", String(it.turn));
+  return cliCommand(env, args);
+}
+
+/** A queue's next item, its commands named for the user's shell, and the reviewer's earlier notes on it, as --json prints it. */
+const shown = async (c: CommandContext, ctx: Context, it: NextItem | undefined) => {
+  if (!it) return null;
+  const ref = (await shortener(ctx.index))(it.sessionId ?? it.targetId);
+  return { ...it, command: doneCommand(c, it), read: readCommand(c.env, ref, it), ...(await earlierNotes(ctx, it)) };
+};
 
 /** Most of a reviewer's earlier notes review next shows on an item, newest first. */
 const NOTES_SHOWN = 3;
@@ -350,7 +365,9 @@ async function next(c: CommandContext): Promise<number> {
       const target = it.target === "event" ? `event:${it.targetId}` : session;
       if (moreNotes) out.print(`    ${moreNotes} more: ${cliCommand(c.env, ["score", "list", "--target", target, "--source", "human", "--json"])}`);
     }
-    out.next(it.target === "event" ? "Read its session" : "Read it", `coding.sh show ${shellQuote(session)}`);
+    // A turn without a number (no turns view) is read in its session: show refuses a --turn it can't number.
+    const readLabel = it.target !== "event" ? "Read it" : it.turn !== undefined ? "Read the turn" : "Read its session";
+    out.next(readLabel, readCommand(c.env, session, it));
     const scoreHint = it.configs ? it.configs.map((cfg) => `${cfg.name}: ${cfg.values}`).join("; ") : `${it.config}: ${it.values}`;
     out.next(`Score it (${scoreHint})`, doneCommand(c, it));
     return 0;

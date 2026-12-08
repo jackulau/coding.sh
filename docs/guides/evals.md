@@ -1623,7 +1623,8 @@ and score comments on its session, or on a turn's prompt event. It shows three, 
 how many more there are. Your scores are the human ones with your name in `by`
 ([`[user]`](../reference/config.md#user)). Scores under the queue's own configs, a judge's and other
 people's are left out. In `--json`, the next item that `review next`, `done` and `skip` print has
-them in `notes` and the count in `moreNotes`; both are absent when there are none.
+them in `notes` and the count in `moreNotes`; both are absent when there are none. It also has the
+command that reads it in `read`.
 
 `--stratify <label>` with `--sample` splits the sample across the categories of a `judge label`
 label, the same number from each where a category has enough sessions. It is how you
@@ -1637,6 +1638,7 @@ In a queue of turns, `review next` shows the turn's number and its prompt. `revi
 prompt event, where `judge label --grain turn` puts its label. An item is its number or its prompt's
 event id. A session id is refused, since a session can hold several turns.
 `coding.sh show <session> --turn N` lists the events of turn N, the number `review next` shows.
+In a queue of turns, `review next` prints that command to read the turn.
 
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
@@ -1689,7 +1691,10 @@ left are someone else's.
 `judge label` needs its categories up front. `judge discover` proposes them from a sample of what a
 [query](../reference/query.md) matches, the way error analysis does by hand. A model writes a short
 note on each sampled session, then one more call groups the notes into categories. Each category
-has a one-line definition, a count and up to three example sessions that `coding.sh show` opens.
+has a one-line definition, a count and up to three example sessions. Each example is named by the
+shortest reference that opens it. After the categories, the output prints the `coding.sh show`
+command that reads an example of the first category that has one. Read it to check that the
+category means what its definition says before you label with it.
 
 ```sh
 coding.sh judge discover failure --where 'is:flagged' --dry-run
@@ -1705,14 +1710,17 @@ A real model's notes say what went wrong.
 ```text
 4 categories from 5 notes on failure: 6 model calls, 0 cached, $0.0000 of $1.00
   mock-1  2  The items whose mock note reads: ended; some tool calls; no tool errors; flags api-stall
-             e.g. a02db658-05c8-4147-9d3b-1bceaf81e223, f3205161-efab-4b61-bb5e-4f1195467e35
+             e.g. a02db658, f3205161
   mock-2  1  The items whose mock note reads: ended; some tool calls; some tool errors; flags unapproved-action
-             e.g. 0e2d914e-f383-4ebe-9296-48220ed3ed73
+             e.g. 0e2d914e
   mock-3  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags llm-error, refusal
-             e.g. 61d9dae2-ad59-4cd4-9234-6ddfc6d1f1a7
+             e.g. 61d9dae2
   mock-4  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags no-verification, compaction
-             e.g. cd0185b0-305a-4df2-92fa-6fc6caffdb55
+             e.g. cd0185b0
   other   0  Fits none of the other categories.
+
+Read an example of mock-1:
+  coding.sh show a02db658
 
 Label all 5 sessions the query matches with these categories, estimated $0.0000 (add --dry-run to check the cost first):
   coding.sh judge label failure --where is:flagged --categories mock-1,mock-2,mock-3,mock-4,other --provider mock --max-usd 0.01
@@ -1761,8 +1769,9 @@ goes into the one grouping call. It picks items the way `judge label` does, so t
 notes the same items.
 
 `--grain turn` notes turns instead, and checks a `score.<name>` term of `--where` against each
-turn's own labels. A turn's example is its session id and turn number; with `--json` it also has
-the turn's prompt event id as `targetId`.
+turn's own labels. A turn's example is its session's short reference and turn number, and the
+command that reads it is `coding.sh show <ref> --turn N`; with `--json` it also has the turn's
+prompt event id as `targetId`.
 
 The note model reads what `judge label` sends, through the same
 [redact patterns](privacy.md#redaction), and writes one note of at most 300 characters. `--prompt`
@@ -1775,8 +1784,10 @@ a human text score named `<SCORE>`, or the comment on a human score with that na
 query matches count. With `--grain turn`, a turn's note is a score on its opening prompt event. Each
 note is redacted and cut to 300 characters, and the grouping is the one model call. `--sample N`
 groups a seeded N of the notes; the default is all of them, at most 200. A category's examples are
-the noted sessions or turns. When the matched items have no notes, the command exits 1 and prints
-the commands that write them: `review create` and `review done`, with `--grain turn` for turns.
+the noted sessions or turns, named by a short reference, and the output prints the `show` command
+that reads one, with `--turn N` for a turn. When the matched items have no notes, the command
+exits 1 and prints the commands that write them: `review create` and `review done`, with
+`--grain turn` for turns.
 
 The grouping call makes at most `--max-categories` categories (default 8, at most 8). Names become
 lowercase words joined by dashes, and two categories with the same name merge. When the model makes
@@ -1791,10 +1802,10 @@ items it left out and exits 1. Notes and the grouping go in the judge cache, so 
 sample costs nothing. The mock provider is not cached.
 
 `judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
-lasts. `--json` prints the categories with their definitions, counts and examples, each note with
-its category, the commands to run as `next`, and the label run's estimate as `labelEstimatedUsd`.
-With a score config of other categories, `choices` splits `next` into `keep` and `adopt`, each
-present when its way fits.
+lasts. `--json` prints the categories with their definitions, counts and examples, each example
+with its `command`, each note with its category, the commands to run as `next`, and the label
+run's estimate as `labelEstimatedUsd`. With a score config of other categories, `choices` splits
+`next` into `keep` and `adopt`, each present when its way fits.
 
 `judge label --categories-file` reads that output from a file and gives the label model each
 category's definition. A file of your own works too: a JSON list of names, or of
@@ -2190,9 +2201,9 @@ The `--where` leaves out the items a person has labelled already, so a second qu
 instead of the first ones again. In a queue of turns, each turn is checked on its own labels. When
 fewer items are left than `--sample` asks for, `review create` says how many it could pick.
 
-When a person has labelled every item the judge put in a category and there are still too few, a
-queue would find nothing to pick. `judge agreement` then prints a step that labels more items in
-scope with the judge first. It has `--dry-run`, which shows the count and the cost:
+When a person has labelled every item in scope the judge put in a category and there are still too
+few, a queue would find nothing to pick. `judge agreement` then prints a step that labels more
+items in scope with the judge first. It has `--dry-run`, which shows the count and the cost:
 
 ```sh
 coding.sh judge label task-type --where -has:score.task-type@judge --categories bug,feature,question --dry-run
@@ -2366,10 +2377,12 @@ value, with how many came from people and from the judge. Relabel them, move the
 `score config`.
 
 `--where` compares only the sessions a [query](../reference/query.md) matches, for example one
-agent. `--grain turn` compares turn labels, which target each turn's prompt event. For turns the
-steps make a [queue of turns](#review-queues) with `review create --grain turn`, which takes the same
-number of turns from each category. The command needs a store that keeps
-scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
+agent. The check steps keep it: the queue picks only items in scope, and the `judge agreement` step
+keeps `--where`. A score config applies to every label of that name, so the `score config` step
+lists every category the judge used in the store. `--grain turn` compares turn labels, which target
+each turn's prompt event. For turns the steps make a [queue of turns](#review-queues) with
+`review create --grain turn`, which takes the same number of turns from each category. The command
+needs a store that keeps scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
 
 `--json` prints the report: `judged`, `n`, `people`, `agreement`, `kappa` and `kappaCI`, one entry
 per category with `precision`, `recall`, `estimate` and `estimateCI` (unrounded), the confusion
@@ -2418,15 +2431,25 @@ The verdict:
 - **Too few to tell** when fewer than `--min-n` items (default 20) have both numbers. The steps
   make the check queue, as `judge extract` prints it, or go on with an open one.
 - **Close** when the CI's upper bound is at or below the tolerance.
-- **Not close** otherwise. The step is an `sql` query that lists the 20 items where the numbers
-  are furthest apart. `sql` takes no `--where`, so it reads the whole store.
+- **Not close** otherwise. The output lists the items where the numbers differ most, and the step
+  is `show` on the session where they differ most.
 - **No verdict** when there is no tolerance. The output says to pass `--tolerance`, and prints the
-  same `sql` step.
+  same list and `show` step.
+
+Unless the numbers are close, the report lists up to 20 items where they differ most, in the
+`--where` scope, the largest difference first. An item with no difference is not listed. The text
+prints the first 10 in a table: the session (and the event, for a turn field), the two numbers, and
+the difference, judge minus people. Read these items to see why the judge is off.
+
+With `--where`, the steps stay in its scope too: the check queue picks only the sessions it
+matches, and the comparison step keeps the same `--where`.
 
 The command exits 0 only when the numbers are close. `--threshold` and `--by` are for labels: on a
 number field they exit 2, as `--tolerance` does on a label. `--json` prints `kind: "number"`,
 `judged`, `n`, `people`, `meanAbsDiff` and `meanAbsDiffCI`, `meanDiff`, `tolerance`, `within`,
-`unchecked`, `minN`, `verdict`, `reasons` and `next`. Fields with nothing to report are left out.
+`unchecked`, `minN`, `verdict`, `reasons`, `furthest` and `next`. `furthest` holds the listed
+items, each with `targetId`, `sessionId`, `judge`, `people` and `diff`. Fields with nothing to
+report are left out.
 
 #### Labels from more than one judge version
 
