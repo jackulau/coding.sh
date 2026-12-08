@@ -1808,9 +1808,9 @@ With `--notes`, people have already read the items they noted, so those items ar
 of the new categories. The steps put a review queue of them before `judge label`:
 `review create <name>-notes --where '<QUERY> has:score.<SCORE>@human' --config <name>`, then
 `review next <name>-notes`. The queue holds the matched items with a person's score named
-`<SCORE>`. `review next` shows the notes you wrote on each item, so you label it with them in view.
-When that name is taken, the next free one is used (`<name>-notes-2`). With more than
-100 of them, the queue takes a sample of 100. After `judge label`, `judge agreement <name>`
+`<SCORE>`. When that name is taken, the next free one is used (`<name>-notes-2`). With more than
+100 of them, the queue takes a sample of 100. `review next` shows the notes you wrote on each item,
+so you label it with them in view. After `judge label`, `judge agreement <name>`
 compares the model's labels with the ones people gave in the queue.
 
 With no score config named `<name>`, a `score config` step that makes it comes first, since the
