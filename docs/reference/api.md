@@ -2259,6 +2259,7 @@ These fields are present only when they apply:
 | `seqNote` | Only one side ran `--seq`, or their K or feedback differ |
 | `a.weights`, `b.weights` | The side ran with `exp run --weights`: `sha256`, and `sessions` when a session recorded that file as a checkpoint |
 | `weightsWarning` | Both sides ran the same weights, or only one side records which it ran |
+| `labelsChanged` | The number of cases in `labels` whose label differs between A and B. `labels` splits those by B's label |
 
 A missing or malformed id gets 400 `{"error":"a and b must be experiment ids","status":400}`; an
 unknown one gets 404 `{"error":"experiment not found","status":404}`.

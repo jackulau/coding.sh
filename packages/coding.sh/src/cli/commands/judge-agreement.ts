@@ -19,14 +19,15 @@
 // dropped a category keeps the labels in it), it warns and names each value with its counts.
 import type { Context } from "../../core/context.ts";
 import { shortener } from "../../core/session-ref.ts";
-import type { IndexStore, ScoreSource, SessionFilter } from "../../core/types.ts";
+import type { IndexStore, Score, ScoreConfig, ScoreSource, SessionFilter } from "../../core/types.ts";
 import { agreement, readLabels, weakCategories, weakCategoryText, type AgreementBy, type AgreementOptions, type AgreementReport, type ConfusionPair, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
 import { ABSTAINED } from "../../judge/label.ts";
 import { findSessions } from "../../query/run.ts";
 import { resolveWhereRefs } from "../../query/refs.ts";
 import { andQuery, parseWhere, printScoreRef, printWhere, scopesSubagents, scoreClauseText, type Query } from "../../query/where.ts";
+import { labelCategories } from "../../scores/cli.ts";
 import { QUEUE_NAME_RE, queueConfigs } from "../../scores/review.ts";
-import { hasScores, listScoreConfigs, NAME_RE } from "../../scores/scores.ts";
+import { hasScores, listScoreConfigs, listScores, MAX_CATEGORIES, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { num, queryCliError, str, withContext } from "../common.ts";
 import { cliCommand } from "../next-steps.ts";
@@ -64,13 +65,15 @@ export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
   if (p.open !== undefined) {
     out.push(cliCommand(env, ["review", "next", p.open]));
   } else {
-    const where = `has:${printScoreRef({ name: p.name, source: "judge" })} -has:${printScoreRef({ name: p.name, source: "human" })}`;
-    out.push(cliCommand(env, ["review", "create", p.queue, ...turn, "--where", where, "--config", p.name, "--sample", String(n), "--stratify", p.name]));
+    out.push(cliCommand(env, ["review", "create", p.queue, ...turn, "--where", uncheckedWhere(p.name), "--config", p.name, "--sample", String(n), "--stratify", p.name]));
     out.push(cliCommand(env, ["review", "next", p.queue]));
   }
   out.push(cliCommand(env, ["judge", "agreement", p.name, ...turn]));
   return out;
 }
+
+/** The items the check's review queue picks from: those with a judge label and no person's label. */
+const uncheckedWhere = (name: string) => `has:${printScoreRef({ name, source: "judge" })} -has:${printScoreRef({ name, source: "human" })}`;
 
 /** A name for the check's review queue that no queue has yet: <name>-check, then <name>-check-2 and on. */
 export async function checkQueue(index: IndexStore, name: string): Promise<string> {
@@ -118,10 +121,12 @@ export interface NextStep {
  * scores (unsupported_store) or no item in scope has a judge label named `name` (not_found); a
  * QueryError or QueryUnsupported, as parseWhere and findSessions throw them, for a bad `where`.
  */
-export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv, req: AgreementRequest): Promise<{ report: AgreementReport; next: NextStep[] }> {
+export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req: AgreementRequest): Promise<{ report: AgreementReport; next: NextStep[] }> {
   const { name, where } = req;
+  const { index } = ctx;
+  const now = req.now ?? Date.now();
   if (!hasScores(index)) throw new CliError(`the ${index.kind} store does not keep scores, so it has no labels to compare`, { reason: "unsupported_store", next: ["Use the default SQLite store"] });
-  const sessions = where !== undefined ? await sessionsMatching(index, where, req.now ?? Date.now()) : undefined;
+  const sessions = where !== undefined ? await sessionsMatching(index, where, now) : undefined;
   const readOpts: ReadLabelsOptions = { name };
   if (req.grain) readOpts.grain = req.grain;
   if (sessions) readOpts.sessions = sessions;
@@ -148,7 +153,10 @@ export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv,
   const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
   const open = await openQueue(index, name, grain);
   if (open !== undefined) plan.open = open;
-  const next = nextSteps(env, report, plan, where !== undefined ? parseWhere(where, { now: req.now ?? Date.now() }) : undefined);
+  const scope = where !== undefined ? parseWhere(where, { now }) : undefined;
+  const about: StepContext = { scope, where, config };
+  if ((report.verdict === "too-few" || report.verdict === "undefined") && open === undefined) about.left = await leftToLabel(ctx, env, name, grain, scope, now);
+  const next = nextSteps(env, report, plan, about);
   // Labels from more than one run: the report on each version shows which one drifted.
   if (report.versions && !req.by) {
     const args = ["judge", "agreement", name, "--by", "version"];
@@ -161,7 +169,8 @@ export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv,
 
 /** The report as --json prints it: `next` holds the steps' commands when there are any. */
 export function agreementJson(r: { report: AgreementReport; next: readonly NextStep[] }): AgreementReport & { next?: string[] } {
-  return r.next.length ? { ...r.report, next: r.next.flatMap((s) => s.commands) } : r.report;
+  const next = r.next.flatMap((s) => s.commands);
+  return next.length ? { ...r.report, next } : r.report;
 }
 
 const scopeText = (where: string | undefined) => (where !== undefined ? ` in the sessions ${JSON.stringify(where)} matches` : "");
@@ -187,7 +196,7 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
     if (threshold !== undefined) req.threshold = threshold;
     if (minN !== undefined) req.minN = minN;
     if (where !== undefined) req.where = where;
-    const { report, next } = await agreementResult(ctx.index, env, req).catch((e) => Promise.reject(queryCliError(e, where)));
+    const { report, next } = await agreementResult(ctx, env, req).catch((e) => Promise.reject(queryCliError(e, where)));
     if (out.json) {
       out.data(agreementJson({ report, next }));
       return report.verdict === "trusted" ? 0 : 1;
@@ -197,7 +206,7 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
     if (report.versions) {
       const list = report.versions.map((v) => `${v.version ?? "(no version)"} on ${v.judged} ${v.judged === 1 ? items.slice(0, -1) : items}${v.newest ? " (newest)" : ""}`).join(", ");
       out.warn(
-        `The judge's labels of ${name}${scope} come from ${report.versions.length} versions: ${list}. Only the newest run's labels count toward the verdict. To count them all, label the rest again as the newest run did${report.by === "version" ? "" : "; to see how each version agrees, add --by version"}.`,
+        `The judge's labels of ${name}${scope} come from ${report.versions.length} versions: ${list}. Only the newest run's labels count toward the verdict. A run with --examples leaves the items it shows the model out of the run on purpose, so they keep an older label${report.by === "version" ? "" : "; to see how each version agrees, add --by version"}.`,
       );
     }
     if (report.offConfig) {
@@ -235,18 +244,43 @@ async function sessionsMatching(index: IndexStore, where: string, now: number): 
   return new Set((await findSessions(index, q, findOpts)).sessions.map((s) => s.id));
 }
 
+/** What nextSteps reads besides the report. */
+interface StepContext {
+  /** The comparison's --where, parsed, and as given. */
+  scope: Query | undefined;
+  where: string | undefined;
+  /** The score config named as the label, if any. */
+  config: ScoreConfig | undefined;
+  /** With too few pairs and no open review queue: what is left to label (leftToLabel). */
+  left?: Left;
+}
+
+/** What is left to label, counted as the printed steps find it. */
+interface Left {
+  /** Items with a judge label in a category (not abstained) and no person's label: what the check's review queue picks from. */
+  unchecked: number;
+  /** When unchecked is 0: the items in scope with no judge label, what judge label would label next. */
+  unjudged?: number;
+}
+
 /**
  * What to do after the report: when κ is low, read the items behind the top confusion, then
- * sharpen or merge categories and label again; with too few, label more. `scope` is the
- * comparison's --where, parsed. Every step runs as printed.
+ * sharpen or merge categories and label again; with too few, label more by hand, or, when a
+ * person labelled every item the judge put in a category, label more with the judge first. Every
+ * step runs as printed: a step that can't is a label without a command that says why.
  */
-function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, scope: Query | undefined): NextStep[] {
+function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, about: StepContext): NextStep[] {
   const steps: NextStep[] = [];
   if (r.verdict === "not-trusted") {
     const top = r.confusions[0];
     if (top) steps.push(confusedStep(env, r, top));
-    steps.push(relabelStep(env, r, plan, scope));
+    steps.push(relabelStep(env, r, plan, about));
   } else if (r.verdict === "too-few" || r.verdict === "undefined") {
+    // The check's review queue would find nothing to pick: review create exits with no_match.
+    if (about.left?.unchecked === 0) {
+      steps.push(judgeMoreStep(env, r, about));
+      return steps;
+    }
     const items = r.grain === "session" ? "sessions" : "turns";
     const label =
       plan.open !== undefined
@@ -259,6 +293,127 @@ function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, 
     steps.push({ label, commands: checkCommands(env, plan) });
   }
   return steps;
+}
+
+/**
+ * What is left to label, found with judge label's own item search (findItems): the items the
+ * check's review queue picks from (uncheckedWhere, less those whose newest judge label is
+ * abstained, which review create --stratify leaves out too), and when there are none, the items
+ * in scope judge label would label next (judgeMoreWhere). Undefined when they can't be counted,
+ * as at turn grain on a store without the turns view: the steps then stay as they were.
+ */
+async function leftToLabel(ctx: Context, env: NodeJS.ProcessEnv, name: string, grain: Grain, scope: Query | undefined, now: number): Promise<Left | undefined> {
+  // judge-label.ts imports this file, so it loads here, and only when needed.
+  const { findItems } = await import("./judge-label.ts");
+  const items = async (where: string) => {
+    try {
+      return (await findItems({ action: "label", env }, ctx, { name, grain, where, seed: 0, dryRun: true }, () => now)).all;
+    } catch (e) {
+      if (e instanceof CliError && e.reason === "not_found") return [];
+      throw e;
+    }
+  };
+  try {
+    const unlabelled = await items(uncheckedWhere(name));
+    let unchecked = 0;
+    if (unlabelled.length) {
+      const newest = new Map<string, Score>();
+      for (const s of await listScores(ctx.index, { name, source: "judge", target: grain === "session" ? "session" : "event" })) {
+        const prev = newest.get(s.targetId);
+        if (!prev || s.ts > prev.ts || (s.ts === prev.ts && s.id > prev.id)) newest.set(s.targetId, s);
+      }
+      unchecked = unlabelled.filter((x) => {
+        const s = newest.get(x.targetId);
+        return s !== undefined && s.value !== ABSTAINED;
+      }).length;
+    }
+    if (unchecked) return { unchecked };
+    return { unchecked, unjudged: (await items(judgeMoreWhere(name, scope))).length };
+  } catch (e) {
+    if (e instanceof CliError) return undefined;
+    throw e;
+  }
+}
+
+/** The items in scope with no judge label: the scope's terms, then -has:score.<name>@judge, AND-joined (andQuery). */
+function judgeMoreWhere(name: string, scope: Query | undefined): string {
+  const unjudged = parseWhere(`-has:${printScoreRef({ name, source: "judge" })}`).root!;
+  return printWhere(andQuery(scope ?? {}, unjudged));
+}
+
+/** The categories a printed judge label run takes, without abstained. */
+interface RunCategories {
+  categories: string[];
+  /** The score config's categories, or, when it has fewer than two, the values the judge and the people used. */
+  from: "config" | "labels";
+  /** What judge label needs and the score config lacks (the categories, and abstained), and the score config command that adds it. */
+  add?: string[];
+  first?: string;
+  /** Why no run can be printed. */
+  why?: string;
+}
+
+/**
+ * The categories to label with: the score config's, without abstained. When it has fewer than two,
+ * or there is none, the values the judge and the people used. judge label refuses a run whose
+ * categories, or abstained, the config lacks, so `first` adds them; a config over its limit, or
+ * fewer than two categories, is a `why` instead.
+ */
+function runCategories(env: NodeJS.ProcessEnv, r: AgreementReport, config: ScoreConfig | undefined): RunCategories {
+  if (config && config.dataType !== "categorical") return { categories: [], from: "config", why: `the ${r.name} score config is ${config.dataType}, and judge label stores categories` };
+  const have = config?.categories ?? [];
+  const own = have.filter((x) => x !== ABSTAINED);
+  const out: RunCategories = own.length >= 2 ? { categories: own, from: "config" } : { categories: [...new Set(r.categories.map((x) => x.category))].filter((x) => x !== ABSTAINED), from: "labels" };
+  if (out.categories.length < 2) {
+    const given = out.categories.length ? `only ${out.categories[0]}` : "none";
+    out.why = `judge label needs two categories or more, and ${config ? `the ${r.name} score config and ` : ""}the labels give ${given} besides ${ABSTAINED}`;
+    return out;
+  }
+  if (!config) {
+    if (out.categories.length + 1 > MAX_CATEGORIES) out.why = `judge label takes at most ${MAX_CATEGORIES - 1} categories, and the labels give ${out.categories.length}`;
+    return out;
+  }
+  const add = [...out.categories, ABSTAINED].filter((x) => !have.includes(x));
+  const run = labelCategories(env, config, out.categories);
+  if (run.over !== undefined) out.why = `adding ${add.join(", ")} would give the ${r.name} score config ${run.over} categories, over its limit of ${MAX_CATEGORIES}`;
+  else if (run.first) {
+    out.add = add;
+    out.first = run.first;
+  }
+  return out;
+}
+
+/** A printed run's commands: the score config step it needs first, if any, then the run. */
+const runCommands = (run: RunCategories, cmd: string): string[] => (run.first ? [run.first, cmd] : [cmd]);
+
+/** Where the categories of a printed run come from, and the score config change it needs first, as label text. */
+function categoriesText(r: AgreementReport, run: RunCategories): string {
+  const from = run.from === "config" ? `the categories of the ${r.name} score config` : "the categories the judge and the people used";
+  return run.add ? `${from} (first add ${run.add.join(", ")} to the score config: judge label needs ${run.add.length === 1 ? "it" : "them"} there)` : from;
+}
+
+/**
+ * A person labelled every item the judge put in a category, so the check's review queue would
+ * find none: label more items in scope with the judge first. The command has --dry-run, which
+ * shows the count and the cost; with --max-usd in its place judge label labels them and prints
+ * the check's steps. When the judge labelled every item in scope too, nothing is left, and the
+ * step says so without a command.
+ */
+function judgeMoreStep(env: NodeJS.ProcessEnv, r: AgreementReport, about: StepContext): NextStep {
+  const item = r.grain === "session" ? "session" : "turn";
+  const done = `A person labelled every ${item} the judge put in a category`;
+  if (about.left?.unjudged === 0) {
+    return { label: `${done}, and the judge labelled every ${item}${scopeText(about.where)}: nothing is left to label. Capture more sessions${about.where !== undefined ? ", or widen --where" : ""}, then compare again.`, commands: [] };
+  }
+  const run = runCategories(env, r, about.config);
+  if (run.why) return { label: `${done}. Label more ${item}s with the judge first: ${run.why}.`, commands: [] };
+  const args = ["judge", "label", r.name, "--where", judgeMoreWhere(r.name, about.scope), "--categories", run.categories.join(",")];
+  if (r.grain === "turn") args.push("--grain", "turn");
+  args.push("--dry-run");
+  return {
+    label: `${done}. Label more ${item}s with the judge first, with ${categoriesText(r, run)}. This shows the count and the cost; with --max-usd <USD> in place of --dry-run it labels them and prints how to check a sample by hand. Pass the flags of the run you are checking too (its categories file, --prompt, --model): other settings make a new judge version, and the comparison counts only the newest run's labels:`,
+    commands: runCommands(run, cliCommand(env, args)),
+  };
 }
 
 /** Read the items the judge called one category and a person another: the sessions by query, or the turns by SQL (a turn's labels are on its prompt event). */
@@ -283,20 +438,26 @@ function confusedTurnsSql(name: string, judge: string, human: string): string {
  * scope: has:score.<name>@judge AND-joined to the scope as parsed (andQuery), so an OR or a
  * negation in it keeps its meaning. The scope's sort: and limit: stay: judge label then takes the
  * first N judged sessions in that order, which hold every judged session the comparison read.
+ * The command names its categories (runCategories); the label says how to pass definitions.
  *
  * At turn grain judge label checks the has: term against each turn's own labels, so the command
  * labels the judged turns again and no other turn of their sessions. A scope that puts a
  * score.<name> term in an OR or a negation with other keys makes judge label exit 2 there. The
  * label says to check the count with --dry-run first.
  */
-function relabelStep(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, scope: Query | undefined): NextStep {
+function relabelStep(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, about: StepContext): NextStep {
+  const run = runCategories(env, r, about.config);
+  if (run.why) return { label: `Then label again with sharper definitions: ${run.why}.`, commands: [] };
   const judged = parseWhere(`has:${printScoreRef({ name: r.name, source: "judge" })}`).root!;
-  const where = printWhere(andQuery({ ...scope, root: judged }, scope?.root));
-  const args = ["judge", "label", r.name, "--where", where, "--categories-file", "categories.json"];
+  const where = printWhere(andQuery({ ...about.scope, root: judged }, about.scope?.root));
+  const args = ["judge", "label", r.name, "--where", where, "--categories", run.categories.join(",")];
   if (r.grain === "turn") args.push("--grain", "turn");
   args.push("--max-usd", "1");
   const names = plan.config ? ` Keep the category names of the ${r.name} score config, or add new ones to it with score config first.` : "";
-  return { label: `Then sharpen the definitions in a categories file (judge discover --json writes one) and label again.${names} Add --dry-run to see the count and the cost first:`, commands: [cliCommand(env, args)] };
+  return {
+    label: `Then label again with ${categoriesText(r, run)}. To sharpen their definitions, pass a categories file with --categories-file in place of --categories: judge discover --json writes one, or write one by hand.${names} Add --dry-run to see the count and the cost first:`,
+    commands: runCommands(run, cliCommand(env, args)),
+  };
 }
 
 /** --by: one row for each judge version or month, oldest first. */
@@ -362,7 +523,10 @@ async function render(c: CommandContext, ctx: Context, r: AgreementReport): Prom
     out.print(`Left out of ${plural(Object.values(ex).reduce((a, b) => a + (b ?? 0), 0), "labelled item")}: ${parts.join(", ")}.`);
   }
   if (r.abstained) out.print(`The judge abstained on ${r.abstained} of ${r.judged} ${items}; they are not in kappa or the estimates.`);
-  if (r.outside) out.print(`People gave values the judge never gave: ${r.outside.map((x) => `${x.value} (${x.count})`).join(", ")}. They count as disagreements: add them to the categories, or define them so the judge can pick them.`);
+  if (r.outside) {
+    const config = (await listScoreConfigs(ctx.index)).find((x) => x.name === r.name);
+    out.print(outsideText(r, r.outside, new Set(config?.dataType === "categorical" ? config.categories : [])));
+  }
   out.print("");
   const k = r.kappa === undefined ? "undefined" : fixed(r.kappa);
   // κ clears the threshold, but a category the person mostly contradicts keeps it from trusted.
@@ -408,4 +572,19 @@ function renderEstimates(c: CommandContext, r: AgreementReport): void {
     const none = r.categories.filter((x) => x.judged > 0 && x.judge === 0).map((x) => `${x.category} (${x.judged})`);
     out.print(`  Not in the estimates: ${plural(r.unchecked, item)} the judge put in ${none.join(", ")}, with no check yet. A check queue (review create --stratify) takes some from every category.`);
   }
+}
+
+/**
+ * The values only people gave, and what to do: add a value the score config lacks (`kept`) to the
+ * categories; a value the config has goes in --categories, defined so the judge can pick it.
+ */
+function outsideText(r: AgreementReport, outside: NonNullable<AgreementReport["outside"]>, kept: ReadonlySet<string>): string {
+  const values = outside.map((x) => `${x.value} (${x.count})`).join(", ");
+  const lack = outside.filter((x) => !kept.has(x.value)).map((x) => x.value);
+  const have = outside.filter((x) => kept.has(x.value)).map((x) => x.value);
+  const them = have.length === 1 ? "it" : "them";
+  const todo = !have.length
+    ? "add them to the categories, or define them so the judge can pick them"
+    : `${lack.length ? `add ${lack.join(", ")} to the categories; ` : ""}the ${r.name} score config has ${lack.length ? have.join(", ") : them} already, so label again with ${them} in --categories, defined so the judge can pick ${them}`;
+  return `People gave values the judge never gave: ${values}. They count as disagreements: ${todo}.`;
 }

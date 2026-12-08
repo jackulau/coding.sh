@@ -522,19 +522,24 @@ Would add 4 cases to failures (4 cases)
 - **Which sessions.** Top-level sessions only, unless the query names subagents (`is:child`,
   `parent:`, `id:`). Eval run sessions only when it names a run.
 - **Left out.** Empty sessions, sessions already in the dataset (by `sourceSessionId`) and
-  sessions with no prompt, each counted on the first line. A rerun adds only new sessions.
+  sessions with no prompt, each counted on the first line.
+- **Rerun.** A rerun adds only new sessions. Cases already in from sessions the query matches
+  take those sessions' current labels, as after `score recode`, in a new version; nothing else in
+  them changes. The first line counts them.
 - **Sampling.** `--sample N` adds a seeded random N of the matching sessions; `--seed` (default
   `0`) picks the same ones each time.
 - **Cap.** One add takes at most 1000 sessions. Past that it exits 2 and asks for a narrower
   query or `--sample`.
 - **Privacy.** The prompt, reply, title and labels are redacted as capture redacts them, with
   secrets always on. `--session` does the same.
-- **JSON.** `--json` adds a `where` object with the counts and cases per label value.
+- **JSON.** `--json` adds a `where` object with the counts and cases per label value, and
+  `labelsChanged` when a rerun moved labels.
 
 With `--grain turn`, each turn of the matching sessions is a case: its prompt is the input and its
 last reply before the next prompt is `metadata.output`. `metadata.turn` and
 `metadata.inputEventId` name the turn. The case id comes from the session and the prompt event, so
-a rerun skips the turn. The labels are the turn's own, the scores on its prompt event that
+a rerun does not add the turn again; it moves the case to the turn's current labels. The labels
+are the turn's own, the scores on its prompt event that
 [`judge label --grain turn`](#labelling-sessions-with-a-model) writes.
 
 ```sh
@@ -576,9 +581,11 @@ wrong-file      1  0.0%   0.0%    0.0pp  [0.0pp, 0.0pp]
 ```
 
 A case takes its labels from its runs on either side, so an experiment run before `exp run`
-copied labels still splits against a newer one. A case whose sides disagree on a label is left out
-of that label. With no labels on either side, there is no block. Each value's interval is not
-adjusted for the number of values.
+copied labels still splits against a newer one. A case whose sides disagree on a label goes by B's
+value. Runs keep the labels their case had when they ran, so a case that a rerun of
+`dataset add --where` moved between the two runs has its old label on A. A line under the blocks
+counts those cases (`labelsChanged` in `--json`). With no labels on either side, there is no
+block. Each value's interval is not adjusted for the number of values.
 
 The MCP tool `experiment_compare` returns the same split as `labels`: one entry per label key, with
 each value's `paired`, `baseline`, `candidate`, `diff`, `lo` and `hi`, values with the most cases
@@ -1501,9 +1508,11 @@ coding.sh score recode failure-mode --map flaky=infra,timeout=infra
 ```
 
 `score recode` changes only the value. Each label keeps its id, who gave it, its comment and its
-time, so `score list` and `judge agreement` see the new category. `--map` is repeatable, or takes a
-comma list. Each new category must be in the config, or the command exits 2 and lists the
-categories. An old category that no label is in is reported, not refused.
+time, so `score list` and `judge agreement` see the new category. A dataset made with
+[`dataset add --where`](#datasets-from-a-query-with-labels) takes the new labels when that command
+runs again. `--map` is repeatable, or takes a comma list. Each new category must be in the config,
+or the command exits 2 and lists the categories. An old category that no label is in is reported,
+not refused.
 
 Only labels from people move by default. The judge chose among the old categories, so its labels
 stay, and the command says how many. Label those sessions again with `judge label`, or move them
@@ -2133,6 +2142,20 @@ The `--where` leaves out the items a person has labelled already, so a second qu
 instead of the first ones again. In a queue of turns, each turn is checked on its own labels. When
 fewer items are left than `--sample` asks for, `review create` says how many it could pick.
 
+When a person has labelled every item the judge put in a category and there are still too few, a
+queue would find nothing to pick. `judge agreement` then prints a step that labels more items in
+scope with the judge first. It has `--dry-run`, which shows the count and the cost:
+
+```sh
+coding.sh judge label task-type --where -has:score.task-type@judge --categories bug,feature,question --dry-run
+```
+
+With `--max-usd` in place of `--dry-run` it labels them and prints the steps of a check. Pass the
+flags of the run you are checking too (its categories file, `--prompt`, `--model`): other settings
+make a new [judge version](#labels-from-more-than-one-judge-version), and the comparison counts
+only the newest run's labels. When the judge labelled every item in scope as well, the report says
+nothing is left to label and prints no command.
+
 The examples below ran on a throwaway store of 40 sessions, labelled by `judge label --provider
 mock`, with the person's labels given through `review done`. Before anyone has labelled a session,
 `judge agreement` says so and prints the steps, then exits 1:
@@ -2191,8 +2214,8 @@ Confused most (the judge said, a person said):
   Read the sessions the judge called question and a person called feature:
     coding.sh sessions --where 'score.task-type@judge:question score.task-type@human:feature'
 
-  Then sharpen the definitions in a categories file (judge discover --json writes one) and label again. Keep the category names of the task-type score config, or add new ones to it with score config first. Add --dry-run to see the count and the cost first:
-    coding.sh judge label task-type --where has:score.task-type@judge --categories-file categories.json --max-usd 1
+  Then label again with the categories of the task-type score config. To sharpen their definitions, pass a categories file with --categories-file in place of --categories: judge discover --json writes one, or write one by hand. Keep the category names of the task-type score config, or add new ones to it with score config first. Add --dry-run to see the count and the cost first:
+    coding.sh judge label task-type --where has:score.task-type@judge --categories bug,feature,question --max-usd 1
 ```
 
 How to read it:
@@ -2247,14 +2270,21 @@ each turn, so it labels the judged turns again and no other turn of their sessio
 that puts a `score.<name>` term in an `OR` or `-` group with another key makes it exit 2. Add
 `--dry-run` to see the count first.
 
+It names its categories with `--categories`: the score config's, without `abstained`. When the
+config has fewer than two, it takes the values the judge and the people used. When the config lacks
+one of them, or `abstained`, a `score config` step that adds them comes first, since `judge label`
+refuses a category the config lacks. With fewer than two categories, the step prints no command and
+says why. To pass definitions, put `--categories-file <file>` in place of `--categories`.
+
 Some labels are left out, and the report says which:
 
 - **Several people.** Each person's latest label on an item counts, then the most common value. A tie
   between people is left out.
 - **Abstained.** An item the judge abstained on is left out and counted apart, as is one every
   person marked `abstained`.
-- **Values the judge never gave.** A person's category that is not one of the judge's counts as a
-  disagreement and is listed, so you can add it to the categories.
+- **Values the judge never gave.** These count as disagreements and are listed. The report says to
+  add each to the categories, or, if the score config has it, to label again with it in
+  `--categories`.
 - **No judge label.** A person's label on an item the judge did not label is left out.
 - **An older judge version.** When the judge's labels mix versions, a person's label on an item
   whose judge label is from an older run is left out.
@@ -2296,8 +2326,12 @@ agreement` warns and names each version with its count. The verdict, the report 
 then count only the newest run's labels. The newest run is the one whose labels have the most
 recent time: `judge label` stores every label of a run with the run's start time. A cascade
 (`--escalate-to`) stores two versions in one run, and they count together. A label stored without
-a version is a version of its own. To count every item, label the rest again with the newest
-version; `judge label` prints that command.
+a version is a version of its own.
+
+An item the newest run did not label keeps its older label, and the comparison leaves it out. A run
+with `--examples` does this on purpose: the items it shows the model are not in the run, so they
+keep the label of an earlier run. When items in a run's own `--where` keep an older label, as after
+`--sample`, `judge label` warns and prints the command that labels them all with its version.
 
 This changes the verdict of a label that mixed versions before: it was the verdict on all of them
 pooled.
@@ -2311,7 +2345,7 @@ that are not crash sessions again, and a person labelled all 30. `judge agreemen
 --min-n 10` prints this, then the report on the newest run:
 
 ```text
-! The judge's labels of kind come from 2 versions: label:kind@d3238c880d07 on 18 sessions, label:kind@854db6e5404d on 12 sessions (newest). Only the newest run's labels count toward the verdict. To count them all, label the rest again as the newest run did.
+! The judge's labels of kind come from 2 versions: label:kind@d3238c880d07 on 18 sessions, label:kind@854db6e5404d on 12 sessions (newest). Only the newest run's labels count toward the verdict. A run with --examples leaves the items it shows the model out of the run on purpose, so they keep an older label.
 Agreement on kind for each judge version, by session:
 VERSION                           JUDGED  COMPARED  AGREEMENT  KAPPA  CI            VERDICT
 label:kind@d3238c880d07           18      18        0%         0.00   0.00 to 0.00  not-trusted

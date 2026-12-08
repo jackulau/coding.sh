@@ -185,21 +185,30 @@ describe("exp compare split by label", () => {
     assert.match(renderComparison(c, { color: false, a: A, b: B }), /^label {3}failure@judge \(paired cases per value, 95% cluster bootstrap over repo\)$/m);
   });
 
-  it("takes labels from either side, and leaves a case out of a label its sides disagree on", async () => {
+  it("takes labels from either side, and splits a case its sides disagree on by B's label", async () => {
     const A = await runExperiment({ name: "old", dataset: ds, task: oldTask, graders: [exactGrader()] });
     const B = await runExperiment({ name: "new", dataset: ds, task: newTask, graders: [exactGrader()] });
-    const both = compareExperiments(A, B, { iters: boot.iters }).labels;
+    const same = compareExperiments(A, B, { iters: boot.iters });
+    const both = same.labels;
+    assert.equal("labelsChanged" in same, false);
     assert.deepEqual(compareExperiments(unlabelled(A), B, { iters: boot.iters }).labels, both);
     assert.deepEqual(compareExperiments(A, unlabelled(B), { iters: boot.iters }).labels, both);
-    // B's dataset relabelled w2 as a tool error: neither value claims it.
-    const relabelled = { ...B, runs: B.runs.map((r) => (r.caseId === "w2" ? { ...r, labels: { "failure@judge": "tool-error" } } : r)) };
-    const split = compareExperiments(A, relabelled, { iters: boot.iters }).labels!;
-    assert.deepEqual(
-      Object.fromEntries(Object.entries(split["failure@judge"]!).map(([v, x]) => [v, x.paired])),
-      { "tool-error": 1, "wrong-file": 2 },
-    );
-    // resolved@human is on A's run of w2 only, so it is still there.
-    assert.equal(split["resolved@human"]!["false"]!.paired, 1);
+    const relabel = (r: ExperimentResult): ExperimentResult => ({ ...r, runs: r.runs.map((x) => (x.caseId === "w2" ? { ...x, labels: { "failure@judge": "tool-error" } } : x)) });
+    const paired = (labels: NonNullable<typeof both>) => Object.fromEntries(Object.entries(labels["failure@judge"]!).map(([v, x]) => [v, x.paired]));
+    // B's dataset relabelled w2 as a tool error: w2 stays in, under tool-error, and is counted.
+    const c = compareExperiments(A, relabel(B), { iters: boot.iters });
+    assert.equal(c.labelsChanged, 1);
+    assert.deepEqual(paired(c.labels!), { "tool-error": 2, "wrong-file": 2 });
+    // t1 fails on both sides; w2 fails on A and passes on B.
+    assert.deepEqual([c.labels!["failure@judge"]!["tool-error"]!.a, c.labels!["failure@judge"]!["tool-error"]!.b], [0, 0.5]);
+    // resolved@human is on A's run of w2 only: a label one side lacks is no change.
+    assert.equal(c.labels!["resolved@human"]!["false"]!.paired, 1);
+    assert.match(renderComparison(c, { color: false, a: A, b: relabel(B) }), /^1 case has other labels in B than in A: split by B's$/m);
+    // A relabelled instead: w2 goes by B's wrong-file.
+    const back = compareExperiments(relabel(A), B, { iters: boot.iters });
+    assert.equal(back.labelsChanged, 1);
+    assert.deepEqual(paired(back.labels!), { "tool-error": 1, "wrong-file": 3 });
+    assert.doesNotMatch(renderComparison(same, { color: false, a: A, b: B }), /other labels in B/);
   });
 
   it("says nothing about labels when neither side's runs have one", async () => {

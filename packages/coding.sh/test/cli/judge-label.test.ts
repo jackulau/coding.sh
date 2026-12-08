@@ -434,7 +434,7 @@ describe("judge label", () => {
     writeFileSync(join(home, "one.json"), '{"categories": [{"name": "a"}]}');
     const cases: [Record<string, string | string[] | boolean>, string, RegExp][] = [
       [{ "categories-file": "ok.json", categories: ["a", "b"] }, "invalid_argument", /not both/],
-      [{ "categories-file": "missing.json" }, "invalid_argument", /--categories-file missing\.json: can't read it/],
+      [{ "categories-file": "missing.json" }, "invalid_argument", /--categories-file missing\.json: can't read it \(ENOENT\)\. Make one with judge discover <NAME> --where '<QUERY>' --json > missing\.json, or write a JSON list/],
       [{ "categories-file": "bad.json" }, "invalid_argument", /not JSON/],
       [{ "categories-file": "obj.json" }, "invalid_argument", /a JSON list of categories/],
       [{ "categories-file": "num.json" }, "invalid_argument", /each category is a name/],

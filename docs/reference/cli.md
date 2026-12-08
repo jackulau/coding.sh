@@ -1983,7 +1983,7 @@ coding.sh dataset add <NAME> [options]
 |---|---|---|
 | `--case <JSON|FILE>` |  | Case as JSON or a JSON file: {"input":…,"expected":…} (repeatable) |
 | `--session <ID>` |  | Case from a captured session (repeatable) Takes a comma list too (a,b). |
-| `--where <QUERY>` |  | A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions and sessions already in the dataset are skipped; at most 1000 new sessions per add. |
+| `--where <QUERY>` |  | A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions are skipped; sessions already in the dataset are not added again, but their cases take the sessions' current labels; at most 1000 new sessions per add. |
 | `--sample <N>` |  | With --where: add a seeded random N of the matching sessions (or turns) instead of all. |
 | `--seed <N>` | `0` | With --sample: sample seed. |
 | `--grain <GRAIN>` | `session` | With --where: a case per session, or per turn (its prompt and last reply). With turn, the query's score.&lt;name&gt; terms are checked against each turn's own labels; needs the SQLite store. One of: `session`, `turn`. |
