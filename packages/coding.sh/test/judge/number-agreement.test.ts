@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import type { Score, ScoreConfig } from "../../src/core/types.ts";
-import { defaultTolerance, isNumberField, numberAgreement, numberPairs } from "../../src/judge/number-agreement.ts";
+import { defaultTolerance, FURTHEST, isNumberField, numberAgreement, numberPairs } from "../../src/judge/number-agreement.ts";
 
 const T0 = Date.UTC(2026, 0, 1);
 let seq = 0;
@@ -85,7 +85,7 @@ describe("numberAgreement", () => {
     assert.equal(r.n, 1);
     assert.equal(r.people, 2);
     assert.equal(r.meanDiff, 0);
-    assert.deepEqual(numberPairs(judge, human), [{ targetId: "s01", judge: 6, people: 6, diff: 0, by: ["alice", "bob"] }]);
+    assert.deepEqual(numberPairs(judge, human), [{ targetId: "s01", sessionId: "s01", judge: 6, people: 6, diff: 0, by: ["alice", "bob"] }]);
   });
 
   test("scores that are not numbers are left out", () => {
@@ -119,6 +119,58 @@ describe("numberAgreement", () => {
     assert.match(none.reasons[0]!, /no tolerance/);
     // --min-n lowers the bar for too-few.
     assert.equal(numberAgreement(judge.slice(0, 5), human.slice(0, 5), { ...opts, tolerance: 1, minN: 5 }).verdict, "close");
+  });
+
+  test("furthest: the largest |judge - people| first, ties by target id, at most FURTHEST, none with no difference", () => {
+    // Differences: s01 -1, s02 3, s03 0, s04 -3, s05 1, s06 0.5.
+    const { judge, human } = pairs([
+      [2, 3],
+      [7, 4],
+      [5, 5],
+      [1, 4],
+      [6, 5],
+      [3.5, 3],
+    ]);
+    const r = numberAgreement(judge, human, opts);
+    assert.equal(r.verdict, "too-few");
+    assert.deepEqual(r.furthest, [
+      { targetId: "s02", sessionId: "s02", judge: 7, people: 4, diff: 3 },
+      { targetId: "s04", sessionId: "s04", judge: 1, people: 4, diff: -3 },
+      { targetId: "s01", sessionId: "s01", judge: 2, people: 3, diff: -1 },
+      { targetId: "s05", sessionId: "s05", judge: 6, people: 5, diff: 1 },
+      { targetId: "s06", sessionId: "s06", judge: 3.5, people: 3, diff: 0.5 },
+    ]);
+    // A turn's score names its session; one with no session id leaves it out.
+    const turn = (source: "judge" | "human", targetId: string, value: number, sessionId?: string): Score => ({ ...score(source, targetId, value), target: "event", sessionId }) as Score;
+    const turns = numberAgreement([turn("judge", "e1", 4, "sA"), turn("judge", "e2", 1)], [turn("human", "e1", 2, "sA"), turn("human", "e2", 2)], { ...opts, grain: "turn" });
+    assert.deepEqual(turns.furthest, [
+      { targetId: "e1", sessionId: "sA", judge: 4, people: 2, diff: 2 },
+      { targetId: "e2", judge: 1, people: 2, diff: -1 },
+    ]);
+    // 25 items, each off by its number: the FURTHEST largest, s25 first. A rounding residue such as
+    // 0.7 - 0.4 - 0.3 is no difference.
+    const many = pairs(Array.from({ length: 25 }, (_, i) => [i + 1, 0] as const));
+    const top = numberAgreement(many.judge, many.human, { ...opts, tolerance: 1 }).furthest!;
+    assert.equal(top.length, FURTHEST);
+    assert.deepEqual([top[0]!.targetId, top.at(-1)!.targetId], ["s25", "s06"]);
+    const residue = pairs([[0.7 - 0.4, 0.3]]);
+    assert.notEqual(residue.judge[0]!.value, 0.3);
+    assert.equal(numberAgreement(residue.judge, residue.human, opts).furthest, undefined);
+  });
+
+  test("furthest is absent when no item was compared, and when the verdict is close", () => {
+    const { judge, human } = pairs(Array.from({ length: 20 }, (_, i) => [i + 0.5, i] as const));
+    const close = numberAgreement(judge, human, { ...opts, tolerance: 0.5 });
+    assert.equal(close.verdict, "close");
+    assert.equal(close.furthest, undefined);
+    assert.equal("furthest" in close, false);
+    const not = numberAgreement(judge, human, { ...opts, tolerance: 0.4 });
+    assert.equal(not.verdict, "not-close");
+    assert.equal(not.furthest?.length, FURTHEST);
+    assert.equal(numberAgreement(judge, human, opts).furthest?.length, FURTHEST);
+    const none = numberAgreement(judge, [], { ...opts, tolerance: 0.5 });
+    assert.equal(none.n, 0);
+    assert.equal("furthest" in none, false);
   });
 
   test("the CI is seeded: the same scores give the same interval", () => {
