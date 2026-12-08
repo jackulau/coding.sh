@@ -19,7 +19,7 @@ import { abCommand, findChanges, findIssues, headlessAfter, modelProvider, NEEDS
 import { CLI_PLAN, isCliProvider } from "../../judge/subscription.ts";
 import { parseSince, positiveInt, UsageError } from "../args.ts";
 import { autoIngest, list, oneLine, pendingField, readIngest, str, withContext } from "../common.ts";
-import { cliCommand, quoteArg, rerunWith, windowsShell } from "../next-steps.ts";
+import { cliCommand, evalInitSince, quoteArg, rerunWith, windowsShell } from "../next-steps.ts";
 import { ago, clean, CliError, localTime, plural, type Output } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { captureSetUp, START_NEW_SESSION } from "../first-session.ts";
@@ -302,7 +302,14 @@ async function report(c: CommandContext): Promise<number> {
     if (top[0]?.quietSince) out.next("Nothing new since your last change; see whether it helped", improve(["check"]));
     else if (top[0]?.rule) out.next("Start with the first one", improve(["fix", "1"]));
     else if (top[0]?.examples[0]) out.next("Start with the first one", `coding.sh show ${ref(top[0].examples[0].sessionId)}`);
-    if (top.length) out.note(`Turn these sessions into an eval you can rerun: ${cmd("coding.sh eval init --sessions")}`);
+    if (top.length) {
+      // The sessions this one read: --since as a duration eval init takes, --repo as improve resolved it (a bare name is
+      // the repo byName found). eval init's --agent is the agent that runs the suite, not a filter, so the agents stay out.
+      const evalScope: string[] = [];
+      if (str(c.flags.since) !== undefined) evalScope.push("--since", evalInitSince(o.sinceText, o.since, Date.now()));
+      if (str(c.flags.repo) !== undefined) evalScope.push("--repo", o.repo ?? "all");
+      out.note(`Turn the flagged sessions it read into an eval you can rerun: ${cliCommand(c.env, ["eval", "init", "--sessions", ...evalScope])}`);
+    }
     return 0;
   });
 }
