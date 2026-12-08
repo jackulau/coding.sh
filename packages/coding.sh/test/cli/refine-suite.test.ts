@@ -185,6 +185,23 @@ describe("refine --suite: flags", () => {
     }
     assert.equal(cli(["refine", "run", "--suite", "chores", "--objective", "wall"]).stderr.includes("needs confirmation from the user"), true, "a climb runs agents, so it asks first");
   });
+
+  it("stops for approval with the command as given and --yes added, so every flag still applies", (t) => {
+    if (!gitBin) return t.skip("needs git");
+    const run = cli(["refine", "run", "--suite", "chores", "--objective", "wall", "--max-cost", "5", "--rounds", "2", "--margin", "5pp"]);
+    assert.equal(run.status, 2, run.stdout + run.stderr);
+    assert.match(run.stderr, /(?:coding\.sh|codingsh) refine run --suite chores --objective wall --max-cost 5 --rounds 2 --margin 5pp --yes\n/);
+    const json = cli(["refine", "run", "--suite", "chores", "--objective", "wall", "--max-cost", "5", "--rounds", "2", "--json"]);
+    assert.equal(json.status, 2, json.stdout + json.stderr);
+    const doc = JSON.parse(json.stderr) as { reason: string; askUser: boolean; next: string[] };
+    assert.deepEqual([doc.reason, doc.askUser], ["confirmation_required", true]);
+    assert.match(doc.next.join("\n"), /(?:coding\.sh|codingsh) refine run --suite chores --objective wall --max-cost 5 --rounds 2 --json --yes$/m);
+    const cand = draft("approve", TRIMMED);
+    const test = cli(["refine", "test", cand, "--suite", "chores", "--objective", "size", "--max-cost", "2"]);
+    assert.equal(test.status, 2, test.stdout + test.stderr);
+    assert.match(test.stderr, /(?:coding\.sh|codingsh) refine test \S+ --suite chores --objective size --max-cost 2 --yes\n/);
+    assert.ok(test.stderr.includes(` refine test ${cand} --suite`), test.stderr);
+  });
 });
 
 describe("refine run --suite", () => {

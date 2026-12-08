@@ -216,5 +216,6 @@ describe("eval_init errors over MCP", () => {
     assert.equal(initErrorArgs("ask the user, and pass --force only once they approve"), "ask the user, and pass `force: true` only once they approve");
     assert.equal(initErrorArgs("pass --force-all (it deletes them)"), "pass --force-all (it deletes them)");
     assert.equal(initErrorArgs("a skill suite needs the skill dir (--skill <DIR>)"), "a skill suite needs the skill dir (`skill`)");
+    assert.equal(initErrorArgs("in the last 14 days (coding.sh eval candidates --flagged lists them)"), "in the last 14 days (eval_candidates with `flagged: true` lists them)");
   });
 });

@@ -126,7 +126,7 @@ Turns row says "tool calls not recorded".
 ## Search every session
 
 ```sh
-coding.sh search migration --where 'kind:tool.end' --limit 3
+coding.sh search migration --where 'kind:tool.end' --limit 3   # --json adds "more": true when --limit cut the list
 ```
 
 ```text
@@ -134,6 +134,10 @@ SESSION                               KIND      WHEN     MATCH
 9887c95d-2739-4dae-8222-4471386def67  tool.end  42m ago  …SqliteIndexStore.migrate reads MAX(version) from «migrations» before BEGIN IMMEDIATE…
 a8f20c41                              tool.end  43m ago  …431: this.db.prepare("INSERT INTO «migrations» (version, applied_at) VALUES (?, ?)")
 9887c95d-2739-4dae-8222-4471386def67  tool.end  40m ago  …re-ingested (5.3ms) ✔ applies each «migration» once (41.2ms) ▶ SqliteIndexStore…
+  Showing the first 3 matches; more match
+
+  See more:
+    coding.sh search migration --where kind:tool.end --limit 15
 ```
 
 Search covers prompts, replies, tool input and output, error events, failed model calls, tool
