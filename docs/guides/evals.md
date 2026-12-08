@@ -1689,6 +1689,27 @@ it, and the mean is scaled to every match. The cap is twice that estimate, round
 it is at least $0.01; the mock costs nothing, so its cap is $0.01. With `--dry-run`, `judge label`
 counts every match and its estimate.
 
+`judge label` stores only the categories a score config of the label's name allows. When that
+config allows other categories, `judge discover` prints two ways to label instead of one command
+that would stop. Here is that part of the output for five sessions whose config `failure` allows
+`wrong-tool`, `gave-up` and `abstained`, with three labels from people:
+
+```text
+The score config failure allows wrong-tool, gave-up and abstained, not mock-1, mock-2 or other. Label all 5 sessions the query matches one of two ways (add --dry-run to check the cost first).
+Keep its categories, estimated $0.0000:
+  coding.sh judge label failure --where agent:claude-code --categories wrong-tool,gave-up --provider mock --max-usd 0.01
+Or adopt the new ones, estimated $0.0000: add them to the config, which keeps every category it has, label with them, then move the 3 labels from people in wrong-tool and gave-up, with one of mock-1, mock-2 or other for each <CATEGORY>:
+  coding.sh score config failure --type categorical --categories wrong-tool,gave-up,abstained,mock-1,mock-2,other
+  coding.sh judge label failure --where agent:claude-code --categories mock-1,mock-2,other --provider mock --max-usd 0.01
+  coding.sh score recode failure --map 'wrong-tool=<CATEGORY>,gave-up=<CATEGORY>' --dry-run
+```
+
+The wider config keeps every category it had, so no label is left behind. The recode moves only
+people's labels, from the old categories that hold any: put a new category in place of each
+`<CATEGORY>`, then run it without `--dry-run` ([recode](#merging-categories-with-recode)). When the
+config lacks `abstained`, a command that adds it comes first. A config with fewer than two
+categories besides `abstained` gets only the second way.
+
 `--sample N` notes a seeded random N of the matches: 50 by default, at most 200, since every note
 goes into the one grouping call. It picks items the way `judge label` does, so the same `--seed`
 notes the same items. `--grain turn` notes turns instead. A turn's example is its session id and
@@ -1722,9 +1743,11 @@ sample costs nothing. The mock provider is not cached.
 
 `judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
 lasts. `--json` prints the categories with their definitions, counts and examples, each note with
-its category, the `judge label` command, and that command's estimate as `labelEstimatedUsd`.
-`judge label --categories-file` reads that file and gives the label model each category's
-definition. A file of your own works too: a JSON list of names, or of
+its category, the commands to run as `next`, and the label run's estimate as `labelEstimatedUsd`.
+With a score config of other categories, `choices` splits `next` into `keep` and `adopt`.
+
+`judge label --categories-file` reads that output from a file and gives the label model each
+category's definition. A file of your own works too: a JSON list of names, or of
 `{"name": ..., "definition": ...}` objects. All flags are in the
 [CLI reference](../reference/cli.md#codingsh-judge-discover).
 
