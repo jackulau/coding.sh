@@ -1635,6 +1635,7 @@ with a prompt. A `score.<name>` term of `--where` is checked against each turn's
 In a queue of turns, `review next` shows the turn's number and its prompt. `review done` scores the
 prompt event, where `judge label --grain turn` puts its label. An item is its number or its prompt's
 event id. A session id is refused, since a session can hold several turns.
+`coding.sh show <session> --turn N` lists the events of turn N, the number `review next` shows.
 
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
