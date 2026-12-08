@@ -1624,6 +1624,15 @@ event id. A session id is refused, since a session can hold several turns.
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
 item done with that score's id. In a queue of sessions, an item is its number or its session id.
 
+When a queue has no pending items, `review done`, `review skip`, `review next` and `review status`
+name what to do with its labels, one command for each config that runs as printed. A text config
+gets `judge discover --notes`, which groups your notes into categories. A config the judge has
+labelled the queue's items with gets `judge agreement`. Otherwise a categorical config gets
+`judge label --dry-run` on the queue's query, with `--examples` when the queue holds your labels,
+and a boolean config with a description gets `judge extract --type yes-no --dry-run`. Skipped items
+add their count and the `review done` command for the first one. `review status --json` lists the
+commands in `next`.
+
 `coding.sh ui` and `coding.sh serve` take the same steps at `/api/review` ([API](../reference/api.md#get-apireview-get-apireviewqueue-get-apireviewqueuenext-post-apireviewqueueitem)).
 On `serve` the person is the read key's name, and `next` shows only the items assigned to that
 name or to no one. Review queues are kept in the SQLite store; the other stores exit 1.
