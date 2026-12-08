@@ -288,9 +288,11 @@ export interface StrandedCategory {
 /**
  * Stores a config. Another config with the same name is a clash (409): one config per score name.
  * When it replaces a categorical config with one that drops categories, `stranded` counts the
- * stored scores of that name still in each dropped category, most first. Absent when there are none.
+ * stored scores of that name still in each dropped category, most first, and `added` lists the
+ * categories the new config has and the old one did not (empty when it adds none), so a caller
+ * can tell a rename or a merge. Both are absent when no stored score is stranded.
  */
-export async function addScoreConfig(index: IndexStore, body: unknown, now: number): Promise<{ config: ScoreConfig; created: boolean; stranded?: StrandedCategory[] }> {
+export async function addScoreConfig(index: IndexStore, body: unknown, now: number): Promise<{ config: ScoreConfig; created: boolean; stranded?: StrandedCategory[]; added?: string[] }> {
   const store = requireScores(index);
   const config = parseScoreConfig(body, now);
   const all = await store.listScoreConfigs();
@@ -304,7 +306,9 @@ export async function addScoreConfig(index: IndexStore, body: unknown, now: numb
   }
   await store.putScoreConfig(config);
   const stranded = prev ? await strandedBy(store, prev, config) : [];
-  return stranded.length ? { config, created: !prev, stranded } : { config, created: !prev };
+  if (!stranded.length) return { config, created: !prev };
+  const had = new Set(prev?.categories);
+  return { config, created: !prev, stranded, added: (config.categories ?? []).filter((c) => !had.has(c)) };
 }
 
 /** The categories `prev` had and `next` drops, with the stored categorical scores of the name in each. */
@@ -316,14 +320,76 @@ async function strandedBy(store: Required<Pick<IndexStore, "listScores">>, prev:
   const byCategory = new Map<string, StrandedCategory>(dropped.map((category) => [category, { category, count: 0, sources: {} }]));
   for (const s of await store.listScores({ name: next.name })) {
     const row = s.dataType === "categorical" && typeof s.value === "string" ? byCategory.get(s.value) : undefined;
-    if (!row) continue;
-    row.count++;
-    row.sources[s.source] = (row.sources[s.source] ?? 0) + 1;
+    if (row) tally(row, s.source);
   }
-  const used = [...byCategory.values()].filter((x) => x.count > 0).sort((a, b) => b.count - a.count || dropped.indexOf(a.category) - dropped.indexOf(b.category));
-  // Sources in SCORE_SOURCES order, whatever order the store lists scores in.
-  for (const x of used) x.sources = Object.fromEntries(SCORE_SOURCES.filter((src) => x.sources[src]).map((src) => [src, x.sources[src]]));
-  return used;
+  return used(byCategory, dropped);
+}
+
+function tally(row: StrandedCategory, source: ScoreSource): void {
+  row.count++;
+  row.sources[source] = (row.sources[source] ?? 0) + 1;
+}
+
+/** The rows with a count, most first, then in `order`; each row's sources in SCORE_SOURCES order, whatever order the store lists scores in. */
+function used(rows: Map<string, StrandedCategory>, order: readonly string[]): StrandedCategory[] {
+  const out = [...rows.values()].filter((x) => x.count > 0).sort((a, b) => b.count - a.count || order.indexOf(a.category) - order.indexOf(b.category));
+  for (const x of out) x.sources = Object.fromEntries(SCORE_SOURCES.filter((src) => x.sources[src]).map((src) => [src, x.sources[src]]));
+  return out;
+}
+
+/** One pair of a recode: the labels in category `from` move to `to`. */
+export interface RecodePair {
+  from: string;
+  to: string;
+}
+
+export interface RecodeResult {
+  /** Each pair once, in the order given, with how many stored scores moved (in a dry run, would move). */
+  moved: (RecodePair & { count: number })[];
+  /** Scores in a `from` category from a source the recode left alone, most first. Empty when there are none. */
+  left: StrandedCategory[];
+}
+
+/**
+ * Moves the categorical scores named `name` from each pair's `from` category to its `to`, in place:
+ * a moved score keeps its id, target, source, person, comment and time. Only scores from `sources`
+ * move. When the name has a config, it must be categorical and each `to` one of its categories (400).
+ * Every score is read before any is written, so the pairs apply together: a=b and b=c move the a's
+ * to b and the b's to c. With dryRun nothing is written.
+ */
+export async function recodeScores(index: IndexStore, o: { name: string; map: readonly RecodePair[]; sources: readonly ScoreSource[]; dryRun?: boolean }): Promise<RecodeResult> {
+  const store = requireScores(index);
+  const name = checkName(o.name);
+  if (!o.map.length) throw bad("recode needs at least one old=new pair");
+  if (!o.sources.length) throw bad("recode needs at least one source");
+  const sources = new Set(o.sources.map((s) => oneOf(s, SCORE_SOURCES, "source")));
+  const config = (await store.listScoreConfigs()).find((c) => c.name === name);
+  if (config && config.dataType !== "categorical") throw bad(`${name}'s config is ${config.dataType}: recode moves categorical labels only`);
+  const to = new Map<string, string>();
+  for (const p of o.map) {
+    for (const v of [p.from, p.to]) checkValue("categorical", v);
+    if (p.from === p.to) throw bad(`${p.from}=${p.to} moves nothing: name a different new category`);
+    if (config?.categories && !config.categories.includes(p.to)) throw bad(`${JSON.stringify(p.to)} is not one of ${name}'s categories: ${config.categories.join(", ")}`);
+    const prior = to.get(p.from);
+    if (prior !== undefined && prior !== p.to) throw bad(`${p.from} is mapped twice, to ${prior} and to ${p.to}`);
+    to.set(p.from, p.to);
+  }
+  const counts = new Map<string, number>([...to.keys()].map((from) => [from, 0]));
+  const left = new Map<string, StrandedCategory>();
+  for (const s of await store.listScores({ name })) {
+    const next = s.dataType === "categorical" && typeof s.value === "string" ? to.get(s.value) : undefined;
+    if (next === undefined) continue;
+    const from = s.value as string;
+    if (!sources.has(s.source)) {
+      const row = left.get(from) ?? { category: from, count: 0, sources: {} };
+      left.set(from, row);
+      tally(row, s.source);
+      continue;
+    }
+    counts.set(from, counts.get(from)! + 1);
+    if (!o.dryRun) await store.putScore({ ...s, value: next });
+  }
+  return { moved: [...to].map(([from, next]) => ({ from, to: next, count: counts.get(from)! })), left: used(left, [...to.keys()]) };
 }
 
 function sortKeys(o: Obj): Obj {
