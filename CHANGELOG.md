@@ -60,6 +60,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `judge label --examples N` shows the model N items people already labelled, with their comments, picked evenly across categories, and leaves those items out of the run so `judge agreement` never scores the judge on its own examples. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#showing-the-model-your-own-labels))
 - **Experiments.** `exp ab --label outcome:stuck` tests a harness edit on the turns you labelled, however old: one decision point before each labelled turn, judged on a rubric that names the category and quotes your comment. A label only on whole sessions exits 2 with the command that labels their turns. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#on-the-turns-you-labelled))
 - **Evals.** `judge agreement` estimates how many of the judged items a person would put in each category, from the checks, with a 95% CI beside the judge's own count, so a judge that is not trusted still gives counts to use. `--json` has them as `estimate` and `estimateCI`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
+- **Evals.** A trusted `judge agreement` prints the next steps: count each category, read the largest, make it a dataset, label the rest, and a check queue while the CI is still wide. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 
 ### Changed
 
