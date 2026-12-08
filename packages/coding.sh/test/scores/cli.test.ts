@@ -1,6 +1,7 @@
 // coding.sh score add|list|config|configs, and the score_list / score_add MCP tools.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { openContext } from "../../src/core/context.ts";
 import type { Score } from "../../src/core/types.ts";
 import { readValue } from "../../src/scores/cli.ts";
@@ -137,6 +138,29 @@ describe("coding.sh score", () => {
     // judge calibrate's label source: the label and a human boolean score read back as labels.
     ok(["score", "add", "sess-bbbb2222", "outcome", "true"]);
     assert.match(ok(["export", "labels"]).stdout, /"sessionId":"sess-bbbb2222","criterion":"outcome","value":"pass"/);
+  });
+
+  test("list: a list cut by --limit says how many scores are stored and prints the rerun that shows them all", () => {
+    const n = (json(["score", "list"]).items as Score[]).length;
+    assert.ok(n >= 5);
+    assert.equal(json(["score", "list"]).total, undefined, "under the default limit nothing is cut");
+    const two = json(["score", "list", "-n", "2"]);
+    assert.deepEqual([two.items.length, two.total], [2, n]);
+    const cut = ok(["score", "list", "-n", "2"]);
+    assert.match(cut.stderr, new RegExp(`\\b2 of ${n} scores\\b`));
+    // A typed -n is replaced, not kept beside the new --limit.
+    assert.ok(cut.stderr.includes(cliCommand(process.env, ["score", "list", "--limit", String(n)])), cut.stderr);
+    assert.match(cut.stderr, new RegExp(`See all ${n}`));
+    // Exactly --limit stored is not cut.
+    const exact = ok(["score", "list", "--limit", String(n)]);
+    assert.match(exact.stderr, new RegExp(`\\b${n} scores\\b`));
+    assert.doesNotMatch(exact.stderr, / of \d+ scores|See all/);
+    assert.equal(json(["score", "list", "--limit", String(n)]).total, undefined);
+    // A filter keeps its own count: one score is one score, with no step.
+    assert.equal(json(["score", "list", "--name", "helpfulness"]).items.length, 1);
+    const one = ok(["score", "list", "--name", "helpfulness"]);
+    assert.match(one.stderr, /\b1 score\b/);
+    assert.doesNotMatch(one.stderr, / of \d+ score|See all/);
   });
 
   test("add: --id again on another target or name replaces the score it held, and says which", () => {
