@@ -14,6 +14,7 @@ import * as reviewCmd from "../../src/cli/commands/review.ts";
 import * as sessionsCmd from "../../src/cli/commands/sessions.ts";
 import * as sqlCmd from "../../src/cli/commands/sql.ts";
 import * as statsCmd from "../../src/cli/commands/stats.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { findCommand } from "../../src/cli/registry.ts";
 import { localDate } from "../../src/core/outline.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
@@ -53,8 +54,8 @@ interface Fake extends ChatProvider {
   reqs: ChatRequest[];
 }
 
-/** A model that records each request and answers what `answer` returns (an object is sent as JSON). */
-function fake(answer: (req: ChatRequest) => unknown = () => ({ value: true, abstain: false, reason: "it ran npm test" }), model = "unpriced-test-model"): Fake {
+/** A model that records each request and answers what `answer` returns (an object is sent as JSON), reporting `usage` when given. */
+function fake(answer: (req: ChatRequest) => unknown = () => ({ value: true, abstain: false, reason: "it ran npm test" }), model = "unpriced-test-model", usage?: ChatResponse["usage"]): Fake {
   const reqs: ChatRequest[] = [];
   return {
     name: "fake",
@@ -65,6 +66,7 @@ function fake(answer: (req: ChatRequest) => unknown = () => ({ value: true, abst
       reqs.push(req);
       const body = answer(req);
       const res: ChatResponse = { text: typeof body === "string" ? body : JSON.stringify(body), model };
+      if (usage) res.usage = usage;
       return res;
     },
   };
@@ -287,6 +289,93 @@ describe("judge extract", () => {
     assert.ok(dry.json.estimatedUsd > 0);
     assert.equal(model.reqs.length, 0);
     assert.deepEqual(await sql("SELECT count(*) FROM scores"), [[0]]);
+  });
+
+  test("a run --max-usd stopped prints the command that answers the rest, which runs as printed and pays for no answer twice", async () => {
+    await seedTurns(oneTurn("s1", "task one"), oneTurn("s2", "task two"), oneTurn("s3", "task six"));
+    sb.env.SHELL = "/bin/sh";
+    const argv = ["judge", "extract", "ran-tests", "--where", "agent:claude-code", "--type", "yes-no", "--prompt", RAN_TESTS.prompt, "--max-usd", "7"];
+    // Each reply reports a million input tokens: $3 at the fallback rates for an unpriced model, and
+    // after the first reply each call is estimated at that plus 200 reply tokens, $3.003.
+    const usage = { inputTokens: 1_000_000, outputTokens: 0 };
+    const model = fake(undefined, undefined, usage);
+    const r = await runCmd({ run: (c) => extract(c, { provider: model }) }, sb, { action: "extract", positionals: ["ran-tests"], flags: { where: "agent:claude-code", ...RAN_TESTS, "max-usd": 7 }, json: true, argv });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 1);
+    assert.equal(model.reqs.length, 2);
+    assert.equal(r.json.stopped, true);
+    assert.equal(r.json.left, 1);
+    const { rest } = r.json;
+    assert.equal(rest.items, 1);
+    assert.ok(Math.abs(rest.estimatedUsd - 3.003) < 0.001, `estimated ${rest.estimatedUsd}`);
+    assert.equal(rest.maxUsd, 10.01);
+    assert.equal(rest.command, cliCommand(sb.env, [...argv.slice(0, -2), "--max-usd", "10.01"]));
+    assert.equal(r.json.next[0], rest.command);
+
+    // The command as printed: the two answers are cached, so only the third item is asked.
+    const [, , action, ...args] = shellWords(rest.command);
+    const { flags, positionals } = parseArgs(args, findCommand("judge")!.actions!.find((a) => a.name === action)!.flags!);
+    const again = fake(undefined, undefined, usage);
+    const done = await runCmd({ run: (c) => extract(c, { provider: again }) }, sb, { action, positionals, flags, json: true });
+    assert.equal(done.error, undefined, String(done.error));
+    assert.equal(done.code, 0);
+    assert.equal(again.reqs.length, 1);
+    assert.equal(done.json.cached, 2);
+    assert.equal(done.json.calls, 1);
+    assert.equal(done.json.left, 0);
+    assert.equal(done.json.rest, undefined);
+    assert.equal(done.json.extracted, 3);
+  });
+
+  test("run in-process with no command line, the rest command keeps --sample and --seed, and the text says what the rest costs", async () => {
+    await seedTurns(oneTurn("s1", "task one"), oneTurn("s2", "task two"), oneTurn("s3", "task six"), oneTurn("s4", "task ten"));
+    const flags = { "max-usd": 0.001, sample: 3, seed: 2 };
+    const model = fake();
+    const r = await run(model, flags);
+    assert.equal(r.code, 1);
+    // The first call's estimate already passes the cap, so no call is made.
+    assert.equal(model.reqs.length, 0);
+    const { rest } = r.json;
+    assert.equal(rest.items, 3);
+    assert.ok(rest.estimatedUsd > 0.001, `estimated ${rest.estimatedUsd}`);
+    assert.equal(rest.maxUsd, Math.ceil((0.001 + rest.estimatedUsd) * 100) / 100);
+    const kept = ["judge", "extract", "ran-tests", "--where", "agent:claude-code", "--type", "yes-no", "--prompt", RAN_TESTS.prompt, "--sample", "3", "--seed", "2"];
+    assert.equal(rest.command, cliCommand(sb.env, [...kept, "--max-usd", rest.maxUsd.toFixed(2)]));
+    assert.equal(r.json.next[0], rest.command);
+
+    const text = await runCmd({ run: (c) => extract(c, { provider: model }) }, sb, { action: "extract", positionals: ["ran-tests"], flags: { where: "agent:claude-code", ...RAN_TESTS, ...flags } });
+    assert.equal(text.code, 1);
+    assert.match(text.stderr, /Stopped at --max-usd \$0\.0010: the next call would pass it, so 3 sessions were left unanswered \(about \$0\.\d{4} more\)\. Answers already made are cached\./);
+    assert.ok(text.stderr.includes(`Answer the rest:\n    ${rest.command}\n`), text.stderr);
+    assert.doesNotMatch(text.stderr, /Raise --max-usd/);
+  });
+
+  test("Ctrl-C during a call stops the run, and the step is the command to run again", async () => {
+    await seedTurns(oneTurn("s1", "task one"), oneTurn("s2", "task two"), oneTurn("s3", "task six"));
+    const argv = ["judge", "extract", "ran-tests", "--where", "agent:claude-code", "--type", "yes-no", "--prompt", RAN_TESTS.prompt, "--max-usd", "1"];
+    // Ctrl-C lands while the call `at` (0-based) is in flight, which rejects as fetch does.
+    const interrupted = (at: number, withArgv: boolean) => {
+      const ctl = new AbortController();
+      const model = fake();
+      const answer = model.complete.bind(model);
+      model.complete = async (req) => {
+        if (model.reqs.length < at) return answer(req);
+        ctl.abort();
+        throw new DOMException("This operation was aborted", "AbortError");
+      };
+      return runCmd({ run: (c) => extract(c, { provider: model }) }, sb, { action: "extract", positionals: ["ran-tests"], flags: { where: "agent:claude-code", ...RAN_TESTS, "max-usd": 1 }, json: true, signal: ctl.signal, argv: withArgv ? argv : undefined });
+    };
+    // With a command line it is that command; in-process it is built from the flags, the same here.
+    // The second run reads s1's answer from the cache and is stopped on its first call, for s2.
+    for (const [at, withArgv] of [[1, true], [0, false]] as const) {
+      const r = await interrupted(at, withArgv);
+      assert.equal(r.error?.reason, "canceled", String(r.error));
+      assert.equal(r.error.exitCode, 130);
+      assert.equal(r.error.message, "Canceled after 1 session was answered; their scores are stored");
+      assert.match(r.error.next[0], /again/);
+      assert.equal(r.error.next[1], cliCommand(sb.env, argv));
+    }
+    assert.deepEqual(await sql("SELECT count(*) FROM scores WHERE name = 'ran-tests'"), [[1]]);
   });
 
   test("a rerun on the same text is served from the cache; another prompt asks again", async () => {

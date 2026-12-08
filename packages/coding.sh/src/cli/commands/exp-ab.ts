@@ -36,7 +36,7 @@ import { hasScores, listScoreConfigs } from "../../scores/scores.ts";
 import { parseSince, positiveInt, suggest, UsageError } from "../args.ts";
 import { autoIngest, gateFlags, jsonArg, list, num, readIngest, str } from "../common.ts";
 import { infraStopNote, resumeField, resumeNote, trialTimeout } from "../jobs.ts";
-import { cliCommand, envLine, rerunWith } from "../next-steps.ts";
+import { cliCommand, envLine, replaceFlag, rerunWith, widerSince } from "../next-steps.ts";
 import { infraKinds, infraKindsText } from "../../jobs/retry.ts";
 import { protectJson, protectOptions, protectOverrides, rejectionLines } from "../protect.ts";
 import { CliError, plural } from "../output.ts";
@@ -739,11 +739,12 @@ export interface MinedCases {
 
 /**
  * Ingest what is pending, mine the decision points and store the dataset.
- * No decision points is a CliError (exit 2) naming a wider window; `command`
- * is the command its hint suggests rerunning. With `labelled` (--label) it
- * reads exactly the labelled sessions, every labelled turn of each.
+ * No decision points is a CliError (exit 2) naming the command as typed with a
+ * wider window; run in-process with no command line, `fallback` stands in for
+ * it. With `labelled` (--label) it reads exactly the labelled sessions, every
+ * labelled turn of each.
  */
-export async function mineDecisionPoints(c: CommandContext, o: AbOptions, ctx: Context, store: FileEvalStore, anchors: readonly Anchor[], command: string, labelled?: LabelledTurns): Promise<MinedCases> {
+export async function mineDecisionPoints(c: CommandContext, o: AbOptions, ctx: Context, store: FileEvalStore, anchors: readonly Anchor[], fallback: readonly string[], labelled?: LabelledTurns): Promise<MinedCases> {
   await autoIngest(ctx, readIngest(c));
   const repoKey = o.repo ? (basename(o.repo).toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || "repo") : "all";
   // --label reads the labelled sessions, every labelled turn of each, and --since only when given.
@@ -779,12 +780,14 @@ export async function mineDecisionPoints(c: CommandContext, o: AbOptions, ctx: C
     });
   }
   if (!cases.length) {
-    const widen = o.sinceText === "30d" ? "--since 90d" : "--since 30d";
+    // Your command again, twice as far back (at least 90 days) and in every repo, so it keeps --b, --agent and the rest.
+    let again = replaceFlag(c.argv ?? fallback, "since", widerSince(o.since));
+    if (o.repo) again = replaceFlag(again, "repo", "all");
     throw new CliError(`No decision points in sessions since ${o.sinceText}${o.repo ? ` under ${o.repo}` : ""}`, {
       reason: "no_cases",
       exitCode: 2,
       details: counts,
-      next: ["Look further back, or in every repo:", `${command} ${widen}${o.repo ? " --repo all" : ""}`],
+      next: ["Look further back, or in every repo:", cliCommand(c.env, again)],
       data: { perAnchor: mined.perAnchor, dropped: mined.dropped.length },
     });
   }
@@ -940,7 +943,7 @@ export async function expAb(c: CommandContext, store: FileEvalStore, ctx: Contex
   let guard = protectFor(armB);
   if (!out.json) warnProtected(c, guard);
 
-  const { mined, dataset, cases, caseMap, counts } = await mineDecisionPoints(c, o, ctx, store, anchors, "coding.sh exp ab", labelled);
+  const { mined, dataset, cases, caseMap, counts } = await mineDecisionPoints(c, o, ctx, store, anchors, ["exp", "ab"], labelled);
   const caseAgents = cases.map((x) => (x.input as Partial<FrozenPrefix> | undefined)?.agent);
   const unloaded = unloadedEdits(armA.files, armB.files, caseAgents);
   if (unloaded.none) {

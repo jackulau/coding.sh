@@ -238,7 +238,28 @@ describe("cli exp ab", () => {
     assert.equal(none.status, 2, none.stderr);
     assert.equal((JSON.parse(none.stderr.trim()) as { reason: string }).reason, "no_cases");
     const noneText = await cli(empty, ["exp", "ab"]);
-    assert.match(noneText.stderr, /(?:coding\.sh|codingsh) exp ab --since 30d --repo all/);
+    assert.match(noneText.stderr, /(?:coding\.sh|codingsh) exp ab --since 90d --repo all/);
+  });
+
+  it("no decision points: the printed rerun is your command, twice as far back and in every repo", async () => {
+    const e = await setup("widen", 0);
+    mkdirSync(join(e.repo, "drafts"));
+    writeFileSync(join(e.repo, "drafts", "CLAUDE.md"), `${MARKER}\n`);
+    const none = await cli(e, ["exp", "ab", "--b", "drafts/CLAUDE.md", "--since", "90d", "--agent", "claude-code", "--json"]);
+    assert.equal(none.status, 2, none.stderr);
+    const err = JSON.parse(none.stderr.trim()) as { reason: string; next: string[] };
+    assert.equal(err.reason, "no_cases");
+    assert.equal(err.next[0], "Look further back, or in every repo:");
+    // --b and --agent stay; --since 90d becomes 180d, not a narrower window.
+    const args = printedArgs(e.env, err.next[1]!);
+    assert.deepEqual(args, ["exp", "ab", "--b", "drafts/CLAUDE.md", "--agent", "claude-code", "--json", "--since", "180d", "--repo", "all"]);
+
+    // It runs as printed, in every repo, and its own step widens again with --repo all given once.
+    const again = await cli(e, args);
+    assert.equal(again.status, 2, again.stderr);
+    const next = JSON.parse(again.stderr.trim()) as { reason: string; next: string[] };
+    assert.equal(next.reason, "no_cases");
+    assert.deepEqual(printedArgs(e.env, next.next[1]!), ["exp", "ab", "--b", "drafts/CLAUDE.md", "--agent", "claude-code", "--json", "--repo", "all", "--since", "360d"]);
   });
 
   it("exp run wants a control arm for a continuation task; --no-control runs it alone and compare says so", async () => {

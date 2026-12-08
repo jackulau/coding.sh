@@ -1802,8 +1802,10 @@ A reply with no note is counted and left out of the grouping.
 `--max-usd` is required unless you pass `--dry-run`, and calls are estimated and metered as in
 `judge label`. While it writes notes, the command keeps back the grouping call's estimate at its
 largest, so the notes don't spend what the grouping needs. A run that stops at the cap says how many
-items it left out and exits 1. Notes and the grouping go in the judge cache, so a rerun on the same
-sample costs nothing. The mock provider is not cached.
+items it left out and exits 1. It prints the command that finishes the run: yours, with `--max-usd`
+raised by the estimated cost of the notes left out and the grouping call. `--json` puts that command
+under `rest`, with the items left out and the estimate. Notes and the grouping go in the judge cache,
+so a rerun on the same sample costs nothing. The mock provider is not cached.
 
 `judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
 lasts. `--json` prints the categories with their definitions, counts and examples, each example
@@ -1913,8 +1915,10 @@ the longest reply seen. A model with no price uses $3 per million input tokens a
 output tokens.
 
 The run stops before a call whose estimate would pass the cap. It reports how many items were left
-unlabelled and exits 1. Labels already made stay stored and cached, so a rerun with a higher cap
-picks up the rest.
+unlabelled and exits 1. It prints the command that labels the rest: yours, with `--max-usd` raised
+by the estimated cost of what is left (items not labelled, and agreement checks skipped), rounded
+up to a cent. Labels already made are cached and cost nothing on the rerun. `--json` has the same
+under `rest` (`items`, `estimatedUsd`, `maxUsd`, `command`).
 
 `--dry-run` prints the item count, how many are cached and the estimated cost, and calls no model.
 With no API key set, it prices the provider you name, or else Anthropic's default model.
@@ -2157,7 +2161,9 @@ another name.
 
 `--max-usd`, `--dry-run`, `--sample`, `--seed`, `--provider` and `--model` work as for
 [`judge label`](#labelling-sessions-with-a-model). The run stops before a call whose estimate would
-pass the cap, and exits 1. A text field's estimate adds `--max-chars` at four characters a token to
+pass the cap, and exits 1. It prints the command that answers the rest: yours, with `--max-usd` raised
+by the estimated cost of the items left. `--json` puts that command under `rest`, with the items left
+and the estimate. A text field's estimate adds `--max-chars` at four characters a token to
 the 200 reply tokens.
 
 Answers go in the judge cache. The key is the field's judge version (its name, type, question,
