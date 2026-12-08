@@ -1993,9 +1993,10 @@ model alone.
 `--agreement-sample N` checks the threshold. The stronger model also labels a seeded N of the items
 (by `--seed`), whatever their confidence. The report says how often it gave the same label as a
 confident first label, with a 95% Wilson interval, and lists up to five that differ (`--json` lists
-them all). A confident label stays the first model's: the check only measures. A low rate means
-wrong labels get through as confident. Raise `--escalate-below`, or label with the stronger model
-alone.
+them all). Each names its session by its short ref, and its turn number at `--grain turn`. A next
+step opens the first one with `show`, or with `show --turn N` for a turn. A confident label stays
+the first model's: the check only measures. A low rate means wrong labels get through as confident.
+Raise `--escalate-below`, or label with the stronger model alone.
 
 Here it is with the mock on six sessions from the claude-code test fixtures, four of them flagged.
 With a confidence asked for, the mock answers 0.5 when the item's end state counts a tool error or

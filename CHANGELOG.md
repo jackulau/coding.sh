@@ -80,6 +80,7 @@ grouped by area, with links to the docs for the details.
 - **Scores.** `score config` reports labels left in categories it drops; `judge agreement` warns when compared labels fall outside the config. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#changing-a-score-config))
 - **Query.** The MCP `sql` tool and the `query-agent-sessions` skill name the `exp_runs` view, so agents can join experiment runs to sessions and labels. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#exp_runs))
 - **Scores.** A finished review queue names what to do with its labels, each a command that runs as printed: `judge discover --notes` for a text config, `judge agreement` when the judge labelled its items, or `judge label --examples`. It also counts skipped items and prints the command that scores one. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
+- **Evals.** `judge label --agreement-sample` names each item the two models disagree on by its session's short ref, and its turn number at `--grain turn`, and prints the `show` command that opens the first one. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#sending-unsure-labels-to-a-stronger-model))
 
 ### Fixed
 
