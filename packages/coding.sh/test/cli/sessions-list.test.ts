@@ -1,16 +1,21 @@
 // `coding.sh sessions`: what counts as empty, the hidden-count footer, how
 // many sessions matched against how many are shown, the host app a row names,
 // the alias sessions, tree and show print for a session whose id is `latest`, the
-// flagged line and tree's Fix first line, which leave notes and tags out, and
-// what sessions, tree, search and status print for an id too long to print whole.
+// flagged line and tree's Fix first line, which leave notes and tags out, the
+// improve step the flagged line names (with the list's --since, --agent and --repo),
+// and what sessions, tree, search and status print for an id too long to print whole.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { after, before, describe, mock, test } from "node:test";
+import type { FlagValue } from "../../src/cli/args.ts";
 import * as search from "../../src/cli/commands/search.ts";
 import * as sessions from "../../src/cli/commands/sessions.ts";
 import * as show from "../../src/cli/commands/show.ts";
 import * as status from "../../src/cli/commands/status.ts";
 import * as tree from "../../src/cli/commands/tree.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { buildSession, isEmptySession } from "../../src/core/sessions.ts";
+import { pathPlace } from "../../src/mcp/data.ts";
 import { fixtureEvent } from "../../src/store/conformance.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
@@ -315,6 +320,50 @@ describe("sessions and tree: a session whose only flags are notes or tags is not
     const j = await runCmd(tree, sb, { json: true, positionals: ["failed-run"] });
     assert.deepEqual(j.json.worst.flags, ["looping"]);
     assert.deepEqual(j.json.totals.flags, ["looping", "no-verification"]);
+  });
+});
+
+describe("sessions -> improve step: improve reads the --since, --agent and --repo the list took", () => {
+  let sb: Sandbox;
+  let demo: string;
+  const now = Date.now();
+  before(async () => {
+    sb = sandbox();
+    demo = join(sb.env.HOME!, "demo");
+    await sb.seed([
+      mkSession("f-codex", now - 1000, { agent: "codex", flags: ["no-verification"] }),
+      mkSession("f-claude", now - 2000, { flags: ["no-verification"] }),
+      mkSession("f-demo", now - 3000, { flags: ["looping"], cwd: demo, repo: { root: demo, head: "" } }),
+    ]);
+  });
+  after(() => sb.cleanup());
+  // The step prints on its own line under its label, as the user's shell runs it.
+  const step = async (flags: Record<string, FlagValue>) => {
+    const r = await runCmd(sessions, sb, { flags });
+    assert.equal(r.code, 0, String(r.error));
+    assert.match(r.stderr, /flagged .*See what to fix first/, r.stderr);
+    return r.stderr.split("\n").filter((l) => l.startsWith("    ")).map((l) => l.slice(4));
+  };
+
+  test("--agent and --since pass on, as typed", async () => {
+    assert.deepEqual(await step({ agent: ["codex"], since: "30d" }), [cliCommand(sb.env, ["improve", "--since", "30d", "--agent", "codex"])]);
+    assert.deepEqual(await step({ agent: ["codex", "claude-code"], since: "2026-11-09" }), [cliCommand(sb.env, ["improve", "--since", "2026-11-09", "--agent", "codex,claude-code"])]);
+  });
+
+  test("with no flags the step is improve alone", async () => {
+    assert.deepEqual(await step({}), [cliCommand(sb.env, ["improve"])]);
+  });
+
+  test("--repo passes on as typed; a ~ path as the folder it names, since improve has no ~", async () => {
+    assert.deepEqual(await step({ repo: "demo" }), [cliCommand(sb.env, ["improve", "--repo", "demo"])]);
+    const home = await step({ repo: "~/demo", agent: ["claude-code"] });
+    assert.deepEqual(home, [cliCommand(sb.env, ["improve", "--agent", "claude-code", "--repo", pathPlace(demo).path!])]);
+    // Not /~/: a Windows home can hold an 8.3 short name such as RUNNER~1.
+    assert.ok(!home[0]!.includes("~/demo"), home[0]);
+  });
+
+  test("--where, --flag and --project have no improve flag and stay out", async () => {
+    assert.deepEqual(await step({ where: "agent:codex", flag: "no-verification", project: "default" }), [cliCommand(sb.env, ["improve"])]);
   });
 });
 

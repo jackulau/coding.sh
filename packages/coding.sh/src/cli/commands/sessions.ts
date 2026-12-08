@@ -16,6 +16,7 @@ import { printedRefs } from "../../core/session-ref.ts";
 import { ago, clean, duration, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { noSessionsNext } from "../first-session.ts";
+import { cliCommand } from "../next-steps.ts";
 
 /** `--facets` alone counts these (tool only where the store indexes events). */
 const DEFAULT_FACETS = ["agent", "model", "repo", "flag", "skill", "tool"];
@@ -61,6 +62,24 @@ export function withRepo(where: Query | undefined, repo: string | undefined, c: 
 function nameNodeAnyCase(name: string): Node {
   const cmp = (key: string, parts: string[]): Node => ({ t: "cmp", key, op: ":", values: [{ raw: parts.join("*"), parts, quoted: false, kind: "glob" }], at: 0 });
   return { t: "or", items: [cmp("repo", [name]), cmp("dir", ["", "\\" + name]), cmp("dir", ["", `/${name}`])] };
+}
+
+/**
+ * The improve step a flagged list ends with: improve over the list's --since, --agent and --repo,
+ * as typed, so it reads the window, agents and repo the list read. --where, --flag, --view and
+ * --project have no improve flag and stay out. A `~` repo goes as the path sessions read it as:
+ * improve has no `~`, and the printed `~` is quoted, so no shell expands it.
+ */
+function improveStep(c: Pick<CommandContext, "flags" | "cwd" | "env">, agents: readonly string[], repo: string | undefined): string {
+  const args = ["improve"];
+  const since = str(c.flags.since);
+  if (since !== undefined) args.push("--since", since);
+  if (agents.length) args.push("--agent", agents.join(","));
+  if (repo !== undefined) {
+    const t = repo.trim();
+    args.push("--repo", t === "~" || t.startsWith("~/") ? (parsePlace(repo, c.cwd, userHome(c.env)).path ?? repo) : repo);
+  }
+  return cliCommand(c.env, args);
 }
 
 /** "1 of these 5 sessions is flagged", "2 of these 5 sessions are flagged", "This session is flagged". */
@@ -202,7 +221,7 @@ export async function run(c: CommandContext): Promise<number> {
     if (byFlag.size) {
       const flagged = sessions.filter((s) => failureFlags(s.flags).length).length;
       const top = [...byFlag].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([f, n]) => `${f} ${n}`).join(", ");
-      out.next(`${flaggedText(flagged, sessions.length)} (${top}). See what to fix first and the line that fixes it`, "coding.sh improve");
+      out.next(`${flaggedText(flagged, sessions.length)} (${top}). See what to fix first and the line that fixes it`, improveStep(c, agents, repo));
     }
     childLine();
     return 0;
