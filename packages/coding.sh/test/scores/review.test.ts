@@ -411,6 +411,51 @@ describe("a finished review queue names what to do with its labels, and each ste
     runs(cmd);
   });
 
+  /** The session reference `review next` prints for its item. */
+  const refOf = (stdout: string) => {
+    const ref = /^ {2}session {2}(\S+)$/m.exec(stdout)?.[1];
+    assert.ok(ref, stdout);
+    return ref;
+  };
+  /** The prompts of a TURNS session other than `prompt`. */
+  const otherPrompts = (sessionId: string, prompt: string) => [1, 3].map((n) => `${sessionId} asks ${n}`).filter((p) => p !== prompt);
+
+  test("a queue of turns: review next reads the turn with show --turn, --json names it in read, and it lists that turn alone", () => {
+    ok(["score", "config", "readable", "--type", "boolean"]);
+    ok(["review", "create", "reads", "--grain", "turn", "--where", "agent:opencode", "--config", "readable"]);
+    const text = ok(["review", "next", "reads"], SH);
+    const it = JSON.parse(ok(["review", "next", "reads", "--json"], SH).stdout).next;
+    assert.equal(typeof it.turn, "number", JSON.stringify(it));
+    const cmd = `coding.sh show ${refOf(text.stdout)} --turn ${it.turn}`;
+    assert.deepEqual(printed(text.stderr, "show"), [cmd]);
+    assert.match(text.stderr, /Read the turn:\n/);
+    assert.equal(it.read, cmd);
+    const shownTurn = runs(cmd).stdout;
+    assert.ok(shownTurn.includes(it.prompt), shownTurn);
+    for (const other of otherPrompts(it.sessionId, it.prompt)) assert.ok(!shownTurn.includes(other), `${other} in\n${shownTurn}`);
+  });
+
+  test("a queue of sessions: read is show <session>, with no --turn", () => {
+    ok(["review", "create", "read-sessions", "--where", "agent:codex", "--config", "readable"]);
+    const text = ok(["review", "next", "read-sessions"], SH);
+    const cmd = `coding.sh show ${refOf(text.stdout)}`;
+    assert.deepEqual(printed(text.stderr, "show"), [cmd]);
+    assert.equal(JSON.parse(ok(["review", "next", "read-sessions", "--json"], SH).stdout).next.read, cmd);
+  });
+
+  test("review skip --json names the read of the next turn", () => {
+    ok(["review", "create", "read-skips", "--grain", "turn", "--where", "agent:opencode", "--config", "readable"]);
+    const after = JSON.parse(ok(["review", "skip", "read-skips", "1", "--json"], SH).stdout).next;
+    assert.equal(after.item, 2);
+    assert.equal(typeof after.turn, "number", JSON.stringify(after));
+    const text = ok(["review", "next", "read-skips"], SH);
+    assert.equal(after.read, `coding.sh show ${refOf(text.stdout)} --turn ${after.turn}`);
+    assert.deepEqual(printed(text.stderr, "show"), [after.read]);
+    const shownTurn = runs(after.read).stdout;
+    assert.ok(shownTurn.includes(after.prompt), shownTurn);
+    for (const other of otherPrompts(after.sessionId, after.prompt)) assert.ok(!shownTurn.includes(other), `${other} in\n${shownTurn}`);
+  });
+
   test("boolean with a description and no judge labels: judge extract asks it, a dry run; without one, no step", () => {
     ok(["score", "config", "passed", "--type", "boolean", "--description", "Did the tests pass?"]);
     ok(["review", "create", "passes", "--where", "agent:codex", "--config", "passed"]);
