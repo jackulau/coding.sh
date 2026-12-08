@@ -10,7 +10,8 @@
 // a review queue of sessions stratified by the judge's label (review create --stratify), and
 // the review commands. judge label prints the same steps after a run. When the judge is trusted,
 // it prints how to use the labels in the comparison's scope: count each category, read the
-// largest, make it a dataset, label the rest, and while the kappa CI is wide, check more by hand.
+// largest, make it a dataset, for turn labels in categories A/B a harness edit on its turns (exp
+// ab --label), label the rest, and while the kappa CI is wide, check more by hand.
 // The judge_agreement MCP tool (src/judge/mcp.ts) returns what --json prints, through
 // agreementResult and agreementJson.
 //
@@ -348,7 +349,8 @@ function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, 
 
 /**
  * What to do with a trusted judge, in the comparison's scope: count the items in each category,
- * read the largest, make a dataset of it, label the rest of the scope with the judge, and while
+ * read the largest, make a dataset of it, at turn grain with categories test a harness edit on its
+ * turns (abStep), label the rest of the scope with the judge, and while
  * the kappa CI's lower bound is below the threshold, check more by hand. At turn grain the count and
  * the read are SQL on the turns view (a turn's labels are on its prompt event); sql takes no
  * --where, so they read every judged turn, and the dataset step keeps to the scope.
@@ -380,11 +382,27 @@ function trustedSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPla
     if (turn) args.push("--grain", "turn");
     args.push("--sample", "50", "--dry-run");
     steps.push({ label: `Make a dataset of up to 50 of them, a case for each ${turn ? "turn" : "session"}. This shows what it would add; without --dry-run it adds them:`, commands: [cliCommand(env, args)] });
+    if (turn && !boolean) steps.push(abStep(env, r.name, top, about));
   }
   const rest = labelRestStep(env, r, plan, about);
   if (rest) steps.push(rest);
   if (wideCI(r)) steps.push(tightenStep(env, r, plan, about));
   return steps;
+}
+
+/**
+ * Test a harness edit on the turns the judge called `top`: exp ab --label cuts before each such
+ * turn and judges the next turn on avoiding `top`, with and without the edit. --label takes the
+ * clause as --where reads it, less its `score.`, so the name and category quote as there. exp ab
+ * takes no --where and, with --label, reads every repo: in a scope, the label says so.
+ */
+function abStep(env: NodeJS.ProcessEnv, name: string, top: string, about: StepContext): NextStep {
+  const clause = scoreClauseText(name, top, "judge").slice("score.".length);
+  const where = about.where !== undefined ? " (every one, in any repo: exp ab takes no --where)" : ", in any repo,";
+  return {
+    label: `Edit AGENTS.md or another instructions file, a rule or a skill, then replay the turns the judge called ${top}${where} with and without the edit. This shows the decision points and the cost; without --dry-run it runs them:`,
+    commands: [cliCommand(env, ["exp", "ab", "--label", clause, "--dry-run"])],
+  };
 }
 
 /**

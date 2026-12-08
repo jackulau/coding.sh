@@ -63,6 +63,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** A trusted `judge agreement` prints the next steps: count each category, read the largest, make it a dataset, label the rest, and a check queue while the CI is still wide. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 - **Evals.** `judge discover --notes` prints a review queue over the items you noted, so the first check of the new categories uses items you have already read. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#label-the-items-you-noted-first))
 - **Evals.** `judge agreement` on a number field reports the mean absolute difference with its 95% CI, the mean signed difference and the share within `--tolerance`, instead of kappa; `judge extract --type number` points to it. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#number-fields))
+- **Evals.** When `judge agreement` finds a judge's turn labels in categories trusted, its next steps include `exp ab --label <name>@judge:<category> --dry-run`, which tests an AGENTS.md, rule or skill edit on the turns the judge put in the largest category. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 
 ### Changed
 
