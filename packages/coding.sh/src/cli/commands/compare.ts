@@ -40,7 +40,7 @@ import { JobStore } from "../../jobs/store.ts";
 import { parseAge, positiveInt, UsageError } from "../args.ts";
 import { finishedToResume, finishJob, infraStopNote, openJob, resumeField, resumeNote, retryFlag, trialTimeout } from "../jobs.ts";
 import { gateFlags, list, promoteFlags, requireConsent, resolveTask, str, withContext } from "../common.ts";
-import { envLine, envRef, rerunWithYes } from "../next-steps.ts";
+import { cliCommand, envLine, envRef, nextStepBin, rerunWithYes } from "../next-steps.ts";
 import { ensureHookBin } from "../hookbin.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
@@ -52,7 +52,7 @@ export async function run(c: CommandContext): Promise<number> {
   if (c.flags.parity === true) return (await import("./compare-parity.ts")).run(c);
   // `--experiment <ID>` alone re-analyses a stored comparison: its runs name both arms (experimentArms).
   const inferArms = !!str(c.flags.experiment) && !c.positionals.length && !list(c.flags.without).length && !list(c.flags.with).length;
-  if (!c.positionals.length && !inferArms) throw new UsageError("Missing argument <A>. Usage: coding.sh compare <A> <B>, or coding.sh compare --experiment <ID> to re-analyse a stored comparison", { reason: "missing_argument" });
+  if (!c.positionals.length && !inferArms) throw new UsageError(`Missing argument <A>. Usage: ${nextStepBin(c.env)} compare <A> <B>, or ${nextStepBin(c.env)} compare --experiment <ID> to re-analyse a stored comparison`, { reason: "missing_argument" });
   if (c.flags["user-agent"] !== undefined) throw new UsageError("--user-agent needs --parity", { reason: "invalid_argument" });
   // Fail on a missing gateway key before touching the store or running anything.
   const gateway = c.flags.gateway === undefined || c.flags.gateway === false ? undefined : requireGateway(c.env, c.flags.gateway === true ? defaultGateway(c.env) : String(c.flags.gateway));
@@ -109,7 +109,7 @@ export async function run(c: CommandContext): Promise<number> {
     if (withs.length && c.positionals.length > 1) throw new UsageError("--with derives the second arm from the first; pass one bundle", { reason: "invalid_argument" });
     const bad = withs.find((w) => !pluginRef(w));
     if (bad !== undefined) throw new UsageError(`--with takes a Claude Code plugin, plugin:<name|name@marketplace|dir>; got ${JSON.stringify(bad)}`, { reason: "invalid_argument" });
-    if (!inferArms && !without.length && !withs.length && c.positionals.length < 2) throw new UsageError("Missing argument <B>. Usage: coding.sh compare <A> <B> (or <A> --without <PATH>, <A> --with plugin:<NAME>, or --experiment <ID> with no arms)", { reason: "missing_argument" });
+    if (!inferArms && !without.length && !withs.length && c.positionals.length < 2) throw new UsageError(`Missing argument <B>. Usage: ${nextStepBin(c.env)} compare <A> <B> (or <A> --without <PATH>, <A> --with plugin:<NAME>, or --experiment <ID> with no arms)`, { reason: "missing_argument" });
     const bundles: HarnessBundle[] = inferArms ? await experimentArms(ctx, c.env, String(c.flags.experiment)) : [];
     for (const ref of c.positionals.slice(0, 2)) {
       const b = await ctx.index.getBundle(ref);
@@ -199,7 +199,7 @@ export async function run(c: CommandContext): Promise<number> {
           // Pass the original run's --gateway and --trial-timeout: the retry runs under what this command line says.
           const route = gateway ? gatewayRouteFor(bundles, gateway) : undefined;
           await requireConsent(c, `Run ${plural(errored.length, "agent session")} again (the runs of ${exp} that errored)?`, rerunWithYes(c, ["compare", ...armArgs, "--experiment", exp, "--retry-errors"]));
-          if ((await ensureHookBin(c.env)) === "unavailable") out.warn("The coding.sh hook bin is missing and can't be written, so these runs won't be captured. Run `coding.sh init` first.");
+          if ((await ensureHookBin(c.env)) === "unavailable") out.warn(`The coding.sh hook bin is missing and can't be written, so these runs won't be captured. Run \`${nextStepBin(c.env)} init\` first.`);
           const spin = out.spin(`Retrying 0/${errored.length}…`);
           const r = await runExperiment({
             tasks: stored.filter((t) => errored.some((e) => e.taskId === t.id)),
@@ -355,7 +355,7 @@ export async function run(c: CommandContext): Promise<number> {
       await storeAblation();
       const job = await openJob(c, { kind: "compare", name: `${A.name} vs ${B.name}`, config, newId: () => sortableId("exp_"), concurrency: concurrency ?? 4 });
       // The isolated agent configs call the hook bin; without it no run is captured (no turns, tokens, divergence or item gate).
-      if ((await ensureHookBin(c.env)) === "unavailable") out.warn("The coding.sh hook bin is missing and can't be written, so these runs won't be captured: turns, tokens, trace divergence and the item gate need captured sessions. Run `coding.sh init` first.");
+      if ((await ensureHookBin(c.env)) === "unavailable") out.warn(`The coding.sh hook bin is missing and can't be written, so these runs won't be captured: turns, tokens, trace divergence and the item gate need captured sessions. Run \`${nextStepBin(c.env)} init\` first.`);
       const spin = out.spin(`Running 0/${runs}…`);
       const r = await job
         .guard(() =>
@@ -408,7 +408,7 @@ export async function run(c: CommandContext): Promise<number> {
           infraStopNote(c, r.infraStop);
           resumeNote(c, job);
         } else {
-          out.warn(`Cancelled after ${finished}/${runs} runs; no comparison yet. Analyse the stored runs: coding.sh compare ${arms} --experiment ${experimentId}`);
+          out.warn(`Cancelled after ${finished}/${runs} runs; no comparison yet. Analyse the stored runs: ${cliCommand(c.env, ["compare", ...armArgs, "--experiment", experimentId])}`);
           resumeNote(c, job);
         }
         return 1;
@@ -477,7 +477,7 @@ async function experimentArms(ctx: Context, env: NodeJS.ProcessEnv, exp: string)
   const found = await Promise.all(ids.map((id) => ctx.index.getBundle(id)));
   const names = ids.map((id, i) => found[i]?.name ?? id);
   if (ids.length === 1) throw new UsageError(`${exp} ran one bundle, ${names[0]}; a comparison needs runs of two`, { reason: "bundle_mismatch" });
-  if (ids.length > 2) throw new UsageError(`${exp} ran ${ids.length} bundles (${names.join(", ")}); name the two to compare: coding.sh compare <A> <B> --experiment ${exp}`, { reason: "bundle_mismatch" });
+  if (ids.length > 2) throw new UsageError(`${exp} ran ${ids.length} bundles (${names.join(", ")}); name the two to compare: ${nextStepBin(env)} compare <A> <B> --experiment ${exp}`, { reason: "bundle_mismatch" });
   const lost = ids.find((_, i) => !found[i]);
   if (lost) throw new CliError(`Can't find harness bundle ${JSON.stringify(lost)}`, { reason: "not_found", next: ["List bundles:", "coding.sh harness list"] });
   const [x, y] = found as [HarnessBundle, HarnessBundle];
@@ -487,7 +487,7 @@ async function experimentArms(ctx: Context, env: NodeJS.ProcessEnv, exp: string)
     [y, x],
   ];
   const order = orders.find(([a, b]) => jobConfig({ bundles: [a.id, b.id] }).parts.bundles === recorded);
-  if (!order) throw new UsageError(`Can't tell which arm of ${exp} is the baseline (it ran ${x.name} and ${y.name}): name both, coding.sh compare <A> <B> --experiment ${exp}`, { reason: "missing_argument" });
+  if (!order) throw new UsageError(`Can't tell which arm of ${exp} is the baseline (it ran ${x.name} and ${y.name}): name both, ${nextStepBin(env)} compare <A> <B> --experiment ${exp}`, { reason: "missing_argument" });
   return order;
 }
 
