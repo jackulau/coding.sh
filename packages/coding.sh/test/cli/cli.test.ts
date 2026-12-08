@@ -1577,6 +1577,12 @@ describe("cli exp regrade", () => {
     const alone = cli(h, ["exp", "run", "run.json", "--replace-graders"]);
     assert.equal(alone.status, 2);
     assert.match(alone.stderr, /--replace-graders needs at least one --grader/);
+
+    // Started with npx (npm sets npm_command=exec): the command to compare the graders is npx's.
+    const npx = cli(h, ["exp", "regrade", baseId, "spec.json"], { npm_command: "exec" });
+    assert.equal(npx.status, 0, npx.stderr);
+    const npxId = npx.stdout.trim().split("\n").find((l) => /^exp_/.test(l))!;
+    assert.ok(npx.stderr.includes(`Compare the old and new graders on the same outputs: ${cliCommand({ ...h.env, npm_command: "exec" }, ["exp", "compare", baseId, npxId])}\n`), npx.stderr);
   });
 });
 

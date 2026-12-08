@@ -27,6 +27,7 @@ import type { GateOpts } from "../../stats/tests.ts";
 import { positiveInt, UsageError, type FlagValue } from "../args.ts";
 import { list, str } from "../common.ts";
 import { ensureHookBin } from "../hookbin.ts";
+import { nextStepBin } from "../next-steps.ts";
 import { finishJob, openJob, resumeCommand, retryFlag, trialTimeout } from "../jobs.ts";
 import { infraKinds, infraKindsText, infraStopText, voidText, type InfraKind, type InfraStopReport } from "../../jobs/retry.ts";
 import { CliError, plural } from "../output.ts";
@@ -179,7 +180,7 @@ export async function runSuiteRound(c: CommandContext, ctx: Context, f: Fitness,
   };
   const config = jobConfig({ bundles: [A.id, B.id], tasks: f.tasks.map((t) => t.id), k: f.k, timeoutMs });
   const job = await openJob({ ...c, flags: { ...c.flags, resume: o.resume } }, { kind: "refine run", name: `${f.suite.spec.name} ${o.label}`, config, newId: () => sortableId("exp_"), concurrency: concurrency ?? 4 });
-  if ((await ensureHookBin(c.env)) === "unavailable") out.warn("The coding.sh hook bin is missing and can't be written, so these runs won't be captured: cost, tokens, turns and LLM time need captured sessions. Run `coding.sh init` first.");
+  if ((await ensureHookBin(c.env)) === "unavailable") out.warn(`The coding.sh hook bin is missing and can't be written, so these runs won't be captured: cost, tokens, turns and LLM time need captured sessions. Run \`${nextStepBin(c.env)} init\` first.`);
   const total = f.tasks.length * 2 * f.k;
   const spin = out.spin(`${f.suite.spec.name}: 0/${total}…`);
   const r = await job
