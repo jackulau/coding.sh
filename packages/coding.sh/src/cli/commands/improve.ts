@@ -308,7 +308,8 @@ async function report(c: CommandContext): Promise<number> {
       const evalScope: string[] = [];
       if (str(c.flags.since) !== undefined) evalScope.push("--since", evalInitSince(o.sinceText, o.since, Date.now()));
       if (str(c.flags.repo) !== undefined) evalScope.push("--repo", o.repo ?? "all");
-      out.note(`Turn the flagged sessions it read into an eval you can rerun: ${cliCommand(c.env, ["eval", "init", "--sessions", ...evalScope])}`);
+      // cmd names the bin for the platform Output prints for; cliCommand quotes the arguments.
+      out.note(`Turn the flagged sessions it read into an eval you can rerun: ${cmd(cliCommand(c.env, ["eval", "init", "--sessions", ...evalScope]))}`);
     }
     return 0;
   });
