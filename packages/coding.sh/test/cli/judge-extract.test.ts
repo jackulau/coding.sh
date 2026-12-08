@@ -475,6 +475,22 @@ describe("judge extract: the printed steps run as printed", () => {
     assert.equal(await answerByHand("files-check", (id) => person[id]!), 3);
     const gap = await runPrinted(next[4]!);
     assert.deepEqual(gap.json.rows, [{ n: 3, mean_abs_diff: 1, mean_diff: 0.333 }]);
+
+    // Another tool writes a newer judge number on s1 (6), the person changes s2 to 4, and a second
+    // person says 8 on s3: only the newest judge number counts, and two people count as their mean
+    // (7). The judge is now off by 2, 1 and 1.
+    const [[by]] = (await sql("SELECT \"by\" FROM scores WHERE name = 'files' AND source = 'human' LIMIT 1")) as [[string]];
+    const later = Date.now() + DAY;
+    const index = await SqliteIndexStore.open(dbPath());
+    try {
+      const score = (targetId: string, value: number) => ({ target: "session" as const, targetId, name: "files", dataType: "numeric" as const, value });
+      await addScore(index, score("s1", 6), { by: "ci-judge", source: "judge", now: later });
+      await addScore(index, score("s2", 4), { by, source: "human", now: later });
+      await addScore(index, score("s3", 8), { by: "someone-else", source: "human", now: later });
+    } finally {
+      await index.close();
+    }
+    assert.deepEqual((await runPrinted(next[4]!)).json.rows, [{ n: 3, mean_abs_diff: 1.333, mean_diff: 1.333 }]);
   });
 
   test("the stats step keeps --where's scope without its terms on this score, and reaches back to the oldest session", async () => {

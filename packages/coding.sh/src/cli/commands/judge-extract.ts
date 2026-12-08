@@ -120,13 +120,16 @@ const short = (x: number) => String(Math.round(x * 1000) / 1000);
 const NUMBER_CHECK_SAMPLE = 30;
 
 /**
- * How far the judge's numbers named `name` are from a person's, on the items both scored: how
- * many (n), the mean absolute difference, and the mean signed one (judge minus person; above 0,
- * the judge reads higher). A person's several scores on one item count as their mean.
+ * How far the judge's numbers named `name` are from people's, on the items both scored: how
+ * many (n), the mean absolute difference, and the mean signed one (judge minus people; above 0,
+ * the judge reads higher). An item can hold judge numbers from more than one writer (judge
+ * extract writes as "judge"; another tool may write its own): only the newest counts, as in
+ * `judge agreement`. Several people's numbers on one item count as their mean.
  */
 export function numberGapSql(name: string): string {
   const lit = `'${name.replace(/'/g, "''")}'`;
-  return `SELECT count(*) AS n, round(avg(abs(j.value - h.value)), 3) AS mean_abs_diff, round(avg(j.value - h.value), 3) AS mean_diff FROM scores j JOIN (SELECT target, target_id, avg(value) AS value FROM scores WHERE name = ${lit} AND source = 'human' AND data_type = 'numeric' GROUP BY target, target_id) h ON h.target = j.target AND h.target_id = j.target_id WHERE j.name = ${lit} AND j.source = 'judge' AND j.data_type = 'numeric'`;
+  const judge = `SELECT target, target_id, value, row_number() OVER (PARTITION BY target, target_id ORDER BY ts DESC, id DESC) AS r FROM scores WHERE name = ${lit} AND source = 'judge' AND data_type = 'numeric'`;
+  return `SELECT count(*) AS n, round(avg(abs(j.value - h.value)), 3) AS mean_abs_diff, round(avg(j.value - h.value), 3) AS mean_diff FROM (${judge}) j JOIN (SELECT target, target_id, avg(value) AS value FROM scores WHERE name = ${lit} AND source = 'human' AND data_type = 'numeric' GROUP BY target, target_id) h ON h.target = j.target AND h.target_id = j.target_id WHERE j.r = 1`;
 }
 
 export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<number> {

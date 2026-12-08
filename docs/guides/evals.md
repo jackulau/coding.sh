@@ -2086,7 +2086,8 @@ Sessions, failures and cost per value over the last 30 days, on the sessions --w
 A number field prints its lowest, mean and highest answer. Its check makes a review queue of up
 to 30 answered items for you to score, then prints an `sql` command that gives, over the items you
 both scored, how many there are, the mean absolute difference and the mean difference (judge
-minus you). A text field prints its five most common answers and no check.
+minus you). When another tool also writes judge numbers, only the newest on an item counts, as in
+`judge agreement`. A text field prints its five most common answers and no check.
 
 The stats step keeps your `--where` and reaches back to the oldest answered session, as
 `judge label`'s does.
