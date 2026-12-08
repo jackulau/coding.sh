@@ -1,6 +1,7 @@
 // The steps `coding.sh refine diagnose` prints rerun the command as typed: after a stop at the
-// token budget, under a $0 plan, after --dry-run, and when no session matches. Sessions about 40
-// days old sit outside the default 7d window, so a step that drops --since misses them.
+// token budget, under a $0 plan, after --dry-run, when no session matches, and when
+// --max-sessions leaves sessions out. Sessions about 40 days old sit outside the default 7d
+// window, so a step that drops --since misses them.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -124,6 +125,36 @@ describe("refine diagnose next steps", () => {
     assert.equal(r.status, 0, r.stderr);
     assert.equal(step(r.stderr, "Look further back"), cliCommand(env, ["refine", "diagnose", "--agent", "gemini", "--since", "240d"]));
     assert.equal(step(r.stderr, "Or look in every repo"), cliCommand(env, ["refine", "diagnose", "--since", "120d", "--agent", "gemini", "--repo", "all"]));
+  });
+
+  it("when --max-sessions leaves sessions out, the plan and the run say how many matched and the step covers them all", () => {
+    const args = ["refine", "diagnose", "--repo", "all", "--since", "60d", "--max-sessions", "2"];
+    const r = cli(env, args);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /2 of 3 sessions \(newest first, --max-sessions 2\)/);
+    assert.equal(step(r.stderr, "Diagnose all 3"), cliCommand(env, ["refine", "diagnose", "--repo", "all", "--since", "60d", "--max-sessions", "3"]));
+
+    const plan = cli(env, [...args, "--json"]);
+    assert.equal(plan.status, 0, plan.stderr);
+    const p = JSON.parse(plan.stdout) as { plan: boolean; sessions: unknown[]; matched?: number };
+    assert.equal(p.sessions.length, 2);
+    assert.equal(p.matched, 3);
+
+    // A run that stops at the token budget makes no call, and still counts what the cut left out.
+    const run = cli(keyed, [...args, "--budget-tokens", "1", "--provider", "anthropic", "--json"]);
+    assert.equal(run.status, 0, run.stderr);
+    const d = JSON.parse(run.stdout) as { pending: string[]; matched?: number; calls: { calls: number } };
+    assert.equal(d.pending.length, 2);
+    assert.equal(d.matched, 3);
+    assert.equal(d.calls.calls, 0);
+
+    // Room for every session: no count and no step.
+    const all = cli(env, ["refine", "diagnose", "--repo", "all", "--since", "60d", "--max-sessions", "3"]);
+    assert.equal(all.status, 0, all.stderr);
+    assert.doesNotMatch(all.stderr, / of 3 sessions/);
+    assert.equal(step(all.stderr, "Diagnose all"), undefined);
+    const allJson = JSON.parse(cli(env, ["refine", "diagnose", "--repo", "all", "--since", "60d", "--max-sessions", "3", "--json"]).stdout) as Record<string, unknown>;
+    assert.equal("matched" in allJson, false);
   });
 
   it("run in-process with no command line, the step is the command built from its flags", async () => {

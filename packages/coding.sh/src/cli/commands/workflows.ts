@@ -34,6 +34,7 @@ import { paths } from "../../core/paths.ts";
 import { IdSet, matchRef, MAX_CANDIDATES, MIN_ID_PREFIX } from "../../core/session-ref.ts";
 import { readTextFile } from "../../core/text-file.ts";
 import { ago, clean, CliError, duration, LABEL_WIDTH, localTime, plural, tokens, usd, type Output } from "../output.ts";
+import { cliCommand, rerunWithYes } from "../next-steps.ts";
 import type { CommandContext } from "../types.ts";
 
 const FRAMEWORKS: WorkflowFramework[] = ["claude-code-workflow", "claude-agent-sdk", "openai-agents", "langgraph", "crewai", "mastra", "otel", "command", "vercel-workflow", "temporal", "inngest", "restate", "dbos"];
@@ -703,6 +704,36 @@ export function noEstimateText(jobs: number, workflow: string, pastRuns: number)
   return `${plural(jobs, "run")}; ${past} of ${workflow} recorded no cost to estimate from`;
 }
 
+/**
+ * `workflows run` from its flags: what the printed reruns name when the command runs in-process,
+ * with no command line (c.argv). From main() they rerun the command line as given.
+ */
+function runArgs(c: CommandContext, workflow: string): string[] {
+  const args = ["workflows", "run", workflow];
+  const driver = str(c.flags.driver);
+  if (driver !== undefined) args.push("--driver", driver);
+  for (const v of list(c.flags.variant)) args.push("--variant", v);
+  for (const flag of ["cases", "k", "split", "concurrency", "retries", "stop-after-infra", "trial-timeout", "bin"]) {
+    const v = c.flags[flag];
+    if (typeof v === "number" || typeof v === "string") args.push(`--${flag}`, String(v));
+  }
+  if (c.flags.resume === true) args.push("--resume");
+  else if (typeof c.flags.resume === "string") args.push("--resume", c.flags.resume);
+  if (c.flags.validate === false) args.push("--no-validate");
+  if (c.flags.yes === true) args.push("--yes");
+  return args;
+}
+
+/** `workflows replay` from its flags, for the rerun a cost prompt names in-process (runArgs). */
+function replayArgs(c: CommandContext, id: string, script: string): string[] {
+  const args = ["workflows", "replay", id, "--script", script];
+  for (const flag of ["base-script", "args", "bin"]) {
+    const v = str(c.flags[flag]);
+    if (v !== undefined) args.push(`--${flag}`, v);
+  }
+  return args;
+}
+
 async function confirmCost(c: CommandContext, what: string, est: number | undefined, rerun: string): Promise<void> {
   const limit = confirmAboveUsd(c.env);
   if (est !== undefined && est <= limit) return;
@@ -741,7 +772,7 @@ async function validateCases(c: CommandContext, cases: readonly WorkflowCase[], 
     throw new CliError(`${plural(bad.length, "seeded bug")} failed validation`, {
       reason: "invalid_cases",
       details: bad,
-      next: ["Fix the bug patches or tests, or run without the check:", `coding.sh workflows run ${shellQuote(workflow)} … --no-validate`],
+      next: ["Fix the bug patches or tests, or run without the check:", cliCommand(c.env, [...(c.argv ?? runArgs(c, workflow)), "--no-validate"])],
     });
   }
   if (checked) c.out.note(`Validated ${plural(checked, "seeded bug")}`);
@@ -782,7 +813,7 @@ async function runExperiment(c: CommandContext): Promise<number> {
   const est = await estimateCost(store, workflow, jobs);
   if (est) out.note(`Estimated cost ${usd(est.total)} (${plural(jobs, "run")} × median ${usd(est.perRun)} over ${plural(est.basis, "past run")})`);
   else out.note(noEstimateText(jobs, workflow, (await store.listRuns({ name: workflow, limit: 50 })).length));
-  await confirmCost(c, `Run ${plural(jobs, "workflow run")}`, est?.total, `coding.sh workflows run ${shellQuote(workflow)} … --yes`);
+  await confirmCost(c, `Run ${plural(jobs, "workflow run")}`, est?.total, rerunWithYes(c, runArgs(c, workflow)));
   const driver = driverFor(c, driverKind);
   if (loadConfig({ env: c.env }).capture.mode === "metadata") out.warn(`capture.mode is "metadata", but workflow runs keep what their agents return, redacted, so they can be scored`);
   // Durable: each finished run is checkpointed; --resume continues an interrupted experiment.
@@ -1012,7 +1043,7 @@ async function replay(c: CommandContext): Promise<number> {
   let res = predicted;
   if (!dryRun) {
     const p = predicted.prediction;
-    await confirmCost(c, `Replay ${id} (${p.total - p.hits} of ${p.total} agent calls re-run)`, p.estimatedUsd, `coding.sh workflows replay ${shellQuote(id)} --script ${shellQuote(scriptFlag)} --yes`);
+    await confirmCost(c, `Replay ${id} (${p.total - p.hits} of ${p.total} agent calls re-run)`, p.estimatedUsd, rerunWithYes(c, replayArgs(c, id, scriptFlag)));
     const spin = out.spin(`Replaying ${id}`);
     try {
       res = await replayWorkflow(opts);

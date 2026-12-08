@@ -151,6 +151,14 @@ describe("refine distill", () => {
     assert.deepEqual(seen(), []);
   });
 
+  it("stops for approval with the command as given and --yes added, so --max-cost and --model still apply", () => {
+    const r = cli(["refine", "distill", "--experiment", "exp_big", "--max-cost", "1", "--model", "m1"]);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, /needs confirmation from the user/);
+    assert.match(r.stderr, /(?:coding\.sh|codingsh) refine distill --experiment exp_big --max-cost 1 --model m1 --yes\n/);
+    assert.deepEqual(seen(), [], "no distiller started");
+  });
+
   it("ledgers the skill as a proposed candidate (exit 0); a draw that writes nothing exits 1 with no entry", (t) => {
     if (!posix) return t.skip("the fake claude is a shebang script");
     const r = cli(["refine", "distill", "--experiment", "exp_big", "--yes", "--json"], { SKILL_MODE: "write" });

@@ -14,7 +14,7 @@ import { toPosix } from "../../runner/fsutil.ts";
 import type { SuitePurpose } from "../../eval/report.ts";
 import { parseAge, positiveInt, UsageError } from "../args.ts";
 import { autoIngest, jsonArg, list, resolveSession, resolveWhere, str, whereFlag, withContext } from "../common.ts";
-import { nextStepBin, quoteArg } from "../next-steps.ts";
+import { cliCommand, nextStepBin, quoteArg, widerSince } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { commandsForShell } from "./eval.ts";
@@ -109,6 +109,22 @@ async function askSource(c: CommandContext, root: string, o: Partial<InitOpts>):
 /** How long `eval init --sessions` waits for an ingest already running before reading the index. */
 const SESSION_INGEST_WAIT_MS = 30_000;
 
+/**
+ * The step when --sessions or --where picked nothing: the sessions eval init can draft from, further back
+ * (widerSince) and in the same place. Without --where, `eval candidates --flagged`, which ranks the pool
+ * eval init drafts from; with it, `sessions` with the query as typed. The place is the resolved --repo,
+ * since `sessions --repo` reads a bare word as a repo name; without --repo, every repo.
+ */
+function lookFurther(c: CommandContext, o: Partial<InitOpts>, where: string | undefined): string[] {
+  const now = Date.now();
+  const since = widerSince(now - (o.since ?? DEFAULT_SINCE_MS), now);
+  const repo = o.sessionsRepo;
+  const args = where === undefined ? ["eval", "candidates", "--flagged", "--since", since, "--repo", repo ?? "all"] : ["sessions", "--where", where, "--since", since];
+  // sessions lists every repo by default.
+  if (where !== undefined && repo && repo !== "all") args.push("--repo", repo);
+  return [repo ? "Look further back:" : "Look further back, or in every repo:", cliCommand(c.env, args)];
+}
+
 function defaultName(o: Partial<InitOpts>): string {
   if (o.source === "skill" && o.skill) return basename(o.skill.replace(/\/SKILL\.md$/i, "").replace(/\/+$/, ""));
   if (o.source === "cases" && o.casesFile) return basename(o.casesFile, extname(o.casesFile));
@@ -183,7 +199,7 @@ export async function evalInit(c: CommandContext): Promise<number> {
         throw new CliError(commandsForShell(e.message, c.env), {
           reason: "init_failed",
           ...(e instanceof InitError && e.askUser ? { askUser: true } : {}),
-          ...(o.source === "sessions" && !o.sessionIds ? { next: ["List failed sessions:", `coding.sh sessions --where is:flagged --since ${Math.round((o.since ?? DEFAULT_SINCE_MS) / 86_400_000) * 2}d`] } : {}),
+          ...(e instanceof InitError && e.empty ? { next: lookFurther(c, o, str(flags.where)) } : {}),
         });
       }
       throw e;
