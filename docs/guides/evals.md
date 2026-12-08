@@ -4331,7 +4331,9 @@ Sessions of coding.sh's own eval runs are left out of the organic detectors. An 
 scratch directory, so it belongs to this repo by its task: a task that starts from this repo, or a
 task of a suite under this repo's `evals/`. `--repo all` takes every run. Patterns are ranked by
 sessions times wasted tool calls, then severity, then count, and their ids are stable across runs.
-Everything printed is redacted. `refine mine --json > mined.json` and then
+`--limit` (20) keeps the highest-ranked patterns. When it leaves some out, the closing note says
+`N of M patterns` with the command that shows all M, and `--json` has `supported`, the count
+before the cut. Everything printed is redacted. `refine mine --json > mined.json` and then
 `refine propose --mined mined.json` hands the patterns to the proposer.
 
 ### Reviewing formal proofs
