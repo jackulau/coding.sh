@@ -817,8 +817,10 @@ codes are 0, 1, 2 and 130.
 - Driver syntax: `agent:claude-code`, `agent:codex:gpt-6-sol`, `model:anthropic/claude-sonnet-5-5`.
   Arms are named `<variant>@<driver>`.
 - Cost gate: if the estimated cost exceeds `[toolevals] confirmAboveUsd` (default 5), a TTY gets a
-  y/N prompt. In non-interactive mode the command fails with
+  y/N prompt. In non-interactive mode the command exits 2. With `--json` it prints
   `{status:"action_required", reason:"cost_confirmation_required", askUser:true, next:"ask the user; rerun with --yes only once they approve the cost"}`.
+  In text mode it prints the command as typed plus `--yes`, every flag kept, to run once the user
+  approves.
 - `tap cli|mcp|http` are internal subcommands, hidden from help. `dist/tap.mjs` is a separate
   bundle so that shim startup stays small.
 

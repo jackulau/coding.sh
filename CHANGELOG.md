@@ -164,6 +164,7 @@ grouped by area, with links to the docs for the details.
 - **Cost.** `usage` says when `--limit` left rows out ("20 of 28 days"), adds `moreGroups` to its JSON and to the MCP `usage` tool, and prints the rerun that shows them all. Before, it cut the table at 20 rows and said nothing. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/how-to/track-cost.md#4-split-by-agent-model-repo-or-day))
 - **Capture.** The next steps of `doctor --conformance` keep the `--agent`, `--since` and `--max-events` you gave, and Look further back widens the window to 90 days, or to twice a window of 90 days or more, instead of printing `--since 30d`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/troubleshooting.md#check-what-the-adapters-read))
 - **Sessions.** `handoff` and `handoff --work` say how many changed files the brief leaves out past its 40-file cap (`progress.filesOmitted` in `--json`), and keep the most recently changed files instead of the first 40 by name. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#resetting-context-with-a-handoff-brief))
+- **Tool evals.** When a run costs more than `confirmAboveUsd`, the command that `toolevals run`, `validate` and `compress` print for approval is the one you typed plus `--yes`. Before, it dropped `-k`, `--task`, `--variant` and other flags, so pasting it ran a different experiment. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/TOOL-EVALS.md#12-cli-surface))
 
 ## [0.1.8] - 2026-11-28
 
