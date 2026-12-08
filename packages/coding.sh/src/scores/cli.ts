@@ -360,7 +360,7 @@ async function recode(c: CommandContext, ctx: Context): Promise<number> {
     if (c.flags.source !== undefined) args.push("--source", sources.join(","));
     c.out.next("Move them", cliCommand(ctx.env, args));
   }
-  await judgeAgain(c, ctx, name, r.left);
+  await judgeAgain(c, ctx, name, r.left, map);
   return 0;
 }
 
@@ -380,8 +380,9 @@ function leftNote(c: CommandContext, name: string, sources: readonly ScoreSource
  * categories, abstained left out, as a dry run that prints the count and the cost. A config without
  * abstained gets the score config step that adds it first, as judge label needs it; when that would
  * pass MAX_CATEGORIES, or fewer than two categories are left, a note says why there is no step.
+ * With no config, the categories are the label values left after the recode (recodedCategories).
  */
-async function judgeAgain(c: CommandContext, ctx: Context, name: string, left: readonly StrandedCategory[]): Promise<void> {
+async function judgeAgain(c: CommandContext, ctx: Context, name: string, left: readonly StrandedCategory[], map: readonly RecodePair[]): Promise<void> {
   const judged = left.filter((x) => x.sources.judge);
   if (!judged.length) return;
   const config = (await listScoreConfigs(ctx.index).catch(() => [])).find((x) => x.name === name);
@@ -389,11 +390,21 @@ async function judgeAgain(c: CommandContext, ctx: Context, name: string, left: r
   const args = ["judge", "label", name, "--where", judged.map((x) => scoreClauseText(name, x.category, "judge")).join(" OR ")];
   if (onTurns.length && onTurns.every((s) => s.target === "event")) args.push("--grain", "turn");
   const step = "The judge chose among the old categories: label those again with the new ones";
-  const run = config?.categories ? labelCategories(ctx.env, config) : undefined;
-  if (!run) {
-    c.out.next(step, cliCommand(ctx.env, [...args, "--categories", "<A,B,...>", "--dry-run"]));
+  if (!config?.categories) {
+    const categories = await recodedCategories(ctx, name, map);
+    if (categories.length < 2) {
+      c.out.note(`The judge chose among the old categories. Labelling those again needs at least two categories besides ${ABSTAINED}; after the recode the labels have ${categories.length ? `only ${categories[0]}` : "none"}.`);
+      return;
+    }
+    // judge label takes one category fewer than a config allows: the config it adds needs abstained too.
+    if (categories.length > MAX_CATEGORIES - 1) {
+      c.out.note(`The judge chose among the old categories. Labelling those again takes at most ${MAX_CATEGORIES - 1} categories besides ${ABSTAINED}; after the recode the labels have ${categories.length}.`);
+      return;
+    }
+    c.out.next(step, cliCommand(ctx.env, [...args, "--categories", categories.join(","), "--dry-run"]));
     return;
   }
+  const run = labelCategories(ctx.env, config);
   if (run.over !== undefined) {
     c.out.note(`The judge chose among the old categories. Labelling those again needs ${ABSTAINED} in the config too, ${run.over} categories, and a config allows ${MAX_CATEGORIES}.`);
     return;
@@ -407,6 +418,18 @@ async function judgeAgain(c: CommandContext, ctx: Context, name: string, left: r
     c.out.next(`${step}. First add ${ABSTAINED}, the value an answer off the list gets, to the config`, run.first);
     c.out.next("Then label them again", cliCommand(ctx.env, args));
   } else c.out.next(step, cliCommand(ctx.env, args));
+}
+
+/**
+ * The categories of a score with no config once the recode is done: its categorical label values
+ * from every source, each through the map (OLD to NEW), abstained left out, once each and sorted.
+ * The judge's labels the recode left count under their new category, as labelling them again puts
+ * them there.
+ */
+async function recodedCategories(ctx: Context, name: string, map: readonly RecodePair[]): Promise<string[]> {
+  const to = new Map(map.map((p) => [p.from, p.to]));
+  const values = (await listScores(ctx.index, { name }).catch(() => [])).flatMap((s) => (s.dataType === "categorical" && typeof s.value === "string" ? [to.get(s.value) ?? s.value] : []));
+  return [...new Set(values)].filter((x) => x !== ABSTAINED).sort();
 }
 
 export async function run(c: CommandContext): Promise<number> {

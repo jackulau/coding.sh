@@ -1525,6 +1525,10 @@ refuses as a category. The config must still allow it, so a config without it ge
 step that adds it first. When that would take the config past 100 categories, or fewer than two
 categories are left, a note says why and prints no step.
 
+With no score config, the step names the categories left after the recode: the score's values from
+every source, each old category read as its new one, `abstained` left out. When that leaves fewer
+than two, or more than the 99 `judge label` takes, a note says why and prints no step.
+
 ### Monitors
 
 A monitor scores each new session once, after `coding.sh ingest`, in the viewer and in `coding.sh
