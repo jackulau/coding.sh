@@ -569,8 +569,9 @@ the SQLite index:
 with a Postgres or ClickHouse store, use `coding.sh export` or the database's own client.
 
 Besides the [tables](#tables), every query can read the [derived views](#derived-views):
-`session_state`, `turns`, `steps`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and
-`subagents`. They are built from `sessions` and `events`. A query over the whole store reads
+`session_state`, `turns`, `steps`, `llm_calls`, `tool_calls`, `file_changes`, `tests`,
+`subagents` and `exp_runs`. They are built from `sessions` and `events`, except `exp_runs`, which
+is built from `experiments` and `datasets`. A query over the whole store reads
 `llm_calls`, `tool_calls`, `steps` and `turns` from [stored rows](#stored-rows).
 
 The MCP server's `sql` tool runs the same query for an agent. Its `query-agent-sessions` skill
@@ -937,10 +938,10 @@ coding.sh sql --schema
 
 ## Derived views
 
-Every `coding.sh sql` query can also read eight views built from `sessions` and `events`. Each is
-a temporary view on the query's own connection, and they are read-only like the tables. Four of
-them keep [stored rows](#stored-rows) in the index. `coding.sh sql --schema` lists them with
-their columns.
+Every `coding.sh sql` query can also read nine views: eight built from `sessions` and `events`,
+and [`exp_runs`](#exp_runs), built from `experiments` and `datasets`. Each is a temporary view on
+the query's own connection, and they are read-only like the tables. Four of them keep
+[stored rows](#stored-rows) in the index. `coding.sh sql --schema` lists them with their columns.
 
 They join in a chain, from a session down to what one tool call did:
 
@@ -959,6 +960,9 @@ sessions <- turns <- steps <- llm_calls, tool_calls <- file_changes, tests
 - `subagents.child_session_id` is the subagent's own session, when it has one.
 - `event_id`, `start_event_id`, `end_event_id`, `prompt_event_id` and `llm_event_id` are
   `events.id`.
+- `exp_runs.experiment_id` is `experiments.id`, and `(dataset_id, dataset_version)` is
+  `(datasets.id, datasets.version)`. Its `source_session_id` joins the session views on
+  `session_id`, and its `source_event_id` is `events.id`.
 
 | View | One row per | Keys |
 |---|---|---|
@@ -970,6 +974,7 @@ sessions <- turns <- steps <- llm_calls, tool_calls <- file_changes, tests
 | `file_changes` | `file.change` event: one file one edit touched | `event_id` |
 | `tests` | `test.result` event: one test run a tool call made | `event_id` |
 | `subagents` | Subagent a session launched: its `subagent.start` and `subagent.end` paired on the subagent id | `session_id`, `subagent_id` |
+| `exp_runs` | Experiment run: one trial of one case | `experiment_id`, `case_id`, `trial` |
 
 ### How rows are counted
 
@@ -1244,6 +1249,49 @@ One row per subagent a session launched: its subagent.start and subagent.end pai
 | `start_event_id` | TEXT | The subagent.start event |
 | `end_event_id` | TEXT | The subagent.end event |
 
+### `exp_runs`
+
+One row per experiment run: one trial of one case, read from experiments.doc. Keys: `experiment_id`, `case_id`, `trial`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `experiment_id` | TEXT | The experiment (experiments.id) |
+| `experiment_name` | TEXT | Its name, such as baseline or candidate (experiments.name) |
+| `dataset_id` | TEXT | Dataset the experiment ran (datasets.id) |
+| `dataset_version` | TEXT | The dataset version it ran (datasets.version) |
+| `case_id` | TEXT | The case, unique within a dataset version |
+| `kind` | TEXT | The case's kind (bad, guard or control) when the run was recorded; NULL for an ordinary case |
+| `trial` | INTEGER | Trial number, from 0 |
+| `pass` | INTEGER | 1 when the task succeeded and every grader passed, else 0; NULL when the run was not graded (pass rates leave it out) |
+| `error` | TEXT | Error text when the task failed to run, such as a crash or a timeout; a grader's error is in grades |
+| `infra` | TEXT | The infrastructure error the last attempt hit, such as rate-limit or network; NULL when there was none |
+| `latency_ms` | REAL | How long the task took, in milliseconds |
+| `cost_usd` | REAL | What the task reported it cost; NULL when it reported nothing |
+| `attempts` | INTEGER | Attempts the task took, counting retries after infrastructure errors |
+| `started_at` | INTEGER | Time the run started |
+| `reused_from` | TEXT | The earlier experiment exp run --reuse copied the run from; NULL for a run that ran |
+| `labels` | TEXT | The case's labels when the run was recorded, as JSON: name@source to value |
+| `grades` | TEXT | Each grader's outcome, as a JSON array |
+| `source_session_id` | TEXT | Session the case came from (sessions.id); NULL when the case has none, or its dataset version is gone |
+| `source_event_id` | TEXT | The prompt event the case was harvested from (events.id); NULL as for source_session_id |
+
+- `pass` is NULL for a run that was not graded: its last attempt hit an infrastructure error, a
+  grader errored and no other grader failed it, or a replay could not run. `avg(pass)` and
+  `count(pass)` leave those runs out.
+- The source columns come from the case with the run's `case_id` in the dataset version the
+  experiment ran, so each run links to its own version's source.
+- The source columns are NULL for a case with no source session, such as one written by hand, and
+  when that dataset version is not in the index.
+- Read a label with `json_extract(labels, '$."failure@human"')`, and each grade with
+  `json_each(grades)`.
+- Each query reads each experiment's runs from its JSON once, and the cases of the dataset
+  versions experiments use once.
+- A filter on `experiment_id` reads that experiment alone. A join with `sessions` or a session view
+  reads the runs once and looks them up by source.
+- With 18,000 runs in two experiments and 6,000 sessions, `coding.sh sql` counted every run in
+  0.1 s, returned one experiment's runs in 0.3 s, and joined failed runs to their sessions' failed
+  tool calls in 0.3 s.
+
 ### Worked queries
 
 Each query reads the whole store. Pass it to `coding.sh sql` in quotes, with more time on a large
@@ -1301,4 +1349,16 @@ WHERE EXISTS (SELECT 1 FROM json_each(s.flags) WHERE instr(value, ':') = 0)
 GROUP BY f.path
 ORDER BY sessions DESC, changes DESC
 LIMIT 20
+```
+
+Pass rate by the failure category people gave each case, for the experiments named baseline and
+candidate. A run that was not graded has `pass` NULL, so `avg` and `count` leave it out.
+
+```sql
+SELECT json_extract(labels, '$."failure@human"') AS failure, experiment_name,
+  count(pass) AS graded, round(avg(pass), 3) AS pass_rate
+FROM exp_runs
+WHERE experiment_name IN ('baseline', 'candidate')
+GROUP BY failure, experiment_name
+ORDER BY failure, experiment_name
 ```

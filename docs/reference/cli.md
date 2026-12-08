@@ -1397,7 +1397,7 @@ coding.sh sql --run failing-tools --param min=5
 
 - Read-only: the index is opened read-only with query_only on, and only one SELECT or WITH statement is accepted. INSERT, UPDATE, DELETE, ATTACH, PRAGMA statements and a second statement exit 2.
 - Saved queries live in the index, in the saved_queries table. --save refuses a query the read-only check refuses (exit 2), and --run checks it again. A placeholder is :NAME; each needs a --param, and a --param the query has no placeholder for exits 2. SQLite binds the values: a plain decimal number as a number, anything else as text. An unknown name exits 1 and lists the saved names.
-- Derived views, built from sessions and events for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn), and a step is one model call and the tool calls it asked for. coding.sh sql --schema lists their columns and keys.
+- Derived views, built for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents from sessions and events, and exp_runs from experiments and datasets. session_state has one row per session; the next seven join on (session_id, turn), and a step is one model call and the tool calls it asked for. exp_runs has one row per experiment run, with the session its case came from in source_session_id. coding.sh sql --schema lists their columns and keys.
 - Postgres and ClickHouse stores are not supported here: use coding.sh export, or the database's own client.
 - Tables, views and worked queries: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').
 

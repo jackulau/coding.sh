@@ -1,7 +1,8 @@
 // The derived relations every `coding.sh sql` query can read: session_state, turns, steps,
-// llm_calls, tool_calls, file_changes, tests and subagents. Each is a TEMP VIEW over `events`
-// (session_state reads `sessions` too) that the query child creates before it turns query_only
-// on. The views live in the connection's temp schema and go away with it. The child may also keep
+// llm_calls, tool_calls, file_changes, tests, subagents and exp_runs. Each is a TEMP VIEW over
+// `events` (session_state reads `sessions` too; exp_runs reads `experiments` and `datasets`
+// instead) that the query child creates before it turns query_only on. The views live in the
+// connection's temp schema and go away with it. The child may also keep
 // the rows of llm_calls, tool_calls, steps and turns in derived_* tables of the index, which the
 // schema listing leaves out (derived-cache.ts); the views return the same rows either way.
 //
@@ -461,6 +462,42 @@ const SESSION_STATE = `SELECT s.id, s.agent, ${REPO_ROOT},
   (SELECT nullif(count(DISTINCT nullif(json_extract(e.payload, '$.path'), '')), 0) FROM ${OWN_EVENTS} AND e.kind = 'file.change')
 FROM sessions s`;
 
+// exp_runs: one row per run in experiments.doc, with the case it ran from the dataset version the
+// experiment used. The plan is the point: each choice below kept a query from running past a
+// minute on a store with a few thousand cases.
+// - A json_extract on x.doc that SQLite evaluates once per run parses the whole document each time,
+//   so the version comes from json_each over $.dataset, read once per experiment, and the runs from
+//   one json_each over $.runs. CROSS JOIN keeps that order.
+// - The cases are the MATERIALIZED CTE src_case: built once, from only the dataset versions
+//   experiments use, and probed by scalar subqueries through an automatic index on (dataset,
+//   version, case id). Under a filter or join on the source columns a LEFT JOIN becomes an inner
+//   join, and SQLite then reads the cases first and every run again for each case.
+// - The empty second arm of the UNION ALL keeps SQLite from flattening the view into the query that
+//   reads it. SQLite takes a json_each to return a few rows, so a flattened view had tool_calls or
+//   sessions inside the loop over runs. A filter on the view's columns still reaches the first
+//   arm: WHERE experiment_id = ? reads one experiment.
+// - CAST gives the source columns TEXT affinity, so a join on sessions.id can index them.
+const EXP_RUNS = `WITH src_case AS MATERIALIZED (
+  SELECT d.id AS dataset_id, d.version AS version, json_extract(c.value, '$.id') AS case_id,
+    json_extract(c.value, '$.sourceSessionId') AS session_id, json_extract(c.value, '$.metadata.inputEventId') AS event_id
+  FROM datasets d, json_each(d.doc, '$.cases') c
+  WHERE (d.id, d.version) IN (SELECT dataset_id, json_extract(doc, '$.dataset.version') FROM experiments)
+)
+SELECT x.id, x.name, x.dataset_id, v.value,
+  json_extract(r.value, '$.caseId'), json_extract(r.value, '$.kind'), json_extract(r.value, '$.trial'),
+  CASE WHEN json_extract(r.value, '$.ungraded') IS 1 THEN NULL ELSE json_extract(r.value, '$.pass') END,
+  json_extract(r.value, '$.error'), json_extract(r.value, '$.infra'),
+  json_extract(r.value, '$.latencyMs'), json_extract(r.value, '$.costUsd'),
+  coalesce(json_extract(r.value, '$.attempts'), 1), json_extract(r.value, '$.startedAt'),
+  json_extract(r.value, '$.reusedFrom'), json_extract(r.value, '$.labels'), json_extract(r.value, '$.grades'),
+  CAST((SELECT k.session_id FROM src_case k WHERE k.dataset_id = x.dataset_id AND k.version = v.value AND k.case_id = json_extract(r.value, '$.caseId')) AS TEXT),
+  CAST((SELECT k.event_id FROM src_case k WHERE k.dataset_id = x.dataset_id AND k.version = v.value AND k.case_id = json_extract(r.value, '$.caseId')) AS TEXT)
+FROM experiments x
+CROSS JOIN json_each(x.doc, '$.dataset') v
+CROSS JOIN json_each(x.doc, '$.runs') r
+WHERE v.key = 'version'
+UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL WHERE 0`;
+
 const SESSION_ID: RelationColumn = { name: "session_id", type: "TEXT", desc: "The session (sessions.id)" };
 const TURN: RelationColumn = { name: "turn", type: "INTEGER", desc: "Turn number in the session, from 1 (turns.turn)" };
 const SUBAGENT_ID: RelationColumn = {
@@ -654,11 +691,44 @@ export const DERIVED: readonly DerivedRelation[] = [
     ],
     select: SUBAGENTS,
   },
+  {
+    name: "exp_runs",
+    grain: "One row per experiment run: one trial of one case, read from experiments.doc",
+    keys: ["experiment_id", "case_id", "trial"],
+    joins: [
+      "experiments on exp_runs.experiment_id = experiments.id",
+      "datasets on (dataset_id, dataset_version) = (datasets.id, datasets.version)",
+      "sessions, turns, tool_calls and the other session views on source_session_id = session_id",
+      "events on exp_runs.source_event_id = events.id",
+    ],
+    columns: [
+      { name: "experiment_id", type: "TEXT", desc: "The experiment (experiments.id)" },
+      { name: "experiment_name", type: "TEXT", desc: "Its name, such as baseline or candidate (experiments.name)" },
+      { name: "dataset_id", type: "TEXT", desc: "Dataset the experiment ran (datasets.id)" },
+      { name: "dataset_version", type: "TEXT", desc: "The dataset version it ran (datasets.version)" },
+      { name: "case_id", type: "TEXT", desc: "The case, unique within a dataset version" },
+      { name: "kind", type: "TEXT", desc: "The case's kind (bad, guard or control) when the run was recorded; NULL for an ordinary case" },
+      { name: "trial", type: "INTEGER", desc: "Trial number, from 0" },
+      { name: "pass", type: "INTEGER", desc: "1 when the task succeeded and every grader passed, else 0; NULL when the run was not graded (pass rates leave it out)" },
+      { name: "error", type: "TEXT", desc: "Error text when the task failed to run, such as a crash or a timeout; a grader's error is in grades" },
+      { name: "infra", type: "TEXT", desc: "The infrastructure error the last attempt hit, such as rate-limit or network; NULL when there was none" },
+      { name: "latency_ms", type: "REAL", desc: "How long the task took, in milliseconds" },
+      { name: "cost_usd", type: "REAL", desc: "What the task reported it cost; NULL when it reported nothing" },
+      { name: "attempts", type: "INTEGER", desc: "Attempts the task took, counting retries after infrastructure errors" },
+      { name: "started_at", type: "INTEGER", desc: "Time the run started" },
+      { name: "reused_from", type: "TEXT", desc: "The earlier experiment exp run --reuse copied the run from; NULL for a run that ran" },
+      { name: "labels", type: "TEXT", desc: "The case's labels when the run was recorded, as JSON: name@source to value" },
+      { name: "grades", type: "TEXT", desc: "Each grader's outcome, as a JSON array" },
+      { name: "source_session_id", type: "TEXT", desc: "Session the case came from (sessions.id); NULL when the case has none, or its dataset version is gone" },
+      { name: "source_event_id", type: "TEXT", desc: "The prompt event the case was harvested from (events.id); NULL as for source_session_id" },
+    ],
+    select: EXP_RUNS,
+  },
 ];
 
 /** The statements that create the derived views, in dependency order (turns reads llm_calls). */
 export function viewStatements(): { name: string; sql: string }[] {
-  const order = ["session_state", "llm_calls", "tool_calls", "steps", "turns", "file_changes", "tests", "subagents"];
+  const order = ["session_state", "llm_calls", "tool_calls", "steps", "turns", "file_changes", "tests", "subagents", "exp_runs"];
   return order.map((name) => {
     const r = DERIVED.find((d) => d.name === name)!;
     return { name, sql: `CREATE TEMP VIEW ${r.name}(${r.columns.map((c) => c.name).join(", ")}) AS ${r.select}` };
