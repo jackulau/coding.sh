@@ -5,15 +5,17 @@
 // turns, scored by hand one at a time with one or more score configs. done writes human scores
 // through addScore, the path `coding.sh score add` takes, so a value that does not fit its config
 // is refused (exit 2). A turn's score is on its opening prompt event, as judge label --grain turn's.
-// A queue with no pending items names what to do with its labels (finishedSteps).
+// A queue with no pending items names what to do with its labels (finishedSteps). next shows the
+// reviewer's own earlier notes on the item (earlierNotes).
 import type { Context } from "../../core/context.ts";
+import { createRedactor } from "../../core/redact.ts";
 import type { ReviewItem, ScoreConfig } from "../../core/types.ts";
 import { QueryError } from "../../query/where.ts";
 import { shortener } from "../../core/session-ref.ts";
 import type { Session } from "../../schema/index.ts";
 import { cliError as scoreCliError, labelCategories, readValue } from "../../scores/cli.ts";
 import { completeItem, completeItemMulti, configValues, createQueue, doneArgs, getQueue, listQueues, nextItem, queueConfigs, queueStatus, ReviewError, reviewStore, skipItem, type NextItem, type NextOptions, type QueueTurn } from "../../scores/review.ts";
-import { addScore, listScoreConfigs, listScores, ScoreError, whoami } from "../../scores/scores.ts";
+import { addScore, hasScores, listScoreConfigs, listScores, ScoreError, whoami } from "../../scores/scores.ts";
 import { positiveInt, shellQuote, UsageError } from "../args.ts";
 import { list as listFlag, queryCliError, str, withContext } from "../common.ts";
 import { cliCommand } from "../next-steps.ts";
@@ -55,8 +57,47 @@ const fail = (raw?: string, config?: string, env?: NodeJS.ProcessEnv) => (e: unk
 /** The `review done` that completes an item, for the user's shell, its placeholder value quoted. */
 const doneCommand = (c: CommandContext, it: NextItem) => cliCommand(c.env, doneArgs(it.queue, it.item, it.configs ?? [{ name: it.config, values: it.values }]));
 
-/** A queue's next item, its command named for the user's shell, as --json prints it. */
-const shown = (c: CommandContext, it: NextItem | undefined) => (it ? { ...it, command: doneCommand(c, it) } : null);
+/** A queue's next item, its command named for the user's shell, and the reviewer's earlier notes on it, as --json prints it. */
+const shown = async (c: CommandContext, ctx: Context, it: NextItem | undefined) => (it ? { ...it, command: doneCommand(c, it), ...(await earlierNotes(ctx, it)) } : null);
+
+/** Most of a reviewer's earlier notes review next shows on an item, newest first. */
+const NOTES_SHOWN = 3;
+/** Longest note review next prints on a line, as its prompt line. */
+const NOTE_CHARS = 200;
+
+interface EarlierNote {
+  /** The score's name. */
+  score: string;
+  /** Its note (scoreNote): a text score's value, then its comment, redacted, on one line. */
+  note: string;
+  ts: number;
+}
+
+/**
+ * The notes the person running the command wrote on the item before: their own human scores
+ * (whoami) on the item's target, a session or a turn's prompt event (where review done puts a
+ * turn's score), that carry a note (scoreNote). Scores under the queue's own configs are the labels
+ * it collects, not notes, so they are left out, as are judge scores and other people's. Newest
+ * first, at most NOTES_SHOWN; moreNotes counts the rest. Both absent when there are none.
+ */
+async function earlierNotes(ctx: Context, it: NextItem): Promise<{ notes?: EarlierNote[]; moreNotes?: number }> {
+  if (!hasScores(ctx.index)) return {};
+  const own = new Set(it.configs ? it.configs.map((x) => x.name) : [it.config]);
+  const scores = (await listScores(ctx.index, { target: it.target, targetId: it.targetId, source: "human", by: whoami(ctx.env) }).catch(fail())).filter((s) => !own.has(s.name));
+  if (!scores.length) return {};
+  // Loaded when called, as finishedSteps loads judge/label.ts: discover.ts brings it.
+  const { scoreNote } = await import("../../judge/discover.ts");
+  const redactor = createRedactor({ redact: ctx.config.capture.redact, patterns: ctx.config.capture.redactPatterns, env: ctx.env });
+  const all: (EarlierNote & { id: string })[] = [];
+  for (const s of scores) {
+    const note = scoreNote(s, redactor);
+    if (note !== undefined) all.push({ score: s.name, note, ts: s.ts, id: s.id });
+  }
+  if (!all.length) return {};
+  all.sort((a, b) => b.ts - a.ts || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+  const notes = all.slice(0, NOTES_SHOWN).map(({ score, note, ts }) => ({ score, note, ts }));
+  return all.length > NOTES_SHOWN ? { notes, moreNotes: all.length - NOTES_SHOWN } : { notes };
+}
 
 /** A step a finished queue prints: what it does, and the command. */
 interface Step {
@@ -280,7 +321,7 @@ async function next(c: CommandContext): Promise<number> {
   return withContext(c, async (ctx) => {
     const it = await nextOf(ctx, name).catch(fail());
     if (out.json) {
-      out.data({ next: shown(c, it) });
+      out.data({ next: await shown(c, ctx, it) });
       return 0;
     }
     if (!it) {
@@ -298,6 +339,14 @@ async function next(c: CommandContext): Promise<number> {
     if (it.title) out.print(`  title    ${it.title.replace(/[\r\n\t]+/g, " ").slice(0, 120)}`);
     if (it.flags.length) out.print(`  flags    ${it.flags.join(", ")}`);
     if (it.assignee) out.print(`  for      ${it.assignee}`);
+    const { notes, moreNotes } = await earlierNotes(ctx, it);
+    if (notes) {
+      out.print("  Your earlier notes");
+      for (const n of notes) out.print(`    ${n.score} (${ago(n.ts)}): ${n.note.slice(0, NOTE_CHARS)}`);
+      // score list has no filter by person: it lists every human score on the item, these among them.
+      const target = it.target === "event" ? `event:${it.targetId}` : session;
+      if (moreNotes) out.print(`    ${moreNotes} more: ${cliCommand(c.env, ["score", "list", "--target", target, "--source", "human", "--json"])}`);
+    }
     out.next(it.target === "event" ? "Read its session" : "Read it", `coding.sh show ${shellQuote(session)}`);
     const scoreHint = it.configs ? it.configs.map((cfg) => `${cfg.name}: ${cfg.values}`).join("; ") : `${it.config}: ${it.values}`;
     out.next(`Score it (${scoreHint})`, doneCommand(c, it));
@@ -325,7 +374,7 @@ async function done(c: CommandContext): Promise<number> {
       const r = await completeItem(ctx.index, name, item, raw, write, { comment, now }).catch(fail());
       const after = await nextOf(ctx, name).catch(fail());
       if (out.json) {
-        out.data({ item: r.item, score: r.score, next: shown(c, after) });
+        out.data({ item: r.item, score: r.score, next: await shown(c, ctx, after) });
         return 0;
       }
       out.ok(`Scored item ${r.item.id} of ${name}: ${r.score.name} = ${String(r.score.value)} on ${await itemText(ctx, r.item)}`);
@@ -356,7 +405,7 @@ async function done(c: CommandContext): Promise<number> {
     const r = await completeItemMulti(ctx.index, name, item, parsed, write, { comment, now }).catch(fail());
     const after = await nextOf(ctx, name).catch(fail());
     if (out.json) {
-      out.data({ item: r.item, score: r.score, scores: r.scores, next: shown(c, after) });
+      out.data({ item: r.item, score: r.score, scores: r.scores, next: await shown(c, ctx, after) });
       return 0;
     }
     const summary = r.scores.map((s) => `${s.name} = ${String(s.value)}`).join(", ");
@@ -379,7 +428,7 @@ async function skip(c: CommandContext): Promise<number> {
     const it = await skipItem(ctx.index, name, item).catch(fail());
     const after = await nextOf(ctx, name).catch(fail());
     if (out.json) {
-      out.data({ item: it, next: shown(c, after) });
+      out.data({ item: it, next: await shown(c, ctx, after) });
       return 0;
     }
     out.ok(`Skipped item ${it.id} of ${name}`);

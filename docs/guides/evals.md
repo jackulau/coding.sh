@@ -1617,6 +1617,13 @@ coding.sh review status flagged     # flagged: 1 done, 1 skipped, 18 pending of 
 coding.sh review list
 ```
 
+`review next` also shows the notes you wrote on the item before, newest first: your text scores
+and score comments on its session, or on a turn's prompt event. It shows three, redacted, and says
+how many more there are. Your scores are the human ones with your name in `by`
+([`[user]`](../reference/config.md#user)). Scores under the queue's own configs, a judge's and other
+people's are left out. In `--json`, the next item that `review next`, `done` and `skip` print has
+them in `notes` and the count in `moreNotes`; both are absent when there are none.
+
 `--stratify <label>` with `--sample` splits the sample across the categories of a `judge label`
 label, the same number from each where a category has enough sessions. It is how you
 [check a label against your own](#checking-a-label-against-your-own).
@@ -1802,7 +1809,8 @@ of the new categories. The steps put a review queue of them before `judge label`
 `review create <name>-notes --where '<QUERY> has:score.<SCORE>@human' --config <name>`, then
 `review next <name>-notes`. The queue holds the matched items with a person's score named
 `<SCORE>`. When that name is taken, the next free one is used (`<name>-notes-2`). With more than
-100 of them, the queue takes a sample of 100. After `judge label`, `judge agreement <name>`
+100 of them, the queue takes a sample of 100. `review next` shows the notes you wrote on each item,
+so you label it with them in view. After `judge label`, `judge agreement <name>`
 compares the model's labels with the ones people gave in the queue.
 
 With no score config named `<name>`, a `score config` step that makes it comes first, since the
