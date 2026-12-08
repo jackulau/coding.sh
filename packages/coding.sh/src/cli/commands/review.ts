@@ -114,10 +114,11 @@ const DRY_RUN = "--dry-run prints the cost and calls no model";
 /**
  * What to do with the labels of a queue that has no pending items, each a command that runs as
  * printed: score a skipped item, then for each config with labels, by its type. Text: judge
- * discover --notes groups the notes into categories. Categorical or boolean with the judge's
- * labels on the queue's items: judge agreement. Categorical without: judge label on the queue's
- * query with some of the people's labels as --examples, after the config gets abstained, which
- * judge label needs. Boolean without, when the config has a description: judge extract asks it.
+ * discover --notes groups the notes into categories. Categorical, boolean or numeric with the
+ * judge's scores on the queue's items: judge agreement, which compares numbers on a numeric config.
+ * Categorical without: judge label on the queue's query with some of the people's labels as
+ * --examples, after the config gets abstained, which judge label needs. Boolean without, when the
+ * config has a description: judge extract asks it. Numeric without: no step.
  * A config that can't make a valid command gets no step.
  */
 async function finishedSteps(ctx: Context, env: NodeJS.ProcessEnv, name: string): Promise<Step[]> {
@@ -146,11 +147,13 @@ async function finishedSteps(ctx: Context, env: NodeJS.ProcessEnv, name: string)
       steps.push({ label: `Group the notes in ${cfgName} into categories for judge label (${DRY_RUN})`, command: cliCommand(env, ["judge", "discover", label, "--notes", cfgName, "--where", q.where, ...grain, "--dry-run"]) });
       continue;
     }
-    if (config.dataType !== "categorical" && config.dataType !== "boolean") continue;
+    const numeric = config.dataType === "numeric";
+    if (config.dataType !== "categorical" && config.dataType !== "boolean" && !numeric) continue;
     if ((await listScores(ctx.index, { name: cfgName, source: "judge", target })).some((s) => ids.has(s.targetId))) {
-      steps.push({ label: `Check the judge's ${cfgName} labels against yours`, command: cliCommand(env, ["judge", "agreement", cfgName, ...grain]) });
+      steps.push({ label: `Check the judge's ${cfgName} ${numeric ? "numbers" : "labels"} against yours`, command: cliCommand(env, ["judge", "agreement", cfgName, ...grain]) });
       continue;
     }
+    if (numeric) continue;
     if (config.dataType === "boolean") {
       const prompt = config.description?.replace(/\s+/g, " ").trim();
       if (prompt && !flagLike(prompt)) steps.push({ label: `Have a model answer ${cfgName} too, then compare with judge agreement (${DRY_RUN})`, command: cliCommand(env, ["judge", "extract", cfgName, "--where", q.where, ...grain, "--type", "yes-no", "--prompt", prompt, "--dry-run"]) });

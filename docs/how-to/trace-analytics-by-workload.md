@@ -41,7 +41,8 @@ To run a query like this again, save it with `:session` in place of the id and g
 
 Counting and joining fit SQL: cost per turn, failed calls per tool, test runs after an edit. Reading
 a run in order does not. To see what the agent read, why it took a step and what a tool printed,
-read the session with `coding.sh show`, an evidence folder or a trajectory.
+read the session with `coding.sh show` (`--turn N` for one turn), an evidence folder or a
+trajectory.
 
 The views hold short text: `turns.prompt` keeps the first 100 characters. The whole text is in the
 blob store, and `export` reads it back.

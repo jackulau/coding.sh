@@ -1635,6 +1635,7 @@ with a prompt. A `score.<name>` term of `--where` is checked against each turn's
 In a queue of turns, `review next` shows the turn's number and its prompt. `review done` scores the
 prompt event, where `judge label --grain turn` puts its label. An item is its number or its prompt's
 event id. A session id is refused, since a session can hold several turns.
+`coding.sh show <session> --turn N` lists the events of turn N, the number `review next` shows.
 
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
@@ -1642,10 +1643,12 @@ item done with that score's id. In a queue of sessions, an item is its number or
 
 When a queue has no pending items, `review done`, `review skip`, `review next` and `review status`
 name what to do with its labels, one command for each config that runs as printed. A text config
-gets `judge discover --notes`, which groups your notes into categories. A config the judge has
-labelled the queue's items with gets `judge agreement`. Otherwise a categorical config gets
-`judge label --dry-run` on the queue's query, with `--examples` when the queue holds your labels,
-and a boolean config with a description gets `judge extract --type yes-no --dry-run`. Skipped items
+gets `judge discover --notes`, which groups your notes into categories. A categorical, boolean or
+numeric config gets `judge agreement` when the judge has scored any of the queue's items with it.
+On a numeric config it compares the judge's numbers with yours ([number fields](#number-fields)).
+Otherwise a categorical config gets `judge label --dry-run` on the queue's query, with `--examples`
+when the queue holds your labels, a boolean config with a description gets
+`judge extract --type yes-no --dry-run`, and a numeric config gets no step. Skipped items
 add their count and the `review done` command for the first one. `review status --json` lists the
 commands in `next`.
 
