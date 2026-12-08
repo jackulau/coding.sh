@@ -1,9 +1,10 @@
-// coding.sh score add|list|config|configs: typed scores from the command line.
+// coding.sh score add|list|config|configs|recode: typed scores from the command line.
 //
 //   coding.sh score add latest helpfulness 4 --comment "fixed it first try"
 //   coding.sh score add event:evt_123 correct false --source code
 //   coding.sh score list --name helpfulness --json
 //   coding.sh score config helpfulness --type numeric --min 0 --max 5
+//   coding.sh score recode task-type --map question=feature --dry-run
 import { parseSince, positiveInt, UsageError } from "../cli/args.ts";
 import { autoIngest, list, num, readIngest, resolveSession, str, withContext } from "../cli/common.ts";
 import { cliCommand } from "../cli/next-steps.ts";
@@ -14,7 +15,7 @@ import { shortener } from "../core/session-ref.ts";
 import { FileEvalStore } from "../datasets/store.ts";
 import { scoreClauseText } from "../query/where.ts";
 import type { Score, ScoreConfig, ScoreDataType, ScoreFilter, ScoreSource, ScoreTarget } from "../core/types.ts";
-import { addScore, addScoreConfig, listScoreConfigs, listScores, SCORE_DATA_TYPES, SCORE_TARGETS, ScoreError, whoami, type StrandedCategory } from "./scores.ts";
+import { addScore, addScoreConfig, listScoreConfigs, listScores, recodeScores, SCORE_DATA_TYPES, SCORE_TARGETS, ScoreError, whoami, type RecodePair, type StrandedCategory } from "./scores.ts";
 
 /** ScoreError → the CLI's errors: bad input exits 2, the rest 1. */
 export function cliError(e: unknown): unknown {
@@ -184,12 +185,19 @@ async function config(c: CommandContext, ctx: Context): Promise<number> {
   }
   c.out.print(r.config.id);
   c.out.ok(`${r.created ? "Created" : "Saved"} config ${r.config.name} (${describe(r.config)})`);
-  if (r.stranded) await strandedNote(c, ctx, r.config.name, r.stranded);
+  if (r.stranded) await strandedNote(c, ctx, r.config, r.stranded, r.added ?? []);
   return 0;
 }
 
-/** Labels left in categories the new config dropped: how many in each, and a review queue of the sessions they are on. */
-async function strandedNote(c: CommandContext, ctx: Context, name: string, stranded: readonly StrandedCategory[]): Promise<void> {
+/**
+ * Labels left in categories the new config dropped: how many in each, and the next step. When the
+ * config adds at most one category, the change reads as a merge or a rename, so it names the score
+ * recode that moves the people's labels (to the one new category, else to a <CATEGORY> to pick). A
+ * review queue of the sessions they are on follows, except for a plain rename: one dropped category
+ * with labels and one new category.
+ */
+async function strandedNote(c: CommandContext, ctx: Context, config: ScoreConfig, stranded: readonly StrandedCategory[], added: readonly string[]): Promise<void> {
+  const name = config.name;
   const total = stranded.reduce((n, x) => n + x.count, 0);
   const from = (x: StrandedCategory) => {
     const sources = (Object.entries(x.sources) as [ScoreSource, number][]).map(([source, n]) => `${n} from ${SOURCE_WORDS[source]}`);
@@ -200,11 +208,27 @@ async function strandedNote(c: CommandContext, ctx: Context, name: string, stran
     `${plural(total, "label")} named ${name} ${one ? "is in a category" : "are in categories"} this config no longer has: ${stranded.map((x) => `${x.category} (${from(x)})`).join(", ")}. ` +
       `Relabel ${one ? "it" : "them"} in the config's categories, or add ${stranded.length === 1 ? "the category" : "the categories"} back.`,
   );
+  const people = stranded.reduce((n, x) => n + (x.sources.human ?? 0), 0);
+  const rename = stranded.length === 1 && added.length === 1;
+  if (people && added.length <= 1) {
+    const to = added[0] ?? "<CATEGORY>";
+    const them = `the ${plural(people, "label")} from people`;
+    const step = rename
+      ? `Renamed ${stranded[0]!.category} to ${to}? Move ${them} there in place`
+      : added.length
+        ? `Merged them into ${to}? Move ${them} there in place`
+        : `Merged into another category? Move ${them} there in place, with one of ${config.categories?.join(", ")} for ${to}`;
+    c.out.next(step, cliCommand(ctx.env, ["score", "recode", name, "--map", stranded.map((x) => `${x.category}=${to}`).join(",")]));
+  }
+  if (rename && people) return;
   const where = stranded.map((x) => scoreClauseText(name, x.category)).join(" OR ");
-  c.out.next("Review the sessions they are on and relabel them", cliCommand(ctx.env, ["review", "create", await relabelQueue(ctx, name), "--where", where, "--config", name]));
+  c.out.next(`${people && added.length <= 1 ? "Or review" : "Review"} the sessions they are on and relabel them`, cliCommand(ctx.env, ["review", "create", await relabelQueue(ctx, name), "--where", where, "--config", name]));
 }
 
 const SOURCE_WORDS: Record<ScoreSource, string> = { human: "people", judge: "the judge", code: "code", api: "the API", monitor: "monitors" };
+
+/** The sources in words: people, people or the judge, people, the judge or code. */
+const whose = (sources: readonly ScoreSource[]) => sources.map((s) => SOURCE_WORDS[s]).join(", ").replace(/, (?=[^,]*$)/, " or ");
 
 /** A review queue name no queue has yet, in the names `review create` takes: <name>-relabel, then <name>-relabel-2 and on. */
 async function relabelQueue(ctx: Context, name: string): Promise<string> {
@@ -236,6 +260,75 @@ async function configs(c: CommandContext, ctx: Context): Promise<number> {
   return 0;
 }
 
+/** `--map` pairs: OLD=NEW, split at the first =, both sides trimmed as score config trims its categories. */
+function mapPairs(v: CommandContext["flags"][string]): RecodePair[] {
+  return list(v).map((x) => {
+    const eq = x.indexOf("=");
+    const from = x.slice(0, Math.max(eq, 0)).trim();
+    const to = x.slice(eq + 1).trim();
+    if (eq < 0 || !from || !to) throw new UsageError(`--map takes OLD=NEW, the category the labels are in and the one to move them to, got ${JSON.stringify(x)}`, { reason: "bad_arg", suggestion: "--map question=feature" });
+    return { from, to };
+  });
+}
+
+async function recode(c: CommandContext, ctx: Context): Promise<number> {
+  const [name] = c.positionals;
+  if (!name) throw new UsageError("score recode needs <name>, e.g. coding.sh score recode task-type --map question=feature", { reason: "missing_arg" });
+  const map = mapPairs(c.flags.map);
+  if (!map.length) throw new UsageError("score recode needs --map OLD=NEW, e.g. --map question=feature", { reason: "missing_flag" });
+  const sources = [...new Set(list(c.flags.source))] as ScoreSource[];
+  if (!sources.length) sources.push("human");
+  const dryRun = c.flags["dry-run"] === true;
+  const r = await recodeScores(ctx.index, { name, map, sources, dryRun }).catch((e) => Promise.reject(cliError(e)));
+  const total = r.moved.reduce((n, x) => n + x.count, 0);
+  if (c.out.json) {
+    const doc: Record<string, unknown> = { outcome: dryRun ? "planned" : "recoded", name, sources, moved: r.moved };
+    if (r.left.length) doc.left = r.left;
+    c.out.data(doc);
+    return 0;
+  }
+  for (const x of r.moved) {
+    if (x.count) c.out.ok(`${dryRun ? "Would move" : "Moved"} ${plural(x.count, "label")} named ${name} from ${x.from} to ${x.to}`);
+    else if (!r.left.some((l) => l.category === x.from)) c.out.note(`No label named ${name} is in ${x.from}: nothing to move`);
+    else c.out.note(`No label from ${whose(sources)} named ${name} is in ${x.from}`);
+  }
+  if (r.left.length) leftNote(c, name, sources, r.left);
+  if (dryRun && total) {
+    c.out.note("Dry run: nothing changed.");
+    const args = ["score", "recode", name, "--map", r.moved.filter((x) => x.count).map((x) => `${x.from}=${x.to}`).join(",")];
+    if (c.flags.source !== undefined) args.push("--source", sources.join(","));
+    c.out.next("Move them", cliCommand(ctx.env, args));
+  }
+  await judgeAgain(c, ctx, name, r.left);
+  return 0;
+}
+
+/** Labels in a recoded category from sources the recode left alone: how many, and from whom. */
+function leftNote(c: CommandContext, name: string, sources: readonly ScoreSource[], left: readonly StrandedCategory[]): void {
+  const total = left.reduce((n, x) => n + x.count, 0);
+  const from = (x: StrandedCategory) => (Object.entries(x.sources) as [ScoreSource, number][]).map(([source, n]) => `${n} from ${SOURCE_WORDS[source]}`).join(", ");
+  c.out.warn(
+    `Left ${plural(total, "label")} named ${name} where ${total === 1 ? "it is" : "they are"}: ${left.map((x) => `${x.category} (${from(x)})`).join(", ")}. ` +
+      `Only labels from ${whose(sources)} move unless --source names others.`,
+  );
+}
+
+/**
+ * A judge label the recode left came from a judge version that chose among the old categories, so it
+ * is not moved by default. The step labels those sessions (or turns) again with the config's
+ * categories, as a dry run that prints the count and the cost.
+ */
+async function judgeAgain(c: CommandContext, ctx: Context, name: string, left: readonly StrandedCategory[]): Promise<void> {
+  const judged = left.filter((x) => x.sources.judge);
+  if (!judged.length) return;
+  const config = (await listScoreConfigs(ctx.index).catch(() => [])).find((x) => x.name === name);
+  const onTurns = (await listScores(ctx.index, { name, source: "judge" }).catch(() => [])).filter((s) => judged.some((x) => x.category === s.value));
+  const args = ["judge", "label", name, "--where", judged.map((x) => scoreClauseText(name, x.category, "judge")).join(" OR ")];
+  if (onTurns.length && onTurns.every((s) => s.target === "event")) args.push("--grain", "turn");
+  args.push("--categories", config?.categories?.join(",") ?? "<A,B,...>", "--dry-run");
+  c.out.next("The judge chose among the old categories: label those again with the new ones", cliCommand(ctx.env, args));
+}
+
 export async function run(c: CommandContext): Promise<number> {
   return withContext(c, async (ctx) => {
     switch (c.action) {
@@ -249,6 +342,8 @@ export async function run(c: CommandContext): Promise<number> {
         return config(c, ctx);
       case "configs":
         return configs(c, ctx);
+      case "recode":
+        return recode(c, ctx);
       default:
         throw new UsageError(`Unknown score command ${c.action}`);
     }

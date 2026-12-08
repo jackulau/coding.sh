@@ -429,6 +429,41 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     );
   });
 
+  test("after a merge, score recode moves the labels and judge agreement stops counting the old category", async () => {
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await judge(sb);
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      for (const s of sessions) {
+        const value = s.id.startsWith("b") ? "bug" : s.id.startsWith("f") ? "feature" : "question";
+        await addScore(index, { target: "session", targetId: s.id, name: "kind", dataType: "categorical", value }, { by: "ana", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+    for (const categories of ["bug,feature,question", "bug,feature"]) {
+      const r = await runCmd(score, sb, { action: "config", positionals: ["kind"], flags: { type: "categorical", categories: [categories] } });
+      assert.equal(r.error, undefined, String(r.error));
+    }
+    const recode = (flags: Record<string, FlagValue>) => runCmd(score, sb, { action: "recode", positionals: ["kind"], flags: { map: ["question=feature"], ...flags }, json: true });
+
+    // Question folded into feature: the person's 4 move, the judge's 4 stay until --source judge.
+    const people = await recode({});
+    assert.equal(people.error, undefined, String(people.error));
+    assert.deepEqual(people.json, { outcome: "recoded", name: "kind", sources: ["human"], moved: [{ from: "question", to: "feature", count: 4 }], left: [{ category: "question", count: 4, sources: { judge: 4 } }] });
+    const half = await agreement(sb, ["kind"]);
+    assert.deepEqual(half.json.offConfig, [{ value: "question", human: 0, judge: 4 }]);
+    const judged = await recode({ source: ["judge"] });
+    assert.equal(judged.error, undefined, String(judged.error));
+    assert.deepEqual(judged.json.moved, [{ from: "question", to: "feature", count: 4 }]);
+    const r = await agreement(sb, ["kind"]);
+    assert.equal(r.json.offConfig, undefined);
+    assert.ok(!r.json.reasons.some((x: string) => /outside the categories/.test(x)), r.json.reasons.join("\n"));
+    const text = await agreement(sb, ["kind"], {}, false);
+    assert.doesNotMatch(text.stderr, /no longer has/);
+  });
+
   test("a store without scores refuses with unsupported_store", async () => {
     registerIndexStore("noscores", () => {
       const index: IndexStore = new MemoryIndexStore();
