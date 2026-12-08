@@ -149,6 +149,10 @@ describe("refine --suite --canary-model", () => {
     assert.notEqual(round.canary!.cand, round.suite.cand);
     assert.equal(readFileSync(join(repo, "CLAUDE.md"), "utf8"), BASE_MD, "nothing applied");
 
+    // Without --yes it stops before any run, and the command to approve is the one given with --yes added.
+    const ask = cli(["refine", "recheck", round.id, "--model", "small", "--max-cost", "3"]);
+    assert.equal(ask.status, 2, ask.stdout + ask.stderr);
+    assert.match(ask.stderr, new RegExp(`(?:coding\\.sh|codingsh) refine recheck ${round.id} --model small --max-cost 3 --yes\\n`));
     const k = cli(["refine", "recheck", round.id, "--model", "small", "--yes", "--json"]);
     assert.equal(k.status, 1, k.stdout + k.stderr);
     const doc = JSON.parse(k.stdout) as { recheck: { op: string; candidate: string; applied: boolean; canary: { verdict: string; reason: string } } };
