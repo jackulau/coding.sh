@@ -62,8 +62,10 @@ export interface SuiteReport {
   purpose: SuitePurpose;
   /** What each row is, for the wording: "task", "case" or "prompt". */
   unit: SuiteUnit;
-  /** The k of pass@k and pass^k: the fewest known trials of any task. */
+  /** The k of pass@k and pass^k: the fewest known trials of any graded task. */
   k: number;
+  /** The most trials any task ran, unknown outcomes included: what the user asked for. Absent when no task ran a trial. */
+  trialsPerTask?: number;
   tasks: number;
   /** pass@1: every known trial, with a 95% Wilson interval. */
   passRate: Interval;
@@ -119,11 +121,25 @@ export function suiteReport(suite: string, purpose: SuitePurpose, tasks: readonl
   const allPass = graded.filter((r) => r.passed === r.n).length;
   const saturated = purpose === "capability" && graded.length > 0 && allPass / graded.length >= SATURATION_SHARE;
   const unknown = rows.reduce((s, r) => s + r.unknown, 0);
+  const trialsPerTask = rows.length ? Math.max(...rows.map((r) => r.n + r.unknown)) : 0;
   const notes: string[] = [];
-  if (graded.length && k < 2) notes.push(`one trial per ${unit}: agents vary from run to run, so pass@k and pass^k need --trials 3 or more`);
+  if (graded.length && k < 2) {
+    if (trialsPerTask < 2) notes.push(`one trial per ${unit}: agents vary from run to run, so pass@k and pass^k need --trials 3 or more`);
+    else {
+      // The user ran several trials, but errors left some tasks one graded trial: name them.
+      const short = graded.filter((r) => r.n < 2);
+      const lost = short.filter((r) => r.unknown > 0);
+      const ranOne = short.filter((r) => r.unknown === 0);
+      const names = (xs: TaskRow[]) => xs.map((r) => r.name).join(", ");
+      const why: string[] = [];
+      if (lost.length) why.push(`${names(lost)} ${lost.length === 1 ? "has" : "have"} one graded trial; ${lost.length === 1 ? "its" : "their"} other trials had an unknown outcome (infrastructure or grader errors)`);
+      if (ranOne.length) why.push(`${names(ranOne)} ran one trial`);
+      notes.push(`pass@k and pass^k are left out: ${why.join("; ")}`);
+    }
+  }
   if (tasks.length && tasks.length < SMALL_SUITE) notes.push(`${plural(tasks.length, unit)}: a suite this small only shows large changes; grow it toward 20 to 50 ${unit}s from real failures`);
   if (unknown) notes.push(`${unknown} trial${unknown === 1 ? "" : "s"} with an unknown outcome (grader or infrastructure error), left out of every rate`);
-  return {
+  const report: SuiteReport = {
     suite,
     purpose,
     unit,
@@ -142,6 +158,8 @@ export function suiteReport(suite: string, purpose: SuitePurpose, tasks: readonl
     ok: purpose === "capability" || (rows.length > 0 && graded.length === rows.length && failing.length === 0),
     notes,
   };
+  if (trialsPerTask) report.trialsPerTask = trialsPerTask;
+  return report;
 }
 
 export interface RenderSuiteOpts {
@@ -160,7 +178,11 @@ export function renderSuiteReport(r: SuiteReport, o: RenderSuiteOpts): string {
   const { color } = o;
   const u = r.unit;
   const out: string[] = [];
-  out.push(`${paint(r.suite, "bold", color)}  ${paint(`${r.purpose} suite · ${plural(r.tasks, u)} · ${r.k || "?"} trial${r.k === 1 ? "" : "s"} each`, "dim", color)}`);
+  // The trials the user ran, unknown outcomes included; a range when a cancelled run left some tasks fewer.
+  const most = r.trialsPerTask ?? r.k;
+  const fewest = r.trialsPerTask && r.rows.length ? Math.min(...r.rows.map((x) => x.n + x.unknown)) : most;
+  const each = !most ? "? trials" : fewest < most ? `${fewest}-${most} trials` : plural(most, "trial");
+  out.push(`${paint(r.suite, "bold", color)}  ${paint(`${r.purpose} suite · ${plural(r.tasks, u)} · ${each} each`, "dim", color)}`);
   if (!r.trials) out.push(paint("no trial finished with a known outcome", "yellow", color));
   else {
     const tone = r.passRate.p >= 0.8 ? "green" : r.passRate.p >= 0.5 ? "yellow" : "red";
@@ -189,7 +211,7 @@ export function renderSuiteReport(r: SuiteReport, o: RenderSuiteOpts): string {
     out.push("");
   }
   if (r.neverPassed.length) out.push(paint(`never passed: ${r.neverPassed.join(", ")}. Read its transcript or output first: a ${u} no trial passes is most often a broken ${u} or grader, not a weak agent.`, "yellow", color));
-  if (r.flaky.length) out.push(paint(`flaky: ${r.flaky.join(", ")}. These pass some trials and fail others; pass^${r.k} counts them as failures.`, "yellow", color));
+  if (r.flaky.length) out.push(paint(`flaky: ${r.flaky.join(", ")}. These pass some trials and fail others${r.passHatK !== undefined ? `; pass^${r.k} counts them as failures` : ""}.`, "yellow", color));
   if (r.saturated) out.push(paint(`saturated: ${pct(1 - r.rows.filter((x) => x.n && x.passed < x.n).length / Math.max(1, r.rows.filter((x) => x.n).length), 0)} of ${u}s pass every trial, so this suite can no longer show improvement. Set "purpose": "regression" in suite.json to keep it as a regression suite, and add harder ${u}s.`, "yellow", color));
   for (const n of r.notes) out.push(paint(n, "dim", color));
   if (r.purpose === "regression") {
