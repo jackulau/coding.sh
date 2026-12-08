@@ -2326,6 +2326,9 @@ The verdict uses the same thresholds as `judge calibrate`:
 - **Trusted** otherwise. When the CI's lower bound is below the threshold, a line says to label
   more items to tighten it.
 
+The steps that compare again keep `--threshold` and `--min-n`, and a check queue they make samples
+at least `--min-n` items.
+
 The command exits 0 only when the label is trusted, so a script can gate on it.
 
 When the label is not trusted, the report names the pairs of categories confused most, either way
@@ -2460,7 +2463,8 @@ files, by session: 22 compared of 24 judged, 1 person. The judge's number is 0.5
 The verdict:
 
 - **Too few to tell** when fewer than `--min-n` items (default 20) have both numbers. The steps
-  make the check queue, as `judge extract` prints it, or go on with an open one.
+  make the check queue, as `judge extract` prints it but of at least `--min-n` items, or go on
+  with an open one. The comparison step keeps `--min-n`.
 - **Close** when the CI's upper bound is at or below the tolerance.
 - **Not close** otherwise. The output lists the items where the numbers differ most, and the step
   is `show` on the session where they differ most.
@@ -4331,7 +4335,9 @@ Sessions of coding.sh's own eval runs are left out of the organic detectors. An 
 scratch directory, so it belongs to this repo by its task: a task that starts from this repo, or a
 task of a suite under this repo's `evals/`. `--repo all` takes every run. Patterns are ranked by
 sessions times wasted tool calls, then severity, then count, and their ids are stable across runs.
-Everything printed is redacted. `refine mine --json > mined.json` and then
+`--limit` (20) keeps the highest-ranked patterns. When it leaves some out, the closing note says
+`N of M patterns` with the command that shows all M, and `--json` has `supported`, the count
+before the cut. Everything printed is redacted. `refine mine --json > mined.json` and then
 `refine propose --mined mined.json` hands the patterns to the proposer.
 
 ### Reviewing formal proofs

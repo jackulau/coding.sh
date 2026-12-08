@@ -560,6 +560,8 @@ export interface MineResult {
   evalRuns: number;
   /** Patterns seen below minSupport. */
   belowSupport: number;
+  /** Patterns at or above minSupport, before `limit` cuts `findings`. */
+  supported: number;
   minSupport: MinSupport;
   since?: number;
   /**
@@ -618,7 +620,7 @@ export async function mineFindings(o: MineOptions): Promise<MineResult> {
   }
   const supported = all.filter((f) => f.support.sessions >= min.sessions && f.support.days >= min.days);
   const ranked = rankFindings(redactFindings(supported));
-  const res: MineResult = { findings: o.limit === undefined ? ranked : ranked.slice(0, o.limit), analyzed: sessions.length, evalRuns, belowSupport: all.length - supported.length, minSupport: min, ...(o.since !== undefined ? { since: o.since } : {}) };
+  const res: MineResult = { findings: o.limit === undefined ? ranked : ranked.slice(0, o.limit), analyzed: sessions.length, evalRuns, belowSupport: all.length - supported.length, supported: supported.length, minSupport: min, ...(o.since !== undefined ? { since: o.since } : {}) };
   if (o.agents?.length && !sessions.length && !evalRuns && listed.length) res.agentsSeen = countAgents(listed);
   return res;
 }

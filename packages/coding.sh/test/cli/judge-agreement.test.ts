@@ -192,7 +192,8 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.match(ok.json.next[2], /dataset add kind-bug --where .?score\.kind@judge:bug.? --sample 50 --dry-run$/);
     assert.match(ok.json.next[3], /review create kind-check-2 --where (['\"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
     assert.match(ok.json.next[4], /review next kind-check-2$/);
-    assert.match(ok.json.next[5], /judge agreement kind$/);
+    // The comparison after keeps --min-n, so it checks the gate this one did.
+    assert.match(ok.json.next[5], /judge agreement kind --min-n 10$/);
     assert.equal(ok.json.confused, undefined);
 
     // The text report: the numbers, the table, the confusion with an example, the verdict.
@@ -330,6 +331,10 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.match(turns.error.message, /No turns have a judge label named "kind"/);
     assert.match(turns.error.next[0], /kind has 30 judge labels on sessions/);
     assert.match(turns.error.next[1], /judge agreement kind --grain session$/);
+    // The step at the other grain keeps the gate as given.
+    const gated = await agreement(sb, ["kind"], { grain: "turn", threshold: 0.7, "min-n": 40 });
+    assert.equal(gated.error?.reason, "not_found");
+    assert.match(gated.error.next[1], /judge agreement kind --grain session --threshold 0\.7 --min-n 40$/);
 
     const unknown = await agreement(sb, ["mood"]);
     assert.equal(unknown.error?.reason, "not_found");
@@ -387,7 +392,11 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.equal(r.json.reasons.at(-1), `the judge's labels mix 2 versions: only the labels of the newest run count (${dec.judgeVersion}, on 12 sessions); 18 sessions with an older label are left out`);
     assert.equal(r.json.by, undefined);
     assert.equal(r.json.groups, undefined);
-    assert.match(r.json.next.at(-1), /judge agreement kind --by version$/);
+    // The step keeps the gate as given: --min-n here, --threshold below.
+    assert.match(r.json.next.at(-1), /judge agreement kind --by version --min-n 10$/);
+    const gated = await agreement(sb, ["kind"], { threshold: 0.7 });
+    assert.match(gated.json.next.at(-1), /judge agreement kind --by version --threshold 0\.7$/);
+    assert.match((await agreement(sb, ["kind"])).json.next.at(-1), /judge agreement kind --by version$/);
 
     const text = await agreement(sb, ["kind"], { "min-n": 10 }, false);
     assert.equal(text.code, 0);
@@ -641,16 +650,16 @@ describe("judge agreement: a second check queue leaves out what a person labelle
     assert.equal(await labelByHand(sb, first.queue), 30);
     const labelled = await queueTargets(first.queue);
 
-    // --min-n 100 keeps the verdict at too few, so the steps make a second queue.
+    // --min-n 100 keeps the verdict at too few, so the steps make a second queue, which asks for 100.
     const cmd = await printedCreate({ "min-n": 100 });
-    assert.match(cmd, /review create kind-check-2 --where (['"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
+    assert.match(cmd, /review create kind-check-2 --where (['"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 100 --stratify kind$/);
     const second = await runCreate(cmd);
     assert.equal(second.queue, "kind-check-2");
     const picked = await queueTargets(second.queue);
     assert.deepEqual(picked.filter((id) => labelled.includes(id)), [], "no session a person labelled comes back");
     assert.deepEqual(picked, sessions.map((s) => s.id).filter((id) => !labelled.includes(id)).sort(), "every session no one labelled");
     assert.match(second.out, /Made review queue kind-check-2: 12 sessions, scored with kind/);
-    assert.match(second.out, /Only 12 sessions of the 30 --sample asked for could be picked/);
+    assert.match(second.out, /Only 12 sessions of the 100 --sample asked for could be picked/);
   });
 
   test("turns: the next queue skips each turn a person labelled, not the whole session", async () => {
@@ -683,7 +692,7 @@ describe("judge agreement: a second check queue leaves out what a person labelle
     }
 
     const cmd = await printedCreate({ grain: "turn", "min-n": 100 });
-    assert.match(cmd, /review create kind-check-2 --grain turn --where (['"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
+    assert.match(cmd, /review create kind-check-2 --grain turn --where (['"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 100 --stratify kind$/);
     const second = await runCreate(cmd);
     const picked = await queueTargets(second.queue);
     assert.deepEqual(picked.filter((id) => labelled.includes(id)), [], "no turn a person labelled comes back");
@@ -694,7 +703,7 @@ describe("judge agreement: a second check queue leaves out what a person labelle
       assert.ok(labelled.includes(id.replace(/-e1$/, "-e3")), id);
     }
     assert.match(second.out, /Made review queue kind-check-2: 10 turns, scored with kind/);
-    assert.match(second.out, /Only 10 turns of the 30 --sample asked for could be picked/);
+    assert.match(second.out, /Only 10 turns of the 100 --sample asked for could be picked/);
   });
 });
 
@@ -1164,6 +1173,38 @@ describe("judge agreement: the printed steps run as printed", () => {
     assert.ok(!text.stderr.includes("label the rest again"), text.stderr);
   });
 
+  test("too few: the steps keep --threshold and --min-n, the queue asks for --min-n items, and the comparison as printed checks that gate", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await judge(sb);
+
+    // --min-n 40 is more than the 30 a check queue takes for three categories: the queue asks for 40.
+    const r = await agreement(sb, ["kind"], { threshold: 0.8, "min-n": 40 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.threshold, r.json.minN], ["too-few", 0.8, 40]);
+    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)), [
+      ["coding.sh", "score", "config", "kind", "--type", "categorical", "--categories", "bug,feature,question,abstained"],
+      ["coding.sh", "review", "create", "kind-check", "--where", "has:score.kind@judge -has:score.kind@human", "--config", "kind", "--sample", "40", "--stratify", "kind"],
+      ["coding.sh", "review", "next", "kind-check"],
+      ["coding.sh", "judge", "agreement", "kind", "--threshold", "0.8", "--min-n", "40"],
+    ]);
+    const text = await agreement(sb, ["kind"], { threshold: 0.8, "min-n": 40 }, false);
+    assert.match(text.stderr, / judge agreement kind --threshold 0\.8 --min-n 40\n/);
+
+    // Each step as printed: the queue takes all 30 judged sessions, a person labels them, and the
+    // comparison checks them against the gate given, where 30 is still too few. Without the
+    // flags it would check at 0.6 and 20.
+    for (const line of r.json.next.slice(0, 2)) {
+      const step = await runPrinted(line);
+      assert.equal(step.error, undefined, `${line}: ${String(step.error)}`);
+    }
+    assert.equal(await labelByHand(sb, "kind-check"), 30);
+    const again = await runPrinted(r.json.next[3]);
+    assert.equal(again.error, undefined, String(again.error));
+    assert.deepEqual([again.code, again.json.n, again.json.threshold, again.json.minN, again.json.verdict], [1, 30, 0.8, 40, "too-few"]);
+  });
+
   /** seedData's 30 sessions, which judge() labels, and 6 codex sessions it does not. */
   async function seedWithCodex(): Promise<Session[]> {
     const { sessions, events } = seedData();
@@ -1252,11 +1293,11 @@ describe("judge agreement: the printed steps run as printed", () => {
     assert.deepEqual(words.slice(4), [
       ["coding.sh", "review", "create", "kind-check", "--where", `has:score.kind@judge -has:score.kind@human (${SCOPE})`, "--config", "kind", "--sample", "30", "--stratify", "kind"],
       ["coding.sh", "review", "next", "kind-check"],
-      ["coding.sh", "judge", "agreement", "kind", "--where", SCOPE],
+      // The threshold the label names, and --min-n, as given.
+      ["coding.sh", "judge", "agreement", "kind", "--threshold", "0.8", "--min-n", "10", "--where", SCOPE],
     ]);
     const text = await agreement(sb, ["kind"], { where: SCOPE, "min-n": 10, threshold: 0.8 }, false);
     assert.match(text.stderr, /The kappa CI's lower bound \d\.\d\d is below 0\.8: label more sessions by hand in the sessions "title:crash OR title:how OR agent:codex" matches, the same number from each category, then compare again:/);
-
     // The queue holds the 6 judged sessions in the scope no one labelled, and the comparison runs.
     const [create, next, compare] = r.json.next.slice(4);
     const made = await runPrinted(create);
@@ -1264,13 +1305,14 @@ describe("judge agreement: the printed steps run as printed", () => {
     const items = await runPrinted(next);
     assert.equal(items.error, undefined, String(items.error));
     assert.match(items.json.next.targetId, /^b1[3-8]$/);
-    const again = await runPrinted(compare, ["--min-n", "10", "--threshold", "0.8"]);
+    // As printed, with no flags added: the comparison checks the gate this one did.
+    const again = await runPrinted(compare);
     assert.equal(again.error, undefined, String(again.error));
-    assert.equal(again.json.verdict, "trusted");
+    assert.deepEqual([again.json.verdict, again.json.threshold, again.json.minN], ["trusted", 0.8, 10]);
     // The queue is open now: the step goes on with it.
     assert.deepEqual(again.json.next.slice(-2).map((x: string) => shellWords(x)), [
       ["coding.sh", "review", "next", "kind-check"],
-      ["coding.sh", "judge", "agreement", "kind", "--where", SCOPE],
+      ["coding.sh", "judge", "agreement", "kind", "--threshold", "0.8", "--min-n", "10", "--where", SCOPE],
     ]);
   });
 
@@ -1697,6 +1739,18 @@ describe("judge agreement: number fields", () => {
     assert.ok(!/kappa|categorical|--stratify/.test(both(text)), both(text));
     const tolerant = await agreement(sb, ["files"], { tolerance: 2 });
     assert.deepEqual(shellWords(tolerant.json.next[3]), ["coding.sh", "judge", "agreement", "files", "--tolerance", "2"]);
+    // --min-n carries over too, and the queue asks for at least that many sessions.
+    const gated = await agreement(sb, ["files"], { tolerance: 2, "min-n": 40 });
+    assert.deepEqual([gated.json.verdict, gated.json.minN], ["too-few", 40]);
+    assert.deepEqual(gated.json.next.slice(1).map(shellWords), [
+      ["coding.sh", "review", "create", "files-check", "--where", "has:score.files@judge -has:score.files@human", "--config", "files", "--sample", "40"],
+      ["coding.sh", "review", "next", "files-check"],
+      ["coding.sh", "judge", "agreement", "files", "--tolerance", "2", "--min-n", "40"],
+    ]);
+    // At the other grain, where the judge scored nothing, the step keeps the gate as given.
+    const turns = await agreement(sb, ["files"], { grain: "turn", tolerance: 2, "min-n": 40 });
+    assert.equal(turns.error?.reason, "not_found");
+    assert.deepEqual(shellWords(turns.error.next[1]), ["coding.sh", "judge", "agreement", "files", "--grain", "session", "--tolerance", "2", "--min-n", "40"]);
 
     for (const line of r.json.next.slice(0, 3)) {
       const step = await runStep(line);
