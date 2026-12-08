@@ -2945,8 +2945,8 @@ coding.sh review create <QUEUE> [options]
 
 ```sh
 coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20
-coding.sh review create task-type-check --where 'has:score.task-type@judge' --config task-type --sample 30 --stratify task-type
-coding.sh review create intent-check --grain turn --where 'has:score.intent@judge' --config intent --sample 30 --stratify intent
+coding.sh review create task-type-check --where 'has:score.task-type@judge -has:score.task-type@human' --config task-type --sample 30 --stratify task-type
+coding.sh review create intent-check --grain turn --where 'has:score.intent@judge -has:score.intent@human' --config intent --sample 30 --stratify intent
 coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice
 ```
 

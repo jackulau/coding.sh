@@ -115,7 +115,11 @@ async function create(c: CommandContext): Promise<number> {
     const turns = grain === "turn" ? queueTurns(ctx) : undefined;
     const r = await createQueue(ctx.index, { name, where, configs, grain, turns, sample, stratify, assign: assign?.trim() }).catch(fail(where.trim(), configs[0], c.env));
     if (out.json) {
-      out.data(r.strata ? { queue: r.queue, total: r.items.length, matched: r.matched, strata: r.strata } : { queue: r.queue, total: r.items.length, matched: r.matched });
+      // `sample` is the number --sample asked for; `total` is less when fewer could be picked.
+      const data: Record<string, unknown> = { queue: r.queue, total: r.items.length, matched: r.matched };
+      if (sample !== undefined) data.sample = sample;
+      if (r.strata) data.strata = r.strata;
+      out.data(data);
       return 0;
     }
     const of = r.items.length < r.matched ? ` (of ${r.matched} matching)` : "";
@@ -127,6 +131,7 @@ async function create(c: CommandContext): Promise<number> {
       const left = [st.abstained ? `${st.abstained} the judge abstained on` : "", st.unlabelled ? `${plural(st.unlabelled, unit)} without the label` : ""].filter(Boolean);
       if (left.length) out.note(`Left out: ${left.join(", ")}`);
     }
+    if (sample !== undefined && r.items.length < sample) out.note(`Only ${plural(r.items.length, unit)} of the ${sample} --sample asked for could be picked`);
     out.next("Review the first one", `coding.sh review next ${r.queue.name}`);
     return 0;
   });
