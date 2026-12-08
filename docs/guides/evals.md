@@ -1622,7 +1622,8 @@ and score comments on its session, or on a turn's prompt event. It shows three, 
 how many more there are. Your scores are the human ones with your name in `by`
 ([`[user]`](../reference/config.md#user)). Scores under the queue's own configs, a judge's and other
 people's are left out. In `--json`, the next item that `review next`, `done` and `skip` print has
-them in `notes` and the count in `moreNotes`; both are absent when there are none.
+them in `notes` and the count in `moreNotes`; both are absent when there are none. It also has the
+command that reads it in `read`.
 
 `--stratify <label>` with `--sample` splits the sample across the categories of a `judge label`
 label, the same number from each where a category has enough sessions. It is how you
@@ -1636,6 +1637,7 @@ In a queue of turns, `review next` shows the turn's number and its prompt. `revi
 prompt event, where `judge label --grain turn` puts its label. An item is its number or its prompt's
 event id. A session id is refused, since a session can hold several turns.
 `coding.sh show <session> --turn N` lists the events of turn N, the number `review next` shows.
+In a queue of turns, `review next` prints that command to read the turn.
 
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the

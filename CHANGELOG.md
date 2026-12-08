@@ -66,6 +66,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** When `judge agreement` trusts a judge's category labels on turns, its next steps include `exp ab --label <name>@judge:<category> --dry-run`, which tests an AGENTS.md, rule or skill edit on the turns the judge put in the largest category. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 - **Evals.** `coding.sh review next` shows the notes you wrote on the item before, newest first: your text scores and score comments on its session, or on a turn's prompt, redacted. It shows three and how many more, and `--json` adds `notes` and `moreNotes`. The queue's own labels, a judge's scores and other people's are left out. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 - **Sessions.** `coding.sh show <session> --turn N` lists one turn of a session under its header, numbered as `review next` and the `turns` view number turns. `--json` adds `turn` and `turnEventCount`. A turn the session lacks exits with `not_found` and the turn count. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/cli.md#codingsh-show))
+- **Evals.** In a queue of turns, `review next` prints `coding.sh show <session> --turn N` to read the turn, not its whole session. `--json` from `review next`, `done` and `skip` adds `read`, the command that reads the item. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 
 ### Changed
 
