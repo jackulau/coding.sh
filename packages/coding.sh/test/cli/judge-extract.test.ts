@@ -451,7 +451,7 @@ describe("judge extract: the printed steps run as printed", () => {
     assert.deepEqual(shellWords(again.json.next[1]).slice(1, 4), ["review", "create", "ran-tests-check-2"]);
   });
 
-  test("a number field: a numeric config, a queue a person scores, and SQL for how far apart the numbers are", async () => {
+  test("a number field: a numeric config, a queue a person scores, and judge agreement for how far apart the numbers are", async () => {
     sb.env.SHELL = "/bin/sh";
     await seedTurns(oneTurn("s1", "count-alpha"), oneTurn("s2", "count-bravo"), oneTurn("s3", "count-charlie"));
     const counts: [string, number][] = [
@@ -467,14 +467,19 @@ describe("judge extract: the printed steps run as printed", () => {
     assert.deepEqual(shellWords(next[1]!), ["coding.sh", "score", "config", "files", "--type", "numeric", "--min", "0", "--max", "10"]);
     assert.deepEqual(shellWords(next[2]!), ["coding.sh", "review", "create", "files-check", "--where", "has:score.files@judge -has:score.files@human", "--config", "files", "--sample", "30"]);
     assert.deepEqual(shellWords(next[3]!), ["coding.sh", "review", "next", "files-check"]);
-    assert.deepEqual(shellWords(next[4]!).slice(0, 2), ["coding.sh", "sql"]);
+    assert.deepEqual(shellWords(next[4]!), ["coding.sh", "judge", "agreement", "files"]);
     assert.match(next[5]!, / stats --by /);
+    // judge agreement, run first, prints the same queue.
+    const early = await runPrinted(next[4]!);
+    assert.deepEqual([early.json.kind, early.json.verdict, early.json.judged, early.json.n], ["number", "too-few", 3, 0]);
+    assert.ok(early.json.next.includes(next[2]) && early.json.next.includes(next[3]), early.json.next.join("\n"));
     for (const line of next.slice(1, 4)) await runPrinted(line);
     // A person counts one more file on s1 and two fewer on s3: the judge is off by 1, 0 and 2.
     const person: Record<string, string> = { s1: "4", s2: "5", s3: "6" };
     assert.equal(await answerByHand("files-check", (id) => person[id]!), 3);
+    // The score config's range 0 to 10 gives the tolerance 1: s1 and s2 are within it.
     const gap = await runPrinted(next[4]!);
-    assert.deepEqual(gap.json.rows, [{ n: 3, mean_abs_diff: 1, mean_diff: 0.333 }]);
+    assert.deepEqual([gap.json.n, gap.json.meanAbsDiff, gap.json.meanDiff, gap.json.tolerance, gap.json.within], [3, 1, 1 / 3, 1, 2 / 3]);
 
     // Another tool writes a newer judge number on s1 (6), the person changes s2 to 4, and a second
     // person says 8 on s3: only the newest judge number counts, and two people count as their mean
@@ -490,7 +495,8 @@ describe("judge extract: the printed steps run as printed", () => {
     } finally {
       await index.close();
     }
-    assert.deepEqual((await runPrinted(next[4]!)).json.rows, [{ n: 3, mean_abs_diff: 1.333, mean_diff: 1.333 }]);
+    const after = (await runPrinted(next[4]!)).json;
+    assert.deepEqual([after.n, after.meanAbsDiff, after.meanDiff, after.people], [3, 4 / 3, 4 / 3, 2]);
   });
 
   test("the stats step keeps --where's scope without its terms on this score, and reaches back to the oldest session", async () => {

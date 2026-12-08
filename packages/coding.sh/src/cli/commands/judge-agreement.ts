@@ -17,11 +17,16 @@
 //
 // When compared labels have a value the score config's categories leave out (a config that
 // dropped a category keeps the labels in it), it warns and names each value with its counts.
+//
+// A number field (judge extract --type number, or a numeric score config) gets a report of its
+// own in place of kappa: how far the judge's numbers are from people's, against --tolerance
+// (judge-agreement-number.ts).
 import type { Context } from "../../core/context.ts";
 import { shortener } from "../../core/session-ref.ts";
 import type { IndexStore, Score, ScoreConfig, ScoreSource, SessionFilter } from "../../core/types.ts";
 import { agreement, readLabels, weakCategories, weakCategoryText, type AgreementBy, type AgreementOptions, type AgreementReport, type ConfusionPair, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
 import { ABSTAINED } from "../../judge/label.ts";
+import { isNumberField, type NumberAgreementReport } from "../../judge/number-agreement.ts";
 import { findSessions } from "../../query/run.ts";
 import { resolveWhereRefs } from "../../query/refs.ts";
 import { andQuery, parseWhere, printScoreRef, printWhere, scopesSubagents, scoreClauseText, type Query } from "../../query/where.ts";
@@ -33,6 +38,7 @@ import { num, queryCliError, str, withContext } from "../common.ts";
 import { cliCommand } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
+import { numberResult, printNumber } from "./judge-agreement-number.ts";
 
 /** Labels to ask a person for: 30, or 5 per category when there are more than 6. */
 export const checkSampleSize = (categories: number) => Math.max(30, 5 * categories);
@@ -110,6 +116,8 @@ export interface AgreementRequest {
   now?: number;
   /** Also report each judge version, or each UTC month of the judge's label time. */
   by?: AgreementBy;
+  /** A number field: the largest difference that counts as close (default: 10% of the score config's range). */
+  tolerance?: number;
 }
 
 /** A step after the report, with its commands named for the user's shell. */
@@ -122,8 +130,10 @@ export interface NextStep {
  * The report judge agreement prints and the steps after it. A CliError when the store keeps no
  * scores (unsupported_store) or no item in scope has a judge label named `name` (not_found); a
  * QueryError or QueryUnsupported, as parseWhere and findSessions throw them, for a bad `where`.
+ * On a number field (isNumberField) the report is a NumberAgreementReport, `kind: "number"`;
+ * --by and --threshold are for labels, --tolerance for numbers, and each is refused on the other.
  */
-export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req: AgreementRequest): Promise<{ report: AgreementReport; next: NextStep[] }> {
+export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req: AgreementRequest): Promise<{ report: AgreementReport | NumberAgreementReport; next: NextStep[] }> {
   const { name, where } = req;
   const { index } = ctx;
   const now = req.now ?? Date.now();
@@ -143,12 +153,19 @@ export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req:
     throw new CliError(`No ${grain === "session" ? "sessions" : "turns"} have a judge label named ${JSON.stringify(name)}${scopeText(where)}`, { reason: "not_found", next });
   }
 
+  const configs = await listScoreConfigs(index);
+  const config = configs.find((x) => x.name === name);
+  if (isNumberField(config, read.judge, read.human)) {
+    const flag = req.by ? "--by" : req.threshold !== undefined ? "--threshold" : undefined;
+    if (flag) throw new CliError(`${flag} is for labels, and ${name} holds numbers: its report has no kappa and no judge versions`, { reason: "invalid_argument", exitCode: 2, next: ["Pass --tolerance with the largest difference that still counts as close"] });
+    return numberResult(env, { name, grain, judge: read.judge, human: read.human, config, where, tolerance: req.tolerance, minN: req.minN, queue: await checkQueue(index, name), open: await openQueue(index, name, grain) });
+  }
+  if (req.tolerance !== undefined) throw new CliError(`--tolerance is for number fields, and ${name} holds labels`, { reason: "invalid_argument", exitCode: 2, next: ["Pass --threshold with the lowest kappa that counts as trusted"] });
+
   const opts: AgreementOptions = { name, grain };
   if (req.threshold !== undefined) opts.threshold = req.threshold;
   if (req.minN !== undefined) opts.minN = req.minN;
   if (req.by) opts.by = req.by;
-  const configs = await listScoreConfigs(index);
-  const config = configs.find((x) => x.name === name);
   if (config?.dataType === "categorical" && config.categories?.length) opts.categories = config.categories;
   const report = agreement(read.judge, read.human, opts);
   const judgeCategories = report.categories.filter((x) => x.judged > 0).map((x) => x.category);
@@ -171,7 +188,7 @@ export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req:
 }
 
 /** The report as --json prints it: `next` holds the steps' commands when there are any. */
-export function agreementJson(r: { report: AgreementReport; next: readonly NextStep[] }): AgreementReport & { next?: string[] } {
+export function agreementJson<R extends AgreementReport | NumberAgreementReport>(r: { report: R; next: readonly NextStep[] }): R & { next?: string[] } {
   const next = r.next.flatMap((s) => s.commands);
   return next.length ? { ...r.report, next } : r.report;
 }
@@ -191,6 +208,8 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
   const where = str(c.flags.where)?.trim() || undefined;
   const by = str(c.flags.by);
   if (by !== undefined && by !== "version" && by !== "month") throw new UsageError(`--by must be version or month, got ${JSON.stringify(by)}`, { reason: "invalid_argument" });
+  const tolerance = num(c.flags.tolerance);
+  if (tolerance !== undefined && !(Number.isFinite(tolerance) && tolerance >= 0)) throw new UsageError(`--tolerance is a difference of 0 or more, got ${JSON.stringify(c.flags.tolerance)}`, { reason: "invalid_argument" });
 
   return withContext(c, async (ctx) => {
     const req: AgreementRequest = { name };
@@ -199,7 +218,14 @@ export async function agreementCmd(c: CommandContext): Promise<number> {
     if (threshold !== undefined) req.threshold = threshold;
     if (minN !== undefined) req.minN = minN;
     if (where !== undefined) req.where = where;
-    const { report, next } = await agreementResult(ctx, env, req).catch((e) => Promise.reject(queryCliError(e, where)));
+    if (tolerance !== undefined) req.tolerance = tolerance;
+    const result = await agreementResult(ctx, env, req).catch((e) => Promise.reject(queryCliError(e, where)));
+    if ("kind" in result.report) {
+      const config = (await listScoreConfigs(ctx.index)).find((x) => x.name === name);
+      return printNumber(c, { report: result.report, next: result.next }, where, config, tolerance !== undefined);
+    }
+    const report = result.report;
+    const next = result.next;
     if (out.json) {
       out.data(agreementJson({ report, next }));
       return report.verdict === "trusted" ? 0 : 1;

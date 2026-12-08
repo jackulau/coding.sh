@@ -11,6 +11,10 @@
 // read) stores no score, and removes the judge score this field had on that item, so
 // the stored answers are the ones this run gave.
 //
+// After a yes/no or number field it prints the check: a review queue a person scores, then
+// judge agreement, which compares a yes/no field by kappa and a number field by how far apart
+// the numbers are (judge-agreement-number.ts).
+//
 // Spend: as judge label. --max-usd caps it (required unless --dry-run); answers are
 // cached by the field's version and the input hash, so a rerun on the same text costs
 // nothing. The value and the comment go through the redactor before they are stored.
@@ -46,6 +50,7 @@ import { cliCommand } from "../next-steps.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { checkCommands, checkQueue, openQueue, type CheckPlan } from "./judge-agreement.ts";
+import { numberCheckCommands, type NumberCheckPlan } from "./judge-agreement-number.ts";
 import { findItems, itemOf, oldestStart, pickProvider, readItemsPlan, statsStep, type ItemsPlan, type LabelDeps } from "./judge-label.ts";
 
 const OFFLINE = "Or try it offline with the mock provider (it answers yes, the low end of the range, or the text mock value): --provider mock";
@@ -115,22 +120,6 @@ function summarize(type: FieldType, values: readonly FieldValue[]): Record<strin
 
 /** A number for the report: at most three decimals. */
 const short = (x: number) => String(Math.round(x * 1000) / 1000);
-
-/** How many items the check of a number field asks a person to score. */
-const NUMBER_CHECK_SAMPLE = 30;
-
-/**
- * How far the judge's numbers named `name` are from people's, on the items both scored: how
- * many (n), the mean absolute difference, and the mean signed one (judge minus people; above 0,
- * the judge reads higher). An item can hold judge numbers from more than one writer (judge
- * extract writes as "judge"; another tool may write its own): only the newest counts, as in
- * `judge agreement`. Several people's numbers on one item count as their mean.
- */
-export function numberGapSql(name: string): string {
-  const lit = `'${name.replace(/'/g, "''")}'`;
-  const judge = `SELECT target, target_id, value, row_number() OVER (PARTITION BY target, target_id ORDER BY ts DESC, id DESC) AS r FROM scores WHERE name = ${lit} AND source = 'judge' AND data_type = 'numeric'`;
-  return `SELECT count(*) AS n, round(avg(abs(j.value - h.value)), 3) AS mean_abs_diff, round(avg(j.value - h.value), 3) AS mean_diff FROM (${judge}) j JOIN (SELECT target, target_id, avg(value) AS value FROM scores WHERE name = ${lit} AND source = 'human' AND data_type = 'numeric' GROUP BY target, target_id) h ON h.target = j.target AND h.target_id = j.target_id WHERE j.r = 1`;
-}
 
 export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<number> {
   const { out, env } = c;
@@ -307,22 +296,11 @@ export async function extract(c: CommandContext, deps: LabelDeps = {}): Promise<
         if (open !== undefined) checkPlan.open = open;
         steps.push({ label: `${check}compare:`, commands: checkCommands(env, checkPlan) });
       } else {
-        const commands: string[] = [];
-        if (!config) {
-          const bounds: string[] = [];
-          if (plan.min !== undefined) bounds.push("--min", String(plan.min));
-          if (plan.max !== undefined) bounds.push("--max", String(plan.max));
-          commands.push(cliCommand(env, ["score", "config", plan.name, "--type", "numeric", ...bounds]));
-        }
-        if (open !== undefined) commands.push(cliCommand(env, ["review", "next", open]));
-        else {
-          const where = `has:${ref} -has:${printScoreRef({ name: plan.name, source: "human" })}`;
-          const turn = plan.grain === "turn" ? ["--grain", "turn"] : [];
-          commands.push(cliCommand(env, ["review", "create", queue, ...turn, "--where", where, "--config", plan.name, "--sample", String(NUMBER_CHECK_SAMPLE)]));
-          commands.push(cliCommand(env, ["review", "next", queue]));
-        }
-        commands.push(cliCommand(env, ["sql", numberGapSql(plan.name)]));
-        steps.push({ label: `${check}see how far the judge's numbers are from yours:`, commands });
+        const checkPlan: NumberCheckPlan = { name: plan.name, grain: plan.grain, config: config !== undefined, queue };
+        if (plan.min !== undefined) checkPlan.min = plan.min;
+        if (plan.max !== undefined) checkPlan.max = plan.max;
+        if (open !== undefined) checkPlan.open = open;
+        steps.push({ label: `${check}see how far the judge's numbers are from yours:`, commands: numberCheckCommands(env, checkPlan) });
       }
     }
     const scored = new Set(answers.filter((a) => !a.abstained).map((a) => a.targetId));

@@ -194,6 +194,49 @@ describe("judge_agreement and review_queues", () => {
     }
   });
 
+  test("a number field: kind number, the differences and the share within tolerance, as the CLI prints them", async () => {
+    // 24 sessions; the judge gives 1 + (i % 5), the person the same on the first 12 and one more on the rest.
+    const nums = sandbox({ CODING_SH_USER: "ana" });
+    try {
+      const ids = Array.from({ length: 24 }, (_, i) => `n${String(i + 1).padStart(2, "0")}`);
+      await nums.seed(ids.map((id, i) => mkSession(id, T0 + i * 60_000)));
+      const ctx = await openContext({ env: nums.env, cwd: nums.root });
+      try {
+        for (const [i, id] of ids.entries()) {
+          await addScore(ctx.index, { target: "session", targetId: id, name: "files", value: 1 + (i % 5) }, { source: "judge", by: "judge:fake", now: T0 });
+          await addScore(ctx.index, { target: "session", targetId: id, name: "files", value: 1 + (i % 5) + (i < 12 ? 0 : 1) }, { source: "human", by: "ana", now: T0 });
+        }
+      } finally {
+        await ctx.close();
+      }
+      const numsCli = async (flags: Record<string, string | number> = {}) => {
+        const r = await runCmd(judgeCmd, nums, { action: "agreement", positionals: ["files"], flags, json: true });
+        assert.equal(r.error, undefined, String(r.error));
+        return r.json;
+      };
+
+      // No score config and no tolerance: the differences, no verdict, and a step to read the furthest apart.
+      const r = await call("judge_agreement", { name: "files" }, nums);
+      assert.deepEqual([r.kind, r.judged, r.n, r.meanAbsDiff, r.meanDiff, r.verdict, r.kappa], ["number", 24, 24, 0.5, -0.5, undefined, undefined]);
+      assert.match(r.next[0], /sql /);
+      assert.deepEqual(r, await numsCli());
+
+      // A tolerance gives the verdict; half the sessions are 1 apart, so 0.5 is not close and 1 is.
+      const wide = await call("judge_agreement", { name: "files", tolerance: 1 }, nums);
+      assert.deepEqual([wide.verdict, wide.tolerance, wide.within, wide.next], ["close", 1, 1, undefined]);
+      assert.deepEqual(wide, await numsCli({ tolerance: 1 }));
+      const narrow = await call("judge_agreement", { name: "files", tolerance: 0.5 }, nums);
+      assert.deepEqual([narrow.verdict, narrow.within], ["not-close", 0.5]);
+      assert.deepEqual(narrow, await numsCli({ tolerance: 0.5 }));
+
+      // The label-only inputs are refused on a number field, and tolerance on a label.
+      await assert.rejects(call("judge_agreement", { name: "files", threshold: 0.8 }, nums), (e) => e instanceof ToolError && /holds numbers/.test(e.message) && e.error?.reason === "invalid_argument");
+      await assert.rejects(call("judge_agreement", { name: "kind", tolerance: 1 }), (e) => e instanceof ToolError && /holds labels/.test(e.message) && e.error?.reason === "invalid_argument");
+    } finally {
+      nums.cleanup();
+    }
+  });
+
   test("a store without scores or review queues: unsupported_store, as the CLI exits with", async () => {
     registerIndexStore("noscores-mcp", () => {
       const index: IndexStore = new MemoryIndexStore();
