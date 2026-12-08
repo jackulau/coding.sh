@@ -200,10 +200,12 @@ export async function fitPage(limit: number, render: (n: number) => Obj | Promis
 
 /**
  * eval init's errors name its CLI flags; over MCP they name eval_init's arguments,
- * so the calling agent can fix its call. Flags with no argument stay as they are.
+ * so the calling agent can fix its call, and the command that lists the sessions it drafts from
+ * names the eval_candidates tool. Flags with no argument stay as they are.
  */
 export function initErrorArgs(msg: string): string {
   return msg
+    .replace(/coding\.sh eval candidates --flagged/g, "eval_candidates with `flagged: true`")
     .replace(/--command '<cmd>'/g, "`command`")
     .replace(/--url <URL>/g, "`url`")
     .replace(/--skill <DIR>/g, "`skill`")
