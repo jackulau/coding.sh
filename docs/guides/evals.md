@@ -2321,9 +2321,9 @@ When the judge is trusted, the steps use its labels, in the comparison's `--wher
    every judged turn.
 3. Make a dataset of up to 50 of them: `dataset add <name>-<category> --sample 50 --dry-run`, with
    `--grain turn` on turns. Without `--dry-run` it adds them.
-4. On turns in categories, test an edit to AGENTS.md, a rule or a skill on those turns:
+4. For turn labels with categories, test an edit to AGENTS.md, a rule or a skill on those turns:
    `exp ab --label <name>@judge:<category> --dry-run`. It takes no `--where`: it reads every turn
-   the judge put in that category, in any repo.
+   the judge put in that category, in any repo. Yes/no labels get no such step.
 5. Label the items the judge has not labelled, with the run's categories:
    `judge label <name> --where '-has:score.<name>@judge' --dry-run`. The step is left out when the
    judge labelled every item.
