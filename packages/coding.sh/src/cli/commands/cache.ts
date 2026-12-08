@@ -8,6 +8,7 @@ import type { Session } from "../../schema/index.ts";
 import { parseSince, positiveInt, UsageError } from "../args.ts";
 import { BREAK_EVENT_KINDS, breakTotals, cacheHealth, type CacheHealth, type ClassifiedBreak, hasStoredRequest, sessionBreaks } from "../cache-health.ts";
 import { agentScope, agentsFlag, autoIngest, emptyStateNext, pendingField, queryCliError, readIngest, resolveWhere, scanCap, stoppedAfter, str, whereFlag, withContext } from "../common.ts";
+import { rerunWith, widerSince } from "../next-steps.ts";
 import { plural, tokens, usd, type Output } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -74,6 +75,20 @@ function render(out: Output, r: CacheHealth, sessions: number, sinceText: string
   });
 }
 
+/**
+ * This command from its flags: what the empty state's step reruns in-process, with no command line
+ * (c.argv). From main() it reruns the command line as given. --since is left out: the step sets it.
+ */
+function doctorArgs(c: CommandContext): string[] {
+  const args = ["cache", "doctor"];
+  for (const a of agentsFlag(c)) args.push("--agent", a);
+  const where = str(c.flags.where);
+  if (where !== undefined) args.push("--where", where);
+  const limit = c.flags.limit;
+  if (typeof limit === "number" || typeof limit === "string") args.push("--limit", String(limit));
+  return args;
+}
+
 export async function run(c: CommandContext): Promise<number> {
   const { out } = c;
   // `coding.sh cache` with no subcommand is `cache doctor`.
@@ -132,7 +147,8 @@ export async function run(c: CommandContext): Promise<number> {
     }
     if (!count) {
       out.note(`No sessions ${windowText(sinceText)}${agent || where ? " that match" : ""}`);
-      await emptyStateNext(out, c.env, ctx.index, { label: "Widen the window", command: "coding.sh cache doctor --since 90d" });
+      // Further back than the window given, with the same --agent, --where and --limit.
+      await emptyStateNext(out, c.env, ctx.index, { label: "Widen the window", command: rerunWith(c, doctorArgs(c), "since", widerSince(since)) });
       return 0;
     }
     render(out, r, count, sinceText);
