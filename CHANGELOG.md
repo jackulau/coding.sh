@@ -63,6 +63,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** A trusted `judge agreement` prints the next steps: count each category, read the largest, make it a dataset, label the rest, and a check queue while the CI is still wide. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 - **Evals.** `judge discover --notes` prints a review queue over the items you noted, so the first check of the new categories uses items you have already read. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#label-the-items-you-noted-first))
 - **Evals.** `judge agreement` on a number field reports the mean absolute difference with its 95% CI, the mean signed difference and the share within `--tolerance`, instead of kappa; `judge extract --type number` points to it. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#number-fields))
+- **Evals.** `coding.sh review next` shows the notes you wrote on the item before, newest first: your text scores and score comments on its session, or on a turn's prompt, redacted. It shows three and how many more, and `--json` adds `notes` and `moreNotes`. The queue's own labels, a judge's scores and other people's are left out. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 
 ### Changed
 
