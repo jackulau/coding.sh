@@ -20,7 +20,7 @@ import { FileEvalStore } from "../../datasets/store.ts";
 import { parsePlace, TOTALS_SCAN_CAP, type Place } from "../../mcp/data.ts";
 import { findSessions } from "../../query/run.ts";
 import { liveApplies, readLedger, refineDir, type LedgerEntry } from "../../refine/ledger.ts";
-import { parseSinceWhen, UsageError } from "../args.ts";
+import { parseAge, parseSinceWhen, UsageError } from "../args.ts";
 import {
   agentScope,
   agentsFlag,
@@ -37,6 +37,7 @@ import {
   withContext,
 } from "../common.ts";
 import { noSessionsNext } from "../first-session.ts";
+import { cliCommand, widerSince } from "../next-steps.ts";
 import { bytes, plural, usd, type Output, type Style } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { withRepo } from "./sessions.ts";
@@ -50,6 +51,20 @@ const STATUS_STYLE: Record<RefinementStatus, Style> = {
 };
 
 const pct = (x: number | null): string => (x === null ? "-" : `${(x * 100).toFixed(x > 0 && x < 0.1 ? 1 : 0)}%`);
+
+/**
+ * The --since for the `eval init` step: eval init takes a duration only (parseAge), so a date,
+ * today or yesterday becomes the days back to it, rounded up, and the suite reads at least the
+ * window impact counted.
+ */
+function evalInitSince(sinceRaw: string, since: number, now: number): string {
+  try {
+    parseAge(sinceRaw, "since");
+    return sinceRaw;
+  } catch {
+    return `${Math.ceil((now - since) / 86_400_000)}d`;
+  }
+}
 
 function readScopedLedgers(home: string, env: NodeJS.ProcessEnv, place: Place | undefined): LedgerEntry[] {
   const refineRoot = join(home, "refine");
@@ -231,6 +246,15 @@ export async function run(c: CommandContext): Promise<number> {
 
       if (found.truncated) out.warn(stoppedAfter(cap));
 
+      // Each step reads the window, repos and agents impact counted. The commands default to other
+      // scopes (sessions: all time; work: 7d; refine mine and eval init: this folder's repo), so
+      // the window always goes along, and for refine mine and eval init the repo does too.
+      const agentArgs = agents.length ? ["--agent", agents.join(",")] : [];
+      const repoArgs = repo !== undefined ? ["--repo", repo] : [];
+      // refine mine and eval init take a folder or `all`, not a repo name: a name reads every repo.
+      const folderArgs = ["--repo", place?.path ?? "all"];
+      const everyRepo = place !== undefined && place.path === undefined ? " in every repo" : "";
+
       if (report.window.sessions === 0) {
         if (!(await ctx.index.listSessions({ limit: 1 })).length) {
           out.note("No sessions captured yet");
@@ -238,19 +262,20 @@ export async function run(c: CommandContext): Promise<number> {
           out.next(next.label, next.command);
         } else {
           out.note("No sessions matched this window or filter");
-          out.next("Widen the window", "coding.sh impact --since 90d");
+          out.next("Widen the window", cliCommand(c.env, ["impact", "--since", widerSince(since, now), ...repoArgs, ...agentArgs]));
         }
         return 0;
       }
 
       if (report.catches.tamperFlags > 0) {
-        out.next("Inspect sessions flagged for test or proof tampering", "coding.sh sessions --flag test-tamper");
+        out.next("Inspect sessions flagged for test or proof tampering", cliCommand(c.env, ["sessions", "--flag", "test-tamper", "--since", sinceRaw, ...repoArgs, ...agentArgs]));
       } else if (report.refinements.length === 0 && report.catches.flaggedSessions > 0) {
-        out.next("Mine recurring failures to draft a harness refinement", "coding.sh refine mine");
+        out.next(`Mine recurring failures${everyRepo} to draft a harness refinement`, cliCommand(c.env, ["refine", "mine", "--since", sinceRaw, ...folderArgs, ...agentArgs]));
       } else if (report.artifacts.datasets === 0 && report.catches.flaggedSessions > 0) {
-        out.next("Turn flagged sessions into a replayable eval suite", "coding.sh eval init --sessions");
+        // eval init's --agent is the agent that runs the suite, not a filter, so the agents stay out.
+        out.next(`Turn flagged sessions${everyRepo} into a replayable eval suite`, cliCommand(c.env, ["eval", "init", "--sessions", "--since", evalInitSince(sinceRaw, since, now), ...folderArgs]));
       } else if (report.catches.highRiskSessions > 0) {
-        out.next("Review high supervision-risk work items", "coding.sh work --risk high");
+        out.next("Review high supervision-risk work items", cliCommand(c.env, ["work", "--risk", "high", "--since", sinceRaw, ...repoArgs, ...agentArgs]));
       }
 
       return 0;

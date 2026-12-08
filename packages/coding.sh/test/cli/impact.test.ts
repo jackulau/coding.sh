@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import type { ImpactReport } from "../../src/core/impact.ts";
 import { createDataset } from "../../src/datasets/dataset.ts";
 import { FileEvalStore } from "../../src/datasets/store.ts";
@@ -45,6 +46,11 @@ function runCli(cwd: string, env: NodeJS.ProcessEnv, ...args: string[]) {
     timeout: 120_000,
   });
   return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+/** Whether stderr names `command` as a next step: on a line of its own, indented under the step's label. */
+function hasStep(stderr: string, command: string): boolean {
+  return stderr.split(/\r?\n/).includes(`    ${command}`);
 }
 
 function seededSession(
@@ -300,5 +306,114 @@ describe("coding.sh impact (populated store)", () => {
     const emptyWindow = runCli(repoA, env, "impact", "--since", "1m");
     assert.equal(emptyWindow.status, 0, emptyWindow.stdout + emptyWindow.stderr);
     assert.match(emptyWindow.stderr, /No sessions matched this window or filter/);
+  });
+
+  it("names a tamper step that keeps --since and --repo, and that step lists the session", () => {
+    const text = runCli(repoA, env, "impact", "--repo", repoA, "--since", "400d");
+    assert.equal(text.status, 0, text.stdout + text.stderr);
+    const step = ["sessions", "--flag", "test-tamper", "--since", "400d", "--repo", repoA];
+    assert.ok(hasStep(text.stderr, cliCommand(env, step)), text.stderr);
+
+    const listed = runCli(repoA, env, ...step, "--json");
+    assert.equal(listed.status, 0, listed.stdout + listed.stderr);
+    const ids = (JSON.parse(listed.stdout) as { sessions: { id: string }[] }).sessions.map((s) => s.id);
+    assert.deepEqual(ids, ["alpha-before-0"]);
+  });
+
+  it("widens the window past the one given, keeping --repo and --agent", () => {
+    const text = runCli(repoA, env, "impact", "--repo", repoA, "--since", "120d", "--agent", "gemini-cli,codex");
+    assert.equal(text.status, 0, text.stdout + text.stderr);
+    assert.match(text.stderr, /No sessions matched this window or filter/);
+    assert.ok(hasStep(text.stderr, cliCommand(env, ["impact", "--since", "240d", "--repo", repoA, "--agent", "gemini-cli,codex"])), text.stderr);
+  });
+});
+
+describe("coding.sh impact next steps (no refinement or dataset in scope)", () => {
+  let root = "";
+  let repoX = "";
+  let repoY = "";
+  let repoZ = "";
+  let env: NodeJS.ProcessEnv = {};
+
+  before(async () => {
+    root = makeTmp("csh-cli-impact-steps-");
+    const home = join(root, "home");
+    repoX = join(root, "repo-x");
+    repoY = join(root, "repo-y");
+    repoZ = join(root, "repo-z");
+    for (const dir of [home, repoX, repoY, repoZ]) mkdirSync(dir, { recursive: true });
+    env = makeEnv(home);
+
+    const { openContext } = await import("../../src/core/context.ts");
+    const ctx = await openContext({ env, cwd: repoX });
+    try {
+      await ctx.index.upsertSession(seededSession("x-1", { agent: "claude-code", repoRoot: repoX, startedAt: NOW - 2 * DAY_MS, flags: ["looping"] }));
+      await ctx.index.upsertSession(seededSession("y-1", { agent: "codex", repoRoot: repoY, startedAt: NOW - 3 * DAY_MS, flags: ["looping"] }));
+      await ctx.index.upsertSession(seededSession("z-1", { agent: "claude-code", repoRoot: repoZ, startedAt: NOW - DAY_MS, highRisk: true }));
+      // A refinement applied in repo-x, so impact over every repo or repo-x skips refine mine.
+      appendLedger(refineDir(env, repoX), {
+        op: "apply",
+        id: "a_steps_1",
+        candidate: "r_steps_0001",
+        at: new Date(NOW - 10 * DAY_MS).toISOString(),
+        files: [{ path: "AGENTS.md", before: "aaaa", after: "bbbb" }],
+      });
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  it("names refine mine over the folder and window impact read, and that step reads the session", () => {
+    const text = runCli(repoX, env, "impact", "--repo", repoY, "--since", "400d", "--agent", "codex");
+    assert.equal(text.status, 0, text.stdout + text.stderr);
+    const step = ["refine", "mine", "--since", "400d", "--repo", repoY, "--agent", "codex"];
+    assert.ok(hasStep(text.stderr, cliCommand(env, step)), text.stderr);
+
+    const mined = runCli(repoX, env, ...step, "--json");
+    assert.equal(mined.status, 0, mined.stdout + mined.stderr);
+    assert.equal((JSON.parse(mined.stdout) as { analyzed: number }).analyzed, 1);
+  });
+
+  it("names refine mine over every repo for a repo name, since refine mine takes a folder", () => {
+    const text = runCli(repoX, env, "impact", "--repo", "repo-y");
+    assert.equal(text.status, 0, text.stdout + text.stderr);
+    assert.match(text.stderr, /Mine recurring failures in every repo/);
+    assert.ok(hasStep(text.stderr, cliCommand(env, ["refine", "mine", "--since", "30d", "--repo", "all"])), text.stderr);
+  });
+
+  it("names eval init over every repo and the window impact counted, as a duration", () => {
+    const text = runCli(repoX, env, "impact");
+    assert.equal(text.status, 0, text.stdout + text.stderr);
+    assert.ok(hasStep(text.stderr, cliCommand(env, ["eval", "init", "--sessions", "--since", "30d", "--repo", "all"])), text.stderr);
+
+    // eval init takes a duration only: a date becomes the days back to it, rounded up.
+    const d = new Date(NOW - 7 * DAY_MS);
+    const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const byDate = runCli(repoX, env, "impact", "--since", date);
+    assert.equal(byDate.status, 0, byDate.stdout + byDate.stderr);
+    const days = Math.ceil((Date.now() - new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()) / DAY_MS);
+    const step = ["eval", "init", "--sessions", "--since", `${days}d`, "--repo", "all"];
+    assert.ok(hasStep(byDate.stderr, cliCommand(env, step)), byDate.stderr);
+    // The step parses: the seeded sessions have no prompt to make a task from, so eval init stops
+    // there (exit 1, not a usage error's 2), naming the repos and window it read.
+    const init = runCli(repoX, env, ...step);
+    assert.equal(init.status, 1, init.stdout + init.stderr);
+    assert.match(init.stderr, new RegExp(`in any repo in the last ${days} days`));
+
+    const byName = runCli(repoX, env, "impact", "--repo", "repo-x");
+    assert.equal(byName.status, 0, byName.stdout + byName.stderr);
+    assert.match(byName.stderr, /Turn flagged sessions in every repo into a replayable eval suite/);
+    assert.ok(hasStep(byName.stderr, cliCommand(env, ["eval", "init", "--sessions", "--since", "30d", "--repo", "all"])), byName.stderr);
+  });
+
+  it("names work --risk high over the window and repo impact counted", () => {
+    const text = runCli(repoX, env, "impact", "--repo", repoZ);
+    assert.equal(text.status, 0, text.stdout + text.stderr);
+    const step = ["work", "--risk", "high", "--since", "30d", "--repo", repoZ];
+    assert.ok(hasStep(text.stderr, cliCommand(env, step)), text.stderr);
+
+    const work = runCli(repoX, env, ...step, "--json");
+    assert.equal(work.status, 0, work.stdout + work.stderr);
+    assert.deepEqual((JSON.parse(work.stdout) as { items: { sessionId: string }[] }).items.map((i) => i.sessionId), ["z-1"]);
   });
 });

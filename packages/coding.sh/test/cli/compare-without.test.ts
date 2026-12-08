@@ -4,14 +4,17 @@
 // effect is +100 pp. Runs the CLI with a temp HOME.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { which } from "../../src/adapters/_shared/detect.ts";
+import * as compare from "../../src/cli/commands/compare.ts";
+import { cliCommand, nextStepBin } from "../../src/cli/next-steps.ts";
 import { pathOf } from "../_bin.ts";
 import { posixShell } from "../../src/core/spawn.ts";
 import { CLI } from "../_cli.ts";
+import { runCmd, sandbox, type Sandbox } from "./_cmd.ts";
 
 const gitBin = which("git") ?? "";
 let root = "";
@@ -287,5 +290,53 @@ describe("compare --reuse (X-16)", () => {
       assert.equal(u.status, 2, `${bad.join(" ")}: ${u.stderr}`);
     }
     assert.equal(log().length, before + 6);
+  });
+});
+
+describe("compare under npx", () => {
+  it("a missing arm: the usage error names the CLI as npx runs it", async () => {
+    // Started with npx: npm sets npm_command=exec.
+    const sb = sandbox({ npm_command: "exec" });
+    try {
+      const bin = nextStepBin(sb.env);
+      const none = await runCmd(compare, sb, {});
+      assert.equal(none.error?.message, `Missing argument <A>. Usage: ${bin} compare <A> <B>, or ${bin} compare --experiment <ID> to re-analyse a stored comparison`);
+      const one = await runCmd(compare, sb, { positionals: ["base"] });
+      assert.ok(one.error?.message.startsWith(`Missing argument <B>. Usage: ${bin} compare <A> <B> (or `), one.error?.message);
+    } finally {
+      sb.cleanup();
+    }
+  });
+
+  it("stopped before a run: the warnings name the CLI as npx runs it and quote a --without path with a space", async (t) => {
+    if (!gitBin) return t.skip("needs git");
+    const h = join(root, "spaced-harness");
+    mkdirSync(join(h, ".claude/skills/two words"), { recursive: true });
+    writeFileSync(join(h, ".claude/skills/two words/SKILL.md"), "fix the sum\n");
+    writeFileSync(join(h, "harness.toml"), `name = "spaced"\nagent = "wrapper"\nflags = ${JSON.stringify([process.execPath, join(root, "agent.mjs")])}\ninclude = [".claude/**"]\n`);
+    const snap = cli(["harness", "snapshot", "--file", join(h, "harness.toml"), "--json"]);
+    assert.equal(snap.status, 0, snap.stdout + snap.stderr);
+    // Started with npx (npm sets npm_command=exec). A file where the hook bin folder goes: the bin can't be written.
+    const e: Record<string, string> = { ...env, npm_command: "exec", CODING_SH_NO_AUTO_INGEST: "1", CLAUDE_CONFIG_DIR: join(root, "claude"), CODEX_HOME: join(root, "codex") };
+    const sb: Sandbox = { root, env: e, seed: async () => {}, cleanup: () => {} };
+    const bin = join(e.CODING_SH_HOME!, "bin");
+    const aside = `${bin}.aside`;
+    if (existsSync(bin)) renameSync(bin, aside);
+    writeFileSync(bin, "");
+    // Ctrl-C before the first run: the comparison stops with no run started.
+    const ac = new AbortController();
+    ac.abort();
+    try {
+      const r = await runCmd(compare, sb, { positionals: ["spaced"], flags: { without: ".claude/skills/two words", task: "sum", yes: true }, signal: ac.signal });
+      assert.equal(r.error, undefined, r.error?.message);
+      assert.equal(r.code, 1, r.stderr);
+      assert.ok(r.stderr.includes(`Run \`${nextStepBin(e)} init\` first.`), r.stderr);
+      const id = /--experiment (\S+)/.exec(r.stderr)?.[1];
+      assert.ok(id, r.stderr);
+      assert.ok(r.stderr.includes(`Cancelled after 0/2 runs; no comparison yet. Analyse the stored runs: ${cliCommand(e, ["compare", "spaced", "--without", ".claude/skills/two words", "--experiment", id])}\n`), r.stderr);
+    } finally {
+      rmSync(bin, { force: true });
+      if (existsSync(aside)) renameSync(aside, bin);
+    }
   });
 });
