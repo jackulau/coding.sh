@@ -2197,13 +2197,18 @@ bug       20      11     12      91%        89%
 feature   12      11     13      64%        53%
 question  8       8      5       38%        58%
 
+Estimated sessions in each category, from 30 checks of 40 judged (95% CI):
+  bug       20  (18 to 21)  judge said 20
+  feature   14  (14 to 16)  judge said 12
+  question   5  (5 to 7)    judge said 8
+
 Confused most (the judge said, a person said):
   question -> feature    5  e.g. session 06b689f6
   feature -> bug         2  e.g. session 93aadd36
   feature -> question    2  e.g. session 47be1835
   bug -> feature         1  e.g. session 6f47c2a3
 
-✗ Not trusted: kappa 0.54 is below 0.6; the counts by label are not yet a stand-in for yours
+✗ Not trusted: kappa 0.54 is below 0.6; count by the estimates above, not by the judge's labels
   Confused most: feature and question (7), bug and feature (3). Merge each pair into one category, or sharpen their definitions in the categories file.
 
   Read the sessions the judge called question and a person called feature:
@@ -2223,6 +2228,9 @@ How to read it:
   the category.
 - Precision is the share of the judge's items in a category that the person put there too. Recall
   is the share of the person's items in a category that the judge found. The person is the truth.
+- The estimates count the judged items a person would put in each category: each judge category's
+  checked items as the person labelled them, and its unchecked items split the way its checks were.
+  `judge said` is the judge's own count.
 
 When the sample takes more from some categories than their share, as a stratified one does, each
 compared item stands for `JUDGED / JUDGE` items of its judge category. Agreement, kappa and recall
@@ -2231,6 +2239,12 @@ a plain random sample, the weights are equal and the line is not printed.
 
 On a weighted sample, each of the CI's 2,000 draws picks how a person would label each judge
 category, given its checks. A category whose few checks all agree still widens the CI.
+
+The estimates' CI comes from the same kind of draws. A judge category with every item checked adds
+its count with no width, so with every judged item checked each estimate is marked `exact`. Items
+the judge abstained on are not in the estimates. Nor are the items of a judge category with no
+check: a line names them, and a check queue made with `review create --stratify` takes some from
+every category. When the judge is not trusted, count by the estimates, not by its labels.
 
 The verdict uses the same thresholds as `judge calibrate`:
 
@@ -2288,9 +2302,10 @@ number of turns from each category. The command needs a store that keeps
 scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
 
 `--json` prints the report: `judged`, `n`, `people`, `agreement`, `kappa` and `kappaCI`, one entry
-per category with `precision` and `recall`, the confusion pairs with up to three example ids each,
-`verdict` and `reasons`. Fields with nothing to report are left out: `weighted`, `outside`,
-`abstained`, `excluded`, `confused`, `offConfig` (labels outside the score config) and `versions`.
+per category with `precision`, `recall`, `estimate` and `estimateCI` (unrounded), the confusion
+pairs with up to three example ids each, `verdict` and `reasons`. Fields with nothing to report are
+left out: `weighted`, `outside`, `abstained`, `unchecked` (judged items in a judge category with no
+check), `excluded`, `confused`, `offConfig` (labels outside the score config) and `versions`.
 With `--by`, `by` names the split and `groups` holds a report for each version or month. `next`
 holds the printed commands when there are any. All flags are in the
 [CLI reference](../reference/cli.md#codingsh-judge-agreement).

@@ -3,6 +3,9 @@
 // the sessions or turns that have both (src/judge/agreement.ts). It exits 0 only when the
 // judge is trusted, as judge calibrate does.
 //
+// Below the table it estimates how many of the judged items a person would put in each category,
+// from the checks (CategoryAgreement.estimate), with its CI and the judge's own count beside it.
+//
 // With no labels from a person yet, it prints how to get some: a score config for the label,
 // a review queue of sessions stratified by the judge's label (review create --stratify), and
 // the review commands. judge label prints the same steps after a run. The judge_agreement MCP
@@ -494,6 +497,7 @@ async function render(c: CommandContext, ctx: Context, r: AgreementReport): Prom
     ["CATEGORY", "JUDGED", "JUDGE", "PERSON", "PRECISION", "RECALL"],
     r.categories.map((x) => [x.category, String(x.judged), String(x.judge), String(x.human), pct(x.precision), pct(x.recall)]),
   );
+  renderEstimates(c, r);
   if (r.confusions.length) {
     out.print("");
     out.print("Confused most (the judge said, a person said):");
@@ -518,7 +522,7 @@ async function render(c: CommandContext, ctx: Context, r: AgreementReport): Prom
     out.print("");
     out.print(`Left out of ${plural(Object.values(ex).reduce((a, b) => a + (b ?? 0), 0), "labelled item")}: ${parts.join(", ")}.`);
   }
-  if (r.abstained) out.print(`The judge abstained on ${r.abstained} of ${r.judged} ${items}; they are not in kappa.`);
+  if (r.abstained) out.print(`The judge abstained on ${r.abstained} of ${r.judged} ${items}; they are not in kappa or the estimates.`);
   if (r.outside) {
     const config = (await listScoreConfigs(ctx.index)).find((x) => x.name === r.name);
     out.print(outsideText(r, r.outside, new Set(config?.dataType === "categorical" ? config.categories : [])));
@@ -531,13 +535,43 @@ async function render(c: CommandContext, ctx: Context, r: AgreementReport): Prom
     r.verdict === "trusted"
       ? `${out.style("✓", "green")} Trusted: kappa ${k} is at or above ${r.threshold}, on ${r.n} ${items} (at least ${r.minN})`
       : r.verdict === "not-trusted"
-        ? `${out.style("✗", "red")} Not trusted: kappa ${k} ${weak.length ? `is at or above ${r.threshold}, but ${weak.map(weakCategoryText).join(", and ")}` : `is below ${r.threshold}`}; the counts by label are not yet a stand-in for yours`
+        ? `${out.style("✗", "red")} Not trusted: kappa ${k} ${weak.length ? `is at or above ${r.threshold}, but ${weak.map(weakCategoryText).join(", and ")}` : `is below ${r.threshold}`}; count by the estimates above, not by the judge's labels`
         : r.verdict === "too-few"
           ? `${out.style("!", "yellow")} Too few to tell: ${r.n} ${items} have both labels, and the threshold (kappa ${r.threshold}) needs at least ${r.minN}`
           : `${out.style("!", "yellow")} Can't tell: kappa is undefined, since the judge and the people each used one category only`;
   out.print(verdict);
   if (r.verdict === "trusted") for (const reason of r.reasons) out.print(`  ${reason}`);
   if (r.confused) out.print(`  Confused most: ${r.confused.map((x) => `${x.categories[0]} and ${x.categories[1]} (${x.count})`).join(", ")}. Merge each pair into one category, or sharpen their definitions in the categories file.`);
+}
+
+/**
+ * How many of the judged items a person would put in each category, estimated from the checks
+ * (CategoryAgreement.estimate), beside the judge's own count. Rounded here only. A judge category
+ * with no check is named: its items are not in the estimates.
+ */
+function renderEstimates(c: CommandContext, r: AgreementReport): void {
+  const { out } = c;
+  const rows = r.categories.filter((x) => x.estimate !== undefined && x.estimateCI !== undefined);
+  if (!rows.length) return;
+  const item = r.grain === "session" ? "session" : "turn";
+  const covered = r.judged - (r.abstained ?? 0) - (r.unchecked ?? 0);
+  // Either every judge category with checks was checked in full, and each estimate is exact, or each has a CI.
+  const drawn = rows.some((x) => x.estimateCI!.iters > 0);
+  out.print("");
+  out.print(`Estimated ${item}s in each category, from ${plural(r.n, "check")} of ${covered} judged${drawn ? ` (${Math.round(rows[0]!.estimateCI!.level * 100)}% CI)` : ""}:`);
+  const cells = rows.map((x) => [
+    x.category,
+    String(Math.round(x.estimate!)),
+    drawn ? `(${Math.round(x.estimateCI!.lo)} to ${Math.round(x.estimateCI!.hi)})` : "(exact)",
+    `judge said ${x.judged}${x.judged > 0 && x.judge === 0 ? ", none checked" : ""}`,
+  ]);
+  const width = (i: number) => Math.max(...cells.map((row) => row[i]!.length));
+  const [w0, w1, w2] = [width(0), width(1), width(2)];
+  for (const [name, est, ci, said] of cells) out.print(`  ${name!.padEnd(w0)}  ${est!.padStart(w1)}  ${ci!.padEnd(w2)}  ${said}`);
+  if (r.unchecked) {
+    const none = r.categories.filter((x) => x.judged > 0 && x.judge === 0).map((x) => `${x.category} (${x.judged})`);
+    out.print(`  Not in the estimates: ${plural(r.unchecked, item)} the judge put in ${none.join(", ")}, with no check yet. A check queue (review create --stratify) takes some from every category.`);
+  }
 }
 
 /**
