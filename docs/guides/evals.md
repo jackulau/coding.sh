@@ -2319,8 +2319,28 @@ The verdict uses the same thresholds as `judge calibrate`:
 The command exits 0 only when the label is trusted, so a script can gate on it.
 
 When the label is not trusted, the report names the pairs of categories confused most, either way
-round, and how to list the items behind the top pair: `sessions --where` for sessions, a `sql`
-query for turns. Read a few. Two categories the person can't tell apart either should be one.
+round, and how to read the items behind the top pair in the comparison's `--where`: a
+`sessions --where` query for sessions, and `show <session> --turn N` for each example turn. At
+`--grain turn` the report names each example by its session and turn:
+
+```text
+Confused most (the judge said, a person said):
+  question -> feature    4  e.g. session 06b689f6, turn 2
+  bug -> feature         3  e.g. session 2c9f7a16, turn 1
+
+✗ Not trusted: kappa 0.56 is below 0.6; count by the estimates above, not by the judge's labels
+  Confused most: feature and question (4), bug and feature (3). Merge each pair into one category, or sharpen their definitions in the categories file.
+
+  Read 3 of the 4 turns the judge called question and a person called feature:
+    coding.sh show 06b689f6-3c2e-4a91-b7d4-8f1e5a0c9b23 --turn 2
+    coding.sh show 2c9f7a16-b0d3-4e58-a6c1-4d8e2f9b7a50 --turn 2
+    coding.sh show 9e62f4c5-1a8d-4b37-a0e9-5c2b7d4f1a36 --turn 2
+```
+
+A pair keeps up to three examples. When the turns can't be numbered, as off the SQLite store, the
+report names each example by its event, and the step is a `sql` query over every judged turn.
+
+Read a few. Two categories the person can't tell apart either should be one.
 Otherwise write a one-line definition of each in a categories file, label again with
 `--categories-file`, and compare again; the rerun replaces the judge's labels. The file keeps the
 score config's category names, since `judge label` refuses one the config lacks.

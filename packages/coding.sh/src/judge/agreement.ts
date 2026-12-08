@@ -108,8 +108,12 @@ export interface ConfusionPair {
   judge: string;
   human: string;
   count: number;
-  /** Up to three of the items. */
-  examples: { sessionId?: string; targetId: string }[];
+  /**
+   * Up to three of the items. At turn grain, `turn` is the number of the turn the item's prompt
+   * event opens, as `show --turn` takes it; the CLI adds it (agreement leaves it out), and leaves it
+   * out where the store has no turns view.
+   */
+  examples: { sessionId?: string; targetId: string; turn?: number }[];
 }
 
 export interface AgreementReport {
