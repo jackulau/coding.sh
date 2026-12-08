@@ -346,6 +346,23 @@ describe("refine diagnose", () => {
     assert.deepEqual(readCursor(dir).sort(), ["e", "f"]);
   });
 
+  it("counts the matching sessions when maxSessions leaves some out, and only then", async () => {
+    const index = await store(["a", "b", "c"].map((id, i) => ({ id, day: i, steps: editMiss(id) })));
+    const plan = await run(index, freshDir(), undefined, { maxSessions: 2 });
+    assert.deepEqual(plan.plan.sessions.map((s) => s.id), ["c", "b"], "the newest two");
+    assert.equal(plan.matched, 3);
+    const ran = await run(index, freshDir(), scripted(), { maxSessions: 2 });
+    assert.equal(ran.results.length, 2);
+    assert.equal(ran.matched, 3);
+    const all = await run(index, freshDir(), undefined, { maxSessions: 5 });
+    assert.equal(all.plan.sessions.length, 3);
+    assert.equal("matched" in all, false);
+    // Named sessions are never cut, so nothing is left out.
+    const named = await run(index, freshDir(), undefined, { maxSessions: 1, filter: { since: 0, sessionIds: ["a", "b"] } });
+    assert.deepEqual(named.plan.sessions.map((s) => s.id), ["a", "b"]);
+    assert.equal("matched" in named, false);
+  });
+
   it("a run that does not look at the leftovers keeps them in the cursor", async () => {
     const index = await store(["a", "b", "c", "d"].map((id, i) => ({ id, day: i, steps: editMiss(id) })));
     const dir = freshDir();
