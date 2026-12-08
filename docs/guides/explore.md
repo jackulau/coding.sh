@@ -91,6 +91,9 @@ Apply each SQLite migration once when two processes open the index
   Cost split    cache read 45% $0.1521  cache write 37% $0.1239  in 0% $0.0002  out 18% $0.0625
   Latency       10 llm calls, p50 6.6s, p95 1m48s; ttft p50 6.6s; tools 2m13s (p95 52s)
 
+Scores
+  task-done  true  judge, 9m ago: each migration runs once and the race test passes
+
     +0ms  session.start
     +0ms  user        Apply each SQLite migration once when two processes open the index
     +0ms  llm         claude-opus-4-8 4.0s in 3 out 310 $0.0756 est
@@ -107,10 +110,14 @@ Subagents
   └ 9887c95d-2739-4dae-8222-4471386def67:sub:a8f20c41e7  Explore  50s  2 tools  Find user_version reads
 ```
 
-The header sums up the run. Below it, each event in order, with the time since the start. Pass a
-session id, a unique prefix (4+ characters), [an `x_` alias](../concepts.md#session) or `latest`.
-`latest` is your newest session with work in it; eval, compare and experiment trials count only
-when there is nothing else.
+Below the header, Scores lists scores and judges' reasons, then each event with the time since the
+start. Pass a session id, a unique prefix (4+ characters),
+[an `x_` alias](../concepts.md#session) or `latest`. `latest` is your newest session with work in
+it; eval, compare and experiment trials count only when there is nothing else.
+
+```sh
+coding.sh show latest --turn 1   # one turn, with its scores under Scores on this turn
+```
 
 A failed model call shows its status and error on its `llm` line; the Model errors row counts
 them. When a source records only model calls (the proxy, or an SDK call outside `trace()`), the

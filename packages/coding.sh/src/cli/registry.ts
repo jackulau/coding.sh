@@ -597,6 +597,7 @@ export const COMMANDS: CommandSpec[] = [
     notes: [
       "A session with more than 200 events shows one line per phase: the start, each resume, compaction and long idle gap, with where it derailed.",
       "--turn N lists the events of turn N, from its prompt to the next one, under the session's header. --json adds turn and turnEventCount, and events holds the turn's events. --turn needs the SQLite store.",
+      "The session's scores print under Scores, and with --turn the scores on the turn's prompt under Scores on this turn: one line each with the name, the value, the source and who scored it, when, and the reason a judge or monitor gave (cut at 300 characters). Each block lists 10 and names the score list command for the rest. --json adds scores and turnScores when there are any.",
       "With --json a session with more than 200 events prints events: [] next to eventCount and phases; --limit N or --all lists the events. An event leaves out sessionId, agent and cwd when they equal the session's. subagents lists the first 50 subagent sessions and subagentCount is how many there are; when more are left, subagentsRest is the command that pages them all (tree --json).",
       "A model call logged by coding.sh proxy shows its system prompt, tools, settings, cache use, usage and cost (--all: the whole system prompt).",
     ],
