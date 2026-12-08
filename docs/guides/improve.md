@@ -111,6 +111,10 @@ coding.sh improve fix 1
 In PowerShell or cmd, the commit step is three separate lines: `git add`, `git commit -m` and
 `coding.sh improve check`. Windows PowerShell 5.1 has no `&&`.
 
+The `improve fix` and `improve check` commands that `improve` prints keep the `--since`,
+`--agent`, `--repo` and `--headless` you gave it, so `improve fix N` ranks the same sessions and
+fixes the issue you saw.
+
 `improve fix` appends the line to the repo's instructions file: AGENTS.md or the agent's own file,
 whichever the repo has. With both, it picks the one the issue's agents read. It rewrites an
 earlier wording of the line in place. When the file already has the line, it adds nothing; a line
