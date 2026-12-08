@@ -3,11 +3,15 @@
 // and judge agreement compares. The model is a fake that labels by the prompt; no test calls a
 // real model API. Each test runs in a sandbox with its own CODING_SH_HOME.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { parseArgs, type FlagValue } from "../../src/cli/args.ts";
 import * as dataset from "../../src/cli/commands/dataset.ts";
+import * as exp from "../../src/cli/commands/exp.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { openQueue } from "../../src/cli/commands/judge-agreement.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
@@ -726,14 +730,20 @@ describe("judge agreement: the printed steps run as printed", () => {
   /**
    * Runs a printed step in this process, with `extra` after its words: the words as sh passes them
    * (each test sets SHELL, so the steps are printed for sh on every platform), parsed with the
-   * command's flags as the CLI parses them. judge label runs in `cwd`, with the fake model.
+   * command's flags as the CLI parses them. judge label runs in `cwd`, with the fake model; exp ab
+   * runs in `cwd` too.
    */
   async function runPrinted(line: string | readonly string[], extra: string[] = [], cwd?: string) {
     const [bin, cmd, ...args] = [...(typeof line === "string" ? shellWords(line) : line), ...extra];
     assert.equal(bin, "coding.sh", String(line));
+    const at: { cwd?: string } = cwd ? { cwd } : {};
     if (cmd === "sql" || cmd === "sessions") {
       const { flags, positionals } = parseArgs(args, findCommand(cmd)!.flags!);
       return runCmd(cmd === "sql" ? sqlCmd : sessionsCmd, sb, { flags, positionals, json: true });
+    }
+    if (cmd === "exp") {
+      const { flags, positionals } = parseArgs(args.slice(1), findCommand(cmd)!.actions!.find((a) => a.name === args[0])!.flags ?? []);
+      return runCmd(exp, sb, { action: args[0]!, flags, positionals, json: true, ...at });
     }
     if (cmd === "score" || cmd === "dataset" || cmd === "review" || (cmd === "judge" && args[0] === "agreement")) {
       const { flags, positionals } = parseArgs(args.slice(1), findCommand(cmd)!.actions!.find((a) => a.name === args[0])!.flags ?? []);
@@ -741,8 +751,7 @@ describe("judge agreement: the printed steps run as printed", () => {
     }
     assert.deepEqual([cmd, args[0]], ["judge", "label"], String(line));
     const { flags, positionals } = parseArgs(args.slice(1), findCommand("judge")!.actions!.find((a) => a.name === "label")!.flags!);
-    const r: { cwd?: string } = cwd ? { cwd } : {};
-    return runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", flags, positionals, json: true, ...r });
+    return runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", flags, positionals, json: true, ...at });
   }
 
   test("sessions: the relabel step keeps the comparison's scope, an OR in it too, and each step runs as printed", async () => {
@@ -1192,13 +1201,14 @@ describe("judge agreement: the printed steps run as printed", () => {
     assert.deepEqual([r.json.verdict, r.json.grain, r.json.n, r.json.kappa], ["trusted", "turn", 16, 1]);
     // 16 checks with no misses: the CI's lower bound is about 0.67, so no review step.
     assert.ok(r.json.kappaCI.lo >= 0.6, JSON.stringify(r.json.kappaCI));
-    assert.equal(r.json.next.length, 4, r.json.next.join("\n"));
+    assert.equal(r.json.next.length, 5, r.json.next.join("\n"));
     const words = r.json.next.map((x: string) => shellWords(x));
     assert.deepEqual(words[0].slice(0, 2), ["coding.sh", "sql"]);
     assert.deepEqual(words[1].slice(0, 2), ["coding.sh", "sql"]);
     assert.deepEqual(words[2], ["coding.sh", "dataset", "add", "kind-bug", "--where", "score.kind@judge:bug", "--grain", "turn", "--sample", "50", "--dry-run"]);
-    assert.deepEqual(words[3], ["coding.sh", "judge", "label", "kind", "--where", "-has:score.kind@judge", "--categories", "bug,feature,question", "--grain", "turn", "--dry-run"]);
-    const [count, read, add, rest] = r.json.next;
+    assert.deepEqual(words[3], ["coding.sh", "exp", "ab", "--label", "kind@judge:bug", "--dry-run"]);
+    assert.deepEqual(words[4], ["coding.sh", "judge", "label", "kind", "--where", "-has:score.kind@judge", "--categories", "bug,feature,question", "--grain", "turn", "--dry-run"]);
+    const [count, read, add, ab, rest] = r.json.next;
 
     const counted = await runPrinted(count);
     assert.equal(counted.error, undefined, String(counted.error));
@@ -1214,13 +1224,79 @@ describe("judge agreement: the printed steps run as printed", () => {
     assert.equal(labelled.error, undefined, String(labelled.error));
     assert.deepEqual([labelled.code, labelled.json.dryRun, labelled.json.grain, labelled.json.matched], [0, true, "turn", 8]);
 
-    // In a scope, the dataset and label steps keep to it; the SQL ones say they read every judged turn.
+    // exp ab, from a repo with an edit to CLAUDE.md, as its label says: the 8 bug turns are the
+    // decision points, and the dry run asks the model nothing.
+    const repo = join(sb.root, "repo");
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, "CLAUDE.md"), "Keep answers short.\n");
+    for (const a of [["init", "-q"], ["add", "-A"], ["commit", "-qm", "init"]]) {
+      const g = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...a], { cwd: repo, env: sb.env, encoding: "utf8" });
+      assert.equal(g.status, 0, `git ${a.join(" ")}: ${g.stderr}`);
+    }
+    writeFileSync(join(repo, "CLAUDE.md"), "Keep answers short.\nRun the tests before you say a crash is fixed.\n");
+    let calls = 0;
+    const model = createServer((_req, res) => {
+      calls++;
+      res.writeHead(500).end();
+    });
+    await new Promise<void>((done) => model.listen(0, "127.0.0.1", done));
+    sb.env.ANTHROPIC_API_KEY = "sk-stub";
+    sb.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${(model.address() as AddressInfo).port}`;
+    try {
+      const replay = await runPrinted(ab, [], repo);
+      assert.equal(replay.error, undefined, String(replay.error));
+      assert.deepEqual([replay.code, replay.json.dryRun, replay.json.dataset.cases], [0, true, 8]);
+      assert.deepEqual(replay.json.label, { clause: "kind@judge:bug", turns: 8, sessions: 8 });
+      assert.deepEqual(replay.json.arms, { a: "git:HEAD", b: "your edits" });
+      assert.equal(calls, 0);
+    } finally {
+      await new Promise((done) => model.close(done));
+    }
+
+    // In a scope, the dataset and label steps keep to it; the SQL ones and exp ab say they read every judged turn.
     const text = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10, where: "agent:claude-code" }, false);
     assert.match(text.stderr, /Count the turns in each of the judge's categories \(every judged turn: sql takes no --where\):/);
     assert.match(text.stderr, /Read the turns the judge called bug, the largest category \(every judged turn: sql takes no --where\):/);
+    assert.match(text.stderr, /Edit AGENTS\.md or another instructions file, a rule or a skill, then replay the turns the judge called bug \(every one, in any repo: exp ab takes no --where\) with and without the edit\. This shows the decision points and the cost; without --dry-run it runs them:/);
     const scoped = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10, where: "agent:claude-code" });
     assert.deepEqual(shellWords(scoped.json.next[2]).slice(4, 6), ["--where", "score.kind@judge:bug agent:claude-code"]);
-    assert.deepEqual(shellWords(scoped.json.next[3]).slice(4, 6), ["--where", "agent:claude-code -has:score.kind@judge"]);
+    assert.deepEqual(shellWords(scoped.json.next[3]), ["coding.sh", "exp", "ab", "--label", "kind@judge:bug", "--dry-run"]);
+    assert.deepEqual(shellWords(scoped.json.next[4]).slice(4, 6), ["--where", "agent:claude-code -has:score.kind@judge"]);
+    const unscoped = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10 }, false);
+    assert.match(unscoped.stderr, /then replay the turns the judge called bug, in any repo, with and without the edit\./);
+  });
+
+  test("trusted, yes/no turn labels: no exp ab step, which judges a turn on avoiding a category", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    for (let i = 1; i <= 16; i++) {
+      const id = `y${String(i).padStart(2, "0")}`;
+      sessions.push(mkSession(id, T0 + i * 60_000));
+      events.push({ id: `${id}-e1`, v: 0, sessionId: id, ts: T0 + 1000, agent: "claude-code", kind: "user.message", payload: { text: `fix the crash in module ${i}` } });
+      events.push({ id: `${id}-e2`, v: 0, sessionId: id, ts: T0 + 2000, agent: "claude-code", kind: "assistant.message", payload: { text: "done" } });
+    }
+    await sb.seed(sessions, events);
+    // The judge and a person agree on every turn: the first 10 ran the tests, the rest did not.
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      for (const [i, s] of sessions.entries()) {
+        const body = { target: "event", targetId: `${s.id}-e1`, name: "ran-tests", dataType: "boolean", value: i < 10 };
+        await addScore(index, { ...body, judgeVersion: "v1" }, { by: "judge", source: "judge", now: T0 });
+        await addScore(index, body, { by: "ana", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+
+    const r = await agreement(sb, ["ran-tests"], { grain: "turn", "min-n": 10 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.grain, r.json.n], ["trusted", "turn", 16]);
+    // Count, read and the dataset of the true turns; the label step has no command for yes/no labels.
+    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)[1]), ["sql", "sql", "dataset"], r.json.next.join("\n"));
+    assert.deepEqual(shellWords(r.json.next[2]).slice(3, 6), ["ran-tests-true", "--where", "score.ran-tests@judge:true"]);
+    const text = await agreement(sb, ["ran-tests"], { grain: "turn", "min-n": 10 }, false);
+    assert.ok(!/exp ab|replay the turns/.test(text.stderr), text.stderr);
   });
 });
 
