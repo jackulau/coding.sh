@@ -220,15 +220,17 @@ describe("judge_agreement and review_queues", () => {
         return r.json;
       };
 
-      // No score config and no tolerance: the differences, no verdict, and a step to read the furthest apart.
+      // No score config and no tolerance: the differences, no verdict, the sessions 1 apart (the same
+      // numbers are not listed), and a step to read the first of them.
       const r = await call("judge_agreement", { name: "files" }, nums);
       assert.deepEqual([r.kind, r.judged, r.n, r.meanAbsDiff, r.meanDiff, r.verdict, r.kappa], ["number", 24, 24, 0.5, -0.5, undefined, undefined]);
-      assert.match(r.next[0], /sql /);
+      assert.deepEqual(r.furthest.map((x: { targetId: string; diff: number }) => [x.targetId, x.diff]), ids.slice(12).map((id) => [id, -1]));
+      assert.match(r.next[0], / show n13$/);
       assert.deepEqual(r, await numsCli());
 
       // A tolerance gives the verdict; half the sessions are 1 apart, so 0.5 is not close and 1 is.
       const wide = await call("judge_agreement", { name: "files", tolerance: 1 }, nums);
-      assert.deepEqual([wide.verdict, wide.tolerance, wide.within, wide.next], ["close", 1, 1, undefined]);
+      assert.deepEqual([wide.verdict, wide.tolerance, wide.within, wide.next, wide.furthest], ["close", 1, 1, undefined, undefined]);
       assert.deepEqual(wide, await numsCli({ tolerance: 1 }));
       const narrow = await call("judge_agreement", { name: "files", tolerance: 0.5 }, nums);
       assert.deepEqual([narrow.verdict, narrow.within], ["not-close", 0.5]);

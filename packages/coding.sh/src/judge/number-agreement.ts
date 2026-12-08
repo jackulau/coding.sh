@@ -12,7 +12,8 @@
 // (above 0 the judge reads higher), and the share of items within a tolerance. The verdict, in the
 // spirit of the κ one (trusted when the CI clears the threshold): too-few below minN items, close
 // when the CI's upper bound is at or below the tolerance, else not-close. With no tolerance there
-// is no verdict past too-few.
+// is no verdict past too-few. Past too-few, unless close, the report lists the items where the
+// judge and people differ most (furthest), from the pairs in scope, so a person can read why.
 import type { Score, ScoreConfig } from "../core/types.ts";
 import { mulberry32 } from "../stats/prng.ts";
 import { quantileSorted } from "../stats/summary.ts";
@@ -59,6 +60,27 @@ export interface NumberAgreementReport {
   /** Absent when n is at least minN and there is no tolerance. */
   verdict?: "close" | "not-close" | "too-few";
   reasons: string[];
+  /** Up to FURTHEST items where |judge - people| is largest, largest first and then by target id; items with no difference are left out. Absent when n is 0, when the verdict is close, or when every item has the same number from both. */
+  furthest?: FurthestItem[];
+}
+
+/** One compared item: the judge's number, people's mean, and the difference judge minus people. */
+export interface FurthestItem {
+  targetId: string;
+  /** The session the item belongs to, as the judge's score names it (the item itself for a session). */
+  sessionId?: string;
+  judge: number;
+  people: number;
+  diff: number;
+}
+
+/** How many items the report lists in furthest. */
+export const FURTHEST = 20;
+
+/** A pair from numberPairs: an item both scored. */
+export interface NumberPair extends FurthestItem {
+  /** Who gave people's numbers. */
+  by: string[];
 }
 
 /** The default tolerance: 10% of a numeric score config's range, when it has both bounds. */
@@ -91,7 +113,7 @@ function newest(scores: readonly Score[], key: (s: Score) => string): Map<string
  * Each item both scored, in target id order: the judge's newest number, people's mean of each
  * person's newest number, and the difference judge minus people.
  */
-export function numberPairs(judgeScores: readonly Score[], humanScores: readonly Score[]): { targetId: string; judge: number; people: number; diff: number; by: string[] }[] {
+export function numberPairs(judgeScores: readonly Score[], humanScores: readonly Score[]): NumberPair[] {
   const judge = newest(judgeScores, (s) => s.targetId);
   const byItem = new Map<string, (Score & { value: number })[]>();
   for (const s of newest(humanScores, (x) => `${x.targetId}\0${x.by}`).values()) {
@@ -99,14 +121,33 @@ export function numberPairs(judgeScores: readonly Score[], humanScores: readonly
     list.push(s);
     byItem.set(s.targetId, list);
   }
-  const out: { targetId: string; judge: number; people: number; diff: number; by: string[] }[] = [];
+  const out: NumberPair[] = [];
   for (const [targetId, j] of judge) {
     const hs = byItem.get(targetId);
     if (!hs) continue;
     const people = hs.reduce((a, s) => a + s.value, 0) / hs.length;
-    out.push({ targetId, judge: j.value, people, diff: j.value - people, by: hs.map((s) => s.by) });
+    const pair: NumberPair = { targetId, judge: j.value, people, diff: j.value - people, by: hs.map((s) => s.by) };
+    if (j.sessionId !== undefined) pair.sessionId = j.sessionId;
+    out.push(pair);
   }
-  return out.sort((a, b) => (a.targetId < b.targetId ? -1 : a.targetId > b.targetId ? 1 : 0));
+  return out.sort((a, b) => byTarget(a, b));
+}
+
+const byTarget = (a: { targetId: string }, b: { targetId: string }) => (a.targetId < b.targetId ? -1 : a.targetId > b.targetId ? 1 : 0);
+
+/**
+ * The FURTHEST pairs with the largest |judge - people|, largest first and then by target id. A
+ * pair with no difference (past the rounding in a difference such as 0.7 - 0.4) is left out: it
+ * is not a disagreement to read.
+ */
+export function furthestPairs(pairs: readonly NumberPair[]): FurthestItem[] {
+  const differ = pairs.filter((p) => Math.abs(p.diff) > 1e-9 * Math.max(1, Math.abs(p.judge), Math.abs(p.people)));
+  const sorted = differ.sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff) || byTarget(a, b));
+  return sorted.slice(0, FURTHEST).map((p) => {
+    const item: FurthestItem = { targetId: p.targetId, sessionId: p.sessionId, judge: p.judge, people: p.people, diff: p.diff };
+    if (item.sessionId === undefined) delete item.sessionId;
+    return item;
+  });
 }
 
 /** The report for one number field and grain, from its judge and human scores (already narrowed to the grain's target and the sessions in scope). */
@@ -153,6 +194,10 @@ export function numberAgreement(judgeScores: readonly Score[], humanScores: read
   } else {
     r.verdict = "not-close";
     r.reasons.push(`the mean absolute difference's CI reaches ${round(r.meanAbsDiffCI!.hi)}, above the tolerance ${tol}`);
+  }
+  if (n > 0 && r.verdict !== "close") {
+    const furthest = furthestPairs(pairs);
+    if (furthest.length) r.furthest = furthest;
   }
   return r;
 }
