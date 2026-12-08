@@ -9,9 +9,10 @@
 import { bucketTimes, groupValues, loadMetricRows, loadSessionScores, MAX_BUCKETS, metricsOf, METRIC_GROUPS, METRIC_MEASURES, MetricsError, measureAt, measureOf, parseMetricGroup, parseMetricMeasure, scoreGroupRef, scoreMeasureName, type MetricBucket, type MetricGroup, type MetricLine, type MetricMeasure, type MetricsSpec, type MetricTotals } from "../../viewer/metrics.ts";
 import { cliError as scoreCliError } from "../../scores/cli.ts";
 import { ScoreError } from "../../scores/scores.ts";
-import { parseSinceWhen, suggest, UsageError } from "../args.ts";
+import { parseSince, parseSinceWhen, suggest, UsageError } from "../args.ts";
 import { autoIngest, pendingField, queryCliError, readIngest, resolveWhere, str, timeWindow, whereFlag, windowJson, windowNote, withContext } from "../common.ts";
 import { noSessionsNext } from "../first-session.ts";
+import { cliCommand, widerSince } from "../next-steps.ts";
 import { duration, plural, tokens, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import type { IndexStore } from "../../core/types.ts";
@@ -161,6 +162,16 @@ export function emptyWindow(sinceText: string, since: number, untilText: string 
   return new UsageError(message, { reason: "invalid_argument" });
 }
 
+/** Whether [since, until) fits in day rows: past MAX_BUCKETS days stats refuses --per day. */
+function fitsInDays(since: number, until: number, tzOffsetMin: number): boolean {
+  try {
+    bucketTimes(since, until, "day", tzOffsetMin);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function bucketLabel(t: number, per: MetricBucket): string {
   const d = new Date(t);
   const ymd = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -246,8 +257,18 @@ export async function run(c: CommandContext): Promise<number> {
         // An empty store, not just an empty window: say how the first session gets here.
         const n = noSessionsNext(c.env);
         out.next(n.label, n.command);
-      } else if (where) out.next("Drop --where to see every session in the window, or widen it", "coding.sh stats --since 90d --per week");
-      else out.next("Widen the window", "coding.sh stats --since 90d --per week");
+      } else {
+        // The flags as the person typed them: a step drops --where or widens the window, and keeps the rest.
+        const typed = (f: "measure" | "by" | "per" | "since" | "until" | "all") => (c.flags[f] === true ? [`--${f}`] : str(c.flags[f]) === undefined ? [] : [`--${f}`, str(c.flags[f])!]);
+        const again = (...more: string[]) => cliCommand(c.env, ["stats", ...typed("measure"), ...typed("by"), ...more, ...typed("all")]);
+        if (where) out.next("Drop --where to see every session in the window", again(...typed("since"), ...typed("until"), ...typed("per")));
+        else {
+          // Further back than --since, up to the same --until. By week, unless --per day was typed and the wider window still fits in day rows.
+          const wider = widerSince(since, now);
+          const perDay = str(c.flags.per) === "day" && fitsInDays(parseSince(wider, now), until, new Date(now).getTimezoneOffset());
+          out.next("Widen the window", again("--since", wider, ...typed("until"), "--per", perDay ? "day" : "week"));
+        }
+      }
       return 0;
     }
     const trend = (line: MetricLine) => sparkline(m.buckets.map((_, i) => measureAt(line, measure, i)));
