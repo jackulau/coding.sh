@@ -7,9 +7,16 @@
 // that rare categories get items. Each compared item then stands for N/n items of its judge
 // category (N: the judge's labels in that category in scope, n: the compared ones), and
 // agreement, κ and recall are weighted by it. The κ CI then draws each category's mix of the
-// person's labels from its posterior (stratifiedKappaDraws) instead of resampling items. With
+// person's labels from its posterior (splitDraws) instead of resampling items. With
 // every judged item compared the weights are equal and change nothing. A simple random sample
 // has about equal weights, so weighting it by category (post-stratification) changes little.
+//
+// The checks also estimate how many items are really in each category, which a judge that is not
+// trusted can't give. For a person category h, each judge category j with checks adds its checked
+// items the person put in h, plus its unchecked items split the way its checks split:
+// n_jh + (N_j − n_j) · n_jh / n_j. The CI takes the split from the same posterior draws as the κ
+// CI, so a judge category with every item checked adds its count with no width. The judge's
+// abstentions, and its categories with no check (unchecked), are not in the estimates.
 //
 // κ can clear the threshold while the judge gets one category wrong almost every time, when
 // that category is small. A category with enough checks that a person mostly contradicts keeps
@@ -88,6 +95,13 @@ export interface CategoryAgreement {
   precision?: number;
   /** Of the items the person put here, the share the judge put here too, weighted. Absent when human is 0. */
   recall?: number;
+  /**
+   * Judged items a person would put here: in each judge category with checks, the checked items
+   * the person put here plus the rest split as its checks split. Unrounded. Absent when n is 0.
+   */
+  estimate?: number;
+  /** CI of estimate, from draws of each judge category's split; iters 0 and no width when every item it covers was checked. */
+  estimateCI?: { lo: number; hi: number; level: number; iters: number };
 }
 
 export interface ConfusionPair {
@@ -123,6 +137,8 @@ export interface AgreementReport {
   outside?: { value: string; count: number }[];
   /** Items in scope the judge abstained on. */
   abstained?: number;
+  /** Judged items in judge categories with no compared item, which the estimates leave out. Absent when 0, or when n is 0. */
+  unchecked?: number;
   /** Items a person labelled that are not compared, by why. */
   excluded?: { noJudge?: number; judgeAbstained?: number; humanAbstained?: number; tied?: number; olderVersion?: number };
   /** When the verdict is not-trusted: the pairs of categories confused most, either way round. */
@@ -246,37 +262,29 @@ function kappaFrom(row: Float64Array, col: Float64Array, agree: number, total: n
 }
 
 /**
- * κ draws for a stratified sample. Resampling items within a judge category adds no variance
- * when its checks all agree or all disagree, so the CI had no width. Instead, each draw takes
- * the mix of the person's categories within judge category c from its posterior,
- * Dirichlet(count[c][h] + prior[h]), and weights cell (c, h) by c's judged items times that
- * share. The prior gives ½ to c itself and splits ½ over the other categories, so the share
+ * Draws of how a person splits each judge category c in `strata`, given its checks (counts,
+ * c * k + h). Resampling items within a judge category adds no variance when its checks all
+ * agree or all disagree, so a κ CI made that way had no width. Instead, each draw takes the mix
+ * of the person's categories within c from its posterior, Dirichlet(count[c][h] + prior[h]),
+ * and passes `each` the unnormalized gamma draws (g, c * k + h) and their sum per c: the share is
+ * g / sum. The prior gives ½ to c itself and splits ½ over the other categories, so the share
  * that agrees is Beta(agree + ½, disagree + ½) (Jeffreys) however many categories there are;
  * ½ on every category would add k/2 items to each category and pull κ down as k grows.
- * Categories with no compared item are left out, as the point estimate leaves them out.
+ * The κ CI on a stratified sample and the CI of each category's estimate use the same draws.
  */
-function stratifiedKappaDraws(js: Int32Array, hs: Int32Array, population: Float64Array, k: number, iters: number, rand: () => number): number[] {
-  const counts = new Float64Array(k * k);
-  for (let i = 0; i < js.length; i++) counts[js[i]! * k + hs[i]!]!++;
-  // In category order, so the draws depend on the counts alone.
-  const strata = Array.from({ length: k }, (_, c) => c).filter((c) => js.includes(c));
-  const cells = new Float64Array(k * k);
-  const share = new Float64Array(k);
-  const out: number[] = [];
+function splitDraws(counts: Float64Array, strata: readonly number[], k: number, iters: number, rand: () => number, each: (g: Float64Array, sum: Float64Array) => void): void {
+  const g = new Float64Array(k * k);
+  const sum = new Float64Array(k);
   for (let it = 0; it < iters; it++) {
-    cells.fill(0);
     for (const c of strata) {
-      let sum = 0;
+      sum[c] = 0;
       for (let h = 0; h < k; h++) {
-        share[h] = gamma(counts[c * k + h]! + (h === c ? 0.5 : 0.5 / (k - 1)), rand);
-        sum += share[h]!;
+        g[c * k + h] = gamma(counts[c * k + h]! + (h === c ? 0.5 : 0.5 / (k - 1)), rand);
+        sum[c]! += g[c * k + h]!;
       }
-      for (let h = 0; h < k; h++) cells[c * k + h] = (population[c]! * share[h]!) / sum;
     }
-    const kk = kappaOfCells(cells, k).kappa;
-    if (!Number.isNaN(kk)) out.push(kk);
+    each(g, sum);
   }
-  return out;
 }
 
 // A judge category with at least MIN_CATEGORY_CHECKS compared items, where the person agrees
@@ -463,20 +471,58 @@ function compare(judgeBy: ReadonlyMap<string, Score>, humanScores: readonly Scor
   if (!weighted) ws.fill(1);
 
   const { po, pe, kappa } = kappaOf(js, hs, ws, k);
+  const allAgree = pairs.every((p) => p.judge === p.human);
+
+  // How a person split each judge category's checks (j * k + h), and the judge categories with
+  // checks, in category order so the draws depend on the counts alone.
+  const counts = new Float64Array(k * k);
+  for (let i = 0; i < n; i++) counts[js[i]! * k + hs[i]!]!++;
+  const strata = Array.from({ length: k }, (_, c) => c).filter((c) => nJudge[c]! > 0);
+  const judgedIn = Float64Array.from(cats, (c) => population.get(c) ?? 0);
+  // Each category's estimate: the checked items count as they are, the rest as the checks split.
+  const estimate = new Float64Array(k);
+  for (const c of strata) for (let h = 0; h < k; h++) estimate[h]! += counts[c * k + h]! + ((judgedIn[c]! - nJudge[c]!) * counts[c * k + h]!) / nJudge[c]!;
+  // One set of draws for both CIs: κ's on a stratified sample, and each estimate's whenever a
+  // judge category has unchecked items. Without them the estimates are exact.
+  const kappaFromDraws = n > 0 && !Number.isNaN(kappa) && !allAgree && weighted;
+  const estimateDraws = strata.some((c) => judgedIn[c]! > nJudge[c]!) ? Array.from({ length: k }, () => new Float64Array(iters)) : undefined;
+  const drawnKappas: number[] = [];
+  if (kappaFromDraws || estimateDraws) {
+    const cells = new Float64Array(k * k);
+    let it = 0;
+    splitDraws(counts, strata, k, iters, mulberry32(o.seed ?? 0x5eed), (g, sum) => {
+      if (kappaFromDraws) {
+        // Cell (c, h): c's judged items times the share drawn for h.
+        cells.fill(0);
+        for (const c of strata) for (let h = 0; h < k; h++) cells[c * k + h] = (judgedIn[c]! * g[c * k + h]!) / sum[c]!;
+        const kk = kappaOfCells(cells, k).kappa;
+        if (!Number.isNaN(kk)) drawnKappas.push(kk);
+      }
+      if (estimateDraws) {
+        for (let h = 0; h < k; h++) {
+          let e = 0;
+          for (const c of strata) e += counts[c * k + h]! + ((judgedIn[c]! - nJudge[c]!) * g[c * k + h]!) / sum[c]!;
+          estimateDraws[h]![it] = e;
+        }
+      }
+      it++;
+    });
+  }
+
   let ci: AgreementReport["kappaCI"];
   if (n > 0 && !Number.isNaN(kappa)) {
-    if (pairs.every((p) => p.judge === p.human)) {
+    if (allAgree) {
       // No disagreement: every resample is κ = 1, a CI of no width. Bound it by the exact
       // (Clopper-Pearson) lower limit on agreement with no misses, (α/2)^(1/n), as calibrate does.
       ci = { lo: Math.max(-1, ((alpha / 2) ** (1 / n) - pe) / (1 - pe)), hi: 1, level: 1 - alpha, iters: 0 };
     } else {
-      // A stratified sample: a draw per judge category from its posterior. A simple random one:
-      // the percentile bootstrap over all items, which has width whenever some items agree and
-      // some do not.
-      const rand = mulberry32(o.seed ?? 0x5eed);
+      // A stratified sample: a draw per judge category from its posterior (splitDraws). A simple
+      // random one: the percentile bootstrap over all items, which has width whenever some items
+      // agree and some do not.
       let samples: number[];
-      if (weighted) samples = stratifiedKappaDraws(js, hs, Float64Array.from(cats, (c) => population.get(c) ?? 0), k, iters, rand);
+      if (weighted) samples = drawnKappas;
       else {
+        const rand = mulberry32(o.seed ?? 0x5eed);
         const pick = new Int32Array(n);
         samples = [];
         for (let it = 0; it < iters; it++) {
@@ -506,8 +552,20 @@ function compare(judgeBy: ReadonlyMap<string, Score>, humanScores: readonly Scor
       for (let j = 0; j < k; j++) col += cell[j]![ci2]!;
       row.recall = cell[ci2]![ci2]! / col;
     }
+    if (n > 0) {
+      const point = estimate[ci2]!;
+      row.estimate = point;
+      // As the κ CI does, the interval holds the point: with every check of a category agreeing,
+      // each draw puts a little of it elsewhere, so all of them fall short of the point.
+      const draws = estimateDraws && Array.from(estimateDraws[ci2]!).sort((a, b) => a - b);
+      row.estimateCI = draws
+        ? { lo: Math.min(point, quantileSorted(draws, alpha / 2)), hi: Math.max(point, quantileSorted(draws, 1 - alpha / 2)), level: 1 - alpha, iters }
+        : { lo: point, hi: point, level: 1 - alpha, iters: 0 };
+    }
     return row;
   });
+  // Judged items in judge categories with no check: no split to estimate them from.
+  const unchecked = n > 0 ? cats.reduce((sum, _, c) => sum + (nJudge[c] ? 0 : judgedIn[c]!), 0) : 0;
 
   const confusionMap = new Map<string, ConfusionPair>();
   for (const p of pairs) {
@@ -582,6 +640,7 @@ function compare(judgeBy: ReadonlyMap<string, Score>, humanScores: readonly Scor
   r.confusions = confusions;
   if (outside.length) r.outside = outside;
   if (abstained) r.abstained = abstained;
+  if (unchecked) r.unchecked = unchecked;
   if (Object.keys(ex).length) r.excluded = ex;
   if (confused) r.confused = confused;
   if (offConfig) r.offConfig = offConfig;

@@ -58,6 +58,7 @@ grouped by area, with links to the docs for the details.
 - **Scores.** `score recode <name> --map old=new` moves labels between categories in place. `score config` points to it when you merge categories. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#merging-categories-with-recode))
 - **Query.** A new `exp_runs` view has one row per experiment run, with its pass, error, cost, labels and grades and the session and event its case came from, so `coding.sh sql` can compare runs by failure category without unpacking JSON. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#exp_runs))
 - **Evals.** `judge label --examples N` shows the model N items people already labelled, with their comments, picked evenly across categories, and leaves those items out of the run so `judge agreement` never scores the judge on its own examples. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#showing-the-model-your-own-labels))
+- **Evals.** `judge agreement` estimates how many of the judged items a person would put in each category, from the checks, with a 95% CI beside the judge's own count, so a judge that is not trusted still gives counts to use. `--json` has them as `estimate` and `estimateCI`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 
 ### Changed
 
