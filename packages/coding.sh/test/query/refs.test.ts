@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { MAX_REF_DEPTH, MAX_SQL_REF_ROWS, resolveWhereRefs, type RefSource } from "../../src/query/refs.ts";
-import { parseWhere, printWhere, QueryError, QueryUnsupported, timeBounds, type Node, type Query } from "../../src/query/where.ts";
+import { parseWhere, printWhere, QueryError, QueryUnsupported, timeBounds, turnPicks, type Node, type Query } from "../../src/query/where.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { session, T0 } from "./_seed.ts";
@@ -146,11 +146,16 @@ describe("resolveWhereRefs: sql:<name>", () => {
       "no-id": "SELECT id, agent FROM sessions",
       many: `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ${MAX_SQL_REF_ROWS + 1}) SELECT x AS session_id FROM n`,
       broken: "SELECT session_id FROM no_such_table",
+      // Turns too: duplicates, a NULL and an empty string, the column name in another case.
+      turns: "SELECT 'a' AS session_id, 'p1' AS Prompt_Event_ID UNION ALL SELECT 'a', 'p1' UNION ALL SELECT 'a', NULL UNION ALL SELECT 'b', '' UNION ALL SELECT 'b', 'p2'",
+      "more-turns": "SELECT 'a' AS session_id, 'p2' AS prompt_event_id UNION ALL SELECT 'c', 'p3'",
+      "turns-only": "SELECT 'p1' AS prompt_event_id",
+      "null-turns": "SELECT 'a' AS session_id, NULL AS prompt_event_id",
       // Not something sql --save keeps, but a store written another way may hold it.
       writes: "DELETE FROM sessions",
     };
     for (const [name, sql] of Object.entries(queries)) await s.putSavedQuery({ name, sql, createdAt: 1, updatedAt: 1 });
-    const views: Record<string, string> = { "codex-or-b": "sql:codex OR id:b", "holds-nope": "sql:nope", la: "sql:codex view:lb", lb: "agent:codex view:la" };
+    const views: Record<string, string> = { "codex-or-b": "sql:codex OR id:b", "holds-nope": "sql:nope", la: "sql:codex view:lb", lb: "agent:codex view:la", picks: "agent:claude-code sql:turns", "turns-or-b": "sql:turns OR id:b" };
     for (const [name, where] of Object.entries(views)) await s.putView({ name, where, createdAt: 1, updatedAt: 1 });
     counted = {
       kind: s.kind,
@@ -184,6 +189,33 @@ describe("resolveWhereRefs: sql:<name>", () => {
     assert.equal(await printed(s, "-sql:codex OR tool:Bash"), "-sql:codex OR tool:Bash");
     // A query that returns no rows matches no session.
     assert.deepEqual(ids((await resolve(s, "sql:none")).root).ids, []);
+    // No prompt_event_id column, no turns field.
+    assert.equal("turns" in ids((await resolve(s, "sql:codex")).root), false);
+  });
+
+  test("a prompt_event_id column gives the turns too, each once and no NULL", async () => {
+    const t = ids((await resolve(s, "sql:turns")).root);
+    assert.deepEqual([[...t.ids].sort(), [...t.turns!].sort()], [["a", "b"], ["p1", "p2"]]);
+    // A column of NULLs is still the column: it picks no turn.
+    assert.deepEqual(ids((await resolve(s, "sql:null-turns")).root).turns, []);
+  });
+
+  test("turnPicks: the turns of the top-level sql: terms, through AND groups, intersected; under - or OR it picks none", async () => {
+    const picks = async (q: string) => {
+      const r = turnPicks((await resolve(s, q)).root);
+      return r && { ids: [...r.ids].sort(), from: r.from };
+    };
+    assert.deepEqual(await picks("sql:turns"), { ids: ["p1", "p2"], from: ["sql:turns"] });
+    assert.deepEqual(await picks("(sql:turns)"), { ids: ["p1", "p2"], from: ["sql:turns"] });
+    assert.deepEqual(await picks("agent:x sql:turns sql:codex"), { ids: ["p1", "p2"], from: ["sql:turns"] });
+    // A top-level view joins the AND, so the sql: in it picks too.
+    assert.deepEqual(await picks("view:picks"), { ids: ["p1", "p2"], from: ["sql:turns"] });
+    // Several intersect, and each names itself once.
+    assert.deepEqual(await picks("sql:turns sql:more-turns sql:turns"), { ids: ["p2"], from: ["sql:turns", "sql:more-turns"] });
+    // An AND group inside the AND is the same AND.
+    assert.deepEqual(await picks("agent:x (sql:turns id:a)"), { ids: ["p1", "p2"], from: ["sql:turns"] });
+    for (const q of ["-sql:turns", "sql:turns OR id:b", "view:turns-or-b", "agent:x (sql:turns OR id:a)", "sql:codex", "agent:x"]) assert.equal(await picks(q), undefined, q);
+    assert.equal(turnPicks(undefined), undefined);
   });
 
   test("a view may hold sql:, the same sql: twice runs once, and a loop through it is still refused", async () => {
@@ -215,11 +247,13 @@ describe("resolveWhereRefs: sql:<name>", () => {
         assert.ok(e.next.some((n) => next.test(n)), `${q}: ${e.next.join("; ")}`);
         return true;
       });
-    await refused("agent:x sql:nope", "unknown_query", 8, /^no saved query named "nope"\. Saved queries: broken, by-agent, codex, dupes, many, no-id, none, writes\.$/, /^coding\.sh sql --saved/);
+    await refused("agent:x sql:nope", "unknown_query", 8, /^no saved query named "nope"\. Saved queries: broken, by-agent, codex, dupes, many, more-turns, no-id, none, null-turns, turns, turns-only, writes\.$/, /^coding\.sh sql --saved/);
     // Inside a view, the error points at the view.
     await refused("tool:Bash view:holds-nope", "unknown_query", 10, /"nope"/, /^coding\.sh sql --saved/);
     await refused("sql:by-agent", "query_params", 0, /^sql:by-agent takes parameters \(:agent\), and a --where can't give them values$/, /coding\.sh sql --save/);
     await refused("sql:no-id", "no_session_id", 0, /^sql:no-id returns no session_id column; its columns are id, agent$/, /AS session_id/);
+    // Turns alone are not enough: the next step says to return session_id beside them.
+    await refused("sql:turns-only", "no_session_id", 0, /^sql:turns-only returns no session_id column; its columns are prompt_event_id$/, /return session_id beside prompt_event_id/);
     await refused("sql:many", "too_many_rows", 0, /^sql:many returns more than 50,000 rows/, /narrow the query/);
     await refused("sql:broken", "sql_error", 0, /^sql:broken: SQLite: .*no_such_table/, /coding\.sh sql --run broken/);
     await refused("sql:writes", "read_only", 0, /^sql:writes is not one read-only query/, /coding\.sh sql --save writes/);

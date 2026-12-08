@@ -631,6 +631,16 @@ coding.sh sessions --where '-sql:slow-tool-loops agent:codex'
 - Budgets, alerts, monitors and invariants keep their query, and refuse `sql:` with reason
   `ref_not_allowed`.
 
+A query that returns `prompt_event_id` beside `session_id` picks turns too. With `--grain turn`,
+`judge label`, `judge extract`, `judge discover`, `review create` and `dataset add` keep only its
+turns when `sql:<name>` stands alone or in the top-level AND, parentheses around AND terms
+included; under `-` or `OR` it filters sessions.
+
+```sh
+coding.sh sql --save failing-turns "select session_id, prompt_event_id from turns where tool_errors > 0"
+coding.sh judge label failure-mode --grain turn --where 'sql:failing-turns' --categories setup,logic,flaky
+```
+
 A saved query that can't give session ids exits 2 and points at `sql:<name>`:
 
 | Reason | Means |

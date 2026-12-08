@@ -10,7 +10,7 @@ import type { IndexStore, ReviewItem, ReviewQueue, Score, ScoreConfig, SessionFi
 import { matchesSession } from "../query/match.ts";
 import { resolveWhereRefs } from "../query/refs.ts";
 import { findSessions } from "../query/run.ts";
-import { parseWhere, scopesSubagents, scoreNames, splitTurnTerms, type Node } from "../query/where.ts";
+import { parseWhere, scopesSubagents, scoreNames, splitTurnTerms, turnPicks, type Node } from "../query/where.ts";
 import type { Session } from "../schema/index.ts";
 import { listScoreConfigs, listScores, parseScore } from "./scores.ts";
 
@@ -85,7 +85,8 @@ export interface CreateQueueOptions {
   assign?: string;
   /**
    * "turn": an item is one turn that opens with a prompt, scored on that prompt event. The query's
-   * score.<name> terms are checked against each turn's own labels (splitTurnTerms). Default: "session".
+   * score.<name> terms are checked against each turn's own labels (splitTurnTerms), and a top-level
+   * sql:<name> that returns prompt_event_id keeps only its turns (turnPicks). Default: "session".
    */
   grain?: "session" | "turn";
   /** With grain "turn": each turn of these sessions that opens with a prompt (the turns view; judge-label.ts turnRefs). */
@@ -148,7 +149,9 @@ export async function createQueue(index: IndexStore, o: CreateQueueOptions): Pro
   if (q.limit !== undefined) findOpts.limit = q.limit;
   const found = (await findSessions(index, split ? { ...q, root: split.session } : q, findOpts)).sessions.filter((s) => !isEmptySession(s));
   if (!found.length) throw new ReviewError("no_match", `No sessions match ${JSON.stringify(where)}: there is nothing to review`);
-  const units: Unit[] = turnGrain ? await turnUnits(index, found, await o.turns!(found), split?.turn, where) : found.map((s) => ({ target: "session", targetId: s.id, sessionId: s.id }));
+  let units: Unit[] = turnGrain ? await turnUnits(index, found, await o.turns!(found), split?.turn, where) : found.map((s) => ({ target: "session", targetId: s.id, sessionId: s.id }));
+  const picks = turnGrain ? turnPicks(q.root) : undefined;
+  if (picks) units = pickedUnits(units, picks, where);
   const random = o.random ?? Math.random;
   let strata: Strata | undefined;
   let picked: Unit[];
@@ -195,6 +198,13 @@ async function turnUnits(index: IndexStore, sessions: readonly Session[], turns:
     if (!kept.length) throw new ReviewError("no_match", `None of the ${turns.length} turns of the sessions ${JSON.stringify(where)} matches has the labels it asks for: there is nothing to review`);
   }
   return kept.map((t) => ({ target: "event", targetId: t.promptId, sessionId: t.sessionId }));
+}
+
+/** The turns of `units` a top-level sql:<name> picks (turnPicks). A no_match ReviewError when none is left. */
+function pickedUnits(units: readonly Unit[], picks: { ids: ReadonlySet<string>; from: readonly string[] }, where: string): Unit[] {
+  const kept = units.filter((u) => picks.ids.has(u.targetId));
+  if (!kept.length) throw new ReviewError("no_match", `None of the ${units.length} ${units.length === 1 ? "turn" : "turns"} of the sessions ${JSON.stringify(where)} matches is in the prompt_event_id column of ${picks.from.join(" and ")}: there is nothing to review`);
+  return kept;
 }
 
 /** A stratified queue's sessions or turns by the judge's label: how many matched and how many were picked. */

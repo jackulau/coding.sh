@@ -89,6 +89,11 @@ export interface Ids {
   t: "ids";
   /** Each once, no empty string. */
   ids: readonly string[];
+  /**
+   * The turns' prompt events (`turns.prompt_event_id`) the query returns too, each once, no empty
+   * string; absent when it has no such column. Only `--grain turn` reads them (turnPicks).
+   */
+  turns?: readonly string[];
   /** The ref it came from (`sql:<name>`), which is how it prints. */
   from: string;
   /** Where that ref (or the view that holds it) is in the caller's text. */
@@ -1500,6 +1505,26 @@ export function splitTurnTerms(root: Node | undefined): { session?: Node; turn?:
   if (s) out.session = s;
   if (t) out.turn = t;
   return out;
+}
+
+/**
+ * The turns a command that keeps single turns (`--grain turn`) narrows to: the prompt event ids
+ * from the top-level `sql:<name>` terms (alone, or terms of the top-level AND, through any AND
+ * group in it: `a (sql:x b)` is `a sql:x b`) whose saved query returns a prompt_event_id column,
+ * intersected when there are several. `from` names those terms, each once. Undefined when there is
+ * none; a `sql:` term under `-` or `OR` stays a session filter.
+ */
+export function turnPicks(root: Node | undefined): { ids: ReadonlySet<string>; from: readonly string[] } | undefined {
+  let ids: Set<string> | undefined;
+  const from: string[] = [];
+  const terms = (n: Node): Node[] => (n.t === "and" ? n.items.flatMap(terms) : [n]);
+  for (const term of root ? terms(root) : []) {
+    if (term.t !== "ids" || !term.turns) continue;
+    const prev = ids;
+    ids = new Set(prev ? term.turns.filter((x) => prev.has(x)) : term.turns);
+    if (!from.includes(term.from)) from.push(term.from);
+  }
+  return ids && { ids, from };
 }
 
 /**

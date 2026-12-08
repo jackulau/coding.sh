@@ -54,6 +54,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `review create --grain turn` queues single turns, stratified by a turn label, and stores each label on the turn's prompt event. `judge agreement --grain turn` and `judge discover --notes --grain turn` suggest it as the next step. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 - **Query.** `view:<name>` in any `--where` uses a saved view, joined with other terms. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#viewname-in-a-query))
 - **Query.** `sql:<name>` in any `--where` matches the sessions a saved SQL query returns in its `session_id` column. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#sqlname-in-a-query))
+- **Query.** A saved query that returns `prompt_event_id` picks turns for `--grain turn` in judge label, judge extract, judge discover, review create and dataset add. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#sqlname-in-a-query))
 - **Scores.** `score recode <name> --map old=new` moves labels between categories in place. `score config` points to it when you merge categories. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#merging-categories-with-recode))
 
 ### Changed
