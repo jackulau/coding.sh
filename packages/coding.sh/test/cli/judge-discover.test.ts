@@ -21,7 +21,7 @@ import { runSql } from "../../src/query/sql.ts";
 import * as scoreCmd from "../../src/scores/cli.ts";
 import { addScore } from "../../src/scores/scores.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
-import { mkSession, runCmd, sandbox, type Ran, type Sandbox } from "./_cmd.ts";
+import { mkSession, runCmd, sandbox, shellWords, type Ran, type Sandbox } from "./_cmd.ts";
 
 const T0 = Date.parse("2026-11-01T10:00:00Z");
 
@@ -77,6 +77,15 @@ type Flags = Record<string, string | number | boolean | string[]>;
 function run(sb: Sandbox, provider: ChatProvider | undefined, flags: Flags, opts: { name?: string; json?: boolean } = {}) {
   const deps = provider ? { provider } : {};
   return runCmd({ run: (c) => discover(c, deps) }, sb, { action: "discover", positionals: [opts.name ?? "failure"], flags: { where: "agent:claude-code", ...flags }, json: opts.json ?? true });
+}
+
+/** Runs a printed judge discover command as printed, its words parsed as the CLI parses them, with `provider`. */
+async function runAs(cmd: string, provider: ChatProvider): Promise<Ran> {
+  const [, , action, ...args] = shellWords(cmd);
+  const { flags, positionals } = parseArgs(args, findCommand("judge")!.actions!.find((a) => a.name === action)!.flags!);
+  const r = await runCmd({ run: (c) => discover(c, { provider }) }, sb, { action, positionals, flags, json: true });
+  assert.equal(r.error, undefined, `${cmd}\n${String(r.error)}`);
+  return r;
 }
 
 async function sql(sb: Sandbox, query: string): Promise<unknown[][]> {
@@ -269,13 +278,65 @@ describe("judge discover", () => {
     const r2 = await run(sb, none, { "max-usd": 0.000001 }, { json: false, name: "uncached" });
     assert.equal(r2.code, 1);
     assert.equal(none.reqs.length, 0);
-    assert.match(r2.stderr, /Stopped at --max-usd \$0\.0000: the next note and the grouping call would pass it, so 3 sessions were left out\./);
+    assert.match(r2.stderr, /Stopped at --max-usd \$0\.0000: the next note and the grouping call would pass it, so 3 sessions were left out \(about \$0\.\d{4} more\)\. Notes already written are cached\./);
     assert.doesNotMatch(r2.stdout, /judge label/);
+  });
+
+  test("a run --max-usd stopped prints the command that finishes it, which runs as printed and pays for no note twice", async () => {
+    await seed(sb, [oneTurn("s1", "task one"), oneTurn("s2", "task two"), oneTurn("s3", "task six")]);
+    sb.env.SHELL = "/bin/sh";
+    const argv = ["judge", "discover", "failure", "--where", "agent:claude-code", "--max-usd", "10"];
+    // Each reply reports a million input tokens: $3 at the fallback rates for an unpriced model.
+    const usage = { inputTokens: 1_000_000, outputTokens: 0 };
+    const model = fake({ usage });
+    const r = await runCmd({ run: (c) => discover(c, { provider: model }) }, sb, { action: "discover", positionals: ["failure"], flags: { where: "agent:claude-code", "max-usd": 10 }, json: true, argv });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 1);
+    const { rest } = r.json;
+    assert.ok(rest.items >= 1, `left ${rest.items}`);
+    assert.equal(rest.items, r.json.left);
+    // Each note left out, about $3 after the first reply, and a grouping call over every note.
+    assert.ok(rest.estimatedUsd > 3 * rest.items, `estimated ${rest.estimatedUsd}`);
+    assert.equal(rest.maxUsd, Math.ceil((10 + rest.estimatedUsd) * 100) / 100);
+    assert.equal(rest.command, cliCommand(sb.env, [...argv.slice(0, -2), "--max-usd", rest.maxUsd.toFixed(2)]));
+    assert.equal(r.json.next[0], rest.command);
+
+    // The command as printed: the notes written are cached, so only the rest and the grouping are asked.
+    const again = fake({ usage });
+    const done = await runAs(rest.command, again);
+    assert.equal(done.code, 0);
+    assert.equal(done.json.left, 0);
+    assert.equal(done.json.rest, undefined);
+    assert.equal(again.reqs.filter((q) => !isGroup(q)).length, rest.items);
+    assert.ok(isGroup(again.reqs.at(-1)!), "the grouping call was made");
+    assert.equal(done.json.categories[0].count, 3);
+  });
+
+  test("run in-process with no command line, the finishing command keeps --sample and --seed, and the text says what the rest costs", async () => {
+    await seed(sb, [oneTurn("s1", "task one"), oneTurn("s2", "task two"), oneTurn("s3", "task six"), oneTurn("s4", "task ten")]);
+    const flags = { "max-usd": 0.000001, sample: 3, seed: 2 };
+    const model = fake();
+    const r = await run(sb, model, flags);
+    assert.equal(r.code, 1);
+    assert.equal(model.reqs.length, 0);
+    const { rest } = r.json;
+    assert.equal(rest.items, 3);
+    assert.ok(rest.estimatedUsd > 0, `estimated ${rest.estimatedUsd}`);
+    assert.equal(rest.maxUsd, Math.ceil((0.000001 + rest.estimatedUsd) * 100) / 100);
+    assert.equal(rest.command, cliCommand(sb.env, ["judge", "discover", "failure", "--where", "agent:claude-code", "--sample", "3", "--seed", "2", "--max-usd", rest.maxUsd.toFixed(2)]));
+    assert.equal(r.json.next[0], rest.command);
+
+    const text = await run(sb, model, flags, { json: false });
+    assert.equal(text.code, 1);
+    assert.match(text.stderr, /Stopped at --max-usd \$0\.0000: the next note and the grouping call would pass it, so 3 sessions were left out \(about \$0\.\d{4} more\)\. Notes already written are cached\./);
+    assert.ok(text.stderr.includes(`Finish the run:\n    ${rest.command}\n`), text.stderr);
+    assert.doesNotMatch(text.stderr, /Raise --max-usd/);
   });
 
   test("Ctrl-C during a note or the grouping stops the run and says how to finish", async () => {
     await seed(sb, [oneTurn("s1", "task one"), oneTurn("s2", "task two")]);
     // Ctrl-C lands while the call `at` (0-based) is in flight, which rejects as fetch does.
+    const argv = (name: string) => ["judge", "discover", name, "--where", "agent:claude-code", "--max-usd", "1"];
     const interrupted = async (at: number, name: string) => {
       const ctl = new AbortController();
       const model = fake();
@@ -285,7 +346,8 @@ describe("judge discover", () => {
         ctl.abort();
         throw new DOMException("This operation was aborted", "AbortError");
       };
-      return runCmd({ run: (c) => discover(c, { provider: model }) }, sb, { action: "discover", positionals: [name], flags: { where: "agent:claude-code", "max-usd": 1 }, json: true, signal: ctl.signal });
+      // The run during the note has a command line; the other is in-process, its command built from the flags.
+      return runCmd({ run: (c) => discover(c, { provider: model }) }, sb, { action: "discover", positionals: [name], flags: { where: "agent:claude-code", "max-usd": 1 }, json: true, signal: ctl.signal, argv: at === 1 ? argv(name) : undefined });
     };
     for (const [at, name, notes] of [[1, "during-note", "1 note"], [2, "during-group", "2 notes"]] as const) {
       const r = await interrupted(at, name);
@@ -293,7 +355,8 @@ describe("judge discover", () => {
       assert.equal(r.error.exitCode, 130);
       assert.equal(r.error.message, `Canceled after ${notes}; notes already written are cached`);
       // main() prints the error of an interrupted command only when it names a next step.
-      assert.match(r.error.next.join("\n"), /again/);
+      assert.match(r.error.next[0], /again/);
+      assert.equal(r.error.next[1], cliCommand(sb.env, argv(name)));
     }
   });
 
@@ -557,6 +620,36 @@ describe("judge discover --notes", () => {
     for (const e of all.examples) assert.ok(["s1", "s2", "s3", "s4", "s5"].includes(e.sessionId), e.sessionId);
     // The judge label command covers every match, not only the noted sessions.
     assert.ok(r.json.next.some((x: string) => /judge label failure --where .?agent:claude-code.? --categories .?all,other.? --max-usd/.test(x)), r.json.next.join("\n"));
+  });
+
+  test("a run --max-usd stopped before the grouping call prints the command that makes it", async () => {
+    await seedNotes(sb);
+    sb.env.SHELL = "/bin/sh";
+    const model = fake();
+    const r = await run(sb, model, { notes: "note", "max-usd": 0.000001 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 1);
+    assert.equal(model.reqs.length, 0);
+    assert.equal(r.json.left, 0);
+    const { rest } = r.json;
+    // No note is left out: what is left is the grouping call, at its estimate.
+    assert.equal(rest.items, 0);
+    assert.ok(rest.estimatedUsd > 0, `estimated ${rest.estimatedUsd}`);
+    assert.equal(rest.maxUsd, Math.ceil((0.000001 + rest.estimatedUsd) * 100) / 100);
+    assert.equal(rest.command, cliCommand(sb.env, ["judge", "discover", "failure", "--where", "agent:claude-code", "--notes", "note", "--max-usd", rest.maxUsd.toFixed(2)]));
+    assert.equal(r.json.next[0], rest.command);
+
+    const text = await run(sb, model, { notes: "note", "max-usd": 0.000001 }, { json: false });
+    assert.equal(text.code, 1);
+    assert.match(text.stderr, /Stopped at --max-usd \$0\.0000: the grouping call would pass it \(about \$0\.\d{4} more\)\./);
+    assert.doesNotMatch(text.stderr, /left out|are cached/);
+    assert.ok(text.stderr.includes(`Finish the run:\n    ${rest.command}\n`), text.stderr);
+
+    const done = await runAs(rest.command, model);
+    assert.equal(done.code, 0);
+    assert.equal(done.json.rest, undefined);
+    assert.equal(model.reqs.length, 1);
+    assert.equal(done.json.categories[0].count, 5);
   });
 
   test("with the mock: identical notes form a category, and the text names the notes and the sessions", async () => {

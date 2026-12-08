@@ -28,7 +28,9 @@
 //
 // Spend: as judge label (judge-label.ts), whose flags, provider choice and items
 // this command shares. While the notes are written, the grouping call's estimate
-// is held back from --max-usd, so the run does not write notes it can't group.
+// is held back from --max-usd, so the run does not write notes it can't group. A
+// run the cap stops prints the command that finishes it, with the cap raised by
+// what the notes left out and the grouping call should cost.
 import { createRedactor, type Redactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
 import { shortener } from "../../core/session-ref.ts";
@@ -61,7 +63,7 @@ import { labelCategories } from "../../scores/cli.ts";
 import { hasScores, listScoreConfigs, listScores, MAX_CATEGORIES, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, readIngest, str, withContext } from "../common.ts";
-import { cliCommand } from "../next-steps.ts";
+import { cliCommand, rerunWith } from "../next-steps.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { findItems, itemOf, pickProvider, readItemsPlan, type ItemRef, type ItemsPlan, type LabelDeps } from "./judge-label.ts";
@@ -237,6 +239,26 @@ async function notesQueue(index: IndexStore, name: string): Promise<string> {
   return queue;
 }
 
+/**
+ * This judge discover command's arguments, from its flags: the same sample (--sample and --seed),
+ * noted and grouped the same way. A rerun run in-process, with no command line, is built from them.
+ */
+function discoverArgs(c: CommandContext, plan: ItemsPlan, notes: string | undefined, maxCategories: number): string[] {
+  const args = ["judge", "discover", plan.name, "--where", plan.where];
+  if (plan.grain === "turn") args.push("--grain", "turn");
+  if (plan.sample !== undefined) args.push("--sample", String(plan.sample));
+  if (plan.seed !== 0) args.push("--seed", String(plan.seed));
+  if (c.flags["max-categories"] !== undefined) args.push("--max-categories", String(maxCategories));
+  if (plan.prompt) args.push("--prompt", plan.prompt);
+  if (notes !== undefined) args.push("--notes", notes);
+  for (const flag of ["provider", "model"]) {
+    const v = str(c.flags[flag]);
+    if (v !== undefined) args.push(`--${flag}`, v);
+  }
+  args.push("--max-usd", String(plan.maxUsd));
+  return args;
+}
+
 /** The error when the matched items carry no notes: it names the step that writes them. */
 async function noNotes(c: CommandContext, index: IndexStore, plan: ItemsPlan, notes: string, matched: number, elsewhere: number): Promise<CliError> {
   const what = plan.grain === "session" ? "session" : "turn";
@@ -318,7 +340,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
       new CliError(notesFrom !== undefined ? "Canceled during the grouping call" : `Canceled after ${plural(entries.length, "note")}; notes already written are cached`, {
         reason: "canceled",
         exitCode: 130,
-        next: [`Run the same command again to finish${cachedNotes}`],
+        next: [`Run the same command again to finish${cachedNotes}:`, cliCommand(env, c.argv ?? discoverArgs(c, plan, notesFrom, maxCategories))],
       });
     const call = async (req: ChatRequest, failed: string): Promise<ChatResponse> => {
       if (c.signal) req.signal = c.signal;
@@ -335,6 +357,8 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     let called = 0;
     let estimated = 0;
     let left = 0;
+    // What the notes left out would cost, as estimated when they didn't fit.
+    let leftUsd = 0;
     let stopped = false;
     /** With --notes: every note found on the matched items, before --sample. */
     let notesFound = 0;
@@ -375,6 +399,7 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         } else if (stopped || spent + noteCost(user) + reserve() > plan.maxUsd!) {
           stopped = true;
           left++;
+          leftUsd += noteCost(user);
           continue;
         } else {
           const res = await call({ system: NOTE_SYSTEM, user, jsonSchema: NOTE_SCHEMA }, `the note model failed after ${plural(entries.length, "note")}`);
@@ -438,12 +463,17 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
 
     let groups: ParsedGroups | undefined;
     let groupStopped = false;
+    /** The grouping call's estimate, when --max-usd held it back. */
+    let groupLeftUsd = 0;
     if (groupUser !== undefined && groupHash !== undefined) {
       const hit = cache ? await cache.get(groupVersion, groupHash) : undefined;
       groups = hit ? parseGroups(hit.raw, written.length, maxCategories) : undefined;
+      const groupUsd = est.cost(GROUP_SYSTEM.length + groupUser.length, groupReplyTokens(written.length));
       if (groups) cached++;
-      else if (spent + est.cost(GROUP_SYSTEM.length + groupUser.length, groupReplyTokens(written.length)) > plan.maxUsd!) groupStopped = stopped = true;
-      else {
+      else if (spent + groupUsd > plan.maxUsd!) {
+        groupStopped = stopped = true;
+        groupLeftUsd = groupUsd;
+      } else {
         const res = await call({ system: GROUP_SYSTEM, user: groupUser, jsonSchema: GROUP_SCHEMA }, `the grouping call failed after ${plural(written.length, "note")}`);
         called++;
         groups = parseGroups(res.text, written.length, maxCategories);
@@ -455,6 +485,16 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         }
         if (cache) await cache.set(groupVersion, groupHash, { score: 1, pass: true, confidence: 0, model: res.model || base.model, raw: res.text, ts: now() });
       }
+    }
+    // A run --max-usd stopped: the command that finishes it, the user's own with the cap raised by what
+    // the rest should cost. With notes left out, that is those notes and a grouping call over every note,
+    // estimated at its longest as the notes hold it back (a grouping call this run made grouped fewer, so
+    // the rerun makes another); else the grouping call held back. Notes already written are cached.
+    let rest: { items: number; estimatedUsd: number; maxUsd: number; command: string } | undefined;
+    if (stopped) {
+      const estimatedUsd = left ? leftUsd + reserve() : groupLeftUsd;
+      const cap = Math.ceil((plan.maxUsd! + estimatedUsd) * 100) / 100;
+      rest = { items: left, estimatedUsd, maxUsd: cap, command: rerunWith(c, discoverArgs(c, plan, notesFrom, maxCategories), "max-usd", cap.toFixed(2)) };
     }
 
     const categories: DiscoveredCategory[] = [];
@@ -611,9 +651,10 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         maxUsd: plan.maxUsd,
         stopped,
         left,
+        rest,
         overCap: groups?.overCap ?? 0,
         categories,
-        next,
+        next: rest ? [rest.command, ...next] : next,
       };
       // The steps hold the review queue of the noted items only when a label way is printed.
       if (queue && next.length) data.noted = queue.noted;
@@ -646,17 +687,17 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         out.print(`  ${read.examples[0]!.command}`);
       }
     }
-    if (stopped) {
-      out.warn(
-        groupStopped
-          ? `Stopped at --max-usd ${usd(plan.maxUsd)}: the grouping call would pass it. ${notesFrom !== undefined ? "Raise" : "The notes are cached; raise"} --max-usd and run again.`
-          : `Stopped at --max-usd ${usd(plan.maxUsd)}: the next note and the grouping call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left out. Raise --max-usd and run again; notes already written are cached.`,
-      );
+    if (rest) {
+      const leftOut = `${plural(left, what)} ${left === 1 ? "was" : "were"} left out`;
+      const held = groupStopped ? `the grouping call would pass it${left ? `, and ${leftOut}` : ""}` : `the next note and the grouping call would pass it, so ${leftOut}`;
+      const cachedNote = notesFrom !== undefined ? "" : left ? " Notes already written are cached." : " The notes are cached.";
+      out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: ${held} (about ${usd(rest.estimatedUsd)} more).${cachedNote}`);
     }
     if (abstained) out.note(`${plural(abstained, what)} got no note: the model's reply had none, so ${abstained === 1 ? "it is" : "they are"} left out of the grouping.`);
     if (groups?.overCap) out.note(`The model proposed ${plural(groups.overCap, "category", "categories")} past --max-categories ${maxCategories}; their ${notesFrom !== undefined ? "note" : what}s count as ${OTHER}.`);
     if (groups && !names.length) out.warn(`The grouping found no category, so every note counts as ${OTHER}. ${notesFrom !== undefined ? "Write more notes" : "Try a larger --sample"} or a narrower --where.`);
     else if (!groups && !groupStopped && !stopped) out.warn(`No ${what} got a note, so there was nothing to group.`);
+    if (rest) out.next("Finish the run", rest.command);
     if (labelUsd !== undefined) {
       const all = matched === 1 ? `the ${what}` : `all ${plural(matched, what)}`;
       // A config that lacks abstained, the value an answer off the list gets, has it added first.
