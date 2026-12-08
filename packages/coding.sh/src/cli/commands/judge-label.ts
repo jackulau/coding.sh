@@ -64,6 +64,7 @@ import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
 import { resolveWhereRefs } from "../../query/refs.ts";
 import { parseWhere, scopesSubagents, scoreClauseText, turnPicks } from "../../query/where.ts";
+import { categoriesCommand } from "../../scores/cli.ts";
 import { addScore, hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
 import { wilson } from "../../stats/interval.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
@@ -469,7 +470,8 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           config.dataType !== "categorical"
             ? `The score config ${plan.name} is ${config.dataType}; labels are categorical`
             : `The score config ${plan.name} does not allow ${missing.map((x) => JSON.stringify(x)).join(", ")}; its categories are ${config.categories?.join(", ")}`,
-          { reason: "invalid_value", next: ["Store the labels under another name, or change the config to allow them:", cliCommand(env, ["score", "config", plan.name, "--type", "categorical", "--categories", [...plan.categories, ABSTAINED].join(",")])], exitCode: 2 },
+          // The config's categories stay, so no label in one is left out.
+          { reason: "invalid_value", next: ["Store the labels under another name, or change the config to allow them:", categoriesCommand(env, config, [...new Set([...(config.categories ?? []), ...plan.categories, ABSTAINED])])], exitCode: 2 },
         );
       }
     }

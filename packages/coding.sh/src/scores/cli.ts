@@ -189,6 +189,14 @@ async function config(c: CommandContext, ctx: Context): Promise<number> {
   return 0;
 }
 
+/** The score config command that makes `config` categorical with `categories`, keeping its id and description. */
+export function categoriesCommand(env: NodeJS.ProcessEnv, config: ScoreConfig, categories: readonly string[]): string {
+  const args = ["score", "config", config.name, "--type", "categorical", "--categories", categories.join(",")];
+  if (config.description !== undefined) args.push("--description", config.description);
+  if (config.id !== config.name) args.push("--id", config.id);
+  return cliCommand(env, args);
+}
+
 /**
  * Labels left in categories the new config dropped: how many in each, and the next step. When the
  * config adds at most one category, the change reads as a merge or a rename, so it names the score
