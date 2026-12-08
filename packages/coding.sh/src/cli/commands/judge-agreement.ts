@@ -8,10 +8,12 @@
 //
 // With no labels from a person yet, it prints how to get some: a score config for the label,
 // a review queue of sessions stratified by the judge's label (review create --stratify), and
-// the review commands. judge label prints the same steps after a run. When the judge is trusted,
-// it prints how to use the labels in the comparison's scope: count each category, read the
-// largest, make it a dataset, for turn labels in categories A/B a harness edit on its turns (exp
-// ab --label), label the rest, and while the kappa CI is wide, check more by hand.
+// the review commands. With --where the queue picks only in it and the comparison keeps it; the
+// config takes every category the judge used in the store. judge label prints the same steps
+// after a run. When the judge is trusted, it prints how to use the labels in the comparison's
+// scope: count each category, read the largest, make it a dataset, for turn labels in categories
+// A/B a harness edit on its turns (exp ab --label), label the rest, and while the kappa CI is
+// wide, check more by hand.
 // The judge_agreement MCP tool (src/judge/mcp.ts) returns what --json prints, through
 // agreementResult and agreementJson.
 //
@@ -52,6 +54,8 @@ export interface CheckPlan {
   grain: Grain;
   /** The judge's categories. */
   categories: readonly string[];
+  /** The score config step's categories, when they are not `categories`: with a scope, every category the judge used in the store, since a config applies to it all. */
+  configCategories?: readonly string[];
   /** The comparison's --where, as given and parsed: the review queue picks only in it, and the comparison after reads it. */
   scope?: { where: string; query: Query };
   /** Whether a score config named `name` exists (a person's labels need one). */
@@ -74,7 +78,7 @@ export interface CheckPlan {
  */
 export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
   const out: string[] = [];
-  if (!p.config) out.push(cliCommand(env, ["score", "config", p.name, ...(p.boolean ? ["--type", "boolean"] : ["--type", "categorical", "--categories", [...p.categories, ABSTAINED].join(",")])]));
+  if (!p.config) out.push(cliCommand(env, ["score", "config", p.name, ...(p.boolean ? ["--type", "boolean"] : ["--type", "categorical", "--categories", [...(p.configCategories ?? p.categories), ABSTAINED].join(",")])]));
   const n = checkSampleSize(p.categories.length);
   const turn = p.grain === "turn" ? ["--grain", "turn"] : [];
   if (p.open !== undefined) {
@@ -94,7 +98,7 @@ export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
  * `terms` AND-joined to a scope as parsed (andQuery), the terms first: an OR or a negation in the
  * scope keeps its meaning, and its sort: and limit: stay.
  */
-function inScope(terms: string, scope: Query | undefined): string {
+export function inScope(terms: string, scope: Query | undefined): string {
   return printWhere(andQuery({ ...scope, root: parseWhere(terms).root! }, scope?.root));
 }
 
@@ -186,9 +190,14 @@ export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req:
   if (req.by) opts.by = req.by;
   if (config?.dataType === "categorical" && config.categories?.length) opts.categories = config.categories;
   const report = agreement(read.judge, read.human, opts);
-  const judgeCategories = report.categories.filter((x) => x.judged > 0).map((x) => x.category);
-  const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
+  const plan: CheckPlan = { name, grain, categories: judgedCategories(report), config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
   if (read.judge.length && read.judge.every((s) => s.dataType === "boolean")) plan.boolean = true;
+  else if (sessions && !plan.config) {
+    // A score config applies to the whole store, so its categories are every one the judge used, as the
+    // comparison without --where counts them, then any other the judge used in scope (from an older run).
+    const all = await listScores(index, { name, source: "judge", target: grain === "session" ? "session" : "event" });
+    plan.configCategories = [...new Set([...judgedCategories(agreement(all, [], { name, grain })), ...plan.categories])];
+  }
   const open = await openQueue(index, name, grain);
   if (open !== undefined) plan.open = open;
   const scope = where !== undefined ? parseWhere(where, { now }) : undefined;
@@ -213,6 +222,9 @@ export function agreementJson<R extends AgreementReport | NumberAgreementReport>
 }
 
 const scopeText = (where: string | undefined) => (where !== undefined ? ` in the sessions ${JSON.stringify(where)} matches` : "");
+
+/** The categories the judge put items in, most first: not abstained, and not the values only people gave. */
+const judgedCategories = (r: AgreementReport) => r.categories.filter((x) => x.judged > 0).map((x) => x.category);
 
 export async function agreementCmd(c: CommandContext): Promise<number> {
   const { out, env } = c;
@@ -316,10 +328,10 @@ const wideCI = (r: AgreementReport) => r.kappaCI !== undefined && r.kappaCI.lo <
 
 /**
  * What to do after the report: when κ is low, read the items behind the top confusion, then
- * sharpen or merge categories and label again; with too few, label more by hand, or, when a
- * person labelled every item the judge put in a category, label more with the judge first; when
- * trusted, use the labels (trustedSteps). Every step runs as printed: a step that can't is a label
- * without a command that says why.
+ * sharpen or merge categories and label again; with too few, label more by hand in scope, or,
+ * when a person labelled every item in scope the judge put in a category, label more with the
+ * judge first; when trusted, use the labels (trustedSteps). Every step runs as printed: a step
+ * that can't is a label without a command that says why.
  */
 function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, about: StepContext): NextStep[] {
   const steps: NextStep[] = [];
@@ -334,15 +346,16 @@ function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, 
       return steps;
     }
     const items = r.grain === "session" ? "sessions" : "turns";
+    const where = scopeText(about.where);
     const label =
       plan.open !== undefined
         ? `Label the rest of the ${plan.open} queue, then compare${r.n ? " again" : ""}:`
         : r.verdict === "undefined"
-          ? "Label items from more of the judge's categories, then compare again:"
+          ? `Label items from more of the judge's categories${where}, then compare again:`
           : r.n === 0
-            ? `Label a sample of ${items} by hand, the same number from each of the judge's categories, then compare:`
-            : `Label more ${items}, the same number from each category, then compare again:`;
-    steps.push({ label, commands: checkCommands(env, plan) });
+            ? `Label a sample of ${items} by hand${where}, the same number from each of the judge's categories, then compare:`
+            : `Label more ${items}${where}, the same number from each category, then compare again:`;
+    steps.push({ label, commands: checkCommands(env, withScope(plan, about)) });
   } else if (r.verdict === "trusted") steps.push(...trustedSteps(env, r, plan, about));
   return steps;
 }
@@ -453,19 +466,23 @@ function tightenStep(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan
     return { label: `${why}, and a person labelled every ${item} the judge put in a category${scopeText(about.where)}: ${then}.`, commands: [] };
   }
   const label = plan.open !== undefined ? `${why}: label the rest of the ${plan.open} queue, then compare again:` : `${why}: label more ${item}s by hand${scopeText(about.where)}, the same number from each category, then compare again:`;
-  const scope = about.where !== undefined && about.scope ? { where: about.where, query: about.scope } : undefined;
-  return { label, commands: checkCommands(env, scope ? { ...plan, scope } : plan) };
+  return { label, commands: checkCommands(env, withScope(plan, about)) };
+}
+
+/** The check plan with the comparison's scope, if it has one: its queue picks only in the scope, and its comparison keeps --where. */
+function withScope(plan: CheckPlan, about: StepContext): CheckPlan {
+  return about.where !== undefined && about.scope ? { ...plan, scope: { where: about.where, query: about.scope } } : plan;
 }
 
 /**
- * What is left to label, found with judge label's own item search (findItems): the items the
- * check's review queue picks from (uncheckedWhere, less those whose newest judge label is
- * abstained, which review create --stratify leaves out too), and when there are none, the items
- * in scope judge label would label next (judgeMoreWhere). Undefined when they can't be counted,
- * as at turn grain on a store without the turns view: the steps then stay as they were.
+ * What is left to label in scope, found with judge label's own item search (findItems): the items
+ * the check's review queue picks from (uncheckedWhere in the scope, less those whose newest judge
+ * label is abstained, which review create --stratify leaves out too), and when there are none, the
+ * items judge label would label next (judgeMoreWhere). Undefined when they can't be counted, as at
+ * turn grain on a store without the turns view: the steps then stay as they were.
  *
- * For a trusted judge (`trusted`) both count in scope: the items judge label would label next,
- * always, and the unchecked ones only with `check`, when a review step may follow.
+ * For a trusted judge (`trusted`) the items judge label would label next count always, and the
+ * unchecked ones only with `check`, when a review step may follow.
  */
 async function leftToLabel(ctx: Context, env: NodeJS.ProcessEnv, name: string, grain: Grain, scope: Query | undefined, now: number, trusted?: { check: boolean }): Promise<Left | undefined> {
   // judge-label.ts imports this file, so it loads here, and only when needed.
@@ -484,7 +501,7 @@ async function leftToLabel(ctx: Context, env: NodeJS.ProcessEnv, name: string, g
       if (trusted.check) left.unchecked = await checkable(await items(inScope(uncheckedWhere(name), scope)));
       return left;
     }
-    const unchecked = await checkable(await items(uncheckedWhere(name)));
+    const unchecked = await checkable(await items(inScope(uncheckedWhere(name), scope)));
     if (unchecked) return { unchecked };
     return { unchecked, unjudged: (await items(judgeMoreWhere(name, scope))).length };
   } catch (e) {
@@ -565,8 +582,8 @@ function categoriesText(r: AgreementReport, run: RunCategories): string {
 }
 
 /**
- * A person labelled every item the judge put in a category, so the check's review queue would
- * find none: label more items in scope with the judge first. The command has --dry-run, which
+ * A person labelled every item in scope the judge put in a category, so the check's review queue
+ * would find none: label more items in scope with the judge first. The command has --dry-run, which
  * shows the count and the cost; with --max-usd in its place judge label labels them and prints
  * the check's steps. When the judge labelled every item in scope too, nothing is left, and the
  * step says so without a command.
@@ -578,12 +595,13 @@ function judgeMoreStep(env: NodeJS.ProcessEnv, r: AgreementReport, about: StepCo
     return { label: `${done}, and the judge labelled every ${item}${scopeText(about.where)}: nothing is left to label. Capture more sessions${about.where !== undefined ? ", or widen --where" : ""}, then compare again.`, commands: [] };
   }
   const run = runCategories(env, r, about.config);
-  if (run.why) return { label: `${done}. Label more ${item}s with the judge first: ${run.why}.`, commands: [] };
+  const inWhere = `${done}${scopeText(about.where)}`;
+  if (run.why) return { label: `${inWhere}. Label more ${item}s with the judge first: ${run.why}.`, commands: [] };
   const args = ["judge", "label", r.name, "--where", judgeMoreWhere(r.name, about.scope), "--categories", run.categories.join(",")];
   if (r.grain === "turn") args.push("--grain", "turn");
   args.push("--dry-run");
   return {
-    label: `${done}. Label more ${item}s with the judge first, with ${categoriesText(r, run)}. This shows the count and the cost; with --max-usd <USD> in place of --dry-run it labels them and prints how to check a sample by hand. Pass the flags of the run you are checking too (its categories file, --prompt, --model): other settings make a new judge version, and the comparison counts only the newest run's labels:`,
+    label: `${inWhere}. Label more ${item}s with the judge first, with ${categoriesText(r, run)}. This shows the count and the cost; with --max-usd <USD> in place of --dry-run it labels them and prints how to check a sample by hand. Pass the flags of the run you are checking too (its categories file, --prompt, --model): other settings make a new judge version, and the comparison counts only the newest run's labels:`,
     commands: runCommands(run, cliCommand(env, args)),
   };
 }
