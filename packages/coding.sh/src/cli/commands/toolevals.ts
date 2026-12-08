@@ -8,7 +8,7 @@ import { stringifyToml } from "../../core/toml.ts";
 import type { Session } from "../../core/types.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { list, num, str, withContext } from "../common.ts";
-import { envLine, envRef } from "../next-steps.ts";
+import { envLine, envRef, rerunWithYes } from "../next-steps.ts";
 import { ASK_USER, CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { infraStopNote, retryFlag } from "../jobs.ts";
@@ -123,7 +123,8 @@ const usd = (n: number) => `$${n.toFixed(n < 1 ? 3 : 2)}`;
 /**
  * Cost gate (§12): above confirmAboveUsd a TTY gets a y/N prompt; without a
  * TTY the command stops with action_required (exit 2). Returns an exit code
- * when the command must stop.
+ * when the command must stop. `rerun` is the step text mode prints: the
+ * command as typed plus --yes (rerunWithYes), so it runs what was priced.
  */
 async function costGate(c: CommandContext, cfg: ToolEvalsConfig, estimate: number, rerun: string): Promise<number | undefined> {
   if (estimate <= cfg.confirmAboveUsd || c.flags.yes === true) return undefined;
@@ -401,7 +402,7 @@ async function validateAgainst(c: CommandContext): Promise<number> {
     const trials = tasks.length * drivers.length * k;
     const estimate = tasks.reduce((a, t) => a + trialUsd(cfg, t), 0) * drivers.length * k;
     out.note(`${plural(trials, "trial")} (${plural(tasks.length, "kinded task")} on ${variant.name} x ${plural(drivers.length, "driver")} x k=${k}), estimated ${usd(estimate)}`);
-    const stop = await costGate(c, cfg, estimate, `coding.sh toolevals validate ${target.name} --against ${variant.name} ${driverFlags.map((d) => `--driver ${d}`).join(" ")} --yes`);
+    const stop = await costGate(c, cfg, estimate, rerunWithYes(c, ["toolevals", "validate", target.name, "--against", variant.name, ...driverFlags.flatMap((d) => ["--driver", d])]));
     if (stop !== undefined) return stop;
     const { runToolExperiment, toolevalsRoot } = await import("../../toolevals/experiment.ts");
     const { getAdapter } = await import("../../adapters/index.ts");
@@ -502,7 +503,9 @@ async function runAction(c: CommandContext): Promise<number> {
       : `${plural(trials, "trial")} (${plural(tasks.length, "task")} x ${plural(arms, "arm")} x k=${k}), estimated ${usd(estimate)}`,
   );
   if (drafts) out.warn(`${plural(drafts, "task")} still draft; run coding.sh toolevals validate ${target.name} to check them and mark the passing ones ${VALIDATED_EDIT}`);
-  const stop = await costGate(c, cfg, estimate, `coding.sh toolevals run ${target.name} ${list(c.flags.driver).map((d) => `--driver ${d}`).join(" ")}${shellModel ? ` --shell-model ${shellModel}` : ""} --yes`);
+  const fallback = ["toolevals", "run", target.name, ...list(c.flags.driver).flatMap((d) => ["--driver", d])];
+  if (shellModel) fallback.push("--shell-model", shellModel);
+  const stop = await costGate(c, cfg, estimate, rerunWithYes(c, fallback));
   if (stop !== undefined) return stop;
 
   const { runToolExperiment, toolevalsRoot } = await import("../../toolevals/experiment.ts");
@@ -642,7 +645,9 @@ async function compress(c: CommandContext): Promise<number> {
   const heldUsd = heldout.reduce((a, t) => a + trialUsd(cfg, t), 0);
   const estimate = devUsd * k * (maxEvals + 1) + heldUsd * Math.max(5, k) * 2;
   out.note(`up to ${maxEvals} candidate eval(s) of ${plural(dev.length, "dev task")} x k=${k}${heldout.length ? `, held-out confirmation on ${plural(heldout.length, "task")} x k=${Math.max(5, k)}` : ""}; estimated up to ${usd(estimate)}`);
-  const stop = await costGate(c, cfg, estimate, `coding.sh toolevals compress ${target.name} --driver ${driverFlag} --yes`);
+  const fallback = ["toolevals", "compress", target.name];
+  if (driverFlag) fallback.push("--driver", driverFlag);
+  const stop = await costGate(c, cfg, estimate, rerunWithYes(c, fallback));
   if (stop !== undefined) return stop;
 
   const { compressDescriptions, descriptionsFile, modelRewriter } = await import("../../toolevals/compress.ts");
