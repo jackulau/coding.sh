@@ -447,6 +447,61 @@ describe("a finished review queue names what to do with its labels, and each ste
       "coding.sh judge label area --where agent:codex --categories parser,flags,docs --dry-run",
     ]);
   });
+
+  /** Writes the judge's numbers for `name`, and with `person` a person's too, through addScore. */
+  const judgeNumbers = async (name: string, rows: { target: "session" | "event"; targetId: string; value: number; person?: boolean }[]) => {
+    const index = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
+    try {
+      for (const r of rows) {
+        const body = { target: r.target, targetId: r.targetId, name, dataType: "numeric", value: r.value };
+        await addScore(index, { ...body, source: "judge" }, { by: "judge", source: "judge", now: T0 });
+        if (r.person) await addScore(index, body, { by: "alice", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+  };
+
+  test("numeric with the judge's numbers on its items: judge agreement, which exits 0 with a number report", async () => {
+    ok(["score", "config", "effort", "--type", "numeric", "--min", "1", "--max", "5"]);
+    const effortOf = (id: string) => (kindOf(id) === "bug" ? 2 : 4);
+    await judgeNumbers("effort", [...SESSIONS.slice(0, 3), ...MORE].map((s) => ({ target: "session", targetId: s.id, value: effortOf(s.id), person: s.id.startsWith("k") })));
+    ok(["review", "create", "efforts", "--where", "agent:codex", "--config", "effort"]);
+    const last = finish("efforts", (id) => String(effortOf(id)));
+    const cmd = "coding.sh judge agreement effort";
+    assert.deepEqual(printed(last.stderr, "judge"), [cmd]);
+    assert.match(last.stderr, /Check the judge's effort numbers against yours/);
+    assert.deepEqual(printed(ok(["review", "next", "efforts"], SH).stderr, "judge"), [cmd]);
+    assert.deepEqual(JSON.parse(ok(["review", "status", "efforts", "--json"], SH).stdout).next, [cmd]);
+    assert.match(runs(cmd).stdout, /Close: /);
+    const report = JSON.parse(runs(`${cmd} --json`).stdout);
+    assert.deepEqual([report.kind, report.grain, report.n, report.verdict], ["number", "session", 25, "close"]);
+  });
+
+  test("numeric without the judge's numbers on its items: no step, though the judge scored other sessions", async () => {
+    ok(["score", "config", "size", "--type", "numeric", "--min", "1", "--max", "5"]);
+    await judgeNumbers("size", [{ target: "session", targetId: "k01", value: 3, person: true }]);
+    ok(["review", "create", "sizes", "--where", "agent:codex", "--config", "size"]);
+    const last = finish("sizes", () => "3");
+    assert.deepEqual(printed(last.stderr, "judge"), []);
+    assert.doesNotMatch(last.stderr, /judge agreement/);
+    assert.deepEqual(Object.keys(JSON.parse(ok(["review", "status", "sizes", "--json"]).stdout)), ["queue", "config", "done", "skipped", "total"]);
+  });
+
+  test("a numeric queue of turns the judge scored: judge agreement --grain turn, which reads the turns' numbers", async () => {
+    ok(["score", "config", "turn-size", "--type", "numeric", "--min", "0", "--max", "10"]);
+    await judgeNumbers("turn-size", ["t1-e1", "t1-e3", "t2-e1", "t2-e3"].map((id) => ({ target: "event", targetId: id, value: 5 })));
+    ok(["review", "create", "turn-sizes", "--grain", "turn", "--where", "agent:opencode", "--config", "turn-size"]);
+    const last = finish("turn-sizes", () => "5");
+    const cmd = "coding.sh judge agreement turn-size --grain turn";
+    assert.deepEqual(printed(last.stderr, "judge"), [cmd]);
+    assert.deepEqual(JSON.parse(ok(["review", "status", "turn-sizes", "--json"], SH).stdout).next, [cmd]);
+    // Four turns are fewer than a verdict needs, so it exits 1, with a report on all four.
+    const r = cli(shellWords(`${cmd} --json`).slice(1), SH);
+    assert.equal(r.status, 1, r.stderr);
+    const report = JSON.parse(r.stdout);
+    assert.deepEqual([report.kind, report.grain, report.judged, report.n, report.verdict], ["number", "turn", 4, 4, "too-few"]);
+  });
 });
 
 describe("/api/review through the viewer handler (as serve mounts it)", () => {

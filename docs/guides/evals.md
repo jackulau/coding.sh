@@ -1635,6 +1635,7 @@ with a prompt. A `score.<name>` term of `--where` is checked against each turn's
 In a queue of turns, `review next` shows the turn's number and its prompt. `review done` scores the
 prompt event, where `judge label --grain turn` puts its label. An item is its number or its prompt's
 event id. A session id is refused, since a session can hold several turns.
+`coding.sh show <session> --turn N` lists the events of turn N, the number `review next` shows.
 
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
@@ -1642,10 +1643,12 @@ item done with that score's id. In a queue of sessions, an item is its number or
 
 When a queue has no pending items, `review done`, `review skip`, `review next` and `review status`
 name what to do with its labels, one command for each config that runs as printed. A text config
-gets `judge discover --notes`, which groups your notes into categories. A config the judge has
-labelled the queue's items with gets `judge agreement`. Otherwise a categorical config gets
-`judge label --dry-run` on the queue's query, with `--examples` when the queue holds your labels,
-and a boolean config with a description gets `judge extract --type yes-no --dry-run`. Skipped items
+gets `judge discover --notes`, which groups your notes into categories. A categorical, boolean or
+numeric config gets `judge agreement` when the judge has scored any of the queue's items with it.
+On a numeric config it compares the judge's numbers with yours ([number fields](#number-fields)).
+Otherwise a categorical config gets `judge label --dry-run` on the queue's query, with `--examples`
+when the queue holds your labels, a boolean config with a description gets
+`judge extract --type yes-no --dry-run`, and a numeric config gets no step. Skipped items
 add their count and the `review done` command for the first one. `review status --json` lists the
 commands in `next`.
 
@@ -2186,9 +2189,9 @@ The `--where` leaves out the items a person has labelled already, so a second qu
 instead of the first ones again. In a queue of turns, each turn is checked on its own labels. When
 fewer items are left than `--sample` asks for, `review create` says how many it could pick.
 
-When a person has labelled every item the judge put in a category and there are still too few, a
-queue would find nothing to pick. `judge agreement` then prints a step that labels more items in
-scope with the judge first. It has `--dry-run`, which shows the count and the cost:
+When a person has labelled every item in scope the judge put in a category and there are still too
+few, a queue would find nothing to pick. `judge agreement` then prints a step that labels more
+items in scope with the judge first. It has `--dry-run`, which shows the count and the cost:
 
 ```sh
 coding.sh judge label task-type --where -has:score.task-type@judge --categories bug,feature,question --dry-run
@@ -2362,10 +2365,12 @@ value, with how many came from people and from the judge. Relabel them, move the
 `score config`.
 
 `--where` compares only the sessions a [query](../reference/query.md) matches, for example one
-agent. `--grain turn` compares turn labels, which target each turn's prompt event. For turns the
-steps make a [queue of turns](#review-queues) with `review create --grain turn`, which takes the same
-number of turns from each category. The command needs a store that keeps
-scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
+agent. The check steps keep it: the queue picks only items in scope, and the `judge agreement` step
+keeps `--where`. A score config applies to every label of that name, so the `score config` step
+lists every category the judge used in the store. `--grain turn` compares turn labels, which target
+each turn's prompt event. For turns the steps make a [queue of turns](#review-queues) with
+`review create --grain turn`, which takes the same number of turns from each category. The command
+needs a store that keeps scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
 
 `--json` prints the report: `judged`, `n`, `people`, `agreement`, `kappa` and `kappaCI`, one entry
 per category with `precision`, `recall`, `estimate` and `estimateCI` (unrounded), the confusion
