@@ -112,6 +112,9 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     const noneText = await agreement(sb, ["kind"], {}, false);
     assert.equal(noneText.code, 1);
     assert.equal(noneText.stdout, "No one has labelled any of the 30 sessions the judge labelled as kind.\n");
+    // No pairs: no estimates in --json, and no block in the text above.
+    assert.ok(!none.json.categories.some((x: object) => "estimate" in x || "estimateCI" in x), JSON.stringify(none.json.categories));
+    assert.equal(none.json.unchecked, undefined);
     assert.match(noneText.stderr, /Label a sample of sessions by hand, the same number from each of the judge's categories, then compare:/);
     assert.match(noneText.stderr, /review create kind-check .*--stratify kind\n.*review next kind-check\n.*judge agreement kind\n/);
 
@@ -189,6 +192,22 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.match(text.stdout, /^CATEGORY\s+JUDGED\s+JUDGE\s+PERSON\s+PRECISION\s+RECALL\nbug\s+18\s+4\s+4\s+100%\s+100%\nfeature\s+8\s+4\s+8\s+100%\s+67%\nquestion\s+4\s+4\s+0\s+0%\s+-\n/m);
     assert.match(text.stdout, /^ {2}Weighted: each item counts JUDGED \/ JUDGE times, so the numbers stand for every item the judge labelled\.$/m);
     assert.match(text.stdout, /^ {2}question -> feature +4 {2}e\.g\. session q0[1-4]/m);
+    // The estimates: bug's 4 checks of 18 are all bug, so 18; feature's 4 of 8 are all feature, and
+    // question's 4 of 4 are a feature to the person, so feature 8 + 4 = 12 and question 0.
+    const est = Object.fromEntries(ok.json.categories.map((x: { category: string }) => [x.category, x]));
+    assert.deepEqual([est.bug.estimate, est.feature.estimate, est.question.estimate], [18, 12, 0]);
+    const block = /^Estimated sessions in each category, from 12 checks of 30 judged \(95% CI\):\n((?: {2}.*\n){3})/m.exec(text.stdout);
+    assert.ok(block, text.stdout);
+    const span = (c: string) => `(${Math.round(est[c].estimateCI.lo)} to ${Math.round(est[c].estimateCI.hi)})`;
+    assert.deepEqual(
+      block[1]!.trimEnd().split("\n").map((l) => l.trim().split(/ {2,}/)),
+      [
+        ["bug", "18", span("bug"), "judge said 18"],
+        ["feature", "12", span("feature"), "judge said 8"],
+        ["question", "0", span("question"), "judge said 4"],
+      ],
+    );
+    assert.notEqual(span("feature"), "(12 to 12)", "4 checks of 8 leave the split uncertain");
     assert.match(text.stdout, /Trusted: kappa 0\.75 is at or above 0\.6, on 12 sessions \(at least 10\)\n {2}the κ CI's lower bound \d\.\d\d is below 0\.6: label more sessions to tighten it\n/);
 
     // A stricter threshold: not trusted, the confused pair named, and the step to read those sessions.
@@ -431,8 +450,34 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
 
     const text = await agreement(sb, ["kind"], {}, false);
     assert.equal(text.code, 1);
-    assert.match(text.stdout, /Not trusted: kappa 0\.66 is at or above 0\.6, but the judge's feature labels match a person in 3 of 8 checks; the counts by label are not yet a stand-in for yours/);
+    assert.match(text.stdout, /Not trusted: kappa 0\.66 is at or above 0\.6, but the judge's feature labels match a person in 3 of 8 checks; count by the estimates above, not by the judge's labels/);
+    // Every session checked: the estimates are the person's counts, exactly.
+    assert.match(text.stdout, /^Estimated sessions in each category, from 30 checks of 30 judged:\n {2}bug {7}23 {2}\(exact\) {2}judge said 18\n {2}feature {4}3 {2}\(exact\) {2}judge said 8\n {2}question {3}4 {2}\(exact\) {2}judge said 4\n/m);
     assert.match(text.stdout, /Confused most: bug and feature \(5\)\./);
+  });
+
+  test("a judge category with no check: the estimates leave its sessions out, and the report names them", async () => {
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await judge(sb);
+    // A person checks 4 of the judge's bug sessions and 4 of its feature ones, and no question one.
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      for (const id of ["b01", "b02", "b03", "b04", "f01", "f02", "f03", "f04"]) {
+        await addScore(index, { target: "session", targetId: id, name: "kind", dataType: "categorical", value: id.startsWith("b") ? "bug" : "feature" }, { by: "ana", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+
+    const r = await agreement(sb, ["kind"], { "min-n": 5 });
+    assert.equal(r.json.unchecked, 4);
+    const est = Object.fromEntries(r.json.categories.map((x: { category: string }) => [x.category, x]));
+    assert.deepEqual([est.bug.estimate, est.feature.estimate, est.question.estimate], [18, 8, 0]);
+    const text = await agreement(sb, ["kind"], { "min-n": 5 }, false);
+    assert.match(text.stdout, /^Estimated sessions in each category, from 8 checks of 26 judged \(95% CI\):$/m);
+    assert.match(text.stdout, /^ {2}question {3}0 {2}\(0 to \d+\) +judge said 4, none checked$/m);
+    assert.match(text.stdout, /^ {2}Not in the estimates: 4 sessions the judge put in question \(4\), with no check yet\. A check queue \(review create --stratify\) takes some from every category\.$/m);
   });
 
   test("labels in a category the score config dropped: score config counts them, and judge agreement warns", async () => {

@@ -149,29 +149,29 @@ describe("agreement: kappa, precision and recall", () => {
   });
 });
 
-describe("agreement: a stratified sample's CI, and a category the judge gets wrong", () => {
-  /**
-   * A stratified sample: for each judge category, how many items the judge put there and the
-   * person's labels on the checked ones, as [value, count]. Ids sort by category, then number.
-   */
-  function stratified(spec: readonly (readonly [string, number, readonly (readonly [string, number])[]])[], prefix = ""): { judge: Score[]; human: Score[] } {
-    const judge: Score[] = [];
-    const human: Score[] = [];
-    for (const [category, judged, checks] of spec) {
-      let i = 0;
-      const id = () => `${prefix}${category}${String(i++).padStart(3, "0")}`;
-      for (const [value, count] of checks) {
-        for (let x = 0; x < count; x++) {
-          const t = id();
-          judge.push(score("judge", t, category));
-          human.push(score("human", t, value));
-        }
+/**
+ * A stratified sample: for each judge category, how many items the judge put there and the
+ * person's labels on the checked ones, as [value, count]. Ids sort by category, then number.
+ */
+function stratified(spec: readonly (readonly [string, number, readonly (readonly [string, number])[]])[], prefix = ""): { judge: Score[]; human: Score[] } {
+  const judge: Score[] = [];
+  const human: Score[] = [];
+  for (const [category, judged, checks] of spec) {
+    let i = 0;
+    const id = () => `${prefix}${category}${String(i++).padStart(3, "0")}`;
+    for (const [value, count] of checks) {
+      for (let x = 0; x < count; x++) {
+        const t = id();
+        judge.push(score("judge", t, category));
+        human.push(score("human", t, value));
       }
-      while (i < judged) judge.push(score("judge", id(), category));
     }
-    return { judge, human };
+    while (i < judged) judge.push(score("judge", id(), category));
   }
+  return { judge, human };
+}
 
+describe("agreement: a stratified sample's CI, and a category the judge gets wrong", () => {
   // The judge put 100 sessions in bug, 100 in feature and 40 in question; a person checked 10 of
   // each. Bug and feature agree in all 10; every question one is a feature to the person.
   // Weighted: bug 100, feature 100 + 40, question 0 → p_o = 200/240. Judge 100, 100, 40; person
@@ -255,6 +255,75 @@ describe("agreement: a stratified sample's CI, and a category the judge gets wro
   });
 });
 
+describe("agreement: how many items are really in each category", () => {
+  // The judge put 20 sessions in a and 20 in b. A person checked 10 of each: a's split 8 a, 2 b;
+  // b's split 5 a, 5 b. Each judge category's 10 unchecked items split as its checks did:
+  // a = 8 + 10·8/10 + 5 + 10·5/10 = 26; b = 2 + 10·2/10 + 5 + 10·5/10 = 14.
+  const half = stratified([
+    ["a", 20, [["a", 8], ["b", 2]]],
+    ["b", 20, [["a", 5], ["b", 5]]],
+  ]);
+  const of = (r: ReturnType<typeof agreement>, category: string) => r.categories.find((c) => c.category === category)!;
+
+  test("each category's estimate counts the unchecked items as their judge category's checks split", () => {
+    const r = agreement(half.judge, half.human, { name: "kind", grain: "session" });
+    close(of(r, "a").estimate, 26);
+    close(of(r, "b").estimate, 14);
+    for (const c of r.categories) {
+      const ci = c.estimateCI!;
+      assert.ok(ci.lo <= c.estimate! && c.estimate! <= ci.hi, `${c.category}: ${c.estimate} in ${JSON.stringify(ci)}`);
+      assert.ok(ci.hi - ci.lo > 2, `${c.category}: ${JSON.stringify(ci)}`);
+      assert.deepEqual([ci.level, ci.iters], [0.95, 2000]);
+    }
+    // Each judged item is in one category: the estimates add up to the judged items.
+    close(r.categories.reduce((sum, c) => sum + c.estimate!, 0), 40);
+    // Seeded, as the κ CI is: the scores in another order give the same CIs.
+    const again = agreement([...half.judge].reverse(), [...half.human].reverse(), { name: "kind", grain: "session" });
+    assert.deepEqual(again.categories.map((c) => c.estimateCI), r.categories.map((c) => c.estimateCI));
+    assert.equal(r.unchecked, undefined, "every judge category has checks");
+  });
+
+  test("with every judged item checked, the estimates are the person's counts and have no width", () => {
+    // Person a 4, b 4, c 2 over 10 sessions, each one checked.
+    const { judge, human } = pairs([...times(3, ["a", "a"] as const), ["a", "b"], ...times(3, ["b", "b"] as const), ["b", "c"], ["c", "c"], ["c", "a"]]);
+    const r = agreement(judge, human, { name: "kind", grain: "session", minN: 10 });
+    assert.deepEqual(
+      r.categories.map((c) => [c.category, c.human, c.estimate, c.estimateCI]),
+      [
+        ["a", 4, 4, { lo: 4, hi: 4, level: 0.95, iters: 0 }],
+        ["b", 4, 4, { lo: 4, hi: 4, level: 0.95, iters: 0 }],
+        ["c", 2, 2, { lo: 2, hi: 2, level: 0.95, iters: 0 }],
+      ],
+    );
+  });
+
+  test("a judge category with no check is counted as unchecked and left out of the estimates", () => {
+    const withC = stratified([
+      ["a", 20, [["a", 8], ["b", 2]]],
+      ["b", 20, [["a", 5], ["b", 5]]],
+      ["c", 7, []],
+    ]);
+    const r = agreement(withC.judge, withC.human, { name: "kind", grain: "session" });
+    assert.equal(r.unchecked, 7);
+    close(of(r, "a").estimate, 26);
+    close(of(r, "b").estimate, 14);
+    // No person put a checked item in c, and c's own 7 are not split anywhere.
+    close(of(r, "c").estimate, 0);
+    close(r.categories.reduce((sum, c) => sum + c.estimate!, 0), r.judged - r.unchecked!);
+    // In --json, where abstained would be, before the verdict fields.
+    const keys = Object.keys(r);
+    assert.deepEqual(keys.slice(keys.indexOf("confusions"), keys.indexOf("threshold")), ["confusions", "unchecked", "confused"]);
+  });
+
+  test("with no compared item there are no estimates", () => {
+    const judge = ["s1", "s2", "s3"].map((id) => score("judge", id, "a"));
+    const r = agreement(judge, [], { name: "kind", grain: "session" });
+    assert.equal(r.n, 0);
+    assert.ok(!r.categories.some((c) => "estimate" in c || "estimateCI" in c), JSON.stringify(r.categories));
+    assert.ok(!("unchecked" in r), "nothing is compared, so nothing is unchecked either");
+  });
+});
+
 describe("agreement: people, abstentions and values off the judge's list", () => {
   test("each person's latest label counts once; the most common value wins and a tie is left out", () => {
     assert.deepEqual(humanVote(["a", "b", "a"]), { value: "a" });
@@ -304,7 +373,8 @@ describe("agreement: people, abstentions and values off the judge's list", () =>
     const r = agreement(judge, human, { name: "kind", grain: "session", minN: 1 });
     assert.deepEqual(r.outside, [{ value: "d", count: 2 }]);
     const d = r.categories.find((c) => c.category === "d")!;
-    assert.deepEqual(d, { category: "d", judged: 0, judge: 0, human: 2, both: 0, recall: 0 });
+    // Every judged session is checked, so its estimate is the person's count, exactly.
+    assert.deepEqual(d, { category: "d", judged: 0, judge: 0, human: 2, both: 0, recall: 0, estimate: 2, estimateCI: { lo: 2, hi: 2, level: 0.95, iters: 0 } });
     assert.equal(r.categories.at(-1)!.category, "d", "after the judge's categories");
     close(r.agreement, 0.5);
   });
@@ -338,7 +408,7 @@ describe("agreement: people, abstentions and values off the judge's list", () =>
     const { judge, human } = pairs([...times(12, ["a", "a"] as const), ...times(8, ["b", "b"] as const), ["a", "b"]]);
     const r = agreement(judge, human, { name: "kind", grain: "session" });
     assert.deepEqual(Object.keys(r), ["name", "grain", "judged", "n", "people", "agreement", "kappa", "kappaCI", "categories", "confusions", "threshold", "minN", "verdict", "reasons"]);
-    assert.deepEqual(Object.keys(r.categories[0]!), ["category", "judged", "judge", "human", "both", "precision", "recall"]);
+    assert.deepEqual(Object.keys(r.categories[0]!), ["category", "judged", "judge", "human", "both", "precision", "recall", "estimate", "estimateCI"]);
     assert.deepEqual(Object.keys(r.confusions[0]!), ["judge", "human", "count", "examples"]);
     assert.deepEqual(Object.keys(r.kappaCI!), ["lo", "hi", "level", "iters"]);
     assert.deepEqual([r.threshold, r.minN], [0.6, 20]);
