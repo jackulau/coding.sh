@@ -1808,9 +1808,9 @@ compares the model's labels with the ones people gave in the queue.
 With no score config named `<name>`, a `score config` step that makes it comes first, since the
 queue's labels are stored under it. With `--grain turn`, the queue, the label run and the comparison
 are of turns. With a config of other categories, each way has the queue before its `judge label`
-and the comparison at its end. When a person has a label named `<name>` on one of the noted items, the steps leave out
-the queue and the comparison. `--json` puts the same steps in `next`, and the number of items the
-queue holds before the sample as `noted`.
+and the comparison at its end. When a person has a label named `<name>` on one of the noted items,
+the steps leave out the queue and the comparison. `--json` puts the same steps in `next`, and the
+number of items the queue holds before the sample as `noted`.
 
 ### Labelling sessions with a model
 
