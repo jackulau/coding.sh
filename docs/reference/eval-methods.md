@@ -24,7 +24,8 @@ What `eval run` and `exp show` print for one run.
 | pass@1 | Σc / Σn over every trial | 95% Wilson score interval, which stays inside [0, 1] at 0/n and n/n. |
 | pass@k | 1 − C(n − c, k) / C(n, k), averaged over cases | The chance that at least one of k trials drawn from a case's trials passes. Unbiased for k ≤ n. |
 | pass^k | C(c, k) / C(n, k), averaged over cases | The chance that all k pass. Use it when the agent must work every time. |
-| k | The fewest trials any case has | pass@k and pass^k appear only when k is 2 or more. |
+| k | The fewest graded trials any case has | Infrastructure and grader errors do not count. pass@k and pass^k appear only when k is 2 or more; when errors leave a case one graded trial, the report names it. |
+| Trials each | The most trials any case ran, errors included | The report header shows it, as a range when a cancelled run left some cases fewer. `trialsPerTask` in `--json`. |
 | Flaky | 0 < c < n | The case passed some trials and failed others. pass^k counts it as a failure. |
 | Saturated | 90% or more of the cases pass every trial | Capability suites only. The suite no longer separates versions; add harder cases. |
 | Small suite | Fewer than 20 cases | The report says so: only large changes show. |
