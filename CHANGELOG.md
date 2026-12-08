@@ -112,6 +112,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `judge agreement` no longer reports a zero-width κ interval on a stratified sample, and a judge category that most checks contradict keeps the verdict from trusted. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 - **Evals.** When a score config already names other categories, `judge discover` prints label commands that run: one with the config's categories, and one that widens the config, labels, and recodes people's labels, instead of a command that stops with "does not allow". ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#finding-categories-with-a-model))
 - **Evals.** When `judge agreement` says the judge is not trusted, its next steps run as printed: the relabel command keeps the comparison's scope instead of a `<QUERY>` placeholder, and turn labels get a query that lists the turns the judge and a person disagreed on. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
+- **Evals.** At `--grain turn`, `judge label`, `judge extract` and `judge discover` check a `score.<name>` term in `--where` against each turn's own labels, as `review create` and `dataset add` do. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#labelling-sessions-with-a-model))
 
 ## [0.1.8] - 2026-11-28
 

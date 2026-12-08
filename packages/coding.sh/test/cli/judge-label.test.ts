@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import { UsageError } from "../../src/cli/args.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { byModelSql, label } from "../../src/cli/commands/judge-label.ts";
+import * as reviewCmd from "../../src/cli/commands/review.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { examplesSystem, LABEL_CONFIDENCE_SYSTEM, LABEL_SYSTEM } from "../../src/judge/label.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
@@ -1039,5 +1040,67 @@ describe("judge label --examples", () => {
       assert.doesNotMatch(req.user, /a whole session/);
     }
     assert.deepEqual(await judged(), ["t1-e1", "t2-e3", "t3-e1", "t3-e3"]);
+  });
+});
+
+describe("judge label --grain turn: a score term in --where is checked against each turn's own labels", () => {
+  /** Three sessions of two turns each (6 turns), with a judge label on 2 of them: s1's second turn and s2's first. */
+  async function twoJudgedTurns(): Promise<void> {
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    for (const id of ["s1", "s2", "s3"]) {
+      sessions.push(mkSession(id, T0, { model: "model-a" }));
+      events.push(ev(id, 1, "user.message", { text: `first prompt of ${id}` }), ev(id, 2, "assistant.message", { text: "done" }));
+      events.push(ev(id, 3, "user.message", { text: `second prompt of ${id}` }), ev(id, 4, "assistant.message", { text: "done" }));
+    }
+    await sb.seed(sessions, events);
+    const index = await SqliteIndexStore.open(dbPath(sb));
+    try {
+      for (const targetId of ["s1-e3", "s2-e1"]) await addScore(index, { target: "event", targetId, name: "kind", dataType: "categorical", value: "bug" }, { by: "judge", source: "judge", now: T0 });
+    } finally {
+      await index.close();
+    }
+  }
+
+  test("has:score.<name>@judge picks the 2 judged turns, not every turn of their sessions", async () => {
+    await twoJudgedTurns();
+    const r = await run(sb, undefined, { provider: "mock", where: "has:score.kind@judge", grain: "turn", "dry-run": true });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.grain, r.json.matched, r.json.items], ["turn", 2, 2]);
+    // Under a negation the term keeps every other turn: s1's first, s2's second and both of s3's.
+    const rest = await run(sb, undefined, { provider: "mock", where: "-has:score.kind@judge", grain: "turn", "dry-run": true });
+    assert.equal(rest.error, undefined, String(rest.error));
+    assert.equal(rest.json.matched, 4);
+    // Whole sessions still match through any of their turns.
+    const sessions = await run(sb, undefined, { provider: "mock", where: "has:score.kind@judge", "dry-run": true });
+    assert.deepEqual([sessions.json.grain, sessions.json.matched], ["session", 2]);
+  });
+
+  test("a score term in an OR with another key exits 2 with review create's message; at session grain it runs", async () => {
+    await twoJudgedTurns();
+    const where = "has:score.kind@judge OR agent:codex";
+    const r = await run(sb, undefined, { provider: "mock", where, grain: "turn", "dry-run": true });
+    assert.equal(r.error?.exitCode, 2);
+    assert.equal(r.error.message, "--where: with --grain turn a score.<name> clause is checked against each turn's labels, so it cannot share an `OR` or `-` group with other keys at character 1");
+    const review = await runCmd(reviewCmd, sb, { action: "create", positionals: ["kind-check"], flags: { where, config: "kind", grain: "turn" } });
+    assert.equal(review.error?.exitCode, 2);
+    assert.equal(review.error.message, r.error.message);
+    const sessions = await run(sb, undefined, { provider: "mock", where, "dry-run": true });
+    assert.equal(sessions.error, undefined, String(sessions.error));
+    assert.equal(sessions.json.matched, 2);
+  });
+
+  test("a turn query whose score terms leave no turn exits not_found", async () => {
+    await twoJudgedTurns();
+    // s1 has a judged turn and a turn with no label, but no turn has both.
+    const index = await SqliteIndexStore.open(dbPath(sb));
+    try {
+      await addScore(index, { target: "event", targetId: "s1-e1", name: "mood", dataType: "categorical", value: "calm" }, { by: "ana", source: "human", now: T0 });
+    } finally {
+      await index.close();
+    }
+    const r = await run(sb, undefined, { provider: "mock", where: "has:score.kind@judge has:score.mood", grain: "turn", "dry-run": true });
+    assert.equal(r.error?.reason, "not_found");
+    assert.equal(r.error.message, 'None of the 2 turns of the sessions "has:score.kind@judge has:score.mood" matches has the labels it asks for: there is nothing to label');
   });
 });

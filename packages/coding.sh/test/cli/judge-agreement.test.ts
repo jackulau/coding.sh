@@ -784,4 +784,39 @@ describe("judge agreement: the steps after not trusted run as printed", () => {
     assert.equal(dry.code, 0);
     assert.deepEqual([dry.json.dryRun, dry.json.grain, dry.json.matched], [true, "turn", 16]);
   });
+
+  test("turns: the relabel step labels the judged turns again, and no other turn of their sessions", async () => {
+    sb.env.SHELL = "/bin/sh";
+    // The 8 sessions of the test above, each with a third turn. The judge labels the first two
+    // turns of each (16), through a saved query that returns their prompt events, and not the third.
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    const ev = (id: string, n: number, kind: AgentEvent["kind"], text: string): AgentEvent => ({ id: `${id}-e${n}`, v: 0, sessionId: id, ts: T0 + n * 1000, agent: "claude-code", kind, payload: { text } });
+    for (let i = 1; i <= 8; i++) {
+      const id = `t${i}`;
+      sessions.push(mkSession(id, T0 + i * 60_000));
+      events.push(ev(id, 1, "user.message", `fix the crash in module ${i}`), ev(id, 2, "assistant.message", "done"));
+      events.push(ev(id, 3, "user.message", i <= 4 ? `build a widget for page ${i}` : `how does the cache work in module ${i}`), ev(id, 4, "assistant.message", "done"));
+      events.push(ev(id, 5, "user.message", `thanks, that is all ${i}`), ev(id, 6, "assistant.message", "done"));
+    }
+    await sb.seed(sessions, events);
+    const saved = await runCmd(sqlCmd, sb, { flags: { save: "early" }, positionals: ["SELECT session_id, turn, prompt_event_id FROM turns WHERE turn <= 2"] });
+    assert.equal(saved.error, undefined, String(saved.error));
+    const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "sql:early", categories: ["bug", "feature", "question"], grain: "turn", "max-usd": 1 }, json: true });
+    assert.equal(judged.error, undefined, String(judged.error));
+    assert.equal(judged.json.labelled, 16);
+    await config();
+    // As above: a person agrees on every judged turn except the cache questions of t5 to t7.
+    await humanLabels("kind", "event", sessions.flatMap((s, i) => [[`${s.id}-e1`, "bug"], [`${s.id}-e3`, i < 7 ? "feature" : "question"]] as const));
+
+    const r = await agreement(sb, ["kind"], { grain: "turn", threshold: 0.8, "min-n": 10 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.judged], ["not-trusted", 16]);
+    const relabel = r.json.next[1];
+    assert.deepEqual(shellWords(relabel), ["coding.sh", "judge", "label", "kind", "--where", "has:score.kind@judge", "--categories-file", "categories.json", "--grain", "turn", "--max-usd", "1"]);
+    // The 16 judged turns, not the 24 turns of the sessions that hold them.
+    const dry = await runPrinted(relabel, ["--dry-run"], workDir());
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.deepEqual([dry.json.dryRun, dry.json.grain, dry.json.matched], [true, "turn", 16]);
+  });
 });

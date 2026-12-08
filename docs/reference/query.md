@@ -200,6 +200,10 @@ coding.sh export sessions --where 'has:score.task-type -score.task-type:question
 Scores on the session and on its events count. A label `judge label --grain turn` puts on a turn
 counts for the turn's session. Scores on dataset cases and eval runs do not count.
 
+With `--grain turn`, `judge label`, `judge extract`, `judge discover`, `review create` and `dataset
+add` check a `score.<name>` term against each turn's own labels, and the other terms pick the
+sessions. There a `score.<name>` term in an `OR` or `-` group with another key exits 2.
+
 Every source counts unless `@<source>` names one. When several scores share a name, such as a
 judge's and a person's, or one per turn, the session matches when any of them does. So one session
 can match both `score.helpful:true` and `score.helpful:false`. Name the source to pick one:
