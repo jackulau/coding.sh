@@ -157,6 +157,7 @@ grouped by area, with links to the docs for the details.
 - **Stats.** When `coding.sh stats` finds no session in the window, "Widen the window" starts further back than your `--since` and keeps `--by`, `--measure`, `--per` (week past 400 days), `--until` and `--all`, and "Drop --where" keeps your window. Before, both printed `stats --since 90d --per week`, which after `--since 180d` looked at a shorter window. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/explore.md#see-trends))
 - **Search.** `coding.sh search` says when `--limit` (20) cut the matches ("Showing the first 20 matches; more match") and prints the rerun that shows more. `--json` has `"more": true`. Before, a cut list looked complete. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/explore.md#search-every-session))
 - **Evals.** The `eval run` report counts the trials you ran. When rate limits leave a task one graded trial of 3, the header no longer says `1 trial each`, the report no longer asks for `--trials 3`, and a note names the task that kept pass@k and pass^k out. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/eval-methods.md#pass-rates))
+- **Capture.** The next steps of `doctor --conformance` keep the `--agent`, `--since` and `--max-events` you gave, and Look further back widens the window to 90 days, or to twice a window of 90 days or more, instead of printing `--since 30d`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/troubleshooting.md#check-what-the-adapters-read))
 
 ## [0.1.8] - 2026-11-28
 

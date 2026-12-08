@@ -9,6 +9,7 @@ import { parseSince, UsageError } from "../cli/args.ts";
 import { list, num, str } from "../cli/common.ts";
 import type { CommandContext } from "../cli/types.ts";
 import { pickAdapters } from "../cli/commands/init.ts";
+import { cliCommand, rerunWith, widerSince } from "../cli/next-steps.ts";
 import { checkAdapter, RULES, score, type AdapterReport, type Rule } from "./index.ts";
 import { sourceSummary } from "./sources.ts";
 
@@ -108,15 +109,20 @@ export async function runConformance(c: CommandContext): Promise<number> {
       out.print(`  ${v.rule}: ${v.detail}${v.sessionId ? ` (session ${v.sessionId.slice(0, 36)})` : ""}`);
     }
   }
+  // The steps keep the scope the user gave: each named agent, the window and the event cap.
+  const scope: string[] = [];
+  for (const n of named) scope.push("--agent", n);
+  if (str(c.flags.since)) scope.push("--since", sinceRaw);
+  if (c.flags["max-events"] !== undefined) scope.push("--max-events", String(maxEvents));
   const checked = run.agents.filter((a) => a.status === "clean" || a.status === "violations");
   if (!checked.length) {
     row("Conformance", `no agent transcripts since ${sinceRaw}`, "none");
-    out.next("Look further back", "coding.sh doctor --conformance --since 30d");
+    out.next("Look further back", rerunWith(c, ["doctor", "--conformance", ...scope], "since", widerSince(since)));
     out.print("ok");
     return 0;
   }
   const clean = checked.filter((a) => a.violations === 0).length;
-  if (!run.ok) out.next("See every violation", `coding.sh doctor --conformance --json${named.length ? named.map((n) => ` --agent ${n}`).join("") : ""}`);
+  if (!run.ok) out.next("See every violation", cliCommand(env, ["doctor", "--conformance", "--json", ...scope]));
   out.print(`${clean}/${checked.length} agents conform`);
   return run.ok ? 0 : 1;
 }
