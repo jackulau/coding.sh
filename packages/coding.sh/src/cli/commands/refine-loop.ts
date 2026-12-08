@@ -56,7 +56,7 @@ import { sh } from "../../runner/exec.ts";
 import { gateFlags, list, num, str, withContext } from "../common.ts";
 import { CliError, plural } from "../output.ts";
 import { infraStopNote, trialTimeout } from "../jobs.ts";
-import { cliCommand, envLine } from "../next-steps.ts";
+import { cliCommand, envLine, rerunWith } from "../next-steps.ts";
 import { protectOptions, protectOverrides } from "../protect.ts";
 import type { CommandContext } from "../types.ts";
 import { defaultTarget, targetPath as targetPathOf } from "../../refine/target.ts";
@@ -277,13 +277,13 @@ const sumEstimates = (xs: readonly Estimate[]) => ({
   uncached: xs.reduce((s, x) => s + x.uncached + x.judgeCalls, 0),
 });
 
-/** Everything before the first paid call: checks, decision points, guard set and the estimate. */
-async function planRound(e: Env, base: Arm, candidates: Candidate[], entries: readonly LedgerEntry[]): Promise<Plan> {
+/** Everything before the first paid call: checks, decision points, guard set and the estimate. `fallback` is the command run in-process, for the steps a failure names. */
+async function planRound(e: Env, base: Arm, candidates: Candidate[], entries: readonly LedgerEntry[], fallback: readonly string[]): Promise<Plan> {
   const checks = new Map<string, { protect: ProtectCheck; critics: CriticCheck }>();
   for (const k of candidates) checks.set(k.id, { protect: checkProtected(base.files, k.arm.files, { ...e.protect, allow: e.allow }), critics: runCritics(base.files, k.arm.files) });
   const live = candidates.filter((k) => checks.get(k.id)!.protect.ok && checks.get(k.id)!.critics.ok);
   if (!live.length) return { base, candidates, checks };
-  const mined = await mineDecisionPoints(e.c, e.o, e.ctx, e.store, e.anchors, "coding.sh refine test");
+  const mined = await mineDecisionPoints(e.c, e.o, e.ctx, e.store, e.anchors, fallback);
   const setup = trialSetup(e.o, mined.cases, e.c.env);
   const guard = await guardPlan(e, entries, mined.caseMap);
   const ests: Estimate[] = [];
@@ -294,12 +294,13 @@ async function planRound(e: Env, base: Arm, candidates: Candidate[], entries: re
   return { base, candidates, checks, mined, setup, guard, estimate: sumEstimates(ests) };
 }
 
-function overBudget(e: Env, plan: Plan, left: number | undefined): void {
+/** Over the cap: a CliError naming your command again with the --limit what is left pays for (`fallback` when run in-process). */
+function overBudget(e: Env, plan: Plan, left: number | undefined, fallback: readonly string[]): void {
   const est = plan.estimate;
   if (left === undefined || est?.usd === undefined || est.usd <= left) return;
   throw new CliError(`Estimated cost ${money(est.usd)} is over the ${money(left)} left of --max-cost (${est.uncached} uncached calls)`, {
     reason: "over_budget",
-    next: ["Test on fewer decision points, or raise the cap:", `coding.sh refine test … --limit ${Math.max(1, Math.floor(((plan.mined?.cases.length ?? 1) * left) / est.usd))}`],
+    next: ["Test on fewer decision points, or raise the cap:", rerunWith(e.c, fallback, "limit", String(Math.max(1, Math.floor(((plan.mined?.cases.length ?? 1) * left) / est.usd))), { short: "n" })],
   });
 }
 
@@ -678,8 +679,8 @@ async function testCommand(c: CommandContext, e: Env): Promise<number> {
     if (!cands.some((x) => x.id === k.id)) cands.push(k);
   }
   const entries = readLedger(e.dir);
-  const plan = await planRound(e, base, cands, entries);
-  overBudget(e, plan, e.o.maxCost);
+  const plan = await planRound(e, base, cands, entries, ["refine", "test"]);
+  overBudget(e, plan, e.o.maxCost, ["refine", "test"]);
   if (e.o.dryRun) return printPlan(c, e, plan);
   if (!out.json && plan.estimate?.uncached) out.note(`About ${plan.estimate.usd === undefined ? "an unknown cost" : costText(plan.estimate.usd, e.o.provider)} for up to ${plan.estimate.uncached} uncached model and judge calls`);
   const spend = newSpend();
@@ -826,10 +827,10 @@ async function runCommand(c: CommandContext, e: Env): Promise<number> {
     const base = baseArm(e.root);
     if (given.length) {
       const k = await resolveCandidate(e, given[0]!, base);
-      return printPlan(c, e, await planRound(e, base, [k], readLedger(e.dir)));
+      return printPlan(c, e, await planRound(e, base, [k], readLedger(e.dir), ["refine", "run"]));
     }
     const { findings, target, prompt } = await proposalInput(e, base);
-    const mined = await mineDecisionPoints(c, e.o, e.ctx, e.store, e.anchors, "coding.sh refine run");
+    const mined = await mineDecisionPoints(c, e.o, e.ctx, e.store, e.anchors, ["refine", "run"]);
     const setup = trialSetup(e.o, mined.cases, c.env);
     const guard = await guardPlan(e, readLedger(e.dir), mined.caseMap);
     const est = sumEstimates([estimatePair(setup, base, base, mined.cases), ...(guard.rerun.length ? [estimatePair(setup, base, base, guard.rerun)] : [])]);
@@ -866,8 +867,8 @@ async function runCommand(c: CommandContext, e: Env): Promise<number> {
       cand = prop.cand;
       if (!out.json) out.note(`Round ${i + 1}: proposed ${cand.id} (+${prop.lines.length} lines to ${cand.changed.map((f) => f.path).join(", ")})`);
     }
-    const plan = await planRound(e, base, [cand], readLedger(e.dir));
-    overBudget(e, plan, cap === undefined ? undefined : cap - spend.usd - spend.judgeUsd);
+    const plan = await planRound(e, base, [cand], readLedger(e.dir), ["refine", "run"]);
+    overBudget(e, plan, cap === undefined ? undefined : cap - spend.usd - spend.judgeUsd, ["refine", "run"]);
     const tested = await runRound(e, plan, spend, cap);
     if (!out.json) printTested(c, plan, tested);
     for (const t of tested) {

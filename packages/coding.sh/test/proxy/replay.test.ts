@@ -7,6 +7,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { loadConfig } from "../../src/core/config.ts";
 import { applyArm, parseVary, replayable, sameActionGrader } from "../../src/experiments/replay.ts";
 import type { LoadedCall } from "../../src/proxy/calls.ts";
@@ -199,7 +200,8 @@ describe("CLI: exp replay", () => {
   });
 
   it("replays A and B n times with the user's key and compares them", async () => {
-    const r = await cli([`${SESSION}#-1`, "--vary", "model=claude-sonnet-4-5,claude-haiku-4-5", "--n", "3", "--upstream", up.url], { ANTHROPIC_API_KEY: USER_KEY });
+    // Started with npx: the comparison command names the CLI as npx runs it.
+    const r = await cli([`${SESSION}#-1`, "--vary", "model=claude-sonnet-4-5,claude-haiku-4-5", "--n", "3", "--upstream", up.url], { ANTHROPIC_API_KEY: USER_KEY, npm_command: "exec" });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.equal(replays.length, 6);
     assert.deepEqual(replays.map((x) => x.model).sort(), ["claude-haiku-4-5", "claude-haiku-4-5", "claude-haiku-4-5", "claude-sonnet-4-5", "claude-sonnet-4-5", "claude-sonnet-4-5"]);
@@ -214,7 +216,9 @@ describe("CLI: exp replay", () => {
     assert.match(r.stdout, /^A .* pass 100/m);
     assert.match(r.stdout, /^B .* pass 0/m);
     assert.match(r.stdout, /Bash → Bash ×3 \| text ×3/);
-    assert.match(r.stdout, /Full comparison: coding\.sh exp compare /);
+    const full = `Full comparison: ${cliCommand({ ...env, npm_command: "exec" }, ["exp", "compare"])} `;
+    const line = r.stdout.split(/\r?\n/).find((l) => l.startsWith(full));
+    assert.ok(line && /^exp_\w+ exp_\w+$/.test(line.slice(full.length)), `expected "${full}<a> <b>" in:\n${r.stdout}`);
   });
 
   it("--vary system=@file with --json: B sends the file as the system prompt", async () => {

@@ -21,7 +21,7 @@ import { proxySettings } from "../../proxy/state.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { jsonArg, list, num, str } from "../common.ts";
 import { infraStopNote, resumeField, resumeNote } from "../jobs.ts";
-import { cliCommand, envLine, envRef } from "../next-steps.ts";
+import { cliCommand, envLine, envRef, rerunWith } from "../next-steps.ts";
 import { CliError, plural, tokens, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { callOrFail } from "./diff-calls.ts";
@@ -135,7 +135,7 @@ export async function expReplay(c: CommandContext, store: FileEvalStore, ctx: Co
     }
   }
   if (maxCost !== undefined && est.usd !== undefined && est.usd > maxCost) {
-    throw new CliError(`Estimated cost ${money(est.usd)} is over --max-cost ${money(maxCost)}`, { reason: "over_budget", next: ["Replay fewer calls or trials, or raise the cap:", `coding.sh exp replay … --n ${Math.max(1, Math.floor((n * maxCost) / est.usd))}`] });
+    throw new CliError(`Estimated cost ${money(est.usd)} is over --max-cost ${money(maxCost)}`, { reason: "over_budget", next: ["Replay fewer calls or trials, or raise the cap:", rerunWith(c, ["exp", "replay"], "n", String(Math.max(1, Math.floor((n * maxCost) / est.usd))))] });
   }
   if (!out.json) out.note(`${plural(est.calls, "model call")}, estimated ${estText}`);
 
@@ -181,7 +181,7 @@ export async function expReplay(c: CommandContext, store: FileEvalStore, ctx: Co
     out.print(`  ${x.call.event.id.slice(0, 12)}  ${rec} → ${actions(ab.a, x.call.event.id)} | ${actions(ab.b, x.call.event.id)}`);
   }
   out.print("");
-  out.print(`Full comparison: coding.sh exp compare ${ab.a.id} ${ab.b.id}`);
+  out.print(`Full comparison: ${cliCommand(c.env, ["exp", "compare", ab.a.id, ab.b.id])}`);
   resumeNote(c, job);
   return 0;
 }

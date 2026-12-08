@@ -83,11 +83,26 @@ export function rerunWithYes(c: Pick<CommandContext, "argv" | "env">, fallback: 
 }
 
 /**
- * The rerun a step names when one flag needs another value: the command line as the user gave
- * it, with every `--flag <v>` and `--flag=<v>` (and `-short <v>`, `-short=<v>`) dropped and
+ * `argv` with every `--flag <v>` and `--flag=<v>` (and `-short <v>`, `-short=<v>`) dropped and
  * `--flag value` added, so it keeps every other flag. For a flag that takes a value. Arguments
- * after `--` stay as they are, after the new flag. Run in-process with no command line,
- * `fallback` stands in for it.
+ * after `--` stay as they are, after the new flag.
+ */
+export function replaceFlag(argv: readonly string[], flag: string, value: string, short?: string): string[] {
+  const end = argv.includes("--") ? argv.indexOf("--") : argv.length;
+  const names = short ? [`--${flag}`, `-${short}`] : [`--${flag}`];
+  const kept: string[] = [];
+  for (let i = 0; i < end; i++) {
+    const t = argv[i]!;
+    if (names.includes(t)) i++;
+    else if (!names.some((n) => t.startsWith(`${n}=`))) kept.push(t);
+  }
+  return [...kept, `--${flag}`, value, ...argv.slice(end)];
+}
+
+/**
+ * The rerun a step names when one flag needs another value: the command line as the user gave
+ * it, with the flag set to `value` (replaceFlag), so it keeps every other flag. Run in-process
+ * with no command line, `fallback` stands in for it.
  */
 export function rerunWith(
   c: Pick<CommandContext, "argv" | "env">,
@@ -96,16 +111,7 @@ export function rerunWith(
   value: string,
   o: { short?: string; platform?: NodeJS.Platform } = {},
 ): string {
-  const argv = c.argv ?? fallback;
-  const end = argv.includes("--") ? argv.indexOf("--") : argv.length;
-  const names = o.short ? [`--${flag}`, `-${o.short}`] : [`--${flag}`];
-  const kept: string[] = [];
-  for (let i = 0; i < end; i++) {
-    const t = argv[i]!;
-    if (names.includes(t)) i++;
-    else if (!names.some((n) => t.startsWith(`${n}=`))) kept.push(t);
-  }
-  return cliCommand(c.env, [...kept, `--${flag}`, value, ...argv.slice(end)], o.platform);
+  return cliCommand(c.env, replaceFlag(c.argv ?? fallback, flag, value, o.short), o.platform);
 }
 
 /**

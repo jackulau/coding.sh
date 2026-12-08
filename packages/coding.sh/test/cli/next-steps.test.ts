@@ -11,7 +11,7 @@ import { UsageError } from "../../src/cli/args.ts";
 import * as init from "../../src/cli/commands/init.ts";
 import * as uninstall from "../../src/cli/commands/uninstall.ts";
 import { checkFailed, reinstallCommand, runUpdate, type UpdateDeps } from "../../src/cli/commands/update.ts";
-import { cliCommand, codeSpansForShell, nextStepBin, quoteArg, rerunWith, rerunWithYes, runCommand } from "../../src/cli/next-steps.ts";
+import { cliCommand, codeSpansForShell, nextStepBin, quoteArg, replaceFlag, rerunWith, rerunWithYes, runCommand } from "../../src/cli/next-steps.ts";
 import { CliError } from "../../src/cli/output.ts";
 import type { CommandModule } from "../../src/cli/types.ts";
 import { resolveWindowsCommand } from "../../src/core/spawn.ts";
@@ -208,6 +208,14 @@ describe("an argument in a printed command", () => {
     assert.equal(rerunWith({ argv: ["x", "-n", "4", "--limit", "5"], env }, [], "limit", "3", { platform: "linux" }), want("x", "-n", "4", "--limit", "3"));
     // Quoted for the user's shell, like every printed command.
     assert.equal(rerunWith({ argv: ["exp", "ab", "--label", "a b"], env }, [], "limit", "2", { platform: "win32" }), 'codingsh exp ab --label "a b" --limit 2');
+  });
+
+  test("replaceFlag sets one flag in an argument list and chains for a second", () => {
+    const argv = ["exp", "ab", "--since=14d", "--b", "x.md", "--", "a"];
+    const once = replaceFlag(argv, "since", "90d");
+    assert.deepEqual(once, ["exp", "ab", "--b", "x.md", "--since", "90d", "--", "a"]);
+    assert.deepEqual(replaceFlag(once, "repo", "all"), ["exp", "ab", "--b", "x.md", "--since", "90d", "--repo", "all", "--", "a"]);
+    assert.deepEqual(argv, ["exp", "ab", "--since=14d", "--b", "x.md", "--", "a"], "the input stays as it was");
   });
 });
 
