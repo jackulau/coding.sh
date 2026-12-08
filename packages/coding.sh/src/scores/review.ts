@@ -183,21 +183,32 @@ async function turnUnits(index: IndexStore, sessions: readonly Session[], turns:
   const byId = new Map(sessions.map((s) => [s.id, s]));
   let kept = turns;
   if (terms) {
-    const byPrompt = new Map<string, Score[]>();
+    kept = await labelledTurns(index, terms, turns.filter((t) => byId.has(t.sessionId)), (t) => ({ session: byId.get(t.sessionId)!, promptId: t.promptId }));
+    if (!kept.length) throw new ReviewError("no_match", `None of the ${turns.length} turns of the sessions ${JSON.stringify(where)} matches has the labels it asks for: there is nothing to review`);
+  }
+  return kept.map((t) => ({ target: "event", targetId: t.promptId, sessionId: t.sessionId }));
+}
+
+/**
+ * The turns whose own labels (the scores on their prompt events) match `terms`, the turn terms of
+ * a --grain turn query (splitTurnTerms). review create, dataset add and judge label, extract and
+ * discover check them here. A store without scores holds no labels.
+ */
+export async function labelledTurns<T>(index: IndexStore, terms: Node, turns: readonly T[], of: (t: T) => { session: Session; promptId: string }): Promise<T[]> {
+  const byPrompt = new Map<string, Score[]>();
+  if (index.listScores) {
     for (const name of scoreNames(terms)) {
-      for (const sc of await listScores(index, { name, target: "event" })) {
+      for (const sc of await index.listScores({ name, target: "event" })) {
         const list = byPrompt.get(sc.targetId);
         if (list) list.push(sc);
         else byPrompt.set(sc.targetId, [sc]);
       }
     }
-    kept = turns.filter((t) => {
-      const s = byId.get(t.sessionId);
-      return s !== undefined && matchesSession(terms, s, () => [], { sessionScores: () => byPrompt.get(t.promptId) ?? [] });
-    });
-    if (!kept.length) throw new ReviewError("no_match", `None of the ${turns.length} turns of the sessions ${JSON.stringify(where)} matches has the labels it asks for: there is nothing to review`);
   }
-  return kept.map((t) => ({ target: "event", targetId: t.promptId, sessionId: t.sessionId }));
+  return turns.filter((t) => {
+    const { session, promptId } = of(t);
+    return matchesSession(terms, session, () => [], { sessionScores: () => byPrompt.get(promptId) ?? [] });
+  });
 }
 
 /** The turns of `units` a top-level sql:<name> picks (turnPicks). A no_match ReviewError when none is left. */
