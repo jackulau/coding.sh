@@ -18,7 +18,8 @@ export const NAME_RE = /^[\w.:/-]{1,100}$/;
 const MAX_ID = 200;
 const MAX_CATEGORY = 200;
 const MAX_TEXT = 4000;
-const MAX_CATEGORIES = 100;
+/** The most categories a categorical config allows. */
+export const MAX_CATEGORIES = 100;
 
 /** A bad score or config (status 400), an unknown target (404), or a clash (409). Surfaces map it to their own errors. */
 export class ScoreError extends Error {
