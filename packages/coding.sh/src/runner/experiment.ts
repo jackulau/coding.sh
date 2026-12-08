@@ -1591,7 +1591,7 @@ export function itemGateLine(g: ItemGateReport): string {
   return itemGateLines(g, "", { good: id, bad: id, bold: id, dim: id })[0] as string;
 }
 
-function itemGateLines(g: ItemGateReport, arms: string, p: Record<"good" | "bad" | "bold" | "dim", (s: string) => string>): string[] {
+function itemGateLines(g: ItemGateReport, arms: string, p: Record<"good" | "bad" | "bold" | "dim", (s: string) => string>, recheck?: FormatOpts["recheck"]): string[] {
   const v = ITEM_PASS.has(g.verdict) ? p.good(g.verdict) : ITEM_FAIL.has(g.verdict) ? p.bad(g.verdict) : p.bold(g.verdict);
   const net = `net ${g.kN > 0 ? "+" : g.kN < 0 ? "−" : ""}${Math.abs(g.kN)} run${Math.abs(g.kN) === 1 ? "" : "s"}`;
   const lv = g.level ? ` · U=${dec(g.level.U)} A=${dec(g.level.A)}` : "";
@@ -1603,7 +1603,7 @@ function itemGateLines(g: ItemGateReport, arms: string, p: Record<"good" | "bad"
     out.push(p.dim(`${ind}tasks: ${order.filter((l) => g.level!.labels[l]).map((l) => `${g.level!.labels[l]} ${l}`).join(", ")} (U without the item, A with it)`));
   }
   for (const r of g.reasons) out.push(`${ind}${r}`);
-  if (g.recheck?.length) out.push(`${ind}recheck: coding.sh compare ${arms} ${g.recheck.map((t) => `--task ${t}`).join(" ")} --k ${g.k}`);
+  if (g.recheck?.length) out.push(`${ind}recheck: ${recheck ? recheck(g.recheck, g.k) : `coding.sh compare ${arms} ${g.recheck.map((t) => `--task ${t}`).join(" ")} --k ${g.k}`}`);
   return out;
 }
 
@@ -1611,6 +1611,8 @@ export interface FormatOpts {
   color?: boolean;
   /** How to name the two arms in a suggested command (default "<A> <B>"). */
   arms?: string;
+  /** The command an item gate RECHECK prints to run these tasks again with k attempts (default: `coding.sh compare <arms> --task … --k k`). */
+  recheck?: (taskIds: readonly string[], k: number) => string;
   /** Max per-task rows (default 20). */
   maxTasks?: number;
   /** Task names by id: per-task rows show the name instead of the id. */
@@ -1949,7 +1951,7 @@ export function formatCompare(r: CompareReport, opts: FormatOpts = {}): string {
     out.push(`pareto: ${x.promote ? good(head) : bold(head)} ${detail}`);
     for (const n of x.notes) out.push(dim(`        ${n}`));
   }
-  if (r.itemGate) out.push(...itemGateLines(r.itemGate, opts.arms ?? "<A> <B>", { good, bad, bold, dim }));
+  if (r.itemGate) out.push(...itemGateLines(r.itemGate, opts.arms ?? "<A> <B>", { good, bad, bold, dim }, opts.recheck));
   if (ab) {
     const e = ab.effect;
     out.push(`effect of ${ab.paths.join(", ")} = A − B: ${pp(e.mean)} [${pp(e.lo).replace(" pp", "")}, ${pp(e.hi)}]`);

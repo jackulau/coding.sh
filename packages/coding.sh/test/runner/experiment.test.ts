@@ -824,6 +824,10 @@ describe("compare one-item gate (AA-2)", () => {
     assert.match(text, /^item gate k=3 τ=\.34 m=2: RECHECK · G=2\.67 net \+6 runs D=\.67 fired 12\/12 · S=4 tasks$/m);
     assert.match(text, /^ {10}g2: worst drop \.67 > τ \.34 \(t1\)$/m);
     assert.match(text, /^ {10}recheck: coding\.sh compare base with-clock --task t1 --k 3$/m);
+    // compare passes its own command, which keeps the run flags and quotes for the shell.
+    const custom = formatCompare(r, { arms: "base with-clock", recheck: (ids, k) => `X ${ids.join(",")} ${k}` });
+    assert.match(custom, /^ {10}recheck: X t1 3$/m);
+    assert.doesNotMatch(custom, /recheck: coding\.sh/);
   });
 
   it("cancelled runs make the sweep incomplete for the gate (RERUN)", () => {
