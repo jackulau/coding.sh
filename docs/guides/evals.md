@@ -1974,6 +1974,44 @@ Agreement on a seeded 4 sessions: mock-strong gave the same label to 1 of 1 conf
 
 The mock answers the first category every time, so the two always agree here.
 
+#### Showing the model your own labels
+
+`--examples N` shows the model N items people already labelled under the same name, each with the
+person's label and comment, before the item it labels. Try it when sharper definitions in a
+categories file still leave [`judge agreement`](#checking-a-label-against-your-own) short of
+trusted.
+
+```sh
+coding.sh judge label task-type --where 'since:7d' --categories-file categories.json --examples 6 --dry-run
+coding.sh judge label task-type --where 'since:7d' --categories-file categories.json --examples 6 --max-usd 2
+```
+
+- **Where they come from.** People's labels under the same name at the run's grain, read as `judge
+  agreement` reads them. A tie, an abstained label and a value off the categories are skipped.
+- **The whole store.** The examples come from anywhere in the store, not only the `--where`
+  matches: a label outside the scope still shows what a category means, and a narrow scope often
+  has none.
+- **How they are picked.** Evenly across the categories, one of each in turn, so a category with few
+  gives what it has. `--seed` picks which, and the same seed picks the same ones. At most 20.
+- **Too few.** With fewer than N, the run shows what there are and warns. With none, it exits 2 and
+  prints the first step to label some by hand.
+- **What the model sees.** Each example's first prompt cut at 300 characters, its last reply at 200,
+  how it ended, and the person's label and comment, cut at 300. It is all redacted, inside
+  `<examples>` tags marked untrusted.
+
+An item shown as an example is not labelled in that run. `--sample` picks from the rest, and the run
+says how many matches were left out. Otherwise `judge agreement` would score the judge on items
+whose answer it was shown. A judge label an example kept from an earlier run is from another
+version, and agreement counts only the newest run's labels, so it is left out too.
+
+The examples' own labels then no longer count in `judge agreement`, so label more items by hand
+than you show.
+
+Every call carries the examples, up to about 1,000 characters each, so `--dry-run` and `--max-usd`
+count them. They are part of the judge version and the cache key. Another `--seed`, or a change in
+people's labels that changes what is shown, makes a new version, and the next run labels every item
+again. With `--escalate-to`, both models see the same examples.
+
 ### Extracting a field with a model
 
 `judge extract` asks a model one question about each session a [query](../reference/query.md)
