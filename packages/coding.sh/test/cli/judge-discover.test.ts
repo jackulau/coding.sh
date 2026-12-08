@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, test } from "node:test";
 import { parseArgs } from "../../src/cli/args.ts";
 import { discover, labelCap } from "../../src/cli/commands/judge-discover.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
+import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import * as reviewCmd from "../../src/cli/commands/review.ts";
 import { findCommand } from "../../src/cli/registry.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
@@ -16,6 +17,8 @@ import { LABEL_SYSTEM } from "../../src/judge/label.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
 import { runSql } from "../../src/query/sql.ts";
 import * as scoreCmd from "../../src/scores/cli.ts";
+import { addScore } from "../../src/scores/scores.ts";
+import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { mkSession, runCmd, sandbox, type Ran, type Sandbox } from "./_cmd.ts";
 
 const T0 = Date.parse("2026-11-01T10:00:00Z");
@@ -76,6 +79,23 @@ function run(sb: Sandbox, provider: ChatProvider | undefined, flags: Flags, opts
 
 async function sql(sb: Sandbox, query: string): Promise<unknown[][]> {
   return (await runSql(join(sb.env.CODING_SH_HOME!, "index.db"), query, { limit: 1000, timeoutMs: 30_000 })).rows;
+}
+
+/**
+ * Runs a printed judge, score or review step: its words, unquoted, parsed with the command's flags as the CLI parses them.
+ * `code` is the exit it must give: judge agreement exits 1 for a judge it does not trust yet.
+ */
+async function runPrinted(cmd: string, code = 0): Promise<Ran> {
+  const words = (cmd.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((w) => w.replace(/^(['"])(.*)\1$/, "$2"));
+  const at = words.findIndex((w) => w === "judge" || w === "score" || w === "review");
+  const [group, action] = [words[at]!, words[at + 1]!];
+  const specs = findCommand(group)!.actions!.find((a) => a.name === action)!.flags ?? [];
+  const { flags, positionals } = parseArgs(words.slice(at + 2), specs);
+  const mod = group === "review" ? reviewCmd : group === "score" ? scoreCmd : action === "label" ? { run: (c: Parameters<typeof label>[0]) => label(c) } : judgeCmd;
+  const r = await runCmd(mod, sb, { action, positionals, flags, json: true });
+  assert.equal(r.error, undefined, `${cmd}\n${String(r.error)}`);
+  assert.equal(r.code, code, cmd);
+  return r;
 }
 
 let sb: Sandbox;
@@ -495,7 +515,7 @@ describe("judge discover --notes", () => {
     assert.equal(all.examples.length, 3);
     for (const e of all.examples) assert.ok(["s1", "s2", "s3", "s4", "s5"].includes(e.sessionId), e.sessionId);
     // The judge label command covers every match, not only the noted sessions.
-    assert.match(r.json.next[0], /judge label failure --where .?agent:claude-code.? --categories .?all,other.? --max-usd/);
+    assert.ok(r.json.next.some((x: string) => /judge label failure --where .?agent:claude-code.? --categories .?all,other.? --max-usd/.test(x)), r.json.next.join("\n"));
   });
 
   test("with the mock: identical notes form a category, and the text names the notes and the sessions", async () => {
@@ -663,20 +683,186 @@ describe("judge discover --notes", () => {
   });
 });
 
-describe("judge discover: a score config of the name with other categories", () => {
-  /** Runs a printed judge label or score step: its words, unquoted, parsed with the command's flags as the CLI parses them. */
-  async function runPrinted(cmd: string): Promise<Ran> {
-    const words = (cmd.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((w) => w.replace(/^(['"])(.*)\1$/, "$2"));
-    const at = words.findIndex((w) => w === "judge" || w === "score");
-    const [group, action] = [words[at]!, words[at + 1]!];
-    const specs = findCommand(group)!.actions!.find((a) => a.name === action)!.flags!;
-    const { flags, positionals } = parseArgs(words.slice(at + 2), specs);
-    const r = await runCmd(group === "judge" ? { run: (c) => label(c) } : scoreCmd, sb, { action, positionals, flags, json: true });
-    assert.equal(r.error, undefined, `${cmd}\n${String(r.error)}`);
-    assert.equal(r.code, 0, cmd);
-    return r;
+describe("judge discover --notes: a review queue of the noted items before judge label", () => {
+  const q = `["']?`;
+  const cmds = (xs: string[]) => xs.map((x) => `  ${x}\n`).join("");
+
+  /** Takes every item of `queue` with review next, as printed, and labels each with values[targetId]; returns the target ids in the order they came. */
+  async function labelQueue(next: string, queue: string, values: Record<string, string>): Promise<string[]> {
+    const seen: string[] = [];
+    for (;;) {
+      const it = (await runPrinted(next)).json.next;
+      if (!it) return seen;
+      seen.push(it.targetId);
+      const d = await runCmd(reviewCmd, sb, { action: "done", positionals: [queue, String(it.item), values[it.targetId]!], json: true });
+      assert.equal(d.error, undefined, String(d.error));
+    }
   }
 
+  test("the steps make a queue of the noted sessions, then label every match and compare; each runs as printed", async () => {
+    await seedNotes(sb);
+    const r = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.noted, 5);
+    assert.equal(r.json.next.length, 5, r.json.next.join("\n"));
+    const [config, create, next, labelStep, compare] = r.json.next as string[];
+    // No score config named failure yet: the first step makes it, since the queue's labels are scored under it.
+    assert.match(config!, new RegExp(`score config failure --type categorical --categories ${q}mock-1,mock-2,other,abstained${q}$`));
+    assert.match(create!, new RegExp(`review create failure-notes --where ${q}agent:claude-code has:score\\.note@human${q} --config failure$`));
+    assert.match(next!, /review next failure-notes$/);
+    assert.match(labelStep!, new RegExp(`judge label failure --where ${q}agent:claude-code${q} --categories ${q}mock-1,mock-2,other${q} --provider mock --max-usd 0\\.01$`));
+    assert.match(compare!, /judge agreement failure$/);
+
+    const text = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 }, { json: false });
+    assert.equal(text.code, 0, text.stderr);
+    assert.ok(
+      text.stdout.includes(
+        "\nMake the score config failure with these categories and abstained, the value an answer off the list gets; then label the 5 sessions people scored with note by hand, since they have read them; then label all 7 sessions the query matches with a model, estimated $0.0000 (add --dry-run to check the cost first); then compare the two:\n" +
+          cmds(r.json.next),
+      ),
+      text.stdout,
+    );
+
+    await runPrinted(config!);
+    // The queue holds the five noted sessions and no other.
+    assert.equal((await runPrinted(create!)).json.total, 5);
+    const seen = await labelQueue(next!, "failure-notes", { s1: "mock-1", s3: "mock-1", s4: "mock-1", s2: "mock-2", s5: "mock-2" });
+    assert.deepEqual(seen.sort(), ["s1", "s2", "s3", "s4", "s5"]);
+    assert.equal((await runPrinted(labelStep!)).json.labelled, 7);
+    // The comparison pairs the model's labels with the five a person gave; three of five agree, so it exits 1.
+    assert.equal((await runPrinted(compare!, 1)).json.n, 5);
+
+    // People have labelled the noted sessions under failure now: no queue again, and no comparison step.
+    const again = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 });
+    assert.equal(again.error, undefined, String(again.error));
+    assert.equal(again.json.noted, undefined);
+    assert.equal(again.json.next.length, 1, again.json.next.join("\n"));
+    assert.match(again.json.next[0], / judge label failure /);
+  });
+
+  test("a person's label under the name on a noted item drops the queue; one on another item does not", async () => {
+    await seedNotes(sb);
+    const made = await runCmd(scoreCmd, sb, { action: "config", positionals: ["failure"], flags: { type: "categorical", categories: ["mock-1,mock-2,other,abstained"] }, json: true });
+    assert.equal(made.error, undefined, String(made.error));
+    // s6 has no note; a label from the API is not a person's.
+    await scoreAdd(sb, "session:s6", "failure", "mock-1");
+    await scoreAdd(sb, "session:s1", "failure", "mock-1", { source: "api" });
+    // A queue of that name is taken: the next free one is used.
+    const taken = await runCmd(reviewCmd, sb, { action: "create", positionals: ["failure-notes"], flags: { where: "agent:claude-code", config: "failure" }, json: true });
+    assert.equal(taken.error, undefined, String(taken.error));
+
+    const r = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.noted, 5);
+    // The config has every category and abstained, so no score config step.
+    assert.equal(r.json.next.length, 4, r.json.next.join("\n"));
+    assert.match(r.json.next[0], new RegExp(`review create failure-notes-2 --where ${q}agent:claude-code has:score\\.note@human${q} --config failure$`));
+    assert.match(r.json.next[1], /review next failure-notes-2$/);
+    assert.match(r.json.next[2], / judge label failure /);
+    assert.match(r.json.next[3], /judge agreement failure$/);
+    assert.equal((await runPrinted(r.json.next[0])).json.total, 5);
+    const text = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 }, { json: false });
+    assert.ok(text.stdout.includes("\nLabel the 5 sessions people scored with note by hand with these categories, since they have read them; then label all 7 sessions the query matches"), text.stdout);
+
+    await scoreAdd(sb, "session:s3", "failure", "mock-2");
+    const after = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 });
+    assert.equal(after.error, undefined, String(after.error));
+    assert.equal(after.json.noted, undefined);
+    assert.equal(after.json.next.length, 1, after.json.next.join("\n"));
+    assert.match(after.json.next[0], / judge label failure /);
+    const plain = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 }, { json: false });
+    assert.match(plain.stdout, /\nLabel all 7 sessions the query matches with these categories, estimated \$0\.0000 \(add --dry-run to check the cost first\):\n/);
+  });
+
+  test("at --grain turn the queue, the label and the comparison are of turns, and the queue holds the noted turns", async () => {
+    // Three sessions of two turns each; people noted four of the six turns.
+    const turns = (id: string) => [ev(id, 1, "user.message", { text: "first" }), ev(id, 2, "assistant.message", { text: "ok" }), ev(id, 3, "user.message", { text: "second" }), ev(id, 4, "assistant.message", { text: "ok" })];
+    await sb.seed(
+      ["s1", "s2", "s3"].map((id) => mkSession(id, T0, { model: "model-a" })),
+      ["s1", "s2", "s3"].flatMap(turns),
+    );
+    const notes: Record<string, string> = { "s1-e1": "ran no tests", "s1-e3": "edited the wrong file", "s2-e3": "ran no tests", "s3-e1": "edited the wrong file" };
+    for (const [id, note] of Object.entries(notes)) await scoreAdd(sb, `event:${id}`, "note", note, { type: "text" });
+
+    const r = await run(sb, undefined, { notes: "note", grain: "turn", provider: "mock", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.matched, 6);
+    assert.equal(r.json.noted, 4);
+    assert.equal(r.json.next.length, 5, r.json.next.join("\n"));
+    const [config, create, next, labelStep, compare] = r.json.next as string[];
+    assert.match(create!, new RegExp(`review create failure-notes --grain turn --where ${q}agent:claude-code has:score\\.note@human${q} --config failure$`));
+    assert.match(labelStep!, / --grain turn /);
+    assert.match(compare!, /judge agreement failure --grain turn$/);
+
+    await runPrinted(config!);
+    assert.equal((await runPrinted(create!)).json.total, 4);
+    const label = (id: string) => (notes[id] === "ran no tests" ? "mock-1" : "mock-2");
+    const seen = await labelQueue(next!, "failure-notes", Object.fromEntries(Object.keys(notes).map((id) => [id, label(id)])));
+    assert.deepEqual(seen.sort(), Object.keys(notes).sort());
+    assert.equal((await runPrinted(labelStep!)).json.labelled, 6);
+    assert.equal((await runPrinted(compare!, 1)).json.n, 4);
+  });
+
+  test("more than 100 noted items: the queue takes a sample of 100, and the text says so", async () => {
+    const ids = Array.from({ length: 101 }, (_, i) => `s${i}`);
+    await sb.seed(ids.map((id) => mkSession(id, T0, { model: "model-a" })));
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      for (const id of ids) await addScore(index, { target: "session", targetId: id, name: "note", dataType: "text", value: "ran no tests" }, { by: "ana", source: "human", now: T0 });
+    } finally {
+      await index.close();
+    }
+    const r = await run(sb, fake(), { notes: "note", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.noted, 101);
+    const create = (r.json.next as string[]).find((x) => / review create /.test(x))!;
+    assert.match(create, new RegExp(`review create failure-notes --where ${q}agent:claude-code has:score\\.note@human${q} --config failure --sample 100$`));
+    const text = await run(sb, fake(), { notes: "note", "max-usd": 1 }, { json: false });
+    assert.match(text.stdout, /; then label 100 of the 101 sessions people scored with note by hand, since they have read them; /);
+    await runPrinted(r.json.next[0]);
+    assert.equal((await runPrinted(create)).json.total, 100);
+  });
+
+  test("with a config of other categories, each way has the queue before its judge label and the comparison at its end", async () => {
+    await seedNotes(sb);
+    const made = await runCmd(scoreCmd, sb, { action: "config", positionals: ["failure"], flags: { type: "categorical", categories: ["wrong-tool,gave-up,looped,abstained"] }, json: true });
+    assert.equal(made.error, undefined, String(made.error));
+    const r = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.json.noted, 5);
+    const { keep, adopt } = r.json.choices as { keep: string[]; adopt: string[] };
+    assert.deepEqual(r.json.next, [...keep, ...adopt]);
+    // Keep: the queue under the config as it is, then label with its categories.
+    assert.equal(keep.length, 4, keep.join("\n"));
+    assert.match(keep[0]!, / review create failure-notes /);
+    assert.match(keep[1]!, /review next failure-notes$/);
+    assert.match(keep[2]!, new RegExp(`judge label failure --where ${q}agent:claude-code${q} --categories ${q}wrong-tool,gave-up,looped${q} `));
+    assert.match(keep[3]!, /judge agreement failure$/);
+    // Adopt: widen the config first, so the queue's labels can be the new categories.
+    assert.equal(adopt.length, 5, adopt.join("\n"));
+    assert.match(adopt[0]!, new RegExp(`score config failure --type categorical --categories ${q}wrong-tool,gave-up,looped,abstained,mock-1,mock-2,other${q}$`));
+    assert.equal(adopt[1], keep[0]);
+    assert.equal(adopt[2], keep[1]);
+    assert.match(adopt[3]!, new RegExp(`judge label failure --where ${q}agent:claude-code${q} --categories ${q}mock-1,mock-2,other${q} `));
+    assert.match(adopt[4]!, /judge agreement failure$/);
+    const text = await run(sb, undefined, { notes: "note", provider: "mock", "max-usd": 1 }, { json: false });
+    assert.ok(
+      text.stdout.includes(
+        "Label all 7 sessions the query matches one of two ways (add --dry-run to check the cost first). Either way, label the 5 sessions people scored with note by hand before the model does, since they have read them; the last step compares the two.\n",
+      ),
+      text.stdout,
+    );
+
+    // The adopt way runs as printed.
+    await runPrinted(adopt[0]!);
+    assert.equal((await runPrinted(adopt[1]!)).json.total, 5);
+    await labelQueue(adopt[2]!, "failure-notes", { s1: "mock-1", s3: "mock-1", s4: "mock-1", s2: "mock-2", s5: "mock-2" });
+    assert.equal((await runPrinted(adopt[3]!)).json.labelled, 7);
+    assert.equal((await runPrinted(adopt[4]!, 1)).json.n, 5);
+  });
+});
+
+describe("judge discover: a score config of the name with other categories", () => {
   async function categorical(categories: string, flags: Flags = {}): Promise<void> {
     const r = await runCmd(scoreCmd, sb, { action: "config", positionals: ["failure"], flags: { type: "categorical", categories: [categories], ...flags }, json: true });
     assert.equal(r.error, undefined, String(r.error));
