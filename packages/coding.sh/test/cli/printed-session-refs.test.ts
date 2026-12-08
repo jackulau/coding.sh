@@ -30,47 +30,12 @@ import { createViewerHandler, startViewer, type Viewer } from "../../src/viewer/
 import { nodeBin, pathOf } from "../_bin.ts";
 import { CLI } from "../_cli.ts";
 import { improveWorld } from "../helpers-improve.ts";
-import { mkSession, runCmd, sandbox, type Ran, type Sandbox } from "./_cmd.ts";
+import { mkSession, runCmd, sandbox, shellWords, type Ran, type Sandbox } from "./_cmd.ts";
 
 /** The id of the session `ref` opens with `coding.sh show`, or the error it gets. */
 async function opens(sb: Sandbox, ref: string): Promise<string> {
   const r = await runCmd(show, sb, { positionals: [ref], json: true, flags: { fields: "session.id" } });
   return r.error ? `error: ${r.error.message}` : r.json.session.id;
-}
-
-/**
- * The words a POSIX shell passes for a printed command line: split on blanks, grouped by quotes, a
- * backslash keeping the next character, and an unquoted or double-quoted `$name` expanded to nothing.
- */
-function shellWords(line: string): string[] {
-  const words: string[] = [];
-  let word: string | undefined;
-  let quote: string | undefined;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i]!;
-    if (quote === "'") {
-      if (ch === "'") quote = undefined;
-      else word += ch;
-      continue;
-    }
-    if (ch === quote) {
-      quote = undefined;
-      continue;
-    }
-    if (!quote && (ch === " " || ch === "\t")) {
-      if (word !== undefined) words.push(word);
-      word = undefined;
-      continue;
-    }
-    word ??= "";
-    const variable = ch === "$" ? /^\$(\{[^}]*\}|[A-Za-z_]\w*|[0-9?#@*!$-])/.exec(line.slice(i)) : null;
-    if (variable) i += variable[0].length - 1;
-    else if (!quote && (ch === "'" || ch === '"')) quote = ch;
-    else if (ch === "\\") word += line[++i] ?? "";
-    else word += ch;
-  }
-  if (word !== undefined) words.push(word);
-  return words;
 }
 
 /** The session reference in a printed `coding.sh <cmd...> <ref> [--flag ...]`, as a shell passes it: one word, or the test fails. */
