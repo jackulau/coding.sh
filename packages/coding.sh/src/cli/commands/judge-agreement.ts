@@ -22,7 +22,7 @@ import { ABSTAINED } from "../../judge/label.ts";
 import { findSessions } from "../../query/run.ts";
 import { resolveWhereRefs } from "../../query/refs.ts";
 import { andQuery, parseWhere, printScoreRef, printWhere, scopesSubagents, scoreClauseText, type Query } from "../../query/where.ts";
-import { categoriesCommand } from "../../scores/cli.ts";
+import { labelCategories } from "../../scores/cli.ts";
 import { QUEUE_NAME_RE, queueConfigs } from "../../scores/review.ts";
 import { hasScores, listScoreConfigs, listScores, MAX_CATEGORIES, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
@@ -366,13 +366,16 @@ function runCategories(env: NodeJS.ProcessEnv, r: AgreementReport, config: Score
     out.why = `judge label needs two categories or more, and ${config ? `the ${r.name} score config and ` : ""}the labels give ${given} besides ${ABSTAINED}`;
     return out;
   }
+  if (!config) {
+    if (out.categories.length + 1 > MAX_CATEGORIES) out.why = `judge label takes at most ${MAX_CATEGORIES - 1} categories, and the labels give ${out.categories.length}`;
+    return out;
+  }
   const add = [...out.categories, ABSTAINED].filter((x) => !have.includes(x));
-  const total = config ? have.length + add.length : out.categories.length + 1;
-  if (total > MAX_CATEGORIES) {
-    out.why = config ? `adding ${add.join(", ")} would give the ${r.name} score config ${total} categories, over its limit of ${MAX_CATEGORIES}` : `judge label takes at most ${MAX_CATEGORIES - 1} categories, and the labels give ${out.categories.length}`;
-  } else if (config && add.length) {
+  const run = labelCategories(env, config, out.categories);
+  if (run.over !== undefined) out.why = `adding ${add.join(", ")} would give the ${r.name} score config ${run.over} categories, over its limit of ${MAX_CATEGORIES}`;
+  else if (run.first) {
     out.add = add;
-    out.first = categoriesCommand(env, config, [...have, ...add]);
+    out.first = run.first;
   }
   return out;
 }
