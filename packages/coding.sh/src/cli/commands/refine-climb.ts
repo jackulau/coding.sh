@@ -50,6 +50,7 @@ import { SUITES_DIR } from "../../eval/suite-spec.ts";
 import type { ReuseOpts } from "../../runner/cells.ts";
 import { parseAge, positiveInt, UsageError } from "../args.ts";
 import { list, requireConsent, str } from "../common.ts";
+import { rerunWithYes } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { money, newSpend, unloadedEdits, type Arm, type Spend } from "./exp-ab.ts";
@@ -485,7 +486,7 @@ export async function climbTest(c: CommandContext, e: Env): Promise<number> {
     out.print(`Would run up to ${plural(sessions, "agent session")}`);
     return 0;
   }
-  await requireConsent(c, `Run ${plural(sessions, "agent session")} (${o.suite}: ${roundsText(f)}${cands.length > 1 ? ` x ${cands.length} candidates` : ""})?`, `coding.sh refine test ${c.positionals.join(" ")} --suite ${o.suite} --yes`);
+  await requireConsent(c, `Run ${plural(sessions, "agent session")} (${o.suite}: ${roundsText(f)}${cands.length > 1 ? ` x ${cands.length} candidates` : ""})?`, rerunWithYes(c, ["refine", "test", ...c.positionals, "--suite", o.suite]));
   const done: TestEntry[] = [];
   let agentUsd = 0;
   let stopped: Round["stopped"];
@@ -578,10 +579,13 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
     if (moved.length || pending.base.length !== start.files.length) throw new CliError(`The harness files changed since the unfinished round started (${moved.join(", ") || "files added or removed"}); its runs would mix two bases`, { reason: "config_changed", next: ["Start a new round instead (without --resume)"] });
     resumeCand = pending.candidate;
   } else if (pending && !out.json) out.note(`Round ${pending.candidate} did not finish; starting a new round (continue that one with --resume)`);
+  // The command line, for a run in-process without one.
+  const asRun = ["refine", "run", "--suite", o.suite];
+  if (untilPlateau) asRun.push("--until-plateau");
   await requireConsent(
     c,
     `Run ${plural(perRound, "agent session")} a round (${o.suite}: ${roundsText(f)})${untilPlateau ? " until the climb plateaus" : `, up to ${plural(given.length ? Math.min(given.length, maxRounds) : maxRounds, "round")}`}?`,
-    `coding.sh refine run --suite ${o.suite}${untilPlateau ? " --until-plateau" : ""} --yes`,
+    rerunWithYes(c, asRun),
   );
   const spend = newSpend();
   let agentUsd = 0;
@@ -764,7 +768,7 @@ export async function climbRecheck(c: CommandContext, e: Env): Promise<number> {
     else out.print(`Would re-run ${t.id}'s base and candidate on ${t.suite.name} under ${model}: ${roundsText(f)} = ${plural(sessions, "agent session")}`);
     return 0;
   }
-  await requireConsent(c, `Run ${plural(sessions, "agent session")} (${t.suite.name}: ${roundsText(f)} under ${model})?`, `coding.sh refine recheck ${t.id} --model ${model} --yes`);
+  await requireConsent(c, `Run ${plural(sessions, "agent session")} (${t.suite.name}: ${roundsText(f)} under ${model})?`, rerunWithYes(c, ["refine", "recheck", t.id, "--model", model]));
   const A = canaryBundle(A0, model);
   const B = canaryBundle(B0, model);
   const r = await canaryRunner(c, e, f, o, `${t.id}@${model}`, e.o.maxCost)(A, B);

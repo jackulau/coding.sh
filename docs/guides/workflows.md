@@ -102,6 +102,9 @@ Attempts alternate between variants, so a slow afternoon hits both alike. It est
 past runs of the workflow and asks before it spends more than the confirm threshold ($1, set with
 `CODING_SH_CONFIRM_ABOVE_USD`). With no past runs to estimate from, it asks too.
 
+Without a terminal, such as an agent's shell, it starts no run and prints the command to run once you
+approve: the one you typed, flags included, with `--yes` added. `workflows replay` does the same.
+
 | Flag | Default | What it does |
 |---|---|---|
 | `--variant` | none | `name=script` for a Claude Code workflow, `name=command` with `--driver command`, or JSON, inline or in a `.json` file. JSON sets `name`, `script` or `command`, and optionally `args`, `resumeFromRunId`, `fromCheckpoint` and `replayFrom`. Any other field is ignored with a warning. Repeatable. |
