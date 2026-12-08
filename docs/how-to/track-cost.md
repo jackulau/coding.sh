@@ -24,9 +24,8 @@ coding-sh-triage  8         8      13.4k   221     1679      0%          ~$0.009
   Cache breaks: 32, 349.9k prompt tokens billed again (~$0.5240 extra). Causes per session: coding.sh show <id>.
 ```
 
-`coding-sh-triage` is an SDK app; its rows sit next to the coding agents. `--since` defaults to
-`30d`. `-a codex` keeps one agent, `--repo` keeps one repo, and `--where` takes any
-[query](https://coding.sh/docs/query).
+`coding-sh-triage` is an SDK app. `--since` defaults to `30d`. `-a codex` keeps one agent, `--repo`
+keeps one repo, and `--where` takes any [query](https://coding.sh/docs/query).
 
 ## 2. Find the most expensive sessions
 
@@ -43,7 +42,7 @@ ea916f85-7248-4f70-8159-52d28269c6c5  claude-code  Nov 6 21:22   3m24s     5    
 4b3edd8a-56c9-4cb5-83d4-213c0706f973  claude-code  Nov 10 02:08  2m35s     4      6      Add a --json flag to coding.sh show
 ```
 
-The list has no cost column. To see the figures, ask for JSON:
+The list has no cost column; ask for JSON:
 
 ```sh
 coding.sh sessions --where 'sort:-cost limit:5' --json --fields id,title,stats.usage.costUsd
@@ -71,7 +70,7 @@ Cache breaks 1: 2.9k prompt tokens billed again, $0.0100 extra (other 1)
 
 The `Tokens` line holds input, output, cache reads and cost. `Cost split` divides the estimate by
 token type ([Cost by token type](https://coding.sh/docs/cost#cost-by-token-type)). Each model call
-below it shows its own cost, with `est` when it is an estimate. Long sessions usually spend their tokens re-reading
+below it shows its own cost. Long sessions usually spend their tokens re-reading
 context: look for a high cache-read share, a `compaction` flag and repeated tool calls.
 `coding.sh ui` opens the same session as a timeline.
 
@@ -100,6 +99,16 @@ gpt-5-mini         5         5      6079    109     1216      0%          ~$0.00
 | `mcp` | MCP server, by the calls the agent made to it |
 | `skill` | Skill tag (`skill:<name>`) |
 | `subagent` | Subagent type, over child sessions only |
+
+`usage` shows 20 rows by default. A cut table says how many `--limit` left out, as `moreGroups` in
+`--json`:
+
+```text
+  20 of 28 days (--limit 20)
+
+  See all 28:
+    coding.sh usage --by day --limit 28
+```
 
 ### Cost by MCP server, skill or subagent
 
