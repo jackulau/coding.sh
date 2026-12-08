@@ -2,6 +2,7 @@
 // names the recode when it drops categories that labels use.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import type { Score } from "../../src/core/types.ts";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
 import { shellWords } from "../cli/_cmd.ts";
@@ -183,5 +184,50 @@ describe("coding.sh score recode: a config with abstained", () => {
 
     assert.match(folded.stderr, /Merged into another category\? Move the 1 label from people there in place, with one of bug, feature for <CATEGORY>:\n/);
     assert.doesNotMatch(folded.stderr, /with one of [^:\n]*abstained/);
+  });
+});
+
+describe("coding.sh score recode: no score config", () => {
+  const where = "score.failure-mode@judge:flaky OR score.failure-mode@judge:timeout";
+  before(() => {
+    ok(["score", "add", "sess-1", "failure-mode", "flaky", "--source", "judge"]);
+    ok(["score", "add", "sess-2", "failure-mode", "timeout", "--source", "judge"]);
+    ok(["score", "add", "sess-3", "failure-mode", "flaky"]);
+    ok(["score", "add", "sess-4", "failure-mode", "other"]);
+  });
+
+  test("the judge label step names the categories left after the recode and runs as printed", () => {
+    const r = ok(["score", "recode", "failure-mode", "--map", "flaky=infra,timeout=infra", "--dry-run"]);
+    const step = cliCommand(process.env, ["judge", "label", "failure-mode", "--where", where, "--categories", "infra,other", "--dry-run"]);
+    assert.ok(r.stderr.includes(`The judge chose among the old categories: label those again with the new ones:\n    ${step}\n`), r.stderr);
+    assert.doesNotMatch(r.stderr, /<A,B/);
+    // As printed: a dry run that needs no provider or key.
+    const words = shellWords(step);
+    const run = cli(words.slice(1));
+    assert.equal(run.status, 0, `${step}\n${run.stderr}`);
+    assert.match(run.stdout, /\b2 sessions\b/, run.stdout);
+  });
+
+  test("when every label maps to one category, a note says why and no judge label step is printed", () => {
+    const r = ok(["score", "recode", "failure-mode", "--map", "flaky=infra,timeout=infra,other=infra", "--dry-run"]);
+    assert.match(r.stderr, /The judge chose among the old categories\. Labelling those again needs at least two categories besides abstained; after the recode the labels have only infra\./);
+    assert.doesNotMatch(r.stderr, /judge label/);
+  });
+
+  test("judge label takes at most 99 categories: 100 after the recode is a note, 99 a step", async () => {
+    const wide = (id: string, value: string, over: Partial<Score> = {}) => label(id, { name: "wide", value, ...over });
+    await seed(env.dataHome, {
+      scores: [wide("w-j", "c000", { source: "judge", by: "judge" }), ...Array.from({ length: 100 }, (_, i) => wide(`w-${i}`, `c${String(i + 1).padStart(3, "0")}`))],
+    });
+    const over = ok(["score", "recode", "wide", "--map", "c000=c001", "--dry-run"]);
+    assert.match(over.stderr, /Labelling those again takes at most 99 categories besides abstained; after the recode the labels have 100\./);
+    assert.doesNotMatch(over.stderr, /judge label/);
+    const fits = ok(["score", "recode", "wide", "--map", "c000=c001,c100=c099", "--dry-run"]);
+    const step = fits.stderr.match(/label those again with the new ones:\n\s+(.+)\n/)?.[1];
+    assert.ok(step, fits.stderr);
+    const words = shellWords(step);
+    assert.equal(words[words.indexOf("--categories") + 1]!.split(",").length, 99);
+    const run = cli(words.slice(1));
+    assert.equal(run.status, 0, `${step}\n${run.stderr}`);
   });
 });
