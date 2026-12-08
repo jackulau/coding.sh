@@ -7,6 +7,7 @@ import { join, sep } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { FlagValue } from "../../src/cli/args.ts";
 import { confirmAboveUsd, parseVariant, renderTree, run, verifyEntries } from "../../src/cli/commands/workflows.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { Output } from "../../src/cli/output.ts";
 import { WORKFLOWS_COMMAND } from "../../src/workflows/cli-spec.ts";
 import type { WorkflowNode } from "../../src/workflows/types.ts";
@@ -41,14 +42,18 @@ interface Result {
   stderr: string;
 }
 
-async function cli(action: string, positionals: string[], flags: Record<string, FlagValue> = {}, o: { json?: boolean; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {}): Promise<Result> {
+/** `argv`: the command line main() passes, after the bin; without it the command runs as in-process callers run it. */
+async function cli(action: string, positionals: string[], flags: Record<string, FlagValue> = {}, o: { json?: boolean; env?: NodeJS.ProcessEnv; signal?: AbortSignal; argv?: readonly string[] } = {}): Promise<Result> {
   let stdout = "";
   let stderr = "";
   const e = { ...env, ...o.env };
   const out = new Output({ json: o.json ?? false, env: e, stdout: { write: (s: string) => (stdout += s), isTTY: false }, stderr: { write: (s: string) => (stderr += s), isTTY: false }, stdin: { isTTY: false } });
-  const code = await run({ action, flags, positionals, rest: [], out, env: e, cwd: join(root, "repo"), debug: false, signal: o.signal ?? new AbortController().signal });
+  const code = await run({ action, flags, positionals, rest: [], out, env: e, cwd: join(root, "repo"), debug: false, signal: o.signal ?? new AbortController().signal, argv: o.argv });
   return { code, stdout, stderr };
 }
+
+/** The error a command throws, for a call that must fail. */
+const refused = (p: Promise<unknown>) => p.then(() => assert.fail("the command should fail"), (e: Error & { reason?: string; suggestion?: string; next?: string[] }) => e);
 
 const json = async (action: string, positionals: string[], flags: Record<string, FlagValue> = {}, e?: NodeJS.ProcessEnv) => {
   const r = await cli(action, positionals, flags, { json: true, ...(e ? { env: e } : {}) });
@@ -296,6 +301,12 @@ describe("coding.sh workflows", () => {
     writeFileSync(join(dir, "s1.toml"), kase("true"));
     const flags = { driver: "command", variant: [`good=node ${join(root, "fake-wf.mjs")} good`], cases: dir, yes: true };
     await assert.rejects(cli("run", ["review"], flags), (e: Error & { reason?: string }) => e.reason === "invalid_cases" && /1 seeded bug failed validation/.test(e.message));
+    // The step to skip the check is the command as typed with --no-validate added; in-process, this command from its flags.
+    const argv = ["workflows", "run", "review", "--driver", "command", "--variant", flags.variant[0]!, "--cases", dir, "--yes"];
+    for (const o of [{ argv }, {}]) {
+      const e = await refused(cli("run", ["review"], flags, o));
+      assert.equal(e.next?.[1], cliCommand(env, [...argv, "--no-validate"]));
+    }
     assert.equal((await cli("run", ["review"], { ...flags, validate: false })).code, 0);
     writeFileSync(join(dir, "s1.toml"), kase("grep -q 'xs.length - 1' src/a.ts"));
     const ok = await cli("run", ["review"], flags);
@@ -354,6 +365,20 @@ describe("coding.sh workflows", () => {
     };
     // Past runs of "review" cost a median $0.60; 2 dev cases × 2 variants ≈ $2.40 > $1.
     await assert.rejects(cli("run", ["review"], flags), (e: Error & { reason?: string }) => e.reason === "confirmation_required");
+    // The rerun to approve is the command as typed with --yes added, every flag kept. In-process,
+    // with no command line, it is built from the flags, each one named and no ellipsis for them.
+    const fake = join(root, "fake-wf.mjs");
+    const typed = { driver: "command", variant: [`a=node ${fake} bad`, `b=node ${fake} good`], k: 3, split: "dev", concurrency: 2, "trial-timeout": 60, resume: true };
+    const argv = ["workflows", "run", "review", "--driver", "command", "--variant", typed.variant[0]!, "--variant", typed.variant[1]!, "--k", "3", "--split", "dev", "--concurrency", "2", "--trial-timeout", "60", "--resume"];
+    for (const o of [{ argv }, {}]) {
+      const e = await refused(cli("run", ["review"], typed, o));
+      assert.equal(e.reason, "confirmation_required");
+      assert.equal(e.suggestion, cliCommand(env, [...argv, "--yes"]));
+      assert.doesNotMatch(e.suggestion!, /\u2026/);
+    }
+    // The command as typed wins over the flags: a short flag stays as it was given.
+    const short = ["wf", "run", "review", "-v", typed.variant[0]!, "-v", typed.variant[1]!, "-k", "3", "--driver", "command", "--split", "dev", "-j", "2", "--trial-timeout", "60", "--resume"];
+    assert.equal((await refused(cli("run", ["review"], typed, { argv: short }))).suggestion, cliCommand(env, [...short, "--yes"]));
     const doc = await json("run", ["review"], { ...flags, yes: true });
     experimentId = doc.experimentId;
     assert.match(experimentId, /^wfx_/);
@@ -439,6 +464,17 @@ describe("coding.sh workflows", () => {
     assert.match(human.stderr, /Cached \(est\.\)\s+8 of 9 agent calls \(heuristic\)/);
 
     await assert.rejects(cli("replay", [RUN], { script: edited }, { env: { CODING_SH_CONFIRM_ABOVE_USD: "0.01" } }), (e: Error & { reason?: string }) => e.reason === "confirmation_required");
+    // The rerun to approve keeps --base-script, --args and --bin: without them it replays with
+    // other args, or finds no script to diff against. As typed, or in-process from the flags.
+    const baseScript = join(root, "review-v1.js");
+    writeFileSync(baseScript, SCRIPT);
+    const replayFlags = { script: edited, "base-script": baseScript, args: '{"focus":"src/a.ts"}', bin: join(root, "no-claude") };
+    const replayArgv = ["workflows", "replay", RUN, "--script", edited, "--base-script", baseScript, "--args", replayFlags.args, "--bin", replayFlags.bin];
+    for (const o of [{ argv: replayArgv }, {}]) {
+      const e = await refused(cli("replay", [RUN], replayFlags, { ...o, env: { CODING_SH_CONFIRM_ABOVE_USD: "0.01" } }));
+      assert.equal(e.reason, "confirmation_required");
+      assert.equal(e.suggestion, cliCommand(env, [...replayArgv, "--yes"]));
+    }
 
     const bin = nodeBin(
       root,
