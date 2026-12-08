@@ -69,6 +69,7 @@ grouped by area, with links to the docs for the details.
 - **Query.** `coding.sh sql` keeps the rows of `llm_calls`, `tool_calls`, `steps` and `turns` in the index and reads them in a query over the whole store. On a 300,000-event store (Windows) such queries took 0.31 to 0.36 s instead of 2.2 to 12.9 s. The first one stores the rows and takes 13 to 30% longer. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#stored-rows))
 - **Evals.** `judge agreement --by version` or `--by month` reports kappa for each judge version or UTC month. When a label mixes versions, it warns and bases its verdict and exit code on the newest run only, so a pooled verdict can change. `judge label` counts items in scope with an older version and prints the command that relabels them. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#labels-from-more-than-one-judge-version))
 - **Scores.** `score config` reports labels left in categories it drops; `judge agreement` warns when compared labels fall outside the config. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#changing-a-score-config))
+- **Query.** The MCP `sql` tool and the `query-agent-sessions` skill name the `exp_runs` view, so agents can join experiment runs to sessions and labels. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#exp_runs))
 
 ### Fixed
 
@@ -112,6 +113,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** When a score config already names other categories, `judge discover` prints label commands that run: one with the config's categories, and one that widens the config, labels, and recodes people's labels, instead of a command that stops with "does not allow". ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#finding-categories-with-a-model))
 - **Evals.** When `judge agreement` says the judge is not trusted, its next steps run as printed: the relabel command keeps the comparison's scope instead of a `<QUERY>` placeholder, and turn labels get a query that lists the turns the judge and a person disagreed on. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 - **Evals.** At `--grain turn`, `judge label`, `judge extract` and `judge discover` check a `score.<name>` term in `--where` against each turn's own labels, as `review create` and `dataset add` do. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#labelling-sessions-with-a-model))
+- **Evals.** The `judge label` step that `score recode` prints leaves out `abstained`, so it runs, and the merge hint no longer offers `abstained`. `judge discover` stops before any model call when the score config of the name is not categorical, and leaves out a step that would take a config past 100 categories. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#merging-categories-with-recode))
 
 ## [0.1.8] - 2026-11-28
 

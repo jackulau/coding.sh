@@ -11,6 +11,7 @@ import { bundle } from "../../scripts/bundle.mjs";
 import { McpServer, SKILLS_EXTENSION, type SkillEntry } from "../../src/mcp/protocol.ts";
 import { buildSkillProvider, buildSkills, loadSkills, parseFrontmatter, SKILL_LIMITS, SKILL_SOURCES } from "../../src/mcp/skills.ts";
 import { buildTools } from "../../src/mcp/tools.ts";
+import { DERIVED } from "../../src/query/relations.ts";
 import { PKG, RawClient, cleanup, makeWorld, seed, type Rpc, type World } from "./helpers.ts";
 
 const META = "io.modelcontextprotocol/";
@@ -178,6 +179,20 @@ describe("the shipped skills", () => {
     const page = readFileSync(join(PKG, "..", "..", "apps", "site", "src", "pages", "docs", "mcp.astro"), "utf8");
     const listed = [...page.matchAll(/^  \["([a-z-]+)", "/gm)].map((m) => m[1]!).filter((n) => n.includes("-"));
     assert.deepEqual(listed.sort(), NAMES);
+  });
+
+  it("names every derived view in the sql tool's description and in the query skill", async () => {
+    const views = DERIVED.map((r) => r.name).sort();
+    const description = buildTools().find((t) => t.name === "sql")!.description;
+    const listed = /the views ([a-z_]+(?:, [a-z_]+)*)\./.exec(description);
+    assert.ok(listed, `the sql tool lists no views: ${description}`);
+    assert.deepEqual(listed[1]!.split(", ").sort(), views, "the views the sql tool names");
+    const md = (await loadSkills()).skills.find((s) => s.name === "query-agent-sessions")!.files[0]!.text;
+    const table = md.slice(md.indexOf("| View | One row per | Keys |"));
+    const rows = [...table.slice(0, table.indexOf("\n\n")).matchAll(/^\| ([a-z_]+) \|/gm)].map((m) => m[1]!);
+    assert.deepEqual(rows.sort(), views, "the views the query skill's table lists");
+    const count = ["", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"][views.length];
+    assert.ok(count && md.includes(`${count} views`), `the query skill says how many views there are (${views.length})`);
   });
 
   it("lists only flags and derails the reference documents", async () => {

@@ -109,6 +109,7 @@ describe("tool evals against the coding.sh MCP server", () => {
     // agent can say whether a judge label holds up and how far the hand-labelling got) add about 2.3 KB, 0.55 KB of it descriptions.
     // experiment_compare's kinds and labels (exp compare's split by case kind and by label, so an agent sees which failure
     // category a change fixed) add about 0.42 KB, 31 bytes of it description.
+    // sql naming the exp_runs view (so an agent joins experiment runs to sessions and labels) fits in a shorter last sentence of its description.
     assert.ok(s.surfaceBytes < 48_970, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);

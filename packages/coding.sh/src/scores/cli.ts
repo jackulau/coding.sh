@@ -15,7 +15,8 @@ import { shortener } from "../core/session-ref.ts";
 import { FileEvalStore } from "../datasets/store.ts";
 import { scoreClauseText } from "../query/where.ts";
 import type { Score, ScoreConfig, ScoreDataType, ScoreFilter, ScoreSource, ScoreTarget } from "../core/types.ts";
-import { addScore, addScoreConfig, listScoreConfigs, listScores, recodeScores, SCORE_DATA_TYPES, SCORE_TARGETS, ScoreError, whoami, type RecodePair, type StrandedCategory } from "./scores.ts";
+import { ABSTAINED } from "../judge/label.ts";
+import { addScore, addScoreConfig, listScoreConfigs, listScores, MAX_CATEGORIES, recodeScores, SCORE_DATA_TYPES, SCORE_TARGETS, ScoreError, whoami, type RecodePair, type StrandedCategory } from "./scores.ts";
 
 /** ScoreError → the CLI's errors: bad input exits 2, the rest 1. */
 export function cliError(e: unknown): unknown {
@@ -197,12 +198,38 @@ export function categoriesCommand(env: NodeJS.ProcessEnv, config: ScoreConfig, c
   return cliCommand(env, args);
 }
 
+/** A judge label run under a categorical score config, from labelCategories. */
+export interface LabelCategories {
+  /** Its --categories: the ones asked for, without abstained. */
+  categories: string[];
+  /** The score config command to run first when the config lacks one of them or abstained. It keeps every category the config has. */
+  first?: string;
+  /** How many categories the config would need, when that is more than MAX_CATEGORIES. No score config command can add them, so the label run can't run; `first` is absent. */
+  over?: number;
+}
+
+/**
+ * The categories a judge label run can take under the categorical score config `config`: `categories`
+ * (by default the config's own) without abstained, which judge label stores for an answer off the
+ * list and so refuses as a category. The config must allow each of them and abstained, at most
+ * MAX_CATEGORIES in all; `first` adds what it lacks, and `over` says it can't. Fewer than two
+ * categories is the caller's to check: judge label needs two.
+ */
+export function labelCategories(env: NodeJS.ProcessEnv, config: ScoreConfig, categories: readonly string[] = config.categories ?? []): LabelCategories {
+  const have = config.categories ?? [];
+  const out: LabelCategories = { categories: [...new Set(categories)].filter((x) => x !== ABSTAINED) };
+  const add = [...out.categories, ABSTAINED].filter((x) => !have.includes(x));
+  if (have.length + add.length > MAX_CATEGORIES) out.over = have.length + add.length;
+  else if (add.length) out.first = categoriesCommand(env, config, [...have, ...add]);
+  return out;
+}
+
 /**
  * Labels left in categories the new config dropped: how many in each, and the next step. When the
- * config adds at most one category, the change reads as a merge or a rename, so it names the score
- * recode that moves the people's labels (to the one new category, else to a <CATEGORY> to pick). A
- * review queue of the sessions they are on follows, except for a plain rename: one dropped category
- * with labels and one new category.
+ * config adds at most one category besides abstained, the change reads as a merge or a rename, so it
+ * names the score recode that moves the people's labels (to the one new category, else to a
+ * <CATEGORY> to pick from the config's, abstained left out). A review queue of the sessions they are
+ * on follows, except for a plain rename: one dropped category with labels and one new category.
  */
 async function strandedNote(c: CommandContext, ctx: Context, config: ScoreConfig, stranded: readonly StrandedCategory[], added: readonly string[]): Promise<void> {
   const name = config.name;
@@ -217,20 +244,24 @@ async function strandedNote(c: CommandContext, ctx: Context, config: ScoreConfig
       `Relabel ${one ? "it" : "them"} in the config's categories, or add ${stranded.length === 1 ? "the category" : "the categories"} back.`,
   );
   const people = stranded.reduce((n, x) => n + (x.sources.human ?? 0), 0);
-  const rename = stranded.length === 1 && added.length === 1;
-  if (people && added.length <= 1) {
-    const to = added[0] ?? "<CATEGORY>";
+  // No person's label belongs in abstained, the value judge label stores for an answer off the list: it is no target.
+  const targets = labelCategories(ctx.env, config).categories;
+  const fresh = added.filter((x) => x !== ABSTAINED);
+  const rename = stranded.length === 1 && fresh.length === 1;
+  const recode = people > 0 && fresh.length <= 1 && targets.length > 0;
+  if (recode) {
+    const to = fresh[0] ?? "<CATEGORY>";
     const them = `the ${plural(people, "label")} from people`;
     const step = rename
       ? `Renamed ${stranded[0]!.category} to ${to}? Move ${them} there in place`
-      : added.length
+      : fresh.length
         ? `Merged them into ${to}? Move ${them} there in place`
-        : `Merged into another category? Move ${them} there in place, with one of ${config.categories?.join(", ")} for ${to}`;
+        : `Merged into another category? Move ${them} there in place, with one of ${targets.join(", ")} for ${to}`;
     c.out.next(step, cliCommand(ctx.env, ["score", "recode", name, "--map", stranded.map((x) => `${x.category}=${to}`).join(",")]));
   }
   if (rename && people) return;
   const where = stranded.map((x) => scoreClauseText(name, x.category)).join(" OR ");
-  c.out.next(`${people && added.length <= 1 ? "Or review" : "Review"} the sessions they are on and relabel them`, cliCommand(ctx.env, ["review", "create", await relabelQueue(ctx, name), "--where", where, "--config", name]));
+  c.out.next(`${recode ? "Or review" : "Review"} the sessions they are on and relabel them`, cliCommand(ctx.env, ["review", "create", await relabelQueue(ctx, name), "--where", where, "--config", name]));
 }
 
 const SOURCE_WORDS: Record<ScoreSource, string> = { human: "people", judge: "the judge", code: "code", api: "the API", monitor: "monitors" };
@@ -324,7 +355,9 @@ function leftNote(c: CommandContext, name: string, sources: readonly ScoreSource
 /**
  * A judge label the recode left came from a judge version that chose among the old categories, so it
  * is not moved by default. The step labels those sessions (or turns) again with the config's
- * categories, as a dry run that prints the count and the cost.
+ * categories, abstained left out, as a dry run that prints the count and the cost. A config without
+ * abstained gets the score config step that adds it first, as judge label needs it; when that would
+ * pass MAX_CATEGORIES, or fewer than two categories are left, a note says why there is no step.
  */
 async function judgeAgain(c: CommandContext, ctx: Context, name: string, left: readonly StrandedCategory[]): Promise<void> {
   const judged = left.filter((x) => x.sources.judge);
@@ -333,8 +366,25 @@ async function judgeAgain(c: CommandContext, ctx: Context, name: string, left: r
   const onTurns = (await listScores(ctx.index, { name, source: "judge" }).catch(() => [])).filter((s) => judged.some((x) => x.category === s.value));
   const args = ["judge", "label", name, "--where", judged.map((x) => scoreClauseText(name, x.category, "judge")).join(" OR ")];
   if (onTurns.length && onTurns.every((s) => s.target === "event")) args.push("--grain", "turn");
-  args.push("--categories", config?.categories?.join(",") ?? "<A,B,...>", "--dry-run");
-  c.out.next("The judge chose among the old categories: label those again with the new ones", cliCommand(ctx.env, args));
+  const step = "The judge chose among the old categories: label those again with the new ones";
+  const run = config?.categories ? labelCategories(ctx.env, config) : undefined;
+  if (!run) {
+    c.out.next(step, cliCommand(ctx.env, [...args, "--categories", "<A,B,...>", "--dry-run"]));
+    return;
+  }
+  if (run.over !== undefined) {
+    c.out.note(`The judge chose among the old categories. Labelling those again needs ${ABSTAINED} in the config too, ${run.over} categories, and a config allows ${MAX_CATEGORIES}.`);
+    return;
+  }
+  if (run.categories.length < 2) {
+    c.out.note(`The judge chose among the old categories. Labelling those again needs at least two categories besides ${ABSTAINED}; the config has ${run.categories.length}.`);
+    return;
+  }
+  args.push("--categories", run.categories.join(","), "--dry-run");
+  if (run.first) {
+    c.out.next(`${step}. First add ${ABSTAINED}, the value an answer off the list gets, to the config`, run.first);
+    c.out.next("Then label them again", cliCommand(ctx.env, args));
+  } else c.out.next(step, cliCommand(ctx.env, args));
 }
 
 export async function run(c: CommandContext): Promise<number> {
