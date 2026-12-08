@@ -9,6 +9,9 @@ import { after, before, describe, it } from "node:test";
 import { putSession, sessionEvents } from "../helpers-decision.ts";
 import { improveWorld, type World } from "../helpers-improve.ts";
 import { CLI } from "../_cli.ts";
+import { commitSteps } from "../../src/cli/commands/improve.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
+import { shellWords } from "./_cmd.ts";
 
 const RULE = "Run `npm test` before you say you are done, and say what it printed.";
 
@@ -459,4 +462,104 @@ describe("cli improve", () => {
     assert.match(r.stderr, /Not in a git repo/);
     assert.match(r.stderr, /(?:coding\.sh|codingsh) improve check --repo <dir>/);
   });
+
+  it("the improve fix and improve check steps keep the --since and --agent given", async () => {
+    const w = await world("scoped-steps", { afterFlagged: 2 });
+    const scope = ["--since", "40d", "--agent", "claude-code"];
+    const fix = cliCommand(w.env, ["improve", "fix", "1", ...scope]);
+    const check = cliCommand(w.env, ["improve", "check", ...scope]);
+    const r = cli(w, ["improve", ...scope, "--json"]);
+    assert.equal(r.status, 0, r.stderr);
+    const j = JSON.parse(r.stdout) as { issues: { rule?: string; next: { command: string }[] }[] };
+    assert.equal(j.issues[0]!.rule, RULE);
+    const steps = j.issues[0]!.next.map((s) => s.command);
+    assert.ok(steps.includes(fix) && steps.includes(check), steps.join("\n"));
+    const text = cli(w, ["improve", ...scope]);
+    assert.equal(text.status, 0, text.stderr);
+    assert.equal(nextStep(text.stderr, "Start with the first one:"), fix);
+    assert.ok(text.stdout.includes(`: ${fix}\n`) && text.stdout.includes(`: ${check}\n`), text.stdout);
+    // As given: a repeated --agent is one comma list, and --repo and --headless come after it.
+    const more = cli(w, ["improve", "--agent", "claude-code", "-a", "codex", "--repo", ".", "--headless", "--json"]);
+    assert.equal(more.status, 0, more.stderr);
+    const next = (JSON.parse(more.stdout) as typeof j).issues[0]!.next.map((s) => s.command);
+    assert.ok(next.includes(cliCommand(w.env, ["improve", "fix", "1", "--agent", "claude-code,codex", "--repo", ".", "--headless"])), next.join("\n"));
+    // In PowerShell (no SHELL or MSYSTEM on Windows) the steps name codingsh, also when the last word ends in `.`.
+    const { SHELL: _shell, MSYSTEM: _msystem, ...pwsh } = w.env;
+    const ps = spawnSync(process.execPath, ["--no-warnings", CLI, "improve", "--repo", ".", "--json"], { cwd: w.repo, env: pwsh, encoding: "utf8" });
+    assert.equal(ps.status, 0, ps.stderr);
+    const psNext = (JSON.parse(ps.stdout) as typeof j).issues[0]!.next.map((s) => s.command);
+    assert.ok(psNext.includes(cliCommand(pwsh, ["improve", "fix", "1", "--repo", "."])), psNext.join("\n"));
+
+    // improve fix's own steps keep them too: its check, and its list when the issue is not found.
+    const fixed = cli(w, ["improve", "fix", "1", ...scope, "--json"]);
+    assert.equal(fixed.status, 0, fixed.stderr);
+    assert.equal((JSON.parse(fixed.stdout) as { check: string }).check, check);
+    const missing = cli(w, ["improve", "fix", "9", ...scope]);
+    assert.equal(missing.status, 1);
+    assert.equal(nextStep(missing.stderr, "List them:"), cliCommand(w.env, ["improve", ...scope]));
+    const sh = { SHELL: "/bin/sh" };
+    assert.deepEqual(commitSteps("CLAUDE.md", "m", sh, "linux", cliCommand(sh, ["improve", "check", "--repo", "my repo"], "linux")).map(([, c]) => c), ["git add CLAUDE.md && git commit -m m && coding.sh improve check --repo 'my repo'"]);
+    assert.equal(commitSteps("CLAUDE.md", "m", {}, "win32", cliCommand({}, ["improve", "check", "--repo", "."], "win32")).at(-1)?.[1], "codingsh improve check --repo .");
+  });
+
+  it("the more-issues and every-repo steps keep the --since, --agent and --headless given", async () => {
+    const w = await world("scoped-more", { afterFlagged: 2, cacheBreaks: true });
+    const r = cli(w, ["improve", "--since", "40d", "--agent", "claude-code", "-n", "1"]);
+    assert.equal(r.status, 0, r.stderr);
+    const all = (JSON.parse(cli(w, ["improve", "--since", "40d", "--agent", "claude-code", "--json"]).stdout) as { issues: unknown[] }).issues.length;
+    assert.ok(all > 1, String(all));
+    const more = cliCommand(w.env, ["improve", "--since", "40d", "--agent", "claude-code", "--limit", String(all)]);
+    assert.ok(r.stdout.includes(`${all - 1} more issue${all > 2 ? "s" : ""}: ${more}\n`), r.stdout);
+
+    const none = cli(w, ["improve", "--since", "1h", "--agent", "codex", "--headless"]);
+    assert.equal(none.status, 0, none.stderr);
+    assert.equal(nextStep(none.stderr, "Look in every repo:"), cliCommand(w.env, ["improve", "--since", "1h", "--agent", "codex", "--headless", "--repo", "all"]));
+  });
+
+  it("the printed improve fix fixes the issue ranked first under --agent and --headless, not the one ranked first without them", async () => {
+    const w = await world("scoped-fix", { afterFlagged: 2 });
+    // Headless Codex runs (codex exec) that retry a failing build: left out by default, and the only sessions under --agent codex --headless.
+    const { openContext } = await import("../../src/core/context.ts");
+    const ctx = await openContext({ env: w.env, cwd: w.repo });
+    try {
+      for (let k = 0; k < 3; k++) {
+        const id = `exec-${k}`;
+        const steps: Parameters<typeof sessionEvents>[2] = [["session.start", { launch: "exec" }], ["user.message", { text: `Task ${id}` }]];
+        for (let i = 0; i < 3; i++) steps.push(["tool.start", { tool: "Bash", toolUseId: `${id}-b${i}`, input: { command: "npm run build" } }], ["tool.end", { tool: "Bash", toolUseId: `${id}-b${i}`, ok: false, output: "Error: Cannot find module './gen.js'" }]);
+        steps.push(["assistant.message", { text: "Done." }]);
+        const events = sessionEvents(id, { cwd: w.repo, agent: "codex", startedAt: Date.now() - (1 + k * 0.5) * 86_400_000 }, steps);
+        await putSession(ctx.index, events.map((e) => ({ ...e, repo: { root: w.repo, head: w.commits.rule! } })));
+      }
+    } finally {
+      await ctx.close();
+    }
+    const first = (args: string[]) => {
+      const r = cli(w, ["improve", ...args, "--json"]);
+      assert.equal(r.status, 0, r.stderr);
+      return (JSON.parse(r.stdout) as { issues: { id: string; rule?: string }[] }).issues[0]!;
+    };
+    assert.equal(first([]).rule, RULE, "without the flags, no-verification comes first");
+    const scoped = first(["--agent", "codex", "--headless"]);
+    assert.ok(scoped.rule && scoped.rule !== RULE, JSON.stringify(scoped));
+
+    const text = cli(w, ["improve", "--agent", "codex", "--headless"]);
+    assert.equal(text.status, 0, text.stderr);
+    const printed = nextStep(text.stderr, "Start with the first one:");
+    const [bin, ...args] = shellWords(printed ?? "");
+    assert.equal(bin, "coding.sh", printed);
+    const fixed = cli(w, args);
+    assert.equal(fixed.status, 0, fixed.stderr);
+    assert.ok(fixed.stdout.includes(`+ ${scoped.rule}\n`), fixed.stdout);
+    const file = /Added to (\S+) \(not committed\):$/m.exec(fixed.stderr)?.[1];
+    assert.equal(file, "AGENTS.md", fixed.stderr);
+    assert.ok(readFileSync(join(w.repo, file), "utf8").includes(scoped.rule), file);
+    assert.doesNotMatch(readFileSync(join(w.repo, "CLAUDE.md"), "utf8"), new RegExp(RULE.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "no-verification's line is not added");
+  });
 });
+
+/** The command printed on the line after a next step's label (Output.next), trimmed. */
+function nextStep(stderr: string, label: string): string | undefined {
+  const lines = stderr.split("\n").map((l) => l.trim());
+  const k = lines.indexOf(label);
+  return k < 0 ? undefined : lines[k + 1];
+}

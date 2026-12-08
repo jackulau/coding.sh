@@ -49,6 +49,7 @@ import { checkpointSessions, withSessions } from "../../experiments/checkpoints.
 import { parseWeights, shortWeights, stampedWith, weightsOf, withWeights } from "../../experiments/weights.ts";
 import { finishJob, infraStopNote, jobJson, kindLabel, openJob, resumeCommand, resumeField, resumeNote, retryFlag, statusCommand, trialTimeout } from "../jobs.ts";
 import { gateFlags, jsonArg, list, num, shellQuote, str, withContext } from "../common.ts";
+import { cliCommand, nextStepBin } from "../next-steps.ts";
 import { ago, CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import type { IndexStore, RunResult } from "../../core/types.ts";
@@ -219,7 +220,7 @@ async function regradeCmd(c: CommandContext, store: FileEvalStore): Promise<numb
   else {
     out.print(renderRegradeDiff(diff, { color: out.color }));
     out.print(result.id);
-    out.note(`Compare the old and new graders on the same outputs: coding.sh exp compare ${prev.id} ${result.id}`);
+    out.note(`Compare the old and new graders on the same outputs: ${cliCommand(c.env, ["exp", "compare", prev.id, result.id])}`);
   }
   return 0;
 }
@@ -796,7 +797,7 @@ export async function runArms(
 
 export function cancelledWarning(c: CommandContext, result: ExperimentResult): void {
   const kept = result.runs.length ? `with the ${plural(result.runs.length, "case run")} that finished` : "with no finished case runs";
-  c.out.warn(`${result.infraStop ? "Stopped on infrastructure errors" : "Cancelled"}: stored ${result.id} as cancelled ${kept}; exp compare refuses it unless --force. See it with: coding.sh exp show ${result.id}`);
+  c.out.warn(`${result.infraStop ? "Stopped on infrastructure errors" : "Cancelled"}: stored ${result.id} as cancelled ${kept}; exp compare refuses it unless --force. See it with: ${cliCommand(c.env, ["exp", "show", result.id])}`);
 }
 
 /**
@@ -1030,7 +1031,7 @@ export async function run(c: CommandContext): Promise<number> {
         if (armFlags.length && seriesFlag(c) !== undefined) throw new UsageError("--series tags one experiment per loop round; run the candidate alone", { reason: "invalid_argument" });
         if (armFlags.length) {
           if (str(c.flags.task)) throw new UsageError("Use either --task or two --arm options, not both", { reason: "invalid_argument" });
-          if (c.flags.watch === true) throw new UsageError("--watch reruns one task; for an A/B of harness edits on save use coding.sh exp ab --watch", { reason: "invalid_argument" });
+          if (c.flags.watch === true) throw new UsageError(`--watch reruns one task; for an A/B of harness edits on save use ${nextStepBin(c.env)} exp ab --watch`, { reason: "invalid_argument" });
           const parsed = armWeights(c, await parseArms(armFlags));
           const armStamps = await resumedWeights(c, "exp ab", parsed.map((a) => a.weights), parsed.map((a) => a.name));
           const arms = parsed.map(({ weights: _w, ...a }, i) => (armStamps[i] ? { ...a, weights: armStamps[i] } : a)) as [AbArm, AbArm];
