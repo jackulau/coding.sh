@@ -9,7 +9,9 @@ import { parseArgs, UsageError } from "../../src/cli/args.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { byModelSql, label } from "../../src/cli/commands/judge-label.ts";
 import * as reviewCmd from "../../src/cli/commands/review.ts";
+import * as showCmd from "../../src/cli/commands/show.ts";
 import * as statsCmd from "../../src/cli/commands/stats.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { findCommand } from "../../src/cli/registry.ts";
 import { localDate } from "../../src/core/outline.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
@@ -523,6 +525,14 @@ async function seedTasks(sb: Sandbox, n: number): Promise<void> {
   );
 }
 
+/** A session with two turns: prompts "task <id> turn 1" and "task <id> turn 2", each with a reply. */
+function twoTurns(id: string): { session: Session; events: AgentEvent[] } {
+  return {
+    session: mkSession(id, T0, { model: "model-a", stats: { events: 4, turns: 2 } }),
+    events: [1, 2].flatMap((t) => [ev(id, 2 * t - 1, "user.message", { text: `task ${id} turn ${t}` }), ev(id, 2 * t, "assistant.message", { text: "done" })]),
+  };
+}
+
 /** The id of the task a label prompt is about. */
 function taskOf(req: ChatRequest): string {
   return /task (s\d+)/.exec(req.user)?.[1] ?? "";
@@ -727,6 +737,8 @@ describe("judge label --escalate-to", () => {
         ["s5", "bug", 0.9, "feature"],
       ],
     );
+    // A next step opens the session of the first disagreement.
+    assert.ok(r.json.next.includes(cliCommand(sb.env, ["show", a.disagreements[0].sessionId])), r.json.next.join("\n"));
     // A check does not replace a confident label: s4 keeps the first model's label and version.
     assert.deepEqual(await sql(sb, "SELECT string_value, judge_version FROM scores WHERE name = 'kind' AND target_id = 's4'"), [["bug", r.json.judgeVersion]]);
     assert.equal(r.json.escalation.escalated, 1);
@@ -748,6 +760,48 @@ describe("judge label --escalate-to", () => {
     assert.match(text.stdout, /Judge versions: label:kind@[0-9a-f]{12} is unpriced-test-model, label:kind@[0-9a-f]{12} is strong-test-model/);
     assert.match(text.stdout, /strong-test-model gave the same label to 3 of 5 confident first labels \(60%, 95% CI \d+% to \d+%\)/);
     assert.match(text.stdout, /s4: bug \(0\.9\), strong-test-model says feature/);
+  });
+
+  test("--agreement-sample at --grain turn names each disagreement by its session's short ref and turn, and a next step shows that turn", async () => {
+    const ids = ["a1b2c3d4-1111-4111-8111-111111111111", "b2c3d4e5-2222-4222-8222-222222222222", "c3d4e5f6-3333-4333-8333-333333333333"];
+    const items = ids.map(twoTurns);
+    await sb.seed(
+      items.map((x) => x.session),
+      items.flatMap((x) => x.events),
+    );
+    const off = ids[1]!;
+    const first = fake(() => ({ category: "bug", reason: "x", confidence: 0.9 }));
+    // The stronger model disagrees on one turn only: turn 2 of the second session.
+    const strong = fake((req) => ({ category: req.user.includes(`task ${off} turn 2`) ? "feature" : "bug", reason: "y", confidence: 0.9 }), undefined, STRONG);
+    const r = await cascade(sb, first, strong, { grain: "turn", "max-usd": 1, "agreement-sample": 6 });
+    assert.equal(r.error, undefined, String(r.error));
+    const a = r.json.agreement;
+    assert.deepEqual([a.items, a.confident.n, a.confident.agree], [6, 6, 5]);
+    assert.deepEqual(a.disagreements, [{ target: "event", targetId: `${off}-e3`, sessionId: off, first: "bug", firstConfidence: 0.9, second: "feature", turn: 2 }]);
+
+    // The step that shows the turn comes right after the check against a person's labels.
+    const read = cliCommand(sb.env, ["show", off, "--turn", "2"]);
+    const check = r.json.next.findIndex((x: string) => /judge agreement kind --grain turn$/.test(x));
+    assert.ok(check >= 0, r.json.next.join("\n"));
+    assert.equal(r.json.next[check + 1], read);
+    // show takes the step as printed, and shows turn 2 of that session.
+    const [, cmd, ...args] = shellWords(read);
+    assert.equal(cmd, "show");
+    const { flags, positionals } = parseArgs(args, findCommand("show")!.flags!);
+    const shown = await runCmd(showCmd, sb, { flags, positionals, json: true });
+    assert.equal(shown.error, undefined, String(shown.error));
+    assert.equal(shown.json.session.id, off);
+    assert.equal(shown.json.turn, 2);
+    assert.deepEqual(
+      shown.json.events.map((e: { id: string }) => e.id),
+      [`${off}-e3`, `${off}-e4`],
+    );
+
+    // The text names the session by its short ref and the turn by its number, then prints the step.
+    const text = await cascade(sb, fake(), fake(undefined, undefined, STRONG), { grain: "turn", "max-usd": 1, "agreement-sample": 6 }, { json: false });
+    assert.equal(text.error, undefined, String(text.error));
+    assert.match(text.stdout, /^ {2}b2c3d4e5, turn 2: bug \(0\.9\), strong-test-model says feature$/m);
+    assert.ok(text.stdout.includes(`Read the first turn the two models disagree on:\n  ${read}\n`), text.stdout);
   });
 
   test("the mock is a stand-in for both models, offline: an item that ended with an error goes on", async () => {
