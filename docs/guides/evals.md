@@ -1712,8 +1712,11 @@ categories besides `abstained` gets only the second way.
 
 `--sample N` notes a seeded random N of the matches: 50 by default, at most 200, since every note
 goes into the one grouping call. It picks items the way `judge label` does, so the same `--seed`
-notes the same items. `--grain turn` notes turns instead. A turn's example is its session id and
-turn number; with `--json` it also has the turn's prompt event id as `targetId`.
+notes the same items.
+
+`--grain turn` notes turns instead, and checks a `score.<name>` term of `--where` against each
+turn's own labels. A turn's example is its session id and turn number; with `--json` it also has
+the turn's prompt event id as `targetId`.
 
 The note model reads what `judge label` sends, through the same
 [redact patterns](privacy.md#redaction), and writes one note of at most 300 characters. `--prompt`
@@ -1759,7 +1762,8 @@ you agree to its cost.
 ### Labelling sessions with a model
 
 `judge label` asks a model to put each session a [query](../reference/query.md) matches into one of
-your categories. With `--grain turn` it labels each turn of those sessions instead. Each answer is a
+your categories. With `--grain turn` it labels each turn of those sessions instead, and checks a
+`score.<name>` term of `--where` against each turn's own labels. Each answer is a
 categorical score named after the label, with source `judge`, so it shows in `score list` and the
 [`scores` view](../reference/query.md#scores).
 
@@ -1998,7 +2002,8 @@ again. With `--escalate-to`, both models see the same examples.
 
 `judge extract` asks a model one question about each session a [query](../reference/query.md)
 matches, and stores the answer as a typed field. With `--grain turn` it asks about each turn of
-those sessions instead. `--type` sets what the field holds:
+those sessions instead, and checks a `score.<name>` term of `--where` against each turn's own
+labels. `--type` sets what the field holds:
 
 - `yes-no`: a boolean score.
 - `number`: a numeric score. `--min` and `--max` bound it.
@@ -2194,9 +2199,12 @@ round, and how to list the items behind the top pair: `sessions --where` for ses
 query for turns. Read a few. Two categories the person can't tell apart either should be one.
 Otherwise write a one-line definition of each in a categories file, label again with
 `--categories-file`, and compare again; the rerun replaces the judge's labels. The file keeps the
-score config's category names, since `judge label` refuses one the config lacks. The printed
-`judge label` keeps the comparison's `--where`. On turns it labels every turn of each session with
-a judged turn, so add `--dry-run` to see the count first.
+score config's category names, since `judge label` refuses one the config lacks.
+
+The printed `judge label` keeps the comparison's `--where`. On turns it checks the judge's label on
+each turn, so it labels the judged turns again and no other turn of their sessions. A `--where`
+that puts a `score.<name>` term in an `OR` or `-` group with another key makes it exit 2. Add
+`--dry-run` to see the count first.
 
 Some labels are left out, and the report says which:
 

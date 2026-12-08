@@ -3421,7 +3421,7 @@ coding.sh judge label <NAME> [options]
 | `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
 | `--categories <A,B,...>` |  | The categories, at least two (this or --categories-file is required); an answer off the list is stored as abstained. Repeatable. Takes a comma list too (a,b). |
 | `--categories-file <FILE>` |  | The categories with a one-line definition each, which the model reads too: the --json output of judge discover, or a JSON list of names or of {"name","definition"}. |
-| `--grain <GRAIN>` | `session` | Label whole sessions, or each turn (the score targets the turn's opening prompt event) One of: `session`, `turn`. |
+| `--grain <GRAIN>` | `session` | Label whole sessions, or each turn (the score targets the turn's opening prompt event); with turn, a score.&lt;name&gt; term of --where is checked against each turn's own labels. One of: `session`, `turn`. |
 | `--sample <N>` |  | Label a seeded random N of the items instead of all. |
 | `--seed <N>` | `0` | With --sample or --examples: the seed that picks them. |
 | `--prompt <TEXT>` |  | What to decide, e.g. 'What kind of task did the user ask for?'. |
@@ -3464,7 +3464,7 @@ coding.sh judge extract <NAME> [options]
 | `--min <N>` |  | With --type number: smallest answer kept; a smaller one is abstained (default: the score config's minimum) |
 | `--max <N>` |  | With --type number: largest answer kept; a larger one is abstained (default: the score config's maximum) |
 | `--max-chars <N>` | `500` | With --type text: a longer answer is cut to this many characters (at most 4000) |
-| `--grain <GRAIN>` | `session` | Fill the field on whole sessions, or on each turn (the score targets the turn's opening prompt event) One of: `session`, `turn`. |
+| `--grain <GRAIN>` | `session` | Fill the field on whole sessions, or on each turn (the score targets the turn's opening prompt event); with turn, a score.&lt;name&gt; term of --where is checked against each turn's own labels. One of: `session`, `turn`. |
 | `--sample <N>` |  | Fill it on a seeded random N of the items instead of all. |
 | `--seed <N>` | `0` | With --sample: sample seed. |
 | `--max-usd <USD>` |  | The most the model calls may cost (required unless --dry-run); the run stops before a call that would pass it. |
@@ -3522,7 +3522,7 @@ coding.sh judge discover <NAME> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
-| `--grain <GRAIN>` | `session` | Note whole sessions, or each turn. One of: `session`, `turn`. |
+| `--grain <GRAIN>` | `session` | Note whole sessions, or each turn; with turn, a score.&lt;name&gt; term of --where is checked against each turn's own labels. One of: `session`, `turn`. |
 | `--sample <N>` | `50` | Items to note, a seeded random sample of the matches (at most 200); with --notes, the notes to group (default: all, at most 200) |
 | `--seed <N>` | `0` | Sample seed: the same seed picks the same items. |
 | `--max-categories <N>` | `8` | Most categories to propose, besides other (1 to 8) |

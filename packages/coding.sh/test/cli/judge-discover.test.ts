@@ -819,3 +819,25 @@ describe("judge discover: a score config of the name with other categories", () 
     assert.equal(labelled.json.labelled, 5);
   });
 });
+
+describe("judge discover --grain turn: a score term in --where is checked against each turn's own labels", () => {
+  test("has:score.<name>@judge samples the 2 judged turns, not every turn of their sessions", async () => {
+    // Three sessions of two turns each (6 turns), with a judge label on s1's second turn and s2's first.
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    for (const id of ["s1", "s2", "s3"]) {
+      sessions.push(mkSession(id, T0, { model: "model-a" }));
+      events.push(ev(id, 1, "user.message", { text: `first prompt of ${id}` }), ev(id, 2, "assistant.message", { text: "done" }));
+      events.push(ev(id, 3, "user.message", { text: `second prompt of ${id}` }), ev(id, 4, "assistant.message", { text: "done" }));
+    }
+    await sb.seed(sessions, events);
+    for (const target of ["event:s1-e3", "event:s2-e1"]) await scoreAdd(sb, target, "kind", "bug", { source: "judge" });
+
+    const dry = await run(sb, undefined, { provider: "mock", where: "has:score.kind@judge", grain: "turn", "dry-run": true });
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.deepEqual([dry.json.grain, dry.json.matched, dry.json.items], ["turn", 2, 2]);
+    const r = await run(sb, undefined, { provider: "mock", where: "has:score.kind@judge", grain: "turn", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual(r.json.notes.map((n: { targetId: string }) => n.targetId).sort(), ["s1-e3", "s2-e1"]);
+  });
+});
