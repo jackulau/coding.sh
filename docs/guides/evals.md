@@ -1825,9 +1825,13 @@ Check the labels against your own before you trust the counts: label a sample by
   coding.sh judge agreement task-type
 List the sessions labelled bug:
   coding.sh sessions --where score.task-type@judge:bug
-Sessions, failures and cost per label over the last 30 days:
-  coding.sh stats --by score:task-type@judge
+Sessions, failures and cost per label over the last 30 days, on the sessions --where matches that have one:
+  coding.sh stats --by score:task-type@judge --where 'has:score.task-type@judge since:7d'
 ```
+
+The stats step keeps your `--where`, apart from terms on the score itself. When the oldest
+labelled session started more than 30 days ago, it adds `--since` with that day, and `--per week`
+past 60 days, so it counts every session the run labelled.
 
 The model reads the item's first prompt, its last reply, and a trace of prompts, replies, failed
 tool calls and errors. All of it goes through your [redact patterns](privacy.md#redaction) first. A field
@@ -2049,8 +2053,10 @@ coding.sh judge extract ask --where 'since:7d' --grain turn --type text --max-ch
   --prompt "What did the user ask for?" --sample 200 --max-usd 1
 ```
 
-The second command prints how many answers were yes and no, then the commands to run next. Here
-it is run with `--provider mock` on two sessions; the mock answers yes:
+The second command prints how many answers were yes and no, then the commands to run next: the
+sessions where the answer is yes, the steps to check the answers against your own, as for
+[a label](#checking-a-label-against-your-own) with a `boolean` score config, and sessions, failures
+and cost per value. Here it is run with `--provider mock` on two sessions; the mock answers yes:
 
 ```text
 Extracted ran-tests from 2 sessions: 2 answered, 0 abstained; 2 model calls, 0 cached, $0.0000 of $2.00
@@ -2059,12 +2065,22 @@ Extracted ran-tests from 2 sessions: 2 answered, 0 abstained; 2 model calls, 0 c
 
 List the sessions where ran-tests is yes:
   coding.sh sessions --where score.ran-tests@judge:true
-Sessions, failures and cost per value over the last 30 days:
-  coding.sh stats --by score:ran-tests@judge
+Check the answers against your own before you trust them: answer a sample by hand, the same number of each answer, then compare:
+  coding.sh score config ran-tests --type boolean
+  coding.sh review create ran-tests-check --where 'has:score.ran-tests@judge -has:score.ran-tests@human' --config ran-tests --sample 30 --stratify ran-tests
+  coding.sh review next ran-tests-check
+  coding.sh judge agreement ran-tests
+Sessions, failures and cost per value over the last 30 days, on the sessions --where matches that have one:
+  coding.sh stats --by score:ran-tests@judge --where 'has:score.ran-tests@judge since:7d'
 ```
 
-A number field prints its lowest, mean and highest answer. A text field prints its five most
-common answers.
+A number field prints its lowest, mean and highest answer. Its check makes a review queue of up
+to 30 answered items for you to score, then prints an `sql` command that gives, over the items you
+both scored, how many there are, the mean absolute difference and the mean difference (judge
+minus you). A text field prints its five most common answers and no check.
+
+The stats step keeps your `--where` and reaches back to the oldest answered session, as
+`judge label`'s does.
 
 The model reads the same material as for `judge label`: the first prompt, the last reply and a
 trace, all through your [redact patterns](privacy.md#redaction) first. A session field targets the
@@ -2128,6 +2144,9 @@ coding.sh review create intent-check --grain turn --where 'has:score.intent@judg
 coding.sh review next intent-check
 coding.sh judge agreement intent --grain turn
 ```
+
+For a yes/no field from `judge extract`, the steps make a `boolean` score config
+(`score config ran-tests --type boolean`), the type `judge extract` checks on its next run.
 
 The `--where` leaves out the items a person has labelled already, so a second queue holds new items
 instead of the first ones again. In a queue of turns, each turn is checked on its own labels. When

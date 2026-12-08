@@ -39,6 +39,7 @@ import { resolve } from "node:path";
 import type { Context } from "../../core/context.ts";
 import { createRedactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
+import { localDate } from "../../core/outline.ts";
 import { isEmptySession } from "../../core/sessions.ts";
 import { readTextFile } from "../../core/text-file.ts";
 import type { AgentEvent, Score, Session, SessionFilter } from "../../core/types.ts";
@@ -75,7 +76,7 @@ import type { ChatProvider, ChatRequest } from "../../judge/providers.ts";
 import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
 import { resolveWhereRefs } from "../../query/refs.ts";
-import { parseWhere, scopesSubagents, scoreClauseText, splitTurnTerms, turnPicks, type Node } from "../../query/where.ts";
+import { andQuery, parseWhere, printWhere, scopesSubagents, scoreClauseText, splitTurnTerms, turnPicks, type Node } from "../../query/where.ts";
 import { categoriesCommand } from "../../scores/cli.ts";
 import { labelledTurns } from "../../scores/review.ts";
 import { addScore, hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
@@ -556,6 +557,56 @@ export function byModelSql(name: string, grain: "session" | "turn"): string {
     : `SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN turns t ON t.prompt_event_id = s.target_id JOIN sessions ON sessions.id = t.session_id WHERE s.target = 'event' AND ${pred} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2`;
 }
 
+const DAY_MS = 86_400_000;
+/** The window stats reads without --since (its default, 30d). */
+const STATS_DAYS = 30;
+/** Past this many days back, the stats step counts by week. */
+const WEEKLY_DAYS = 60;
+
+/** When the oldest session of the items in `stored` (by target id) started; undefined when none is. */
+export function oldestStart(refs: readonly ItemRef[], stored: ReadonlySet<string>): number | undefined {
+  let oldest: number | undefined;
+  for (const r of refs) if (stored.has(r.targetId) && (oldest === undefined || r.session.startedAt < oldest)) oldest = r.session.startedAt;
+  return oldest;
+}
+
+/**
+ * The stats step after judge label or judge extract stored judge scores named `name`: sessions,
+ * failures and cost per value, on the sessions with such a score that the run's --where matches
+ * (has:score.<name>@judge AND-joined to its terms; with --grain turn, the terms that picked the
+ * sessions). A term of --where that reads this score (any source but human) is left out, since the
+ * run changed what it matches: -has:score.<name>@judge matches none of the sessions it labelled.
+ * stats reads no sort: or limit:, so they are left out too, and a --where that reaches subagents
+ * adds --all, so each counts as a session of its own. When the oldest session the run scored
+ * (`oldest`) started before stats' default 30 days, --since names its local day; past 60 days,
+ * --per week keeps the table to one row a week.
+ */
+export function statsStep(env: NodeJS.ProcessEnv, p: Pick<ItemsPlan, "name" | "grain" | "where">, oldest: number | undefined, now: number, noun: "label" | "value"): { label: string; commands: string[] } {
+  const reads = (n: Node): boolean => {
+    if (n.t === "cmp") return n.score?.name === p.name && n.score.source !== "human";
+    if (n.t === "not") return reads(n.item);
+    return n.t === "and" || n.t === "or" ? n.items.some(reads) : false;
+  };
+  const { root } = parseWhere(p.where, { now });
+  const terms = p.grain === "turn" ? splitTurnTerms(root).session : root;
+  const kept = !terms ? [] : (terms.t === "and" ? terms.items : [terms]).filter((n) => !reads(n));
+  const judged: Node = { t: "cmp", key: "score", op: ":", values: [], at: 0, score: { name: p.name, source: "judge" } };
+  const scope = printWhere(andQuery({ root: judged }, kept.length > 1 ? { t: "and", items: kept } : kept[0]));
+  const args = ["stats", "--by", `score:${p.name}@judge`, "--where", scope];
+  let window = ` over the last ${STATS_DAYS} days`;
+  if (oldest !== undefined && oldest < now - STATS_DAYS * DAY_MS) {
+    const day = localDate(oldest);
+    args.push("--since", day);
+    window = ` since ${day}`;
+    if (oldest < now - WEEKLY_DAYS * DAY_MS) {
+      args.push("--per", "week");
+      window += ", by week";
+    }
+  }
+  if (scopesSubagents(root)) args.push("--all");
+  return { label: `Sessions, failures and cost per ${noun}${window}, on the sessions --where matches that have one:`, commands: [cliCommand(env, args)] };
+}
+
 export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<number> {
   const { out, env } = c;
   const plan = await readPlan(c);
@@ -854,7 +905,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     // The most common category as a --where clause: the sessions with it, or with a turn that has it.
     const top = [...counts].filter(([k, n]) => k !== ABSTAINED && n > 0).sort((a, b) => b[1] - a[1])[0]?.[0];
     if (top !== undefined) steps.push({ label: `List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`, commands: [cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")])] });
-    steps.push({ label: "Sessions, failures and cost per label over the last 30 days:", commands: [cliCommand(env, ["stats", "--by", `score:${plan.name}@judge`])] });
+    steps.push(statsStep(env, plan, oldestStart(refs, new Set(labelled.map((x) => x.targetId))), now(), "label"));
     // Items in scope still labelled by another run: judge agreement counts only the newest run's labels.
     const older = await olderLabels(ctx, plan.name, plan.grain, all, new Set(cascade ? [version, cascade.version] : [version]));
     const relabel = older ? relabelCommand(c, plan) : undefined;

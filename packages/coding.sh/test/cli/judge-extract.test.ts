@@ -6,19 +6,29 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
+import { parseArgs } from "../../src/cli/args.ts";
+import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { extract } from "../../src/cli/commands/judge-extract.ts";
-import { label } from "../../src/cli/commands/judge-label.ts";
+import { label, statsStep, type LabelDeps } from "../../src/cli/commands/judge-label.ts";
+import * as reviewCmd from "../../src/cli/commands/review.ts";
+import * as sessionsCmd from "../../src/cli/commands/sessions.ts";
+import * as sqlCmd from "../../src/cli/commands/sql.ts";
+import * as statsCmd from "../../src/cli/commands/stats.ts";
+import { findCommand } from "../../src/cli/registry.ts";
+import { localDate } from "../../src/core/outline.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { FIELD_SYSTEM } from "../../src/judge/field.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
 import { findSessions } from "../../src/query/run.ts";
 import { runSql } from "../../src/query/sql.ts";
 import { parseWhere, scoreClauseText } from "../../src/query/where.ts";
+import * as scoreCmd from "../../src/scores/cli.ts";
 import { addScore, addScoreConfig } from "../../src/scores/scores.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
-import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
+import { mkSession, runCmd, sandbox, shellWords, type Sandbox } from "./_cmd.ts";
 
 const T0 = Date.parse("2026-11-01T10:00:00Z");
+const DAY = 86_400_000;
 const RAN_TESTS = { type: "yes-no", prompt: "Did the agent run the tests?" };
 
 function ev(sessionId: string, n: number, kind: AgentEvent["kind"], payload: Record<string, unknown>): AgentEvent {
@@ -60,8 +70,10 @@ function fake(answer: (req: ChatRequest) => unknown = () => ({ value: true, abst
   };
 }
 
-function run(provider: ChatProvider | undefined, flags: Record<string, string | number | boolean | string[]>, name = "ran-tests") {
-  const deps = provider ? { provider } : {};
+/** Runs judge extract; `now`, when given, is the clock it runs at. */
+function run(provider: ChatProvider | undefined, flags: Record<string, string | number | boolean | string[]>, name = "ran-tests", now?: number) {
+  const deps: LabelDeps = provider ? { provider } : {};
+  if (now !== undefined) deps.now = () => now;
   return runCmd({ run: (c) => extract(c, deps) }, sb, { action: "extract", positionals: [name], flags: { where: "agent:claude-code", ...RAN_TESTS, ...flags }, json: true });
 }
 
@@ -134,7 +146,7 @@ describe("judge extract", () => {
     assert.deepEqual(await matching("score.ran-tests@judge:true"), ["s1", "s3"]);
     assert.deepEqual(await matching("score.ran-tests@judge:false"), ["s2"]);
     assert.match(r.json.next[0], /sessions --where .?score\.ran-tests@judge:true.?$/);
-    assert.match(r.json.next[1], /stats --by .?score:ran-tests@judge.?$/);
+    assert.match(r.json.next.at(-1), /stats --by .?score:ran-tests@judge.? --where .?has:score\.ran-tests@judge agent:claude-code.?( --since \S+)?( --per week)?$/);
 
     // A rerun replaces each score; it never adds a second one.
     const again = await run(fake(), { "max-usd": 1 });
@@ -367,5 +379,133 @@ describe("judge extract --grain turn: a score term in --where is checked against
       ["event", "s1-e3"],
       ["event", "s2-e1"],
     ]);
+  });
+});
+
+describe("judge extract: the printed steps run as printed", () => {
+  /**
+   * Runs a printed step in this process: its words as sh passes them (each test sets SHELL, so the
+   * steps are printed for sh on every platform), parsed with the command's or the action's flags as
+   * the CLI parses them.
+   */
+  async function runPrinted(line: string) {
+    const [bin, cmd, ...args] = shellWords(line);
+    assert.equal(bin, "coding.sh", line);
+    const spec = findCommand(cmd!);
+    const mod = ({ judge: judgeCmd, review: reviewCmd, score: scoreCmd, sql: sqlCmd, stats: statsCmd, sessions: sessionsCmd } as const)[cmd as "judge"];
+    assert.ok(spec && mod, line);
+    const act = spec.actions?.find((a) => a.name === args[0]);
+    const { flags, positionals } = parseArgs(act ? args.slice(1) : args, (act ?? spec).flags ?? []);
+    const r = await runCmd(mod, sb, { action: act?.name, flags, positionals, json: true });
+    assert.equal(r.error, undefined, `${line}: ${String(r.error)}`);
+    return r;
+  }
+
+  /** Answers every pending item of the queue as a person would, with `value` of its session. */
+  async function answerByHand(queue: string, value: (sessionId: string) => string): Promise<number> {
+    let done = 0;
+    for (;;) {
+      const r = await runCmd(reviewCmd, sb, { action: "next", positionals: [queue], json: true });
+      assert.equal(r.error, undefined, String(r.error));
+      const it = r.json.next;
+      if (!it) return done;
+      const d = await runCmd(reviewCmd, sb, { action: "done", positionals: [queue, String(it.item), value(it.targetId)], json: true });
+      assert.equal(d.error, undefined, String(d.error));
+      done++;
+    }
+  }
+
+  test("a yes/no field: a boolean config, a stratified queue, the review and an agreement report", async () => {
+    sb.env.SHELL = "/bin/sh";
+    await seedTurns(...["s1", "s2", "s3", "s4", "s5", "s6"].map((id) => oneTurn(id, `prompt of ${id}`)));
+    // The mock answers yes on every session.
+    const r = await run(undefined, { provider: "mock", "max-usd": 1 }, "ran-tests", T0 + DAY);
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual(r.json.summary, { yes: 6, no: 0 });
+    const next: string[] = r.json.next;
+    assert.deepEqual(
+      next.map((x) => shellWords(x).slice(1, 3).join(" ")),
+      ["sessions --where", "score config", "review create", "review next", "judge agreement", "stats --by"],
+    );
+    // There is no config, so the first step makes a boolean one: judge extract refuses any other type.
+    assert.deepEqual(shellWords(next[1]!), ["coding.sh", "score", "config", "ran-tests", "--type", "boolean"]);
+    assert.deepEqual(shellWords(next[2]!), ["coding.sh", "review", "create", "ran-tests-check", "--where", "has:score.ran-tests@judge -has:score.ran-tests@human", "--config", "ran-tests", "--sample", "30", "--stratify", "ran-tests"]);
+    assert.deepEqual(shellWords(next[3]!), ["coding.sh", "review", "next", "ran-tests-check"]);
+    assert.deepEqual(shellWords(next[4]!), ["coding.sh", "judge", "agreement", "ran-tests"]);
+    // judge agreement, run first, prints the same boolean config.
+    const early = await runPrinted(next[4]!);
+    assert.equal(early.json.verdict, "too-few");
+    assert.ok(early.json.next.includes(next[1]), early.json.next.join("\n"));
+    for (const line of next.slice(1, 4)) await runPrinted(line);
+    // A person says s5 and s6 ran no tests.
+    assert.equal(await answerByHand("ran-tests-check", (id) => (id === "s5" || id === "s6" ? "false" : "true")), 6);
+    const report = await runPrinted(next[4]!);
+    assert.equal(report.json.n, 6);
+    assert.equal(report.json.agreement, 4 / 6);
+    assert.deepEqual(report.json.confusions.map((x: { judge: string; human: string; count: number }) => [x.judge, x.human, x.count]), [["true", "false", 2]]);
+
+    // The field extracted again with the config in place: no config step, and the check goes on
+    // with a new queue (the first has nothing left), which judge extract still accepts.
+    const again = await run(undefined, { provider: "mock", "max-usd": 1 }, "ran-tests", T0 + DAY);
+    assert.equal(again.error, undefined, String(again.error));
+    assert.deepEqual(shellWords(again.json.next[1]).slice(1, 4), ["review", "create", "ran-tests-check-2"]);
+  });
+
+  test("a number field: a numeric config, a queue a person scores, and SQL for how far apart the numbers are", async () => {
+    sb.env.SHELL = "/bin/sh";
+    await seedTurns(oneTurn("s1", "count-alpha"), oneTurn("s2", "count-bravo"), oneTurn("s3", "count-charlie"));
+    const counts: [string, number][] = [
+      ["count-alpha", 3],
+      ["count-bravo", 5],
+      ["count-charlie", 8],
+    ];
+    const model = fake((req) => ({ value: counts.find(([k]) => req.user.includes(k))![1], abstain: false, reason: "counted" }));
+    const r = await run(model, { type: "number", prompt: "How many files changed?", min: 0, max: 10, "max-usd": 1 }, "files", T0 + DAY);
+    assert.equal(r.error, undefined, String(r.error));
+    const next: string[] = r.json.next;
+    assert.equal(next.length, 6);
+    assert.deepEqual(shellWords(next[1]!), ["coding.sh", "score", "config", "files", "--type", "numeric", "--min", "0", "--max", "10"]);
+    assert.deepEqual(shellWords(next[2]!), ["coding.sh", "review", "create", "files-check", "--where", "has:score.files@judge -has:score.files@human", "--config", "files", "--sample", "30"]);
+    assert.deepEqual(shellWords(next[3]!), ["coding.sh", "review", "next", "files-check"]);
+    assert.deepEqual(shellWords(next[4]!).slice(0, 2), ["coding.sh", "sql"]);
+    assert.match(next[5]!, / stats --by /);
+    for (const line of next.slice(1, 4)) await runPrinted(line);
+    // A person counts one more file on s1 and two fewer on s3: the judge is off by 1, 0 and 2.
+    const person: Record<string, string> = { s1: "4", s2: "5", s3: "6" };
+    assert.equal(await answerByHand("files-check", (id) => person[id]!), 3);
+    const gap = await runPrinted(next[4]!);
+    assert.deepEqual(gap.json.rows, [{ n: 3, mean_abs_diff: 1, mean_diff: 0.333 }]);
+  });
+
+  test("the stats step keeps --where's scope without its terms on this score, and reaches back to the oldest session", async () => {
+    sb.env.SHELL = "/bin/sh";
+    await seedTurns(oneTurn("s1", "a"), oneTurn("s2", "b"), oneTurn("x1", "c", { agent: "codex" }));
+    // A judge answer on a codex session, which the run's --where leaves out: stats must too.
+    const index = await SqliteIndexStore.open(dbPath());
+    try {
+      await addScore(index, { target: "session", targetId: "x1", name: "ran-tests", dataType: "boolean", value: false }, { by: "judge", source: "judge", now: T0 });
+    } finally {
+      await index.close();
+    }
+    // 90 days on: past stats' 30-day default, and past 60 days, so it counts by week.
+    const r = await run(undefined, { provider: "mock", where: "agent:claude-code -has:score.ran-tests@judge", "max-usd": 1 }, "ran-tests", T0 + 90 * DAY);
+    assert.equal(r.error, undefined, String(r.error));
+    const stats: string = r.json.next.at(-1);
+    assert.deepEqual(shellWords(stats), ["coding.sh", "stats", "--by", "score:ran-tests@judge", "--where", "has:score.ran-tests@judge agent:claude-code", "--since", localDate(T0), "--per", "week"]);
+    const ran = await runPrinted(stats);
+    assert.deepEqual(
+      ran.json.series.map((x: { key: string; totals: { sessions: number } }) => [x.key, x.totals.sessions]),
+      [["true", 2]],
+    );
+
+    // 40 days on: --since alone; within 30 days: stats' own window.
+    const env = { SHELL: "/bin/sh" };
+    const plan = { name: "ran-tests", grain: "session" as const, where: "agent:claude-code" };
+    assert.deepEqual(shellWords(statsStep(env, plan, T0, T0 + 40 * DAY, "value").commands[0]!).slice(6), ["--since", localDate(T0)]);
+    assert.deepEqual(shellWords(statsStep(env, plan, T0, T0 + DAY, "value").commands[0]!).slice(6), []);
+    // A --where that reaches subagents counts each as its own session; with --grain turn, the
+    // negated turn terms that never picked a session stay out.
+    assert.deepEqual(shellWords(statsStep(env, { ...plan, where: "is:child" }, T0, T0 + DAY, "value").commands[0]!).slice(4), ["--where", "has:score.ran-tests@judge is:child", "--all"]);
+    assert.deepEqual(shellWords(statsStep(env, { ...plan, grain: "turn", where: "agent:codex -has:score.kind@human" }, T0, T0 + DAY, "value").commands[0]!).slice(4), ["--where", "has:score.ran-tests@judge agent:codex"]);
   });
 });

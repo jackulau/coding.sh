@@ -5,10 +5,13 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
-import { UsageError } from "../../src/cli/args.ts";
+import { parseArgs, UsageError } from "../../src/cli/args.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { byModelSql, label } from "../../src/cli/commands/judge-label.ts";
 import * as reviewCmd from "../../src/cli/commands/review.ts";
+import * as statsCmd from "../../src/cli/commands/stats.ts";
+import { findCommand } from "../../src/cli/registry.ts";
+import { localDate } from "../../src/core/outline.ts";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { examplesSystem, LABEL_CONFIDENCE_SYSTEM, LABEL_SYSTEM } from "../../src/judge/label.ts";
 import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/providers.ts";
@@ -17,7 +20,7 @@ import { runSql } from "../../src/query/sql.ts";
 import { parseWhere } from "../../src/query/where.ts";
 import { addScore, addScoreConfig } from "../../src/scores/scores.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
-import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
+import { mkSession, runCmd, sandbox, shellWords, type Sandbox } from "./_cmd.ts";
 
 const T0 = Date.parse("2026-11-01T10:00:00Z");
 const CATS = "bug,feature,question";
@@ -112,7 +115,7 @@ describe("judge label", () => {
     // The next step slices by the most common label, and that query finds the labelled sessions.
     assert.match(r.json.next[5], /sessions --where .?score\.kind@judge:bug.?$/);
     // The last step splits sessions, failures and cost by the label.
-    assert.match(r.json.next[6], /stats --by .?score:kind@judge.?$/);
+    assert.match(r.json.next[6], /stats --by .?score:kind@judge.? --where .?has:score\.kind@judge agent:claude-code.?( --since \S+)?( --per week)?$/);
     assert.equal(r.json.next.length, 7);
     assert.deepEqual(await matching(sb, "score.kind@judge:bug"), ["s1", "s2", "s3"]);
     assert.deepEqual(await matching(sb, "score.kind:feature"), []);
@@ -475,6 +478,29 @@ describe("judge label", () => {
       assert.match(res.error.message, message);
       assert.doesNotMatch(res.error.message, /at least two/);
     }
+  });
+
+  test("on sessions older than stats' 30 days, the stats step reaches back to the oldest, scoped to --where, and runs as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const a = oneTurn("s1", "fix the crash");
+    const b = oneTurn("s2", "fix the leak");
+    const c = oneTurn("x1", "add a button", { agent: "codex" });
+    await sb.seed([a.session, b.session, c.session], [...a.events, ...b.events, ...c.events]);
+    const DAY = 86_400_000;
+    const at = T0 + 90 * DAY;
+    const r = await runCmd({ run: (ctx) => label(ctx, { now: () => at }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "agent:claude-code", categories: CATS.split(","), provider: "mock", "max-usd": 1 }, json: true });
+    assert.equal(r.error, undefined, String(r.error));
+    const stats: string = r.json.next.at(-1);
+    assert.deepEqual(shellWords(stats), ["coding.sh", "stats", "--by", "score:kind@judge", "--where", "has:score.kind@judge agent:claude-code", "--since", localDate(T0), "--per", "week"]);
+    // stats takes every flag as printed, and counts the two labelled sessions.
+    const [, , ...args] = shellWords(stats);
+    const { flags, positionals } = parseArgs(args, findCommand("stats")!.flags!);
+    const ran = await runCmd(statsCmd, sb, { flags, positionals, json: true });
+    assert.equal(ran.error, undefined, String(ran.error));
+    assert.deepEqual(
+      ran.json.series.map((x: { key: string; totals: { sessions: number } }) => [x.key, x.totals.sessions]),
+      [["bug", 2]],
+    );
   });
 });
 

@@ -44,6 +44,8 @@ export interface CheckPlan {
   queue: string;
   /** A review queue for this label with items left to label (openQueue): the steps go on with it instead of making one. */
   open?: string;
+  /** The judge's scores are yes/no (judge extract --type yes-no): the score config is boolean. */
+  boolean?: true;
 }
 
 /**
@@ -55,7 +57,7 @@ export interface CheckPlan {
  */
 export function checkCommands(env: NodeJS.ProcessEnv, p: CheckPlan): string[] {
   const out: string[] = [];
-  if (!p.config) out.push(cliCommand(env, ["score", "config", p.name, "--type", "categorical", "--categories", [...p.categories, ABSTAINED].join(",")]));
+  if (!p.config) out.push(cliCommand(env, ["score", "config", p.name, ...(p.boolean ? ["--type", "boolean"] : ["--type", "categorical", "--categories", [...p.categories, ABSTAINED].join(",")])]));
   const n = checkSampleSize(p.categories.length);
   const turn = p.grain === "turn" ? ["--grain", "turn"] : [];
   if (p.open !== undefined) {
@@ -143,6 +145,7 @@ export async function agreementResult(index: IndexStore, env: NodeJS.ProcessEnv,
   const report = agreement(read.judge, read.human, opts);
   const judgeCategories = report.categories.filter((x) => x.judged > 0).map((x) => x.category);
   const plan: CheckPlan = { name, grain, categories: judgeCategories, config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
+  if (read.judge.length && read.judge.every((s) => s.dataType === "boolean")) plan.boolean = true;
   const open = await openQueue(index, name, grain);
   if (open !== undefined) plan.open = open;
   const next = nextSteps(env, report, plan, where !== undefined ? parseWhere(where, { now: req.now ?? Date.now() }) : undefined);
