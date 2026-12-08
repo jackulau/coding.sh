@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import type { HandoffPacket } from "../../src/core/handoff.ts";
+import type { AgentEvent } from "../../src/schema/index.ts";
 import { CLI } from "../_cli.ts";
 import { putSession, sessionEvents } from "../helpers-decision.ts";
 
@@ -70,6 +71,17 @@ before(async () => {
         ["tool.end", { tool: "Bash", toolUseId: "l1", ok: false, output: "Proof/Sum.lean:2:2: error: unsolved goals" }],
       ]),
     );
+
+    // 49 changed files, an hour before the others so `latest` still names the Lean session.
+    const manyFiles = ["README.md", ...Array.from({ length: 48 }, (_, i) => `src/mod-${String(i + 1).padStart(2, "0")}.ts`)];
+    await putSession(
+      ctx.index,
+      sessionEvents("handoff-many-3333", { cwd: repo, startedAt: T0 - 3_600_000 }, [
+        ["session.start", {}],
+        ["user.message", { text: "Split the modules." }],
+        ...manyFiles.map((path): [AgentEvent["kind"], Record<string, unknown>] => ["file.change", { path, op: "modify" }]),
+      ]),
+    );
   } finally {
     await ctx.close();
   }
@@ -131,5 +143,19 @@ describe("coding.sh handoff", () => {
 
     const badText = cli("handoff", "latest", "--max-dead-ends", "abc");
     assert.equal(badText.status, 2);
+  });
+
+  it("counts every changed file in the note, the ones the brief leaves out too", () => {
+    const res = cli("handoff", "handoff-many-3333");
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.match(res.stdout, /9 more changed files not listed \(49 in all\)\./);
+    assert.match(res.stderr, /Handoff brief for handoff-many-3333 \(49 files, /);
+
+    const json = cli("handoff", "handoff-many-3333", "--json");
+    assert.equal(json.status, 0, json.stdout + json.stderr);
+    const doc = JSON.parse(json.stdout) as HandoffPacket;
+    assert.equal(doc.progress.filesChanged.length, 40);
+    assert.equal(doc.progress.filesOmitted, 9);
+    assert.ok(!doc.progress.filesChanged.includes("README.md"));
   });
 });

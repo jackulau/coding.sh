@@ -196,7 +196,10 @@ describe("buildHandoff", () => {
     ]);
 
     const packet = buildHandoff(session, events, { maxDeadEnds: 2, maxFiles: 2 });
-    assert.deepEqual(packet.progress.filesChanged, ["a.ts", "b.ts"]);
+    // The two most recently changed files, sorted by name; a.ts changed first and is left out.
+    assert.deepEqual(packet.progress.filesChanged, ["b.ts", "c.ts"]);
+    assert.equal(packet.progress.filesOmitted, 1);
+    assert.match(packet.markdown, /\n\n1 more changed file not listed \(3 in all\)\.\n/);
     assert.equal(packet.progress.passingChecks.length, 1);
     assert.equal(packet.progress.passingChecks[0]!.command, "npm test");
     assert.equal(packet.deadEnds.length, 2);
@@ -204,4 +207,72 @@ describe("buildHandoff", () => {
     assert.equal(packet.deadEnds[0]!.count, 2);
     assert.equal(packet.deadEnds[1]!.command, "node scripts/step3.mjs");
   });
+
+  it("keeps the 40 most recently changed files and says how many it leaves out", () => {
+    const files = manyFiles();
+    const { session, events } = makeTrace("s-many-files", [
+      ["session.start", {}],
+      ["user.message", { text: "Rework the docs, then the auth code." }],
+      ...files.map((path): Step => ["file.change", { path, op: "modify" }]),
+    ]);
+
+    const packet = buildHandoff(session, events);
+    assert.equal(packet.progress.filesChanged.length, 40);
+    assert.ok(packet.progress.filesChanged.includes("src/auth/login.ts"), "a file changed last is listed");
+    assert.ok(!packet.progress.filesChanged.includes("README.md"), "the file changed first is left out");
+    assert.deepEqual(packet.progress.filesChanged, [...packet.progress.filesChanged].sort());
+    assert.equal(packet.progress.filesOmitted, 9);
+    assert.match(packet.markdown, /9 more changed files not listed \(49 in all\)\./);
+    assert.equal(formatHandoffMarkdown(packet), packet.markdown);
+  });
+
+  it("counts a file changed again as recent", () => {
+    const { session, events } = makeTrace("s-retouch", [
+      ["session.start", {}],
+      ["user.message", { text: "Fix a, b and c." }],
+      ["file.change", { path: "a.ts", op: "modify" }],
+      ["file.change", { path: "b.ts", op: "modify" }],
+      ["file.change", { path: "c.ts", op: "modify" }],
+      ["file.change", { path: "a.ts", op: "modify" }],
+    ]);
+
+    const packet = buildHandoff(session, events, { maxFiles: 2 });
+    assert.deepEqual(packet.progress.filesChanged, ["a.ts", "c.ts"]);
+    assert.equal(packet.progress.filesOmitted, 1);
+  });
+
+  it("leaves filesOmitted out and adds no note when every changed file fits", () => {
+    const { session, events } = makeTrace("s-three-files", [
+      ["session.start", {}],
+      ["user.message", { text: "Fix a, b and c." }],
+      ["file.change", { path: "c.ts", op: "modify" }],
+      ["file.change", { path: "a.ts", op: "modify" }],
+      ["file.change", { path: "b.ts", op: "modify" }],
+    ]);
+
+    const packet = buildHandoff(session, events);
+    assert.deepEqual(packet.progress.filesChanged, ["a.ts", "b.ts", "c.ts"]);
+    assert.ok(!("filesOmitted" in packet.progress));
+    assert.doesNotMatch(packet.markdown, /not listed/);
+  });
 });
+
+/**
+ * 49 changed files in the order a session changed them: README.md, then docs pages, then src/ last.
+ * Sorted by name, the first 40 are README.md and the docs pages, with no src/ file among them.
+ */
+function manyFiles(): string[] {
+  const docs = Array.from({ length: 39 }, (_, i) => `docs/page-${String(i + 1).padStart(2, "0")}.md`);
+  const src = [
+    "src/api/routes.ts",
+    "src/api/server.ts",
+    "src/auth/tokens.ts",
+    "src/db/pool.ts",
+    "src/db/query.ts",
+    "src/util/log.ts",
+    "src/util/time.ts",
+    "src/auth/login.ts",
+    "src/auth/session.ts",
+  ];
+  return ["README.md", ...docs, ...src];
+}

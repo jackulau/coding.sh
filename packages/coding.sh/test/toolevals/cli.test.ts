@@ -286,6 +286,24 @@ describe("toolevals CLI", () => {
     assert.ok(!existsSync(join(h.data, "toolevals")) || readdirSync(join(h.data, "toolevals")).length === 0, "nothing ran");
   });
 
+  it("the cost gate prints the command as typed plus --yes, so the approved rerun runs what was priced", () => {
+    const h = tmpHome();
+    writeRepo(h, { confirmAboveUsd: 0.01 });
+    const r = cli(h, ["toolevals", "run", "fake", "-d", "model:anthropic/fake", "-k", "5", "-t", "greet-bob"], { FAKE_KEY: "k" });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stdout + r.stderr, /With the user's approval, run:\s+(?:coding\.sh|codingsh) toolevals run fake -d model:anthropic\/fake -k 5 -t greet-bob --yes\r?\n/);
+    assert.ok(!existsSync(join(h.data, "toolevals")) || readdirSync(join(h.data, "toolevals")).length === 0, "nothing ran");
+  });
+
+  it("validate --against at the cost gate prints the command as typed plus --yes, -k included", () => {
+    const h = tmpHome();
+    writeRepo(h, { confirmAboveUsd: 0.01 });
+    writeKinds(h);
+    const v = cli(h, ["toolevals", "validate", "fake", "--against", "old-text", "-d", "model:anthropic/fake", "-k", "2"], { FAKE_KEY: "k" });
+    assert.equal(v.status, 2, v.stderr);
+    assert.match(v.stdout + v.stderr, /With the user's approval, run:\s+(?:coding\.sh|codingsh) toolevals validate fake --against old-text -d model:anthropic\/fake -k 2 --yes\r?\n/);
+  });
+
   it("needs the model driver's API key, named as the user's shell sets it", () => {
     const h = tmpHome();
     writeRepo(h);
