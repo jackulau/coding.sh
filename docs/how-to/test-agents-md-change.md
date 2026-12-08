@@ -170,7 +170,7 @@ it. Both arms read files with LF line ends, so a change of line ends alone (CRLF
 | `0 decision points` | The default reads 14 days of sessions in this repo. Try `--since 30d` or `--repo all`, or import history with `coding.sh ingest --backfill --since 30d`. |
 | `No arm difference: Claude Code does not load AGENTS.md` | Your sessions are Claude Code sessions, and Claude Code reads its own instructions file. Edit that file, or add a line `@AGENTS.md` to it. |
 | `improve` says headless sessions were left out, or `improve check` finds no sessions | Your sessions ran with `claude -p`, `codex exec` or an Agent SDK. Add `--headless` to `improve`, `improve fix` and `improve check`. |
-| It refuses to start | The estimate is over `--max-cost`. Lower `-n` or pick one `--behavior`. |
+| It refuses to start | The estimate is over `--max-cost`. Run the command it prints, which is yours with a smaller `--limit`, or pick one `--behavior`. |
 | No API key and no login | Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or log in to Claude Code or Codex. Without any, commit the change and let `improve check` judge it. |
 | `--watch needs B to be files on disk` | `--watch` follows files, so B must be a file or a directory, not `git:…`, `none` or a bundle. It stops before any model call. |
 | A protected-line warning | Your edit deletes or relaxes a safety line. See [Keep safety lines from being dropped](https://coding.sh/docs/harness-evals#protected). |

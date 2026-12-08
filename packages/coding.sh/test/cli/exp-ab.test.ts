@@ -132,6 +132,23 @@ function cli(e: Env, args: string[]): Promise<{ status: number | null; stdout: s
   });
 }
 
+/** A --max-cost of 0.7 times the estimate `exp ab --dry-run` gives for `args`. */
+async function capUnder(e: Env, args: string[]): Promise<string> {
+  const dry = await cli(e, [...args, "--dry-run", "--json"]);
+  assert.equal(dry.status, 0, dry.stderr);
+  const usd = (JSON.parse(dry.stdout) as { estimate: { usd: number } }).estimate.usd;
+  assert.ok(usd > 0, dry.stdout);
+  return String(Number((usd * 0.7).toPrecision(3)));
+}
+
+/** The arguments of a printed step: it names the CLI as this env's shell runs it, and no argument needs quotes. */
+function printedArgs(env: NodeJS.ProcessEnv, step: string): string[] {
+  const bin = `${nextStepBin(env)} `;
+  assert.ok(step.startsWith(bin), step);
+  assert.doesNotMatch(step, /["'`]/, step);
+  return step.slice(bin.length).split(" ");
+}
+
 const withoutIds = (cmp: Record<string, unknown>) => ({ ...cmp, a: { ...(cmp.a as object), id: "" }, b: { ...(cmp.b as object), id: "" }, timing: undefined });
 /** A pattern that matches `s` as written. */
 const lit = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -287,6 +304,28 @@ describe("cli exp ab", () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /Estimated cost .* is over --max-cost/);
     assert.equal(hits.length, before);
+  });
+
+  it("over --max-cost, prints your command again with the --limit the cap pays for, and it runs as printed", async () => {
+    const e = await setup("cap-rerun");
+    writeFileSync(join(e.repo, "CLAUDE.md"), `${MARKER}\n`);
+    const cap = await capUnder(e, ["exp", "ab"]);
+    const before = hits.length;
+    const over = await cli(e, ["exp", "ab", "--json", "--trials", "1", "--max-cost", cap]);
+    assert.equal(over.status, 1, over.stderr);
+    assert.equal(hits.length, before);
+    const err = JSON.parse(over.stderr) as { reason: string; next: string[] };
+    assert.equal(err.reason, "over_budget");
+    assert.equal(err.next[0], "Run fewer cases (or raise --max-cost):");
+    // 0.7 of the estimate for 3 like cases pays for 2 of them.
+    const args = printedArgs(e.env, err.next[1]!);
+    assert.deepEqual(args, ["exp", "ab", "--json", "--trials", "1", "--max-cost", cap, "--limit", "2"]);
+    assert.equal(err.next[1], cliCommand(e.env, args));
+
+    const rerun = await cli(e, args);
+    assert.equal(rerun.status, 0, rerun.stderr);
+    assert.equal((JSON.parse(rerun.stdout) as { dataset: { cases: number } }).dataset.cases, 2);
+    assert.equal(hits.slice(before).filter((h) => !h.judge).length, 4, "2 cases x 2 arms");
   });
 
   it("stops before any trial when the model API key is missing, prints the line that sets it, and points at improve check", async () => {
@@ -599,6 +638,24 @@ describe("cli exp ab --label", () => {
     assert.equal((JSON.parse(none.stderr.trim()) as { reason: string }).reason, "no_cases");
     const noneText = await cli(e, ["exp", "ab", "--label", "outcome:lost", "--dry-run"]);
     assert.match(noneText.stderr, /No turn is labelled outcome:lost \(the outcome labels say fine, stuck\)/);
+  });
+
+  it("over --max-cost, the printed rerun keeps --label, so it tests the same turns", async () => {
+    const e = await labelled("label-cap");
+    const cap = await capUnder(e, ["exp", "ab", "--label", "outcome:stuck"]);
+    const over = await cli(e, ["exp", "ab", "--label", "outcome:stuck", "-n", "40", "--max-cost", cap, "--json"]);
+    assert.equal(over.status, 1, over.stderr);
+    const err = JSON.parse(over.stderr) as { reason: string; next: string[] };
+    assert.equal(err.reason, "over_budget");
+    // 0.7 of the estimate for the 2 labelled turns pays for 1; the -n 40 given is dropped.
+    const args = printedArgs(e.env, err.next[1]!);
+    assert.deepEqual(args, ["exp", "ab", "--label", "outcome:stuck", "--max-cost", cap, "--json", "--limit", "1"]);
+
+    const rerun = await cli(e, args);
+    assert.equal(rerun.status, 0, rerun.stderr);
+    const data = JSON.parse(rerun.stdout) as { dataset: { cases: number }; label: { clause: string } };
+    assert.equal(data.dataset.cases, 1);
+    assert.equal(data.label.clause, "outcome:stuck");
   });
 
   it("refuses --label with --anchor, and a label with no category", async () => {
