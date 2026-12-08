@@ -3274,7 +3274,7 @@ coding.sh judge <action>
 | [`sample`](#codingsh-judge-sample) | Plan which cases to label next: a seeded random sample stratified by judge verdict and confidence |
 | [`label`](#codingsh-judge-label) | Label each session a query matches, or each of its turns, with one of your categories, picked by a model and stored as a categorical score |
 | [`extract`](#codingsh-judge-extract) | Fill one typed field (text, number or yes/no) on each session a query matches, or each of its turns, with a model, stored as a judge score that --where, stats --by and sql can read |
-| [`agreement`](#codingsh-judge-agreement) | Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted) |
+| [`agreement`](#codingsh-judge-agreement) | Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted). On a number field (judge extract --type number): the mean absolute difference with a CI, the mean signed difference, and the share within --tolerance (exit 0 only when close) |
 | [`discover`](#codingsh-judge-discover) | Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns (or --notes takes the notes people wrote while reviewing), then groups the notes into categories with definitions, counts and examples |
 
 - judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost.
@@ -3485,7 +3485,7 @@ coding.sh judge extract ask --where 'since:7d' --grain turn --type text --max-ch
 
 ### `coding.sh judge agreement`
 
-Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted).
+Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted). On a number field (judge extract --type number): the mean absolute difference with a CI, the mean signed difference, and the share within --tolerance (exit 0 only when close).
 
 ```text
 coding.sh judge agreement <NAME> [options]
@@ -3493,7 +3493,7 @@ coding.sh judge agreement <NAME> [options]
 
 | Argument | Required | Description |
 |---|---|---|
-| `name` | yes | The label's score name, as judge label stored it. |
+| `name` | yes | The label's score name, as judge label or judge extract stored it. |
 
 | Option | Default | Description |
 |---|---|---|
@@ -3502,12 +3502,14 @@ coding.sh judge agreement <NAME> [options]
 | `--threshold <KAPPA>` | `0.6` | Minimum kappa. |
 | `--min-n <N>` | `20` | Minimum items with both labels. |
 | `--by <KEY>` |  | Also report each judge version, or each month (UTC) of the judge's label time. One of: `version`, `month`. |
+| `--tolerance <N>` |  | Number fields: the largest difference between the judge's number and people's that counts as close; close when the mean absolute difference's CI stays at or below it (default: 10% of the range of a score config with --min and --max) |
 
 ```sh
 coding.sh judge agreement task-type
 coding.sh judge agreement outcome --grain turn --json
 coding.sh judge agreement task-type --where 'agent:codex' --threshold 0.7
 coding.sh judge agreement task-type --by version
+coding.sh judge agreement files-touched --tolerance 1
 ```
 
 ### `coding.sh judge discover`

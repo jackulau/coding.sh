@@ -2101,10 +2101,9 @@ Sessions, failures and cost per value over the last 30 days, on the sessions --w
 ```
 
 A number field prints its lowest, mean and highest answer. Its check makes a review queue of up
-to 30 answered items for you to score, then prints an `sql` command that gives, over the items you
-both scored, how many there are, the mean absolute difference and the mean difference (judge
-minus you). When another tool also writes judge numbers, only the newest on an item counts, as in
-`judge agreement`. A text field prints its five most common answers and no check.
+to 30 answered items for you to score, then compares with `judge agreement`, which compares
+[number fields](#number-fields) by how far apart the numbers are. A text field prints its five most
+common answers and no check.
 
 The stats step keeps your `--where` and reaches back to the oldest answered session, as
 `judge label`'s does.
@@ -2367,9 +2366,52 @@ holds the printed commands when there are any. All flags are in the
 [CLI reference](../reference/cli.md#codingsh-judge-agreement).
 
 Over MCP, the `judge_agreement` tool returns the same report. It takes `name`, `where`, `grain`,
-`threshold` and `minN`, as the command takes its flags, and calls no model. An answer over 25,000
-characters keeps the most frequent confusion pairs that fit and counts the rest in
-`moreConfusions`. A store that keeps no scores is a tool error with `reason: unsupported_store`.
+`threshold`, `minN` and `tolerance`, as the command takes its flags, and calls no model. On a
+number field the report has `kind: "number"`. An answer over 25,000 characters keeps the most
+frequent confusion pairs that fit and counts the rest in `moreConfusions`. A store that keeps no
+scores is a tool error with `reason: unsupported_store`.
+
+#### Number fields
+
+A number field, from `judge extract --type number` or under a `numeric` score config, is compared by
+the difference between the numbers, not by kappa: 3 and 4 are close, 3 and 30 are not. `judge
+agreement` does this when the score config is numeric, or when every judge and person value in
+scope is a number. `--where` and `--grain` work as for a label.
+
+Each item pairs the judge's newest number with people's. When another tool also writes judge
+numbers, only the newest on an item counts. Each person's newest number counts, and several people
+on one item count as their mean. The report gives:
+
+- `n`: the items both scored, of `judged`.
+- The mean absolute difference, with a 95% CI: a percentile bootstrap of 2,000 resamples of the
+  items.
+- The mean difference, judge minus people. Above 0, the judge reads higher.
+- The share of items whose difference is at most the tolerance.
+
+`--tolerance` sets the largest difference that still counts as close. Without it, the tolerance is
+10% of the range of a numeric score config with a `--min` and a `--max`. Here 24 sessions have a
+judge number, a person scored 22 of them, and `--tolerance 1` is passed:
+
+```text
+files, by session: 22 compared of 24 judged, 1 person. The judge's number is 0.5 from people's on average (95% CI 0.273 to 0.727), and 0.227 higher than people's in the mean; 22 of 22 (100%) within 1.
+
+✓ Close: the CI's upper bound 0.727 is at or below the tolerance 1, on 22 sessions (at least 20)
+```
+
+The verdict:
+
+- **Too few to tell** when fewer than `--min-n` items (default 20) have both numbers. The steps
+  make the check queue, as `judge extract` prints it, or go on with an open one.
+- **Close** when the CI's upper bound is at or below the tolerance.
+- **Not close** otherwise. The step is an `sql` query that lists the 20 items where the numbers
+  are furthest apart. `sql` takes no `--where`, so it reads the whole store.
+- **No verdict** when there is no tolerance. The output says to pass `--tolerance`, and prints the
+  same `sql` step.
+
+The command exits 0 only when the numbers are close. `--threshold` and `--by` are for labels: on a
+number field they exit 2, as `--tolerance` does on a label. `--json` prints `kind: "number"`,
+`judged`, `n`, `people`, `meanAbsDiff` and `meanAbsDiffCI`, `meanDiff`, `tolerance`, `within`,
+`unchecked`, `minN`, `verdict`, `reasons` and `next`. Fields with nothing to report are left out.
 
 #### Labels from more than one judge version
 

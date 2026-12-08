@@ -1223,3 +1223,156 @@ describe("judge agreement: the printed steps run as printed", () => {
     assert.deepEqual(shellWords(scoped.json.next[3]).slice(4, 6), ["--where", "agent:claude-code -has:score.kind@judge"]);
   });
 });
+
+describe("judge agreement: number fields", () => {
+  /** Numbers named `name` on sessions, from the judge (as judge extract writes them) or from ana. */
+  async function numbers(name: string, source: "judge" | "human", values: readonly (readonly [string, number])[]): Promise<void> {
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      for (const [targetId, value] of values) await addScore(index, { target: "session", targetId, name, dataType: "numeric", value }, { by: source === "judge" ? "judge" : "ana", source, now: T0 });
+    } finally {
+      await index.close();
+    }
+  }
+
+  /** Runs a printed step in this process: its words as sh passes them, parsed with the command's or the action's flags. */
+  async function runStep(line: string) {
+    const [bin, cmd, ...args] = shellWords(line);
+    assert.equal(bin, "coding.sh", line);
+    const spec = findCommand(cmd!);
+    const mod = ({ judge: judgeCmd, review, score, sql: sqlCmd } as const)[cmd as "judge"];
+    assert.ok(spec && mod, line);
+    const act = spec.actions?.find((a) => a.name === args[0]);
+    const { flags, positionals } = parseArgs(act ? args.slice(1) : args, (act ?? spec).flags ?? []);
+    return runCmd(mod, sb, { action: act?.name, flags, positionals, json: true });
+  }
+
+  const both = (r: { stdout: string; stderr: string }) => r.stdout + r.stderr;
+
+  /**
+   * 24 sessions; the judge numbers n<i> with 2 + (i - 1) % 7. ana numbers n01 to n22: the same as the
+   * judge on n01 to n11 ("same"), one less on n12 to n19 and one more on n20 to n22 ("off"). So the
+   * judge is off by 1 on 11 of 22: mean absolute difference 0.5, mean difference (8 - 3) / 22.
+   */
+  async function seedNumbers(): Promise<void> {
+    const ids = Array.from({ length: 24 }, (_, i) => `n${String(i + 1).padStart(2, "0")}`);
+    await sb.seed(ids.map((id, i) => mkSession(id, T0 + i * 60_000, { title: i < 11 ? `same ${id}` : `off ${id}` })));
+    const judged = ids.map((id, i) => [id, 2 + (i % 7)] as const);
+    await numbers("files", "judge", judged);
+    await numbers("files", "human", judged.slice(0, 22).map(([id, v], i) => [id, i < 11 ? v : i < 19 ? v - 1 : v + 1] as const));
+  }
+
+  test("numeric scores: the mean absolute and signed differences in place of kappa, and --tolerance sets the verdict and the exit code", async () => {
+    sb.env.SHELL = "/bin/sh";
+    await seedNumbers();
+
+    // No score config, and every value is a number. No tolerance: no verdict, and a SQL step.
+    const none = await agreement(sb, ["files"]);
+    assert.equal(none.error, undefined, String(none.error));
+    assert.deepEqual([none.code, none.json.kind, none.json.judged, none.json.n, none.json.unchecked, none.json.people], [1, "number", 24, 22, 2, 1]);
+    assert.deepEqual([none.json.meanAbsDiff, none.json.meanDiff, none.json.verdict, none.json.kappa], [0.5, 5 / 22, undefined, undefined]);
+    assert.ok(none.json.meanAbsDiffCI.lo < 0.5 && 0.5 < none.json.meanAbsDiffCI.hi, JSON.stringify(none.json.meanAbsDiffCI));
+    assert.equal(none.json.next.length, 1);
+    // The SQL lists the 20 sessions furthest apart: the 11 off by one first, in id order.
+    const furthest = await runStep(none.json.next[0]);
+    assert.equal(furthest.error, undefined, String(furthest.error));
+    const rows: { session_id: string; target: string; target_id: string; judge: number; people: number; diff: number }[] = furthest.json.rows;
+    assert.equal(rows.length, 20);
+    assert.deepEqual(rows[0], { session_id: "n12", target: "session", target_id: "n12", judge: 6, people: 5, diff: 1 });
+    assert.deepEqual(rows.slice(0, 11).map((x) => [x.target_id, x.diff]), [...Array.from({ length: 8 }, (_, i) => [`n${12 + i}`, 1]), ["n20", -1], ["n21", -1], ["n22", -1]]);
+    assert.deepEqual(rows.slice(11).map((x) => x.diff), Array(9).fill(0));
+    const text = await agreement(sb, ["files"], {}, false);
+    assert.match(both(text), /files, by session: 22 compared of 24 judged, 1 person\. The judge's number is 0\.5 from people's on average \(95% CI [\d.]+ to [\d.]+\), and 0\.227 higher than people's in the mean\./);
+    assert.match(both(text), /No verdict: there is no tolerance\. Pass --tolerance/);
+    assert.match(both(text), /Read the sessions where the judge's number is furthest from people's:/);
+    assert.ok(!/kappa|categorical/i.test(both(text)), both(text));
+
+    // --tolerance 1: every session is within 1, so the CI's upper bound is too. Close: exit 0, no step.
+    const close = await agreement(sb, ["files"], { tolerance: 1 });
+    assert.deepEqual([close.code, close.json.verdict, close.json.tolerance, close.json.within, close.json.next], [0, "close", 1, 1, undefined]);
+    const closeText = await agreement(sb, ["files"], { tolerance: 1 }, false);
+    assert.equal(closeText.code, 0);
+    assert.match(both(closeText), /; 22 of 22 \(100%\) within 1\./);
+    assert.match(both(closeText), /Close: the CI's upper bound [\d.]+ is at or below the tolerance 1, on 22 sessions \(at least 20\)/);
+    // --tolerance 0.5: half are within it, and the CI reaches above it. Not close: exit 1, the SQL step.
+    const not = await agreement(sb, ["files"], { tolerance: 0.5 });
+    assert.deepEqual([not.code, not.json.verdict, not.json.within, not.json.next], [1, "not-close", 0.5, none.json.next]);
+    assert.match(not.json.reasons[0], /CI reaches [\d.]+, above the tolerance 0\.5/);
+
+    // A score config from 0 to 10 gives the tolerance 1, and the text says where it came from.
+    const cfg = await runCmd(score, sb, { action: "config", positionals: ["files"], flags: { type: "numeric", min: 0, max: 10 } });
+    assert.equal(cfg.error, undefined, String(cfg.error));
+    const fromConfig = await agreement(sb, ["files"]);
+    assert.deepEqual([fromConfig.code, fromConfig.json.verdict, fromConfig.json.tolerance], [0, "close", 1]);
+    assert.match(both(await agreement(sb, ["files"], {}, false)), /The tolerance 1 is 10% of the range of the score config files \(0 to 10\); --tolerance sets another\./);
+    assert.equal((await agreement(sb, ["files"], { tolerance: 0.5 })).json.verdict, "not-close");
+
+    // --where narrows the sessions, as for labels: the 13 "off" ones, 11 of them compared.
+    const scoped = await agreement(sb, ["files"], { where: "title:off" });
+    assert.deepEqual([scoped.json.judged, scoped.json.n, scoped.json.meanAbsDiff, scoped.json.meanDiff, scoped.json.verdict], [13, 11, 1, 5 / 11, "too-few"]);
+    assert.match(both(await agreement(sb, ["files"], { where: "title:off", "min-n": 5, tolerance: 0.5 }, false)), /in the whole store, not only the sessions --where matches:/);
+
+    // --threshold and --by are for labels; --tolerance is for numbers.
+    for (const flags of [{ threshold: 0.7 }, { by: "version" }] as Record<string, string | number>[]) {
+      const bad = await agreement(sb, ["files"], flags);
+      assert.deepEqual([bad.error?.reason, bad.error?.exitCode], ["invalid_argument", 2], JSON.stringify(flags));
+    }
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      await addScore(index, { target: "session", targetId: "n01", name: "kind", dataType: "categorical", value: "bug" }, { by: "judge", source: "judge", now: T0 });
+    } finally {
+      await index.close();
+    }
+    const onLabels = await agreement(sb, ["kind"], { tolerance: 1 });
+    assert.deepEqual([onLabels.error?.reason, onLabels.error?.exitCode], ["invalid_argument", 2]);
+    assert.equal((await agreement(sb, ["files"], { tolerance: -1 })).error?.reason, "invalid_argument");
+  });
+
+  test("too few: the check queue for a number field, each step runs as printed, and --tolerance carries over", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const ids = ["m1", "m2", "m3", "m4", "m5", "m6"];
+    await sb.seed(ids.map((id, i) => mkSession(id, T0 + i * 60_000)));
+    await numbers("files", "judge", ids.map((id, i) => [id, i + 1] as const));
+
+    const r = await agreement(sb, ["files"]);
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.code, r.json.kind, r.json.verdict, r.json.judged, r.json.n], [1, "number", "too-few", 6, 0]);
+    assert.deepEqual(r.json.next.map(shellWords), [
+      ["coding.sh", "score", "config", "files", "--type", "numeric"],
+      ["coding.sh", "review", "create", "files-check", "--where", "has:score.files@judge -has:score.files@human", "--config", "files", "--sample", "30"],
+      ["coding.sh", "review", "next", "files-check"],
+      ["coding.sh", "judge", "agreement", "files"],
+    ]);
+    const text = await agreement(sb, ["files"], {}, false);
+    assert.match(both(text), /No one has scored any of the 6 sessions the judge scored as files\./);
+    assert.match(both(text), /Score a sample of sessions by hand, then compare:/);
+    assert.ok(!/kappa|categorical|--stratify/.test(both(text)), both(text));
+    const tolerant = await agreement(sb, ["files"], { tolerance: 2 });
+    assert.deepEqual(shellWords(tolerant.json.next[3]), ["coding.sh", "judge", "agreement", "files", "--tolerance", "2"]);
+
+    for (const line of r.json.next.slice(0, 3)) {
+      const step = await runStep(line);
+      assert.equal(step.error, undefined, `${line}: ${String(step.error)}`);
+    }
+    // The queue is open: the steps go on with it.
+    const open = await agreement(sb, ["files"]);
+    assert.deepEqual(open.json.next.map((x: string) => shellWords(x).slice(1).join(" ")), ["review next files-check", "judge agreement files"]);
+    assert.match(both(await agreement(sb, ["files"], {}, false)), /Score the rest of the files-check queue, then compare:/);
+
+    // ana scores each session one more than the judge did.
+    for (;;) {
+      const nx = await runCmd(review, sb, { action: "next", positionals: ["files-check"], json: true });
+      const it = nx.json.next;
+      if (!it) break;
+      const done = await runCmd(review, sb, { action: "done", positionals: ["files-check", String(it.item), String(ids.indexOf(it.targetId) + 2)], json: true });
+      assert.equal(done.error, undefined, String(done.error));
+    }
+    const after = await runStep(r.json.next[3]);
+    assert.deepEqual([after.code, after.json.n, after.json.meanAbsDiff, after.json.meanDiff, after.json.unchecked, after.json.verdict], [1, 6, 1, -1, 0, "too-few"]);
+    // A person scored every judged session, so a check queue would find none: the step says to extract more.
+    assert.equal(after.json.next, undefined);
+    const afterText = await agreement(sb, ["files"], {}, false);
+    assert.match(both(afterText), /lower than people's in the mean/);
+    assert.match(both(afterText), /A person scored every session the judge scored\. Extract files from more sessions with judge extract, with the same --type number and --prompt, then compare again\./);
+  });
+});

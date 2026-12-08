@@ -2185,16 +2185,17 @@ export const COMMANDS: CommandSpec[] = [
       },
       {
         name: "agreement",
-        summary: "Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted)",
-        args: [{ name: "name", desc: "The label's score name, as judge label stored it", required: true }],
+        summary: "Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted). On a number field (judge extract --type number): the mean absolute difference with a CI, the mean signed difference, and the share within --tolerance (exit 0 only when close)",
+        args: [{ name: "name", desc: "The label's score name, as judge label or judge extract stored it", required: true }],
         flags: [
           WHERE("sessions"),
           { name: "grain", type: "string", value: "<GRAIN>", choices: ["session", "turn"], desc: "Compare labels on sessions, or on turns (default: the grain the judge's labels have, session when it has both)" },
           { name: "threshold", type: "number", value: "<KAPPA>", desc: "Minimum kappa", default: "0.6" },
           { name: "min-n", type: "number", value: "<N>", desc: "Minimum items with both labels", default: "20" },
           { name: "by", type: "string", value: "<KEY>", choices: ["version", "month"], desc: "Also report each judge version, or each month (UTC) of the judge's label time" },
+          { name: "tolerance", type: "number", value: "<N>", desc: "Number fields: the largest difference between the judge's number and people's that counts as close; close when the mean absolute difference's CI stays at or below it (default: 10% of the range of a score config with --min and --max)" },
         ],
-        examples: ["coding.sh judge agreement task-type", "coding.sh judge agreement outcome --grain turn --json", "coding.sh judge agreement task-type --where 'agent:codex' --threshold 0.7", "coding.sh judge agreement task-type --by version"],
+        examples: ["coding.sh judge agreement task-type", "coding.sh judge agreement outcome --grain turn --json", "coding.sh judge agreement task-type --where 'agent:codex' --threshold 0.7", "coding.sh judge agreement task-type --by version", "coding.sh judge agreement files-touched --tolerance 1"],
       },
       {
         name: "discover",
