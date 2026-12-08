@@ -13,7 +13,8 @@
 // after a run. When the judge is trusted, it prints how to use the labels in the comparison's
 // scope: count each category, read the largest, make it a dataset, for turn labels in categories
 // A/B a harness edit on its turns (exp ab --label), label the rest, and while the kappa CI is
-// wide, check more by hand.
+// wide, check more by hand. When it is not trusted, it prints how to read the items behind the top
+// confusion in the same scope: the sessions by query, or each example turn with show --turn.
 // The judge_agreement MCP tool (src/judge/mcp.ts) returns what --json prints, through
 // agreementResult and agreementJson.
 //
@@ -28,7 +29,7 @@
 // own in place of kappa: how far the judge's numbers are from people's, against --tolerance
 // (judge-agreement-number.ts).
 import type { Context } from "../../core/context.ts";
-import { shortener } from "../../core/session-ref.ts";
+import { shortener, wholeRef } from "../../core/session-ref.ts";
 import type { IndexStore, Score, ScoreConfig, ScoreSource, SessionFilter } from "../../core/types.ts";
 import { agreement, readLabels, weakCategories, weakCategoryText, type AgreementBy, type AgreementOptions, type AgreementReport, type ConfusionPair, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
 import { ABSTAINED } from "../../judge/label.ts";
@@ -190,6 +191,7 @@ export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req:
   if (req.by) opts.by = req.by;
   if (config?.dataType === "categorical" && config.categories?.length) opts.categories = config.categories;
   const report = agreement(read.judge, read.human, opts);
+  if (grain === "turn") await numberTurns(ctx, report);
   const plan: CheckPlan = { name, grain, categories: judgedCategories(report), config: configs.some((x) => x.name === name), queue: await checkQueue(index, name) };
   if (read.judge.length && read.judge.every((s) => s.dataType === "boolean")) plan.boolean = true;
   else if (sessions && !plan.config) {
@@ -337,7 +339,7 @@ function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, 
   const steps: NextStep[] = [];
   if (r.verdict === "not-trusted") {
     const top = r.confusions[0];
-    if (top) steps.push(confusedStep(env, r, top));
+    if (top) steps.push(confusedStep(env, r, top, about));
     steps.push(relabelStep(env, r, plan, about));
   } else if (r.verdict === "too-few" || r.verdict === "undefined") {
     // The check's review queue would find nothing to pick: review create exits with no_match.
@@ -606,10 +608,47 @@ function judgeMoreStep(env: NodeJS.ProcessEnv, r: AgreementReport, about: StepCo
   };
 }
 
-/** Read the items the judge called one category and a person another: the sessions by query, or the turns by SQL (a turn's labels are on its prompt event). */
-function confusedStep(env: NodeJS.ProcessEnv, r: AgreementReport, top: ConfusionPair): NextStep {
-  if (r.grain === "turn") return { label: `Read the turns the judge called ${top.judge} and a person called ${top.human}:`, commands: [cliCommand(env, ["sql", confusedTurnsSql(r.name, top.judge, top.human)])] };
-  return { label: `Read the sessions the judge called ${top.judge} and a person called ${top.human}:`, commands: [cliCommand(env, ["sessions", "--where", `${scoreClauseText(r.name, top.judge, "judge")} ${scoreClauseText(r.name, top.human, "human")}`])] };
+/**
+ * Read the items the judge called one category and a person another, in the comparison's scope:
+ * the sessions by query, the scope AND-joined to it (inScope). At turn grain, each example turn
+ * with show --turn (numberTurns); the examples come from the scoped report, so they are in scope.
+ * Without turn numbers, as off the SQLite index, the turns by SQL over every judged turn (a turn's
+ * labels are on its prompt event).
+ */
+function confusedStep(env: NodeJS.ProcessEnv, r: AgreementReport, top: ConfusionPair, about: StepContext): NextStep {
+  const pair = `the judge called ${top.judge} and a person called ${top.human}`;
+  if (r.grain === "turn") {
+    const turns = top.examples.flatMap((e) => (e.sessionId !== undefined && e.turn !== undefined ? [{ sessionId: e.sessionId, turn: e.turn }] : []));
+    if (!turns.length) return { label: `Read the turns ${pair}:`, commands: [cliCommand(env, ["sql", confusedTurnsSql(r.name, top.judge, top.human)])] };
+    const which = turns.length < top.count ? `${turns.length} of the ${top.count} turns` : top.count === 1 ? "the turn" : `the ${top.count} turns`;
+    return { label: `Read ${which} ${pair}:`, commands: turns.map((t) => cliCommand(env, ["show", wholeRef(t.sessionId), "--turn", String(t.turn)])) };
+  }
+  const where = inScope(`${scoreClauseText(r.name, top.judge, "judge")} ${scoreClauseText(r.name, top.human, "human")}`, about.scope);
+  return { label: `Read the sessions ${pair}:`, commands: [cliCommand(env, ["sessions", "--where", where])] };
+}
+
+/**
+ * At turn grain, the number of each confusion example's turn, as show --turn takes it: both read
+ * turnPrompts (judge-label.ts), over the sessions in the examples only. The examples of each --by
+ * group get theirs too. Off the SQLite index (unsupported_store), or on any error reading the
+ * turns, the examples keep no number.
+ */
+async function numberTurns(ctx: Context, r: AgreementReport): Promise<void> {
+  const examples = [r, ...(r.groups ?? [])].flatMap((g) => g.confusions.flatMap((x) => x.examples));
+  const ids = [...new Set(examples.flatMap((e) => (e.sessionId !== undefined ? [e.sessionId] : [])))];
+  if (!ids.length) return;
+  try {
+    // judge-label.ts imports this file, so it loads here, and only when needed.
+    const { turnPrompts } = await import("./judge-label.ts");
+    const sessions = (await Promise.all(ids.map((id) => ctx.index.getSession(id)))).filter((s) => s !== undefined);
+    const prompts = await turnPrompts(ctx, sessions, "judge agreement");
+    for (const e of examples) {
+      const turn = e.sessionId !== undefined ? prompts.get(e.sessionId)?.find((t) => t.promptId === e.targetId)?.turn : undefined;
+      if (turn !== undefined) e.turn = turn;
+    }
+  } catch {
+    // The step reads the turns by SQL instead, and the report names each example's event.
+  }
 }
 
 /**
@@ -710,7 +749,8 @@ async function render(c: CommandContext, ctx: Context, r: AgreementReport): Prom
     const width = Math.max(...shown.map((x) => `${x.judge} -> ${x.human}`.length));
     for (const x of shown) {
       const e = x.examples[0]!;
-      const example = e.sessionId !== undefined ? `session ${ref(e.sessionId)}${r.grain === "turn" ? `, event ${e.targetId}` : ""}` : `event ${e.targetId}`;
+      const at = r.grain !== "turn" ? "" : e.turn !== undefined ? `, turn ${e.turn}` : `, event ${e.targetId}`;
+      const example = e.sessionId !== undefined ? `session ${ref(e.sessionId)}${at}` : `event ${e.targetId}`;
       out.print(`  ${`${x.judge} -> ${x.human}`.padEnd(width)}  ${String(x.count).padStart(3)}  e.g. ${example}`);
     }
     if (r.confusions.length > shown.length) out.print(`  ${r.confusions.length - shown.length} more pairs (--json lists them all)`);

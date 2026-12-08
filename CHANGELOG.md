@@ -82,6 +82,7 @@ grouped by area, with links to the docs for the details.
 - **Query.** The MCP `sql` tool and the `query-agent-sessions` skill name the `exp_runs` view, so agents can join experiment runs to sessions and labels. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#exp_runs))
 - **Scores.** A finished review queue names what to do with its labels, each a command that runs as printed: `judge discover --notes` for a text config, `judge agreement` when the judge labelled its items, or `judge label --examples`. It also counts skipped items and prints the command that scores one. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 - **Evals.** `judge discover` names each category's examples by a short ref that opens the session, and prints the command that reads one: `coding.sh show <ref>`, with `--turn N` for a turn. `--json` adds `command` to each example. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#finding-categories-with-a-model))
+- **Evals.** When the judge is not trusted, the step `judge agreement` prints to read the items the judge and a person disagreed on stays in the `--where` scope, and at `--grain turn` it opens each example turn with `show --turn` instead of printing a SQL query. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 
 ### Fixed
 
