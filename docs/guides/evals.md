@@ -2296,6 +2296,25 @@ one of them, or `abstained`, a `score config` step that adds them comes first, s
 refuses a category the config lacks. With fewer than two categories, the step prints no command and
 says why. To pass definitions, put `--categories-file <file>` in place of `--categories`.
 
+When the judge is trusted, the steps use its labels, in the comparison's `--where`:
+
+1. Count the items in each category: `sessions --facets score.<name>@judge`. On turns it is a `sql`
+   query.
+2. Read the largest category, by the estimates: `sessions --where 'score.<name>@judge:<category>'`.
+   On turns it is a `sql` query too. `sql` takes no `--where`, so on turns these two steps read
+   every judged turn.
+3. Make a dataset of up to 50 of them: `dataset add <name>-<category> --sample 50 --dry-run`, with
+   `--grain turn` on turns. Without `--dry-run` it adds them.
+4. Label the items the judge has not labelled, with the run's categories:
+   `judge label <name> --where '-has:score.<name>@judge' --dry-run`. The step is left out when the
+   judge labelled every item.
+5. While the CI's lower bound is below the threshold, label more by hand: `review create`,
+   `review next` and `judge agreement`, in the same scope.
+
+For step 4, pass the flags of the run you checked too (its categories file, `--prompt`, `--model`):
+other settings make a new judge version, which the comparison did not check. For yes/no labels from
+`judge extract`, the step names the flags to pass and prints no command.
+
 Some labels are left out, and the report says which:
 
 - **Several people.** Each person's latest label on an item counts, then the most common value. A tie
