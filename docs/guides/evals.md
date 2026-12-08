@@ -2350,9 +2350,9 @@ holds the printed commands when there are any. All flags are in the
 
 Over MCP, the `judge_agreement` tool returns the same report. It takes `name`, `where`, `grain`,
 `threshold`, `minN` and `tolerance`, as the command takes its flags, and calls no model. On a
-number field the report has `kind: "number"`. An answer over 25,000
-characters keeps the most frequent confusion pairs that fit and counts the rest in
-`moreConfusions`. A store that keeps no scores is a tool error with `reason: unsupported_store`.
+number field the report has `kind: "number"`. An answer over 25,000 characters keeps the most
+frequent confusion pairs that fit and counts the rest in `moreConfusions`. A store that keeps no
+scores is a tool error with `reason: unsupported_store`.
 
 #### Number fields
 
@@ -2387,7 +2387,7 @@ The verdict:
   make the check queue, as `judge extract` prints it, or go on with an open one.
 - **Close** when the CI's upper bound is at or below the tolerance.
 - **Not close** otherwise. The step is an `sql` query that lists the 20 items where the numbers
-  are furthest apart.
+  are furthest apart. `sql` takes no `--where`, so it reads the whole store.
 - **No verdict** when there is no tolerance. The output says to pass `--tolerance`, and prints the
   same `sql` step.
 
