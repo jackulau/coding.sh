@@ -161,6 +161,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** When `eval init --sessions` finds nothing to draft, its next step is `eval candidates --flagged` further back, in the `--repo` you gave or else every repo, or `sessions` with your `--where` query. Before, it listed flagged sessions in every repo whatever you passed, and errors such as an existing suite printed that step too. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/troubleshooting.md#errors-exit-1))
 - **Refine.** `refine diagnose` says when `--max-sessions` left sessions out ("3 of 8 sessions"), adds `matched` to its JSON, and prints the rerun that covers them all. Before, it read the newest 50 and said nothing of the rest. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#diagnosing-sessions-into-signals))
 - **Workflows.** When `workflows run` or `workflows replay` needs cost approval, the command it prints to rerun with `--yes` is the one you typed. Before, `run` printed an ellipsis in place of your flags and `replay` dropped `--base-script` and `--args`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/workflows.md#run-two-versions))
+- **Cost.** `usage` says when `--limit` left rows out ("20 of 28 days"), adds `moreGroups` to its JSON and to the MCP `usage` tool, and prints the rerun that shows them all. Before, it cut the table at 20 rows and said nothing. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/how-to/track-cost.md#4-split-by-agent-model-repo-or-day))
 
 ## [0.1.8] - 2026-11-28
 
