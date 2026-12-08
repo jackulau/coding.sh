@@ -1262,7 +1262,7 @@ export const COMMANDS: CommandSpec[] = [
           { name: "session", type: "list", commas: true, value: "<ID>", desc: "Case from a captured session (repeatable)" },
           {
             ...WHERE("sessions"),
-            desc: "A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions and sessions already in the dataset are skipped; at most 1000 new sessions per add",
+            desc: "A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions are skipped; sessions already in the dataset are not added again, but their cases take the sessions' current labels; at most 1000 new sessions per add",
           },
           { name: "sample", type: "number", value: "<N>", desc: "With --where: add a seeded random N of the matching sessions (or turns) instead of all" },
           { name: "seed", type: "number", value: "<N>", desc: "With --sample: sample seed", default: "0" },

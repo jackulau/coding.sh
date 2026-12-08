@@ -20,7 +20,8 @@ import {
   type Difficulty,
   type MinScoreFilter,
 } from "../../datasets/curate.ts";
-import { addCases, assignSplits, caseFromSession, caseFromTurn, createDataset, DatasetError, loadDatasetFile, redactSessionText, slugify, turnCaseId, type TurnRef } from "../../datasets/dataset.ts";
+import { addCases, assignSplits, caseFromSession, caseFromTurn, createDataset, DatasetError, loadDatasetFile, redactSessionText, sessionCaseId, slugify, turnCaseId, type TurnRef } from "../../datasets/dataset.ts";
+import { canonicalJson } from "../../datasets/hash.ts";
 import { DEFAULT_PAIR_SIMILARITY, minePreferencePairs, pairsToJsonl } from "../../datasets/pairs.ts";
 import { isProofStepOutcomeFilter, mineProofSteps, PROOF_STEP_OUTCOMES, type ProofStepOutcomeFilter } from "../../datasets/proof-mine.ts";
 import { caseLabels, countLabels } from "../../datasets/labels.ts";
@@ -74,6 +75,35 @@ interface WhereReport {
   labelMismatch?: number;
   /** With a top-level sql:<name> that returns prompt_event_id: the turns left that it does not pick (turnPicks). */
   unpicked?: number;
+  /** Cases already in the dataset, of the sessions (or turns) the query matches before --sample, whose labels moved to the current ones. Absent when none did. */
+  labelsChanged?: number;
+}
+
+/** Labels to rewrite on cases already in a dataset: case id → the new `metadata.labels`, or undefined to remove them. */
+type Relabel = Map<string, unknown>;
+
+/**
+ * The cases among `have` whose labels are no longer their session's (or turn's) current ones: the
+ * categorical and boolean scores on `targetId` now, redacted as sessionCase and turnCase redact
+ * them. Empty when the store keeps no scores.
+ */
+async function staleLabels(index: IndexStore, have: readonly { c: Case; target: "session" | "event"; targetId: string }[], redact: Redactor): Promise<Relabel> {
+  const out: Relabel = new Map();
+  if (!index.listScores) return out;
+  for (const { c, target, targetId } of have) {
+    const labels = caseLabels(await index.listScores({ target, targetId }));
+    const now = labels.length ? redact.value(labels) : undefined;
+    if (canonicalJson(now ?? null) !== canonicalJson(c.metadata?.labels ?? null)) out.set(c.id, now);
+  }
+  return out;
+}
+
+/** The case with `metadata.labels` set to `labels` (removed when undefined); every other field as it was. */
+function withLabels(c: Case, labels: unknown): Case {
+  const metadata = { ...c.metadata };
+  if (labels === undefined) delete metadata.labels;
+  else metadata.labels = labels;
+  return { ...c, metadata };
 }
 
 /** Capture's redaction, with secrets always on, so a case's text is redacted at least as its session was. */
@@ -125,7 +155,7 @@ async function turnWhereCases(
   existing: Dataset | undefined,
   redact: Redactor,
   o: { sample?: number; seed: number; split?: Split; kind?: CaseKind },
-): Promise<{ report: WhereReport; cases: Case[] }> {
+): Promise<{ report: WhereReport; cases: Case[]; relabel: Relabel }> {
   const index = ctx.index;
   const nonEmpty = sessions.filter((s) => !isEmptySession(s));
   // Loaded here, not at the top: judge-label.ts brings the model clients with it.
@@ -143,13 +173,22 @@ async function turnWhereCases(
   const matching = labelTerms ? await labelledTurns(index, labelTerms, turns, (t) => ({ session: t.s, promptId: t.ref.promptId })) : turns;
   const picked = picks ? matching.filter((t) => picks.ids.has(t.ref.promptId)) : matching;
   const sampled = o.sample === undefined ? picked : sampleItems(picked, o.sample, o.seed);
-  const have = new Set((existing?.cases ?? []).map((c) => c.id));
+  const have = new Map((existing?.cases ?? []).map((c) => [c.id, c]));
   const fresh = sampled.filter((t) => !have.has(turnCaseId(t.s.id, t.ref.promptId)));
   if (fresh.length > ADD_WHERE_CAP) {
     throw new UsageError(`--where matches ${fresh.length} turns to add, more than the ${ADD_WHERE_CAP} one add takes: narrow the query or pass --sample <N>`, {
       reason: "invalid_argument",
     });
   }
+  // The turns the query matches that are already in: their labels move to the turn's current ones.
+  const relabel = await staleLabels(
+    index,
+    picked.flatMap((t) => {
+      const c = have.get(turnCaseId(t.s.id, t.ref.promptId));
+      return c ? [{ c, target: "event" as const, targetId: t.ref.promptId }] : [];
+    }),
+    redact,
+  );
   const cases: Case[] = [];
   let noPrompt = 0;
   // A session's messages, redacted, loaded once: its turns come one after another.
@@ -179,12 +218,15 @@ async function turnWhereCases(
   report.turns = turns.length;
   report.labelMismatch = turns.length - matching.length;
   if (picks) report.unpicked = matching.length - picked.length;
-  return { report, cases };
+  if (relabel.size) report.labelsChanged = relabel.size;
+  return { report, cases, relabel };
 }
 
 /**
  * The cases `dataset add --where` makes: every matching session, less empty ones, those outside
  * --sample and those already in the dataset. Over ADD_WHERE_CAP is a usage error, not a cut.
+ * `relabel` holds the session cases already in the dataset whose session the query matches and
+ * whose labels are no longer the session's (cases a session made by caseFromSession, by id).
  */
 async function whereCases(
   index: IndexStore,
@@ -192,7 +234,7 @@ async function whereCases(
   existing: Dataset | undefined,
   redact: Redactor,
   o: { sample?: number; seed: number; split?: Split; kind?: CaseKind },
-): Promise<{ report: WhereReport; cases: Case[] }> {
+): Promise<{ report: WhereReport; cases: Case[]; relabel: Relabel }> {
   const nonEmpty = sessions.filter((s) => !isEmptySession(s));
   const sampled = o.sample === undefined ? nonEmpty : sampleItems(nonEmpty.map((s) => ({ targetId: s.id, s })), o.sample, o.seed).map((x) => x.s);
   const have = new Set((existing?.cases ?? []).flatMap((c) => (c.sourceSessionId ? [c.sourceSessionId] : [])));
@@ -202,6 +244,15 @@ async function whereCases(
       reason: "invalid_argument",
     });
   }
+  // The session cases already in whose session the query matches: their labels move to the session's current ones.
+  const ids = new Set(nonEmpty.map((s) => s.id));
+  const relabel = await staleLabels(
+    index,
+    (existing?.cases ?? []).flatMap((c) =>
+      c.sourceSessionId && ids.has(c.sourceSessionId) && typeof c.input === "string" && c.id === sessionCaseId(c.sourceSessionId, c.input) ? [{ c, target: "session" as const, targetId: c.sourceSessionId }] : [],
+    ),
+    redact,
+  );
   const cases: Case[] = [];
   let noPrompt = 0;
   for (const s of fresh) {
@@ -224,7 +275,8 @@ async function whereCases(
     report.seed = o.seed;
     report.unsampled = nonEmpty.length - sampled.length;
   }
-  return { report, cases };
+  if (relabel.size) report.labelsChanged = relabel.size;
+  return { report, cases, relabel };
 }
 
 /** `--where` split for --grain turn (splitTurnTerms); a label term mixed with other keys is a usage error at its offset. */
@@ -248,7 +300,7 @@ function printWhere(out: Output, r: WhereReport, name: string, line: (s: string)
     r.noPrompt ? `${r.noPrompt} with no prompt` : "",
   ].filter(Boolean);
   const matched = turns ? `${plural(r.matched, "session")}${r.empty ? ` (${r.empty} empty)` : ""}, ${plural(r.turns ?? 0, "turn")}` : plural(r.matched, "session");
-  line(`Matched ${matched}${parts.length ? `: ${parts.join(", ")}` : ""}; ${plural(r.cases, "new case")}`);
+  line(`Matched ${matched}${parts.length ? `: ${parts.join(", ")}` : ""}; ${plural(r.cases, "new case")}${r.labelsChanged ? `; labels changed on ${r.labelsChanged}` : ""}`);
   if (!r.cases) return;
   const keys = Object.keys(r.labels);
   if (!keys.length) {
@@ -528,6 +580,7 @@ export async function run(c: CommandContext): Promise<number> {
         if (kind) caseOpts.kind = kind;
         for (const sid of sessionIds) raw.push(await sessionCase(ctx.index, await resolveSession(ctx, sid), redact!, caseOpts));
         let where: WhereReport | undefined;
+        let relabel: Relabel = new Map();
         if (typed !== undefined) {
           await autoIngest(ctx, readIngest(c));
           // Top-level sessions and no eval runs, unless the query names them (as `dataset mine`).
@@ -553,18 +606,21 @@ export async function run(c: CommandContext): Promise<number> {
           const existing = await store.getDataset(id);
           const got = split ? await turnWhereCases(ctx, found.sessions, split.turn, turnPicks(typed.root), existing, redact!, whereOpts) : await whereCases(ctx.index, found.sessions, existing, redact!, whereOpts);
           where = got.report;
+          relabel = got.relabel;
           raw.push(...got.cases);
         }
         if (!raw.length && !where) throw new UsageError("Nothing to add. Pass --case <JSON|FILE>, --session <ID> or --where <QUERY>", { reason: "missing_argument" });
+        // Labels move on the version being written, so a writer that lost a race moves them again.
         const build = (existing: Dataset | undefined) => {
           try {
-            return existing ? addCases(existing, raw) : createDataset({ name, cases: raw });
+            if (!existing) return createDataset({ name, cases: raw });
+            return addCases(relabel.size ? { ...existing, cases: existing.cases.map((x) => (relabel.has(x.id) ? withLabels(x, relabel.get(x.id)) : x)) } : existing, raw);
           } catch (e) {
             throw new UsageError(e instanceof Error ? e.message : String(e), { reason: "invalid_case" });
           }
         };
-        if (dryRun || !raw.length) {
-          // A dry run, or a query that left nothing new: report and write nothing.
+        if (dryRun || (!raw.length && !relabel.size)) {
+          // A dry run, or a query that left nothing new and no label to move: report and write nothing.
           const existing = await store.getDataset(id);
           const built = raw.length ? build(existing) : undefined;
           const before = existing?.cases.length ?? 0;
@@ -581,14 +637,17 @@ export async function run(c: CommandContext): Promise<number> {
           if (where) printWhere(out, where, existing?.name ?? name, dryRun ? (l) => out.print(l) : (l) => out.note(l));
           if (dryRun) {
             if (duplicates) out.note(`${plural(duplicates, "duplicate case")} would be dropped`);
-            out.print(`Would add ${plural(added, "case")} to ${existing?.name ?? name} (${plural(before + added, "case")})`);
+            out.print(`Would add ${plural(added, "case")} to ${existing?.name ?? name} (${plural(before + added, "case")})${relabel.size ? ` and change the labels on ${plural(relabel.size, "case")}` : ""}`);
             out.note("Dry run: nothing written");
           } else if (existing) out.ok(`${existing.name} is unchanged`);
           else out.note(`Nothing to add, so ${name} was not created`);
           return 0;
         }
         const report = where;
-        return save(id, build, report ? { json: { where: report }, print: () => printWhere(out, report, name, (l) => out.note(l)) } : undefined);
+        const code = await save(id, build, report ? { json: { where: report }, print: () => printWhere(out, report, name, (l) => out.note(l)) } : undefined);
+        // Runs copy a case's labels when they run, so only a new run splits by the new ones.
+        if (relabel.size && !out.json) out.next("Split a new experiment by the new labels; past experiments keep theirs", "coding.sh exp run spec.json");
+        return code;
       }
       case "import": {
         const file = resolve(c.cwd, c.positionals[0]!);

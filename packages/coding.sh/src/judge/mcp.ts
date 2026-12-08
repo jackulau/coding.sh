@@ -52,7 +52,7 @@ export function judgeTools(): ToolDef<ToolCtx>[] {
         const ctx = await c.store();
         let json: Obj;
         try {
-          json = agreementJson(await agreementResult(ctx.index, ctx.env, req)) as unknown as Obj; // slop-allow chained-as: the report as a plain JSON object
+          json = agreementJson(await agreementResult(ctx, ctx.env, req)) as unknown as Obj; // slop-allow chained-as: the report as a plain JSON object
         } catch (e) {
           // The CLI's unsupported_store and not_found, with the steps it prints, in the text the model reads.
           if (!(e instanceof CliError)) throw queryToolError(e);

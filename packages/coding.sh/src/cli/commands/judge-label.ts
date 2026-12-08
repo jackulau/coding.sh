@@ -215,7 +215,10 @@ async function readCategoriesFile(path: string, shown: string): Promise<{ catego
   try {
     text = await readTextFile(path);
   } catch (e) {
-    throw bad(`can't read it (${(e as NodeJS.ErrnoException).code ?? String(e)})`);
+    const code = (e as NodeJS.ErrnoException).code;
+    // No such file: say how to make one.
+    const make = code === "ENOENT" ? `. Make one with judge discover <NAME> --where '<QUERY>' --json > ${shown}, or write a JSON list of names or of {"name", "definition"} objects` : "";
+    throw bad(`can't read it (${code ?? String(e)})${make}`);
   }
   if (text.length > MAX_CATEGORIES_FILE) throw bad(`it is over ${MAX_CATEGORIES_FILE / 1024} KiB`);
   let doc: unknown;
@@ -380,7 +383,7 @@ export async function turnRefs(ctx: Context, sessions: readonly Session[], cmd: 
  * create --grain turn does. Throws not_found when there are none. `all` is every one and
  * `matched` counts them; `refs` is the seeded sample of `sample` of them, or all of them without one.
  */
-export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number; all: ItemRef[] }> {
+export async function findItems(c: Pick<CommandContext, "action" | "env">, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number; all: ItemRef[] }> {
   const cmd = `judge ${c.action ?? "label"}`;
   const verb = c.action === "discover" ? "sample" : c.action === "extract" ? "extract from" : "label";
   let found: Session[];

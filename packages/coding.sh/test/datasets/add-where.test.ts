@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import type { Score } from "../../src/core/types.ts";
 import { turnCaseId } from "../../src/datasets/dataset.ts";
 import { FileEvalStore } from "../../src/datasets/store.ts";
-import type { Dataset } from "../../src/datasets/types.ts";
+import type { Case, Dataset } from "../../src/datasets/types.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
 import { cli, event, ok, seed, session } from "../query/_seed.ts";
@@ -28,7 +28,7 @@ interface WhereDoc {
   outcome: string;
   dataset: { id: string; name: string; cases: number } | null;
   duplicates: number;
-  where: { matched: number; empty: number; seed?: number; unsampled?: number; alreadyIn: number; noPrompt: number; cases: number; labels: Record<string, Record<string, number>> };
+  where: { matched: number; empty: number; seed?: number; unsampled?: number; alreadyIn: number; noPrompt: number; cases: number; labels: Record<string, Record<string, number>>; labelsChanged?: number };
 }
 
 const score = (over: Partial<Score> & Pick<Score, "id" | "targetId" | "value">): Score => ({ target: "session", sessionId: over.targetId, name: "failure", dataType: "categorical", source: "judge", by: "test", ts: Date.parse("2026-11-02T00:00:00Z"), ...over });
@@ -38,15 +38,19 @@ describe("dataset add --where", () => {
   let config: string;
 
   const json = (args: string[]): WhereDoc => JSON.parse(ok(["dataset", "add", ...args, "--json"]).stdout) as WhereDoc;
-  const dataset = async (id: string): Promise<Dataset | undefined> => {
+  const dataset = async (id: string, version?: string): Promise<Dataset | undefined> => {
     const index = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
     try {
-      return await new FileEvalStore({ env: process.env, index }).getDataset(id);
+      return await new FileEvalStore({ env: process.env, index }).getDataset(id, version);
     } finally {
       await index.close();
     }
   };
   const sources = (ds: Dataset | undefined) => (ds?.cases ?? []).map((c) => c.sourceSessionId).sort();
+  const caseOf = (ds: Dataset | undefined, session: string) => ds!.cases.find((c) => c.sourceSessionId === session)!;
+  const labelsOf = (ds: Dataset | undefined, session: string) => caseOf(ds, session).metadata!.labels;
+  // A case less its labels: what a rerun must leave as it was.
+  const unlabelled = (c: Case) => ({ ...c, metadata: { ...c.metadata, labels: undefined } });
 
   before(async () => {
     env = tmpEnv();
@@ -114,17 +118,17 @@ describe("dataset add --where", () => {
     assert.match(text.stderr, /failures is unchanged/);
   });
 
+  // The new version fixes the tool errors and nothing else; the old one fixes nothing. The task
+  // gets the case metadata (envelope), so it can read each case's failure label.
+  const task = (model: string) => JSON.stringify({ kind: "command", command: process.execPath, args: [join(env.root, "fix.mjs")], envelope: true, env: { MODEL: model } });
+  const grader = '{"kind":"json-path","name":"fixed","path":"$.fixed","equals":true}';
+
   test("exp compare splits the cases it made by label", () => {
-    // The new version fixes the tool errors and nothing else; the old one fixes nothing. The task
-    // gets the case metadata (envelope), so it can read each case's failure label.
-    const fix = join(env.root, "fix.mjs");
     writeFileSync(
-      fix,
+      join(env.root, "fix.mjs"),
       `let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const e=JSON.parse(s);const f=(e.metadata?.labels??[]).find(l=>l.name==="failure");
 process.stdout.write(JSON.stringify({fixed:process.env.MODEL==="new"&&f?.value==="tool-error"}))});\n`,
     );
-    const task = (model: string) => JSON.stringify({ kind: "command", command: process.execPath, args: [fix], envelope: true, env: { MODEL: model } });
-    const grader = '{"kind":"json-path","name":"fixed","path":"$.fixed","equals":true}';
     for (const model of ["old", "new"]) ok(["exp", "run", "-d", "failures", "--task", task(model), "-g", grader, "--name", model]);
     const c = JSON.parse(ok(["exp", "compare", "old", "new", "--json"]).stdout).comparison;
     assert.equal(c.paired, 3);
@@ -192,6 +196,72 @@ process.stdout.write(JSON.stringify({fixed:process.env.MODEL==="new"&&f?.value==
     assert.equal(await dataset("dry"), undefined);
   });
 
+  test("a rerun after score recode moves the cases of the sessions it matches to their labels now, in a new version", async () => {
+    const where = "has:score.failure -agent:synthetic";
+    const v1 = (await dataset("failures"))!;
+    ok(["score", "recode", "failure", "--map", "tool-error=bad-tool", "--source", "judge"]);
+    // --dry-run counts the cases whose labels would move and writes nothing.
+    const dry = json(["failures", "--where", where, "--dry-run"]);
+    assert.equal(dry.outcome, "dry-run");
+    assert.deepEqual([dry.where.alreadyIn, dry.where.cases, dry.where.labelsChanged], [3, 0, 2]);
+    const dryText = ok(["dataset", "add", "failures", "--where", where, "--dry-run"]);
+    assert.match(dryText.stdout, /^Matched 3 sessions: 3 already in failures; 0 new cases; labels changed on 2$/m);
+    assert.match(dryText.stdout, /^Would add 0 cases to failures \(3 cases\) and change the labels on 2 cases$/m);
+    assert.equal((await dataset("failures"))!.version, v1.version);
+    // A query that matches the edge session alone moves its case only: the real session's case,
+    // which the query does not match, keeps its old labels. Nothing but the labels changes.
+    const edge = json(["failures", "--where", "has:score.resolved"]);
+    assert.equal(edge.outcome, "created");
+    assert.deepEqual([edge.where.matched, edge.where.alreadyIn, edge.where.cases, edge.where.labelsChanged], [1, 1, 0, 1]);
+    const v2 = (await dataset("failures"))!;
+    assert.notEqual(v2.version, v1.version);
+    assert.deepEqual(labelsOf(v2, EDGE), [
+      { name: "failure", source: "judge", value: "bad-tool" },
+      { name: "resolved", source: "human", value: false },
+    ]);
+    assert.deepEqual(unlabelled(caseOf(v2, EDGE)), unlabelled(caseOf(v1, EDGE)));
+    assert.deepEqual(caseOf(v2, REAL), caseOf(v1, REAL));
+    assert.deepEqual(caseOf(v2, OUTAGE), caseOf(v1, OUTAGE));
+    // The whole query moves the real session's case too, says so and names the next step.
+    const text = ok(["dataset", "add", "failures", "--where", where]);
+    assert.match(text.stderr, /Matched 3 sessions: 3 already in failures; 0 new cases; labels changed on 1\n/);
+    assert.match(text.stderr, /Split a new experiment by the new labels; past experiments keep theirs:\n +\S+ exp run spec\.json/);
+    const v3 = (await dataset("failures"))!;
+    assert.deepEqual(labelsOf(v3, REAL), [{ name: "failure", source: "judge", value: "bad-tool" }]);
+    // With nothing left to move, a rerun writes nothing and has no count.
+    const again = json(["failures", "--where", where]);
+    assert.equal(again.outcome, "unchanged");
+    assert.equal(again.where.labelsChanged, undefined);
+    assert.equal((await dataset("failures"))!.version, v3.version);
+    // The first version keeps the old labels, and so do the experiments that ran on it.
+    assert.deepEqual(labelsOf(await dataset("failures", v1.version), REAL), [{ name: "failure", source: "judge", value: "tool-error" }]);
+    const c = JSON.parse(ok(["exp", "compare", "old", "new", "--json"]).stdout).comparison;
+    assert.deepEqual(Object.keys(c.labels["failure@judge"]).sort(), ["outage", "tool-error"]);
+    assert.equal(c.labelsChanged, undefined);
+  });
+
+  test("exp compare keeps the cases whose labels moved between its runs and splits them by the candidate's", () => {
+    // "new" ran before the recode, "relabelled" after: its cases say bad-tool, so the task fixes none.
+    ok(["exp", "run", "-d", "failures", "--task", task("new"), "-g", grader, "--name", "relabelled"]);
+    const c = JSON.parse(ok(["exp", "compare", "new", "relabelled", "--json"]).stdout).comparison;
+    assert.equal(c.paired, 3);
+    assert.equal(c.labelsChanged, 2);
+    const none = { mean: 0, lo: 0, hi: 0 };
+    const lost = { mean: -1, lo: -1, hi: -1 };
+    assert.deepEqual(c.labels, {
+      "failure@judge": { outage: { paired: 1, a: 0, b: 0, diff: none }, "bad-tool": { paired: 2, a: 1, b: 0, diff: lost } },
+      "resolved@human": { false: { paired: 1, a: 1, b: 0, diff: lost } },
+    });
+    const text = ok(["exp", "compare", "new", "relabelled"]).stdout;
+    assert.match(text, /^bad-tool +2 +100\.0% +0\.0% /m);
+    assert.match(text, /^2 cases have other labels in B than in A: split by B's$/m);
+    // The other way round, B is the run from before the recode.
+    const back = JSON.parse(ok(["exp", "compare", "relabelled", "new", "--json"]).stdout).comparison;
+    assert.equal(back.labelsChanged, 2);
+    assert.deepEqual(Object.keys(back.labels["failure@judge"]).sort(), ["outage", "tool-error"]);
+    assert.equal(back.labels["failure@judge"]["tool-error"].paired, 2);
+  });
+
   test("usage errors", () => {
     const noWhere = cli(["dataset", "add", "x", "--sample", "2", "--case", '{"input":"a"}']);
     assert.equal(noWhere.status, 2);
@@ -211,15 +281,16 @@ describe("dataset add --where --grain turn", () => {
     where: WhereDoc["where"] & { grain?: string; turns?: number; labelMismatch?: number };
   }
   const json = (args: string[]): TurnDoc => JSON.parse(ok(["dataset", "add", ...args, "--json"]).stdout) as TurnDoc;
-  const dataset = async (id: string): Promise<Dataset | undefined> => {
+  const dataset = async (id: string, version?: string): Promise<Dataset | undefined> => {
     const index = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
     try {
-      return await new FileEvalStore({ env: process.env, index }).getDataset(id);
+      return await new FileEvalStore({ env: process.env, index }).getDataset(id, version);
     } finally {
       await index.close();
     }
   };
-  const byInput = (ds: Dataset | undefined) => new Map((ds?.cases ?? []).map((c) => [c.input as string, c]));
+  const unlabelled = (c: Case) => ({ ...c, metadata: { ...c.metadata, labels: undefined } });
+  const byInput =(ds: Dataset | undefined) => new Map((ds?.cases ?? []).map((c) => [c.input as string, c]));
   const turnLabel = (over: Partial<Score> & Pick<Score, "id" | "targetId" | "sessionId" | "value">): Score => score({ target: "event", name: "outcome", ...over });
 
   before(async () => {
@@ -330,6 +401,40 @@ describe("dataset add --where --grain turn", () => {
     assert.deepEqual(json(["sessions-default", "--where", "agent:turny", "--dry-run"]).where, { ...doc.where });
     const text = ok(["dataset", "add", "sessions-text", "--where", "agent:turny", "--dry-run"]);
     assert.match(text.stdout, /^Matched 2 sessions; 2 new cases$/m);
+  });
+
+  test("a rerun moves the cases of the turns it matches to their labels now; a turn it does not match keeps its old ones", async () => {
+    const v1 = (await dataset("stuck"))!;
+    const byId = (ds: Dataset | undefined, id: string) => ds!.cases.find((c) => c.id === id)!;
+    const first = turnCaseId("two", "two-e1");
+    const only = turnCaseId("one", "one-e1");
+    // A person moves the first turn of "two" to stuck, and the judge labels the turn of "one", which had no label.
+    await seed(env.dataHome, {
+      scores: [
+        turnLabel({ id: "o-two-1b", targetId: "two-e1", sessionId: "two", value: "stuck", source: "human", ts: Date.parse("2026-11-03T00:00:00Z") }),
+        turnLabel({ id: "o-one-1", targetId: "one-e1", sessionId: "one", value: "done" }),
+      ],
+    });
+    const dry = json(["stuck", "--where", "agent:turny", "--grain", "turn", "--dry-run"]);
+    assert.deepEqual([dry.outcome, dry.where.alreadyIn, dry.where.cases, dry.where.labelsChanged], ["dry-run", 3, 0, 2]);
+    const dryText = ok(["dataset", "add", "stuck", "--where", "agent:turny", "--grain", "turn", "--dry-run"]);
+    assert.match(dryText.stdout, /^Matched 2 sessions, 3 turns: 3 already in stuck; 0 new cases; labels changed on 2$/m);
+    assert.match(dryText.stdout, /^Would add 0 cases to stuck \(3 cases\) and change the labels on 2 cases$/m);
+    assert.equal((await dataset("stuck"))!.version, v1.version);
+    // The label term matches the first turn of "two" alone: the turn of "one" keeps no labels.
+    const human = json(["stuck", "--where", "score.outcome@human:stuck", "--grain", "turn"]);
+    assert.equal(human.outcome, "created");
+    assert.deepEqual([human.where.turns, human.where.labelMismatch, human.where.alreadyIn, human.where.cases, human.where.labelsChanged], [2, 1, 1, 0, 1]);
+    const v2 = (await dataset("stuck"))!;
+    assert.deepEqual(byId(v2, first).metadata!.labels, [{ name: "outcome", source: "human", value: "stuck" }]);
+    assert.deepEqual(unlabelled(byId(v2, first)), unlabelled(byId(v1, first)));
+    assert.deepEqual(byId(v2, only), byId(v1, only));
+    // Every turn: the turn of "one" moves, then nothing is left to move.
+    assert.equal(json(["stuck", "--where", "agent:turny", "--grain", "turn"]).where.labelsChanged, 1);
+    assert.deepEqual(byId(await dataset("stuck"), only).metadata!.labels, [{ name: "outcome", source: "judge", value: "done" }]);
+    const again = json(["stuck", "--where", "agent:turny", "--grain", "turn"]);
+    assert.deepEqual([again.outcome, again.where.labelsChanged], ["unchanged", undefined]);
+    assert.deepEqual(byId(await dataset("stuck", v1.version), first).metadata!.labels, [{ name: "outcome", source: "human", value: "done" }]);
   });
 
   test("usage and store errors", () => {
