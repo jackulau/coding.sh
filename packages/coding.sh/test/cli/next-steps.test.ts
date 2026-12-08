@@ -11,7 +11,7 @@ import { UsageError } from "../../src/cli/args.ts";
 import * as init from "../../src/cli/commands/init.ts";
 import * as uninstall from "../../src/cli/commands/uninstall.ts";
 import { checkFailed, reinstallCommand, runUpdate, type UpdateDeps } from "../../src/cli/commands/update.ts";
-import { cliCommand, codeSpansForShell, nextStepBin, quoteArg, replaceFlag, rerunWith, rerunWithYes, runCommand } from "../../src/cli/next-steps.ts";
+import { cliCommand, codeSpansForShell, evalInitSince, nextStepBin, quoteArg, replaceFlag, rerunWith, rerunWithYes, runCommand } from "../../src/cli/next-steps.ts";
 import { CliError } from "../../src/cli/output.ts";
 import type { CommandModule } from "../../src/cli/types.ts";
 import { resolveWindowsCommand } from "../../src/core/spawn.ts";
@@ -264,4 +264,17 @@ describe("a printed command, run as printed", () => {
       assert.deepEqual(run(sh.name, line), { shim: sh.shim, argv: sh.args });
     });
   }
+});
+
+describe("the --since an eval init step names", () => {
+  const DAY = 86_400_000;
+  const now = Date.UTC(2026, 11, 8, 12);
+  test("a duration stays as given", () => {
+    assert.equal(evalInitSince("30d", now - 30 * DAY, now), "30d");
+    assert.equal(evalInitSince("12h", now - 12 * 3_600_000, now), "12h");
+  });
+
+  test("a date, which eval init does not take, becomes the days back to it, rounded up", () => {
+    assert.equal(evalInitSince("2026-11-01", now - 37.5 * DAY, now), "38d");
+  });
 });
