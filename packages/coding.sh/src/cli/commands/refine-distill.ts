@@ -13,6 +13,7 @@ import { ledgerFile, refineDir } from "../../refine/ledger.ts";
 import { parseSince, positiveInt, UsageError } from "../args.ts";
 import { list, num, requireConsent, str, withContext } from "../common.ts";
 import { trialTimeout } from "../jobs.ts";
+import { rerunWithYes } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { gitRoot, harnessFilesIn, money } from "./exp-ab.ts";
@@ -85,7 +86,11 @@ export async function refineDistill(c: CommandContext): Promise<number> {
       }
       const adapter = getAdapter(distiller);
       if (!adapter?.run) throw new CliError(`Agent ${distiller} has no headless driver here`, { reason: "unsupported_agent" });
-      await requireConsent(c, `Start ${plural(n, `${distiller} session`)} on ${plural(corpus.episodes, "episode")} (up to ${money(maxCost)})?`, `coding.sh refine distill${experiment ? ` --experiment ${experiment}` : ""}${n > 1 ? ` --n ${n}` : ""} --yes`);
+      // The command line, for a run in-process without one.
+      const asRun = ["refine", "distill"];
+      if (experiment) asRun.push("--experiment", experiment);
+      if (n > 1) asRun.push("--n", String(n));
+      await requireConsent(c, `Start ${plural(n, `${distiller} session`)} on ${plural(corpus.episodes, "episode")} (up to ${money(maxCost)})?`, rerunWithYes(c, asRun));
       const spin = out.spin(`Distilling from ${plural(corpus.episodes, "episode")}…`);
       const distillOpts: Parameters<typeof distill>[0] = { corpusDir, adapter, n, maxCostUsd: maxCost, workRoot: join(work, "draws"), base: prompt, skillsDir };
       if (model) distillOpts.model = model;
