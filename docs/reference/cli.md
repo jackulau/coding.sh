@@ -769,6 +769,7 @@ coding.sh show <SESSION> [options]
 | `-n, --limit <N>` |  | List the first N events (default 200; a longer session shows as phases) |
 | `--all` |  | List every event, with phase and day lines and derail markers. |
 | `-f, --follow` |  | Keep printing new events as a running session goes on (Ctrl-C to stop) |
+| `--turn <N>` |  | Show only turn N (the turn number review next and the turns view print) |
 | `--fields <PATHS>` |  | With --json: print only these fields, as a comma list of dotted paths (session.id,session.stats.usage,phases). A path through a list picks from each item. Repeatable. |
 | `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
@@ -776,11 +777,13 @@ coding.sh show <SESSION> [options]
 coding.sh show latest
 coding.sh show 9f1c2e
 coding.sh show 9f1c2e --all
+coding.sh show 9f1c2e --turn 3
 coding.sh show latest --follow
 coding.sh show 'latest#-1'
 ```
 
 - A session with more than 200 events shows one line per phase: the start, each resume, compaction and long idle gap, with where it derailed.
+- --turn N lists the events of turn N, from its prompt to the next one, under the session's header. --json adds turn and turnEventCount, and events holds the turn's events. --turn needs the SQLite store.
 - With --json a session with more than 200 events prints events: [] next to eventCount and phases; --limit N or --all lists the events. An event leaves out sessionId, agent and cwd when they equal the session's. subagents lists the first 50 subagent sessions and subagentCount is how many there are; when more are left, subagentsRest is the command that pages them all (tree --json).
 - A model call logged by coding.sh proxy shows its system prompt, tools, settings, cache use, usage and cost (--all: the whole system prompt).
 
@@ -2909,7 +2912,7 @@ coding.sh review <action>
 | [`create`](#codingsh-review-create) | Make a queue of the sessions a query matches, or of their turns |
 | [`list`](#codingsh-review-list) | List the queues with their done, skipped and total counts |
 | [`status`](#codingsh-review-status) | A queue's counts: done, skipped and total |
-| [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags (a turn's number and prompt too), and the command that scores it |
+| [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags (a turn's number and prompt too), your earlier notes on it, and the command that scores it |
 | [`done`](#codingsh-review-done) | Score an item with the queue's config(s) and mark it done (doing it again replaces the score) |
 | [`skip`](#codingsh-review-skip) | Skip an item; it is counted as skipped and never comes up again |
 
@@ -2983,7 +2986,7 @@ coding.sh review status codex-flagged --json
 
 ### `coding.sh review next`
 
-The next pending item: its session, title, agent and flags (a turn's number and prompt too), and the command that scores it.
+The next pending item: its session, title, agent and flags (a turn's number and prompt too), your earlier notes on it, and the command that scores it.
 
 ```text
 coding.sh review next <QUEUE>

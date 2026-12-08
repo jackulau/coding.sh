@@ -46,7 +46,8 @@ One prompt and everything the agent does until it hands control back to you.
   opens Steps at that turn.
 - The viewer formats markdown in prompts and replies, such as headings, lists and code. A link
   shows its text and address, HTML shows as written, and Copy text copies the original.
-- In the CLI: the `TURNS` column of `coding.sh sessions`, and the turn count in `coding.sh show`.
+- In the CLI: `TURNS` in `coding.sh sessions`; `coding.sh show` counts them and `--turn N` lists
+  one.
 - `coding.sh stats --scorecard` compares models turn by turn ([compare models](how-to/compare-models.md)).
 
 ### Event

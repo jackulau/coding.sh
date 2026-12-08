@@ -2,9 +2,11 @@
 // subagent tree (child sessions linked by parent.sessionId). A session too
 // long to list (more events than --limit) shows as phases (core/outline.ts)
 // with its derails; --all lists every event, --follow tails a running one.
+// --turn N lists one turn's events, numbered as the turns view and `review next` number them.
 // An id that names no session but a model call (`<call id>`, `<session>#3`)
 // shows that call: system prompt, tools, cache and usage (diff-calls.ts).
 import { setTimeout as sleep } from "node:timers/promises";
+import type { Context } from "../../core/context.ts";
 import { callCopies } from "../../core/call-copies.ts";
 import { dateMs } from "../../core/dates.ts";
 import { sessionOutline, phaseLabel, storedOutline, type Outline, type Phase } from "../../core/outline.ts";
@@ -19,9 +21,10 @@ import { keptOf, mapWhole, wholeText, withWholePayload } from "../../core/whole-
 import type { AgentEvent, Session } from "../../core/types.ts";
 import type { CheckpointRun } from "../../experiments/checkpoints.ts";
 import type { DurableStats, Usage, WaitKind } from "../../schema/index.ts";
-import { positiveInt } from "../args.ts";
+import { positiveInt, UsageError } from "../args.ts";
 import { CallRefError, loadCall, resolveCall } from "../../proxy/calls.ts";
 import { autoIngest, fieldsFlag, oneLine, pickFields, resolveSession, sessionJson, withContext, notFoundWithBacklog, pendingField, readIngest } from "../common.ts";
+import { cliCommand } from "../next-steps.ts";
 import { ago, clean, CliError, duration, localTime, plural, tokens, usd, type Output } from "../output.ts";
 import { printCall } from "./diff-calls.ts";
 import type { CommandContext } from "../types.ts";
@@ -495,10 +498,48 @@ export function startedText(ts: number, now = Date.now()): string {
 }
 
 /** The top-level fields of `show --json` (a session, or a model call), for --fields. */
-const SHOW_FIELDS = ["session", "snapshot", "eventCount", "events", "phases", "days", "subagentCount", "subagents", "subagentsTruncated", "subagentsRest", "skills", "comments", "pending", "call", "request", "response"];
+const SHOW_FIELDS = ["session", "snapshot", "eventCount", "turn", "turnEventCount", "events", "phases", "days", "subagentCount", "subagents", "subagentsTruncated", "subagentsRest", "skills", "comments", "pending", "call", "request", "response"];
 
 /** Sessions with more events than this show as phases unless --all or --limit is given. */
 const DEFAULT_LIMIT = 200;
+
+/** One turn of a session for --turn: its number, the last turn's number, its events in time order, and every event of the session. */
+interface ShownTurn {
+  n: number;
+  last: number;
+  events: AgentEvent[];
+  ids: Set<string>;
+  all: AgentEvent[];
+}
+
+/**
+ * Turn `n` of the session, numbered as the turns view and `review next` number turns
+ * (judge-label.ts turnRefs): its events run from its prompt up to the next turn's
+ * (datasets/dataset.ts turnEvents). not_found when the session has no turn `n`, naming how
+ * many it has; unsupported_store off the SQLite index, which keeps the turns view.
+ */
+async function sessionTurn(c: CommandContext, ctx: Context, s: Session, n: number): Promise<ShownTurn> {
+  // Loaded here, so a show without --turn loads no judge or dataset code.
+  const [{ turnRefs }, { turnEvents }] = await Promise.all([import("./judge-label.ts"), import("../../datasets/dataset.ts")]);
+  const whole = async () => ["Show the whole session:", cliCommand(c.env, ["show", (await shortener(ctx.index))(s.id)])];
+  let refs: Awaited<ReturnType<typeof turnRefs>>;
+  try {
+    refs = await turnRefs(ctx, [s], "show");
+  } catch (e) {
+    if (!(e instanceof CliError) || e.reason !== "unsupported_store") throw e;
+    const { parseStoreUrl } = await import("../../store/factory.ts");
+    throw new CliError(`--turn reads the turns view of the SQLite index; this store is ${parseStoreUrl(ctx.config.store.index).scheme}`, { reason: "unsupported_store", next: await whole() });
+  }
+  const ref = refs.find((r) => r.turn === n);
+  if (!ref) {
+    const nums = refs.map((r) => r.turn ?? 0);
+    const has = !nums.length ? "no turn that opens with a prompt" : `${plural(nums.length, "turn")}${nums.every((t, i) => t === i + 1) ? "" : ` (numbered ${nums[0]} to ${nums.at(-1)})`}`;
+    throw new CliError(`Session ${s.id} has ${has}; there is no turn ${n}`, { reason: "not_found", next: await whole(), data: { turns: nums.length } });
+  }
+  const all = await ctx.index.listEvents(s.id);
+  const events = turnEvents(all, ref.targetId, ref.nextPromptId);
+  return { n, last: refs.at(-1)!.turn ?? n, events, ids: new Set(events.map((e) => e.id)), all };
+}
 
 export async function run(c: CommandContext): Promise<number> {
   const { out } = c;
@@ -506,6 +547,8 @@ export async function run(c: CommandContext): Promise<number> {
   const limit = explicitLimit ?? DEFAULT_LIMIT;
   const all = c.flags.all === true;
   const fields = fieldsFlag(c, SHOW_FIELDS);
+  const turnN = positiveInt(c.flags.turn, "turn");
+  if (turnN !== undefined && c.flags.follow === true) throw new UsageError("--turn shows one stored turn and --follow tails a running session: pass one of them", { reason: "invalid_argument" });
   return withContext(c, async (ctx) => {
     const backlog = await autoIngest(ctx, readIngest(c));
     const ref = c.positionals[0]!;
@@ -514,7 +557,7 @@ export async function run(c: CommandContext): Promise<number> {
       s = await resolveSession(ctx, ref);
     } catch (err) {
       // Not a session: maybe a model call.
-      if (!(err instanceof CliError) || err.reason !== "not_found" || c.flags.follow === true) throw notFoundWithBacklog(err, backlog);
+      if (!(err instanceof CliError) || err.reason !== "not_found" || c.flags.follow === true || turnN !== undefined) throw notFoundWithBacklog(err, backlog);
       let call: AgentEvent | undefined;
       try {
         call = await resolveCall(ctx.index, ref);
@@ -534,13 +577,14 @@ export async function run(c: CommandContext): Promise<number> {
       return 0;
     }
     if (c.flags.follow === true) return follow(c, ctx, s);
+    const turn = turnN !== undefined ? await sessionTurn(c, ctx, s, turnN) : undefined;
     // The phase view reads the phases kept at ingest; only a session stored before they were kept needs every event.
-    const phased = !all && explicitLimit === undefined && s.stats.events > limit;
+    const phased = !turn && !all && explicitLimit === undefined && s.stats.events > limit;
     const derails = s.stats.derails ?? [];
     const stored = all ? undefined : storedOutline(s);
-    const full = all || (phased && !stored) ? await ctx.index.listEvents(s.id) : undefined;
-    // --json of a phased session lists no events, so it reads none.
-    const events = full && !all ? full.slice(0, limit) : (full ?? (out.json && phased ? [] : await ctx.index.listEvents(s.id, { limit })));
+    const full = turn ? turn.all : all || (phased && !stored) ? await ctx.index.listEvents(s.id) : undefined;
+    // --json of a phased session lists no events, so it reads none. A turn lists its first `limit` events, or all with --all.
+    const events = turn ? (all ? turn.events : turn.events.slice(0, limit)) : full && !all ? full.slice(0, limit) : (full ?? (out.json && phased ? [] : await ctx.index.listEvents(s.id, { limit })));
     const outline = stored ?? (full ? sessionOutline(full, derails) : events.length >= s.stats.events ? sessionOutline(events, derails) : undefined);
     // The walk `tree` does, so the count here is the count there.
     const tree = await subagentsOf(ctx.index, s);
@@ -557,18 +601,22 @@ export async function run(c: CommandContext): Promise<number> {
     const comments = await sessionComments(ctx.index, s);
     if (out.json) {
       // A phased session answers with its phases, as the text does; --all or --limit lists the events.
-      const listed = phased ? [] : ((all ? full : events) ?? []);
+      const listed = turn ? events : phased ? [] : ((all ? full : events) ?? []);
       const subagents = pageTree(tree, 0, SUBAGENT_JSON_LIMIT);
       const doc: Record<string, unknown> = {
         session: sessionJson(s, { derailEvents: true, turnDurations: true }),
         snapshot: changes ?? null,
         eventCount: s.stats.events,
+      };
+      // With --turn: the turn shown and how many events it has (events lists the first --limit of them).
+      if (turn) Object.assign(doc, { turn: turn.n, turnEventCount: turn.events.length });
+      Object.assign(doc, {
         events: (await withWholePayloads(listed, ctx.blobs)).map((e) => eventJson(e, s)),
         phases: outline?.phases ?? [],
         days: outline?.days ?? [],
         subagentCount,
         subagents: treeJson(subagents.roots),
-      };
+      });
       // The count alone does not say where the rest are. The command names the session by a
       // reference that opens it when pasted (core/session-ref.ts): an id can hold a space or be `latest`.
       if (subagents.next !== undefined) Object.assign(doc, { subagentsTruncated: true, subagentsRest: `coding.sh tree ${(await shortener(ctx.index))(s.id)} --json` });
@@ -651,9 +699,14 @@ export async function run(c: CommandContext): Promise<number> {
       for (const l of durableSteps(d, s.startedAt)) out.print(`  ${l}`);
       out.print();
     }
-    if (phased) {
+    if (turn) {
+      out.print(out.style(`Turn ${turn.n} of ${turn.last}`, "bold"));
+      // Comments on steps outside the turn are not about it.
+      unplaced = printEvents(out, s, await withFullFailedOutputs(events, ctx.blobs), undefined, derails, onSteps.filter((x) => turn.ids.has(x.targetId)));
+      if (!all && turn.events.length > limit) out.note(`Showing the first ${limit} of the turn's ${turn.events.length.toLocaleString("en-US")} events; pass --limit for more or --all for every event`);
+    } else if (phased) {
       printPhases(out, s, outline!);
-      out.note(`${s.stats.events.toLocaleString("en-US")} events in ${outline!.phases.length} ${outline!.phases.length === 1 ? "phase" : "phases"}; --all lists every event, --limit N the first N`);
+      out.note(`${s.stats.events.toLocaleString("en-US")} events in ${outline!.phases.length} ${outline!.phases.length === 1 ? "phase" : "phases"}; --all lists every event, --limit N the first N; --turn N shows one turn`);
     } else {
       unplaced = printEvents(out, s, await withFullFailedOutputs(events, ctx.blobs), all ? outline : undefined, derails, onSteps);
       if (!all && events.length >= limit && s.stats.events > limit) out.note(`Showing the first ${limit} events; pass --limit for more or --all for every event`);

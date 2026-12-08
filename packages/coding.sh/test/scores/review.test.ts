@@ -7,7 +7,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { IndexStore, ReviewItem } from "../../src/core/types.ts";
+import type { IndexStore, ReviewItem, Score } from "../../src/core/types.ts";
 import { reviewCliError } from "../../src/cli/commands/review.ts";
 import { CliError } from "../../src/cli/output.ts";
 import { agreement, readLabels } from "../../src/judge/agreement.ts";
@@ -909,5 +909,102 @@ describe("review create --grain turn: a queue of single turns, each scored on it
     } finally {
       await index.close();
     }
+  });
+});
+
+describe("review next shows the reviewer's own earlier notes on the item, and no one else's", () => {
+  let env: TmpEnv;
+  // sh quoting, whatever the platform; ana runs the commands.
+  const ANA = { CODING_SH_USER: "ana", SHELL: "/bin/sh", MSYSTEM: undefined, npm_command: undefined };
+  // Split so a secret scanner does not read it as a real token.
+  const TOKEN = ["ghp_", "0123456789abcdefghijABCDEFGHIJ012345"].join("");
+  const MIN = 60_000;
+  /** A score `min` minutes after T0: by ana, from a person, unless `o` says otherwise. */
+  const score = (id: string, targetId: string, name: string, min: number, o: Partial<Score> = {}): Score => ({
+    id,
+    target: "session",
+    targetId,
+    sessionId: targetId,
+    name,
+    dataType: "text",
+    value: "",
+    source: "human",
+    by: "ana",
+    ts: T0 + min * MIN,
+    ...o,
+  });
+  // Two sessions of two turns each, for a queue of turns: t<i>-e1 and t<i>-e3 open the turns.
+  const TURNS = ["t1", "t2"].map((id, i) => session(id, { agent: "opencode", startedAt: T0 + 50_000 + i * 1000, stats: { events: 4, turns: 2, toolCalls: 0, toolErrors: 0, filesChanged: 0 } }));
+  const TURN_EVENTS = ["t1", "t2"].flatMap((id) => [1, 2, 3, 4].map((n) => event(id, n, n % 2 ? { agent: "opencode", payload: { text: `${id} asks ${n}` } } : { agent: "opencode", kind: "assistant.message", payload: { text: "done" } })));
+  const SCORES: Score[] = [
+    // c3, item 1 of the queue of sessions: ana's two notes, a text score and a comment on a number.
+    score("a1", "c3", "why", 1, { value: "ran no tests" }),
+    score("a2", "c3", "stars", 3, { dataType: "numeric", value: 2, comment: "forgot the flag" }),
+    // Not shown: another person's note, a judge's (even under ana's name), the queue's own label,
+    // a score with no note, and a note on one of the session's events.
+    score("b1", "c3", "why", 5, { value: "bo saw this", by: "bo" }),
+    score("j1", "c3", "why", 6, { value: "the judge says", source: "judge" }),
+    score("l1", "c3", "correct", 7, { dataType: "boolean", value: false, comment: "the label being collected" }),
+    score("s1", "c3", "speed", 8, { dataType: "numeric", value: 4 }),
+    score("e1", "c3-e1", "why", 9, { target: "event", value: "a note on an event" }),
+    // c2, item 2: five notes by ana, the newest with a token in it.
+    ...[1, 2, 3, 4].map((n) => score(`c2-${n}`, "c2", "why", n, { value: `note ${n}` })),
+    score("c2-5", "c2", "why", 5, { value: `pasted ${TOKEN} by mistake` }),
+    // c1, item 3: none by ana.
+    score("c1-b", "c1", "why", 1, { value: "only bo", by: "bo" }),
+    // The turn t2-e1: ana's note on it shows; hers on its session and on the next turn do not.
+    score("t1", "t2-e1", "why", 1, { target: "event", sessionId: "t2", value: "the first turn" }),
+    score("t2", "t2", "why", 2, { value: "the whole session" }),
+    score("t3", "t2-e3", "why", 3, { target: "event", sessionId: "t2", value: "the second turn" }),
+  ];
+
+  before(async () => {
+    env = tmpEnv();
+    await seed(env.dataHome, { sessions: [...SESSIONS, ...TURNS], events: TURN_EVENTS, scores: SCORES });
+    ok(["score", "config", "correct", "--type", "boolean"]);
+  });
+  after(() => env.restore());
+
+  test("a queue of sessions: newest first in text and --json, at most three and how many more, redacted; none, no block", () => {
+    ok(["review", "create", "q", "--where", "agent:codex", "--config", "correct"]);
+    const first = ok(["review", "next", "q"], ANA);
+    assert.match(first.stdout, /^Item 1 of q .*\n(?: {2}\S.*\n)* {2}Your earlier notes\n {4}stars \([^)]+\): forgot the flag\n {4}why \([^)]+\): ran no tests\n$/);
+    assert.doesNotMatch(first.stdout, /bo saw this|the judge says|the label being collected|a note on an event|more:/);
+    const json = JSON.parse(ok(["review", "next", "q", "--json"], ANA).stdout).next;
+    assert.deepEqual(json.notes, [
+      { score: "stars", note: "forgot the flag", ts: T0 + 3 * MIN },
+      { score: "why", note: "ran no tests", ts: T0 + MIN },
+    ]);
+    assert.equal("moreNotes" in json, false);
+    // bo sees their own note on it, and not ana's.
+    assert.deepEqual(JSON.parse(ok(["review", "next", "q", "--json"], { CODING_SH_USER: "bo" }).stdout).next.notes, [{ score: "why", note: "bo saw this", ts: T0 + 5 * MIN }]);
+
+    // skip and done print the next item with its notes too: five on c2, three shown, the token redacted.
+    const skipped = JSON.parse(ok(["review", "skip", "q", "1", "--json"], ANA).stdout).next;
+    assert.equal(skipped.item, 2);
+    assert.deepEqual(skipped.notes.map((n: { note: string }) => n.note), [`pasted [redacted:github-token] by mistake`, "note 4", "note 3"]);
+    assert.equal(skipped.moreNotes, 2);
+    const second = ok(["review", "next", "q"], ANA);
+    assert.match(second.stdout, / {2}Your earlier notes\n {4}why \([^)]+\): pasted \[redacted:github-token\] by mistake\n {4}why \([^)]+\): note 4\n {4}why \([^)]+\): note 3\n {4}2 more: coding\.sh score list --target c2 --source human --json\n$/);
+    assert.equal(second.stdout.includes(TOKEN), false);
+    assert.equal(JSON.stringify(skipped).includes(TOKEN), false);
+
+    // c1 has no note by ana: no block, and no notes in --json.
+    const done = JSON.parse(ok(["review", "done", "q", "2", "true", "--json"], ANA).stdout).next;
+    assert.equal(done.item, 3);
+    assert.equal("notes" in done, false);
+    assert.equal("moreNotes" in done, false);
+    assert.doesNotMatch(ok(["review", "next", "q"], ANA).stdout, /earlier notes/);
+    assert.deepEqual(Object.keys(JSON.parse(ok(["review", "next", "q", "--json"], ANA).stdout).next).filter((k) => /notes/i.test(k)), []);
+  });
+
+  test("a queue of turns: the notes on the turn's prompt event, not on its session or another turn", () => {
+    ok(["review", "create", "turns", "--grain", "turn", "--where", "agent:opencode", "--config", "correct"]);
+    const json = JSON.parse(ok(["review", "next", "turns", "--json"], ANA).stdout).next;
+    assert.deepEqual([json.target, json.targetId], ["event", "t2-e1"]);
+    assert.deepEqual(json.notes, [{ score: "why", note: "the first turn", ts: T0 + MIN }]);
+    const text = ok(["review", "next", "turns"], ANA).stdout;
+    assert.match(text, / {2}Your earlier notes\n {4}why \([^)]+\): the first turn\n$/);
+    assert.doesNotMatch(text, /the whole session|the second turn/);
   });
 });
