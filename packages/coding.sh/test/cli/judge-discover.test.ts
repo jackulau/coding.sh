@@ -3,7 +3,7 @@
 // sent; no test calls a real model API. Each test runs in a sandbox with its own
 // CODING_SH_HOME.
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { parseArgs } from "../../src/cli/args.ts";
@@ -839,5 +839,119 @@ describe("judge discover --grain turn: a score term in --where is checked agains
     const r = await run(sb, undefined, { provider: "mock", where: "has:score.kind@judge", grain: "turn", "max-usd": 1 });
     assert.equal(r.error, undefined, String(r.error));
     assert.deepEqual(r.json.notes.map((n: { targetId: string }) => n.targetId).sort(), ["s1-e3", "s2-e1"]);
+  });
+});
+
+describe("judge discover: a score config of the name it can't label under", () => {
+  /** Runs a printed judge label or score step as the CLI parses it, a judge label as a dry run: it must exit 0. */
+  async function runPrinted(cmd: string): Promise<Ran> {
+    const words = (cmd.match(/'[^']*'|"[^"]*"|\S+/g) ?? []).map((w) => w.replace(/^(['"])(.*)\1$/, "$2"));
+    const at = words.findIndex((w) => w === "judge" || w === "score");
+    const [group, action] = [words[at]!, words[at + 1]!];
+    const specs = findCommand(group)!.actions!.find((a) => a.name === action)!.flags ?? [];
+    const args = words.slice(at + 2);
+    if (group === "judge") args.push("--dry-run");
+    const { flags, positionals } = parseArgs(args, specs);
+    const r = await runCmd(group === "judge" ? { run: (c) => label(c) } : scoreCmd, sb, { action, positionals, flags, json: true });
+    assert.equal(r.error, undefined, `${cmd}\n${String(r.error)}`);
+    assert.equal(r.code, 0, cmd);
+    return r;
+  }
+
+  /** The categories a printed score config step sets. */
+  const configured = (cmd: string) => (cmd.match(/--categories ['"]?([^'"\s]+)/)?.[1] ?? "").split(",");
+  const numbered = (n: number) => Array.from({ length: n }, (_, i) => `c${String(i + 1).padStart(3, "0")}`);
+  // The mock notes s1, s3 and s4 (tool errors) as mock-1, s2 and s5 as mock-2.
+  const five = () => [oneTurn("s1", "a", 2), oneTurn("s2", "b"), oneTurn("s3", "c", 1), oneTurn("s4", "d", 4), oneTurn("s5", "e")];
+
+  test("a numeric or text config of the name stops with exit 2 before any model call or stored note, with --dry-run and --json too", async () => {
+    await seed(sb, five());
+    await scoreConfig(sb, "rating", "numeric");
+    await scoreConfig(sb, "rating-category", "text");
+    const model = fake();
+    let step = "";
+    for (const flags of [{ "max-usd": 1 }, { "dry-run": true }] as Flags[]) {
+      for (const json of [true, false]) {
+        const r = await run(sb, model, flags, { name: "rating", json });
+        assert.equal(r.code, undefined);
+        assert.equal(r.error?.reason, "invalid_value", String(r.error));
+        assert.equal(r.error.exitCode, 2);
+        // It names the type and a name no config has yet.
+        assert.equal(r.error.message, "The score config rating is numeric: judge label stores the categories this finds as categorical labels, so it would refuse them under rating. Run judge discover again under another name, such as rating-category-2.");
+        assert.match(r.error.next[1], /score configs$/);
+        assert.equal(r.stdout, "");
+        step = r.error.next[1];
+      }
+    }
+    // No model was called and no note was written: the verdict cache holds nothing, and no score was stored.
+    assert.equal(model.reqs.length, 0);
+    assert.equal(existsSync(join(sb.env.CODING_SH_HOME!, "judge-cache")), false);
+    assert.deepEqual(await sql(sb, "SELECT count(*) FROM scores"), [[0]]);
+    // The next step it names runs.
+    assert.equal((await runPrinted(step)).json.items.length, 2);
+
+    // Under the name it suggests, discover runs.
+    const other = await run(sb, model, { "max-usd": 1 }, { name: "rating-category-2" });
+    assert.equal(other.error, undefined, String(other.error));
+    assert.equal(other.code, 0);
+  });
+
+  test("a config of 99 categories that can't take the 3 found: the steps it prints stay within 100 and each runs", async () => {
+    await seed(sb, five());
+    const ninetyNine = numbered(99);
+    const r0 = await runCmd(scoreCmd, sb, { action: "config", positionals: ["failure"], flags: { type: "categorical", categories: [ninetyNine.join(",")] }, json: true });
+    assert.equal(r0.error, undefined, String(r0.error));
+
+    const r = await run(sb, undefined, { provider: "mock", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.equal(r.code, 0);
+    // No printed score config step sets more than 100 categories, the most a config allows.
+    for (const cmd of r.json.next) if (/ score config /.test(cmd)) assert.ok(configured(cmd).length <= 100, `${configured(cmd).length} categories: ${cmd.slice(0, 60)}...`);
+    // Keeping the config's categories adds abstained, its 100th; adopting mock-1, mock-2 and other too would need 103.
+    assert.equal(r.json.next.length, 2);
+    assert.deepEqual(r.json.choices, { keep: r.json.next });
+    assert.deepEqual(r.json.configFull, { needs: 103, max: 100 });
+    assert.deepEqual(configured(r.json.next[0]), [...ninetyNine, "abstained"]);
+    assert.match(r.json.next[1], /judge label failure --where agent:claude-code --categories ["']?c001,c002,.*,c099["']? --provider mock --max-usd 0\.01$/);
+
+    const text = await run(sb, undefined, { provider: "mock", "max-usd": 1 }, { json: false });
+    assert.equal(text.code, 0);
+    assert.match(text.stdout, /, not mock-1, mock-2, other or abstained\. Label all 5 sessions the query matches this way \(add --dry-run to check the cost first\)\.\nKeep its categories, estimated \$0\.0000; first add abstained, the value an answer off the list gets, to the score config failure:\n/);
+    assert.match(text.stdout, /\nThe new ones don't fit: the config would need 103 categories, and a config allows 100\.\n$/);
+    assert.doesNotMatch(text.stdout, /adopt|mock-1,mock-2,other/i);
+    assert.doesNotMatch(text.stderr, /--categories-file/);
+
+    // Each printed step runs: the config takes abstained as its 100th category, and the label run is checked.
+    assert.equal((await runPrinted(r.json.next[0])).json.config.categories.length, 100);
+    const dry = await runPrinted(r.json.next[1]);
+    assert.equal(dry.json.dryRun, true);
+    assert.equal(dry.json.matched, 5);
+  });
+
+  test("a config of 100 categories without abstained: no label step at all, only why", async () => {
+    await seed(sb, five());
+    const full = async (categories: string[]) => {
+      const r = await runCmd(scoreCmd, sb, { action: "config", positionals: ["failure"], flags: { type: "categorical", categories: [categories.join(",")] }, json: true });
+      assert.equal(r.error, undefined, String(r.error));
+    };
+    // The found categories aren't in it, and keeping its own would need abstained as a 101st.
+    await full(numbered(100));
+    const r = await run(sb, undefined, { provider: "mock", "max-usd": 1 });
+    assert.equal(r.code, 0);
+    assert.deepEqual(r.json.next, []);
+    assert.equal(r.json.choices, undefined);
+    assert.deepEqual(r.json.configFull, { needs: 104, max: 100 });
+    const text = await run(sb, undefined, { provider: "mock", "max-usd": 1 }, { json: false });
+    assert.match(text.stdout, /, not mock-1, mock-2, other or abstained\.\nThe new ones don't fit: the config would need 104 categories, and a config allows 100\. Label under another name, or take categories out of the config first\.\n$/);
+    assert.doesNotMatch(text.stdout, /^ {2}\S+ (judge label|score config) /m);
+    assert.doesNotMatch(text.stderr, /The estimate prices/);
+
+    // The found categories are in it, but abstained would be a 101st.
+    await full(["mock-1", "mock-2", "other", ...numbered(97)]);
+    const inside = await run(sb, undefined, { provider: "mock", "max-usd": 1 });
+    assert.deepEqual(inside.json.next, []);
+    assert.deepEqual(inside.json.configFull, { needs: 101, max: 100 });
+    const said = await run(sb, undefined, { provider: "mock", "max-usd": 1 }, { json: false });
+    assert.match(said.stdout, /\nLabelling all 5 sessions the query matches with these categories needs abstained, the value an answer off the list gets, in the score config failure too: the config would need 101 categories, and a config allows 100\. Label under another name, or take categories out of the config first\.\n$/);
   });
 });

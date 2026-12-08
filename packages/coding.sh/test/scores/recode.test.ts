@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import type { Score } from "../../src/core/types.ts";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
+import { shellWords } from "../cli/_cmd.ts";
 import { cli, ok, seed, session, T0 } from "../query/_seed.ts";
 
 let env: TmpEnv;
@@ -76,7 +77,11 @@ describe("coding.sh score recode", () => {
     const r = ok(["score", "recode", "task-type", "--map", "question=feature"]);
     assert.match(r.stderr, /✓ Moved 3 labels named task-type from question to feature/);
     assert.match(r.stderr, /! Left 2 labels named task-type where they are: question \(2 from the judge\)\. Only labels from people move unless --source names others\./);
-    assert.match(r.stderr, /label those again with the new ones:\n\s+(coding\.sh|codingsh) judge label task-type --where .?score\.task-type@judge:question.? --categories bug,feature --dry-run\n/);
+    // judge label needs abstained in the config, which lacks it: the step that adds it comes first.
+    assert.match(
+      r.stderr,
+      /label those again with the new ones\. First add abstained, the value an answer off the list gets, to the config:\n\s+(coding\.sh|codingsh) score config task-type --type categorical --categories bug,feature,abstained\n\n\s+Then label them again:\n\s+(coding\.sh|codingsh) judge label task-type --where .?score\.task-type@judge:question.? --categories bug,feature --dry-run\n/,
+    );
     assert.doesNotMatch(r.stderr, /Dry run/);
 
     // Each moved label keeps its id, target, person, comment and time: only the value changed.
@@ -147,5 +152,36 @@ describe("coding.sh score recode", () => {
     const judgeOnly = set("mode", "b,c");
     assert.doesNotMatch(judgeOnly.stderr, /score recode/);
     assert.match(judgeOnly.stderr, /review create mode-relabel/);
+  });
+});
+
+describe("coding.sh score recode: a config with abstained", () => {
+  test("the label step it prints runs as printed, and the merge hint leaves abstained out", () => {
+    ok(["score", "config", "topic", "--type", "categorical", "--categories", "bug,feature,question,abstained"]);
+    ok(["score", "add", "sess-1", "topic", "question"]);
+    ok(["score", "add", "sess-2", "topic", "question", "--source", "judge"]);
+    ok(["score", "add", "sess-3", "topic", "question", "--source", "judge"]);
+
+    // question folded into another category: abstained, the value judge label stores for an answer off the list, is no place for a person's label.
+    const folded = ok(["score", "config", "topic", "--type", "categorical", "--categories", "bug,feature,abstained"]);
+
+    // The recode moves the person's label and prints the judge label step for the judge's two.
+    const r = ok(["score", "recode", "topic", "--map", "question=feature"]);
+    assert.match(r.stderr, /Moved 1 label named topic from question to feature/);
+    const step = r.stderr.match(/The judge chose among the old categories: label those again with the new ones:\n\s+(.+)\n/)?.[1];
+    assert.ok(step, r.stderr);
+    const words = shellWords(step);
+    assert.deepEqual(words.slice(1, 4), ["judge", "label", "topic"]);
+    // As printed (a dry run), with the offline mock so no model API is reached.
+    const label = cli([...words.slice(1), "--provider", "mock", "--json"]);
+    assert.equal(label.status, 0, `${step}\n${label.stderr}`);
+    const plan = JSON.parse(label.stdout) as { dryRun: boolean; matched: number };
+    assert.equal(plan.dryRun, true);
+    assert.equal(plan.matched, 2);
+    assert.equal(words[words.indexOf("--categories") + 1], "bug,feature");
+    assert.doesNotMatch(r.stderr, /First add abstained/);
+
+    assert.match(folded.stderr, /Merged into another category\? Move the 1 label from people there in place, with one of bug, feature for <CATEGORY>:\n/);
+    assert.doesNotMatch(folded.stderr, /with one of [^:\n]*abstained/);
   });
 });
