@@ -275,16 +275,18 @@ export interface DiagnoseRunResult {
   calls: Calls;
   hints: HintPrecision[];
   droppedUnverified: number;
+  /** How many sessions matched the filter, when `maxSessions` left some out (absent otherwise, and with `sessionIds`). */
+  matched?: number;
 }
 
 const under = (dir: string, p: string | undefined): boolean => !!p && (p === dir || p.startsWith(`${dir.replace(/[\\/]+$/, "")}/`) || p.startsWith(`${dir.replace(/[\\/]+$/, "")}\\`));
 
 /**
- * The sessions a run looks at, newest first, at most `maxSessions`. Ids in
- * `first` (the cursor's leftovers) go first, before the cut, so newer sessions
- * do not push them out.
+ * Every session the filter matches, newest first, before the cut to
+ * `maxSessions`. Ids in `first` (the cursor's leftovers) go first, so newer
+ * sessions do not push them out. With `sessionIds`, exactly those sessions.
  */
-export async function selectSessions(index: Pick<IndexStore, "listSessions" | "getSession"> & Partial<Pick<IndexStore, "listRuns" | "listExperiments">>, f: DiagnoseFilter, maxSessions: number, first: ReadonlySet<string> = new Set()): Promise<Session[]> {
+export async function matchingSessions(index: Pick<IndexStore, "listSessions" | "getSession"> & Partial<Pick<IndexStore, "listRuns" | "listExperiments">>, f: DiagnoseFilter, first: ReadonlySet<string> = new Set()): Promise<Session[]> {
   if (f.sessionIds?.length) {
     const out: Session[] = [];
     for (const id of f.sessionIds) {
@@ -299,9 +301,11 @@ export async function selectSessions(index: Pick<IndexStore, "listSessions" | "g
   const trialSets = !f.includeRuns && all.some((s) => s.runId && !isTrialSession(s)) ? await loadTrialSets(index) : undefined;
   return all
     .filter((s) => (f.includeRuns || !isTrialSession(s, trialSets)) && (!f.agents?.length || f.agents.includes(String(s.agent))) && (!f.repo || under(f.repo, s.cwd) || under(f.repo, s.repo?.root)))
-    .sort((a, b) => Number(first.has(b.id)) - Number(first.has(a.id)))
-    .slice(0, maxSessions);
+    .sort((a, b) => Number(first.has(b.id)) - Number(first.has(a.id)));
 }
+
+/** The sessions a run looks at: the first `maxSessions` of the matching ones. Named sessions (`sessionIds`) are never cut. */
+const cutTo = (matching: Session[], f: DiagnoseFilter, maxSessions: number): Session[] => (f.sessionIds?.length ? matching : matching.slice(0, maxSessions));
 
 const cursorFile = (dir: string) => join(dir, "diagnose-cursor.json");
 
@@ -344,7 +348,14 @@ export const cacheDir = (dir: string): string => join(dir, "diagnose-cache");
 export async function diagnoseRun(o: DiagnoseRunOptions): Promise<DiagnoseRunResult> {
   // Sessions earlier runs left behind go first, ahead of the cut to maxSessions.
   const pendingBefore = new Set(readCursor(o.dir));
-  const sessions = await selectSessions(o.index, o.filter ?? {}, o.maxSessions ?? 50, pendingBefore);
+  const filter = o.filter ?? {};
+  const matching = await matchingSessions(o.index, filter, pendingBefore);
+  const sessions = cutTo(matching, filter, o.maxSessions ?? 50);
+  // Say how many the cut left out, so the caller can offer a run that covers them all.
+  const withMatched = (r: DiagnoseRunResult): DiagnoseRunResult => {
+    if (matching.length > sessions.length) r.matched = matching.length;
+    return r;
+  };
   const cache = new ReplyCache(cacheDir(o.dir));
   const model = o.provider?.model ?? "";
   const events = new Map<string, AgentEvent[]>();
@@ -363,7 +374,7 @@ export async function diagnoseRun(o: DiagnoseRunOptions): Promise<DiagnoseRunRes
   const catalog = catalogHash();
   const file = signalsFile(o.dir);
   const calls: Calls = { calls: 0, cached: 0, inputTokens: 0, outputTokens: 0 };
-  if (!o.provider) return { plan, results: [], pending: [], doc: readSignals(file, catalog), changed: [], calls, hints: [], droppedUnverified: 0 };
+  if (!o.provider) return withMatched({ plan, results: [], pending: [], doc: readSignals(file, catalog), changed: [], calls, hints: [], droppedUnverified: 0 });
 
   // The budget: cached sessions are free; uncached ones run while their estimates fit.
   let budget = o.tokenBudget ?? Number.POSITIVE_INFINITY;
@@ -394,7 +405,7 @@ export async function diagnoseRun(o: DiagnoseRunOptions): Promise<DiagnoseRunRes
   doc = { ...doc, catalog, sessions: sessionsMap };
   const built = await buildSignals(doc, results.flatMap((r) => r.occurrences), { ask, ...(o.split === false ? { split: false } : {}) });
   writeSignals(file, built.doc);
-  return { plan, results, pending, doc: built.doc, changed: built.changed, calls, hints: hintPrecision(built.doc), droppedUnverified: results.reduce((a, r) => a + r.droppedUnverified, 0) };
+  return withMatched({ plan, results, pending, doc: built.doc, changed: built.changed, calls, hints: hintPrecision(built.doc), droppedUnverified: results.reduce((a, r) => a + r.droppedUnverified, 0) });
 }
 
 /** Per flag, over every analyzed session: how often the model confirmed the rule's hit. */

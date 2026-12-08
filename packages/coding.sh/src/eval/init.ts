@@ -145,10 +145,13 @@ export interface InitResult {
 export class InitError extends Error {
   /** The way out deletes files: the user decides, not an agent. */
   readonly askUser?: true;
-  constructor(message: string, opts: { askUser?: boolean } = {}) {
+  /** No session was picked to draft from: the way out is to look further back or elsewhere. */
+  readonly empty?: true;
+  constructor(message: string, opts: { askUser?: boolean; empty?: boolean } = {}) {
     super(message);
     this.name = "InitError";
     if (opts.askUser) this.askUser = true;
+    if (opts.empty) this.empty = true;
   }
 }
 
@@ -317,7 +320,7 @@ async function fromSessions(o: InitOpts, deps: InitDeps, name: string, _dir: str
     const days = Math.round((o.since ?? DEFAULT_SINCE_MS) / 86_400_000);
     const where = o.sessionsRepo === "all" ? "any repo" : (o.sessionsRepo ?? o.root);
     const why = picked.notes.length ? ` that can become a task (${picked.notes[0]})` : "";
-    throw new InitError(`no ${o.where ? "matching" : "failed or flagged"} sessions${why} in ${where} in the last ${days} days (coding.sh sessions --where is:flagged lists them); name sessions with --session <id>${o.sessionsRepo ? "" : ", or look in another checkout with --repo <DIR|all>"}`);
+    throw new InitError(`no ${o.where ? "matching" : "failed or flagged"} sessions${why} in ${where} in the last ${days} days${o.where ? "" : " (coding.sh eval candidates --flagged lists them)"}; name sessions with --session <id>${o.sessionsRepo ? "" : ", or look in another checkout with --repo <DIR|all>"}`, { empty: true });
   }
   const notes: string[] = [...picked.notes];
   const tasks: NonNullable<Built["tasks"]> = [];
