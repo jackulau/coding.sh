@@ -7,6 +7,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { parseArgs, type FlagValue } from "../../src/cli/args.ts";
+import * as dataset from "../../src/cli/commands/dataset.ts";
 import * as judgeCmd from "../../src/cli/commands/judge.ts";
 import { openQueue } from "../../src/cli/commands/judge-agreement.ts";
 import { label } from "../../src/cli/commands/judge-label.ts";
@@ -177,7 +178,15 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.equal(ok.json.verdict, "trusted");
     // 4 question checks are too few to call the category, so kappa decides; the CI says to label more.
     assert.deepEqual(ok.json.reasons, [`the κ CI's lower bound ${ok.json.kappaCI.lo.toFixed(2)} is below 0.6: label more sessions to tighten it`]);
-    assert.equal(ok.json.next, undefined);
+    // Trusted: count, read the largest category (bug, about 18), make it a dataset, then a new
+    // queue while the CI is wide. No label step: the judge labelled every session.
+    assert.equal(ok.json.next.length, 6, ok.json.next.join("\n"));
+    assert.match(ok.json.next[0], /sessions --facets .?score\.kind@judge.?$/);
+    assert.match(ok.json.next[1], /sessions --where .?score\.kind@judge:bug.?$/);
+    assert.match(ok.json.next[2], /dataset add kind-bug --where .?score\.kind@judge:bug.? --sample 50 --dry-run$/);
+    assert.match(ok.json.next[3], /review create kind-check-2 --where (['\"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
+    assert.match(ok.json.next[4], /review next kind-check-2$/);
+    assert.match(ok.json.next[5], /judge agreement kind$/);
     assert.equal(ok.json.confused, undefined);
 
     // The text report: the numbers, the table, the confusion with an example, the verdict.
@@ -726,9 +735,9 @@ describe("judge agreement: the printed steps run as printed", () => {
       const { flags, positionals } = parseArgs(args, findCommand(cmd)!.flags!);
       return runCmd(cmd === "sql" ? sqlCmd : sessionsCmd, sb, { flags, positionals, json: true });
     }
-    if (cmd === "score") {
-      const { flags, positionals } = parseArgs(args.slice(1), findCommand("score")!.actions!.find((a) => a.name === args[0])!.flags!);
-      return runCmd(score, sb, { action: args[0]!, flags, positionals, json: true });
+    if (cmd === "score" || cmd === "dataset" || cmd === "review" || (cmd === "judge" && args[0] === "agreement")) {
+      const { flags, positionals } = parseArgs(args.slice(1), findCommand(cmd)!.actions!.find((a) => a.name === args[0])!.flags ?? []);
+      return runCmd(cmd === "score" ? score : cmd === "dataset" ? dataset : cmd === "review" ? review : judgeCmd, sb, { action: args[0]!, flags, positionals, json: true });
     }
     assert.deepEqual([cmd, args[0]], ["judge", "label"], String(line));
     const { flags, positionals } = parseArgs(args.slice(1), findCommand("judge")!.actions!.find((a) => a.name === "label")!.flags!);
@@ -1043,6 +1052,175 @@ describe("judge agreement: the printed steps run as printed", () => {
     const text = await agreement(sb, ["kind"], {}, false);
     assert.match(text.stderr, /Only the newest run's labels count toward the verdict\. A run with --examples leaves the items it shows the model out of the run on purpose, so they keep an older label; to see how each version agrees, add --by version\./);
     assert.ok(!text.stderr.includes("label the rest again"), text.stderr);
+  });
+
+  /** seedData's 30 sessions, which judge() labels, and 6 codex sessions it does not. */
+  async function seedWithCodex(): Promise<Session[]> {
+    const { sessions, events } = seedData();
+    for (let i = 1; i <= 6; i++) {
+      const id = `x0${i}`;
+      sessions.push(mkSession(id, T0 + sessions.length * 60_000, { agent: "codex", title: `codex ${i}` }));
+      events.push({ id: `${id}-e1`, v: 0, sessionId: id, ts: T0, agent: "codex", kind: "user.message", payload: { text: `how does the cache work in module ${i}` } });
+    }
+    await sb.seed(sessions, events);
+    await judge(sb);
+    await config();
+    return sessions;
+  }
+
+  /** The scope of the trusted tests: 18 crash sessions and 4 how-it-works ones the judge labelled, and 6 codex sessions it did not. */
+  const SCOPE = "title:crash OR title:how OR agent:codex";
+
+  test("trusted, sessions: count, read the largest category, make it a dataset, label the rest, all in the scope, each run as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    await seedWithCodex();
+    // A person agrees with the judge on every session it labelled in the scope: kappa 1, on 22.
+    // With no misses the CI's lower bound is the exact one, about 0.48: at a 0.4 threshold, narrow.
+    await humanLabels("kind", "session", [...Array.from({ length: 18 }, (_, i) => `b${String(i + 1).padStart(2, "0")}`), "q01", "q02", "q03", "q04"].map((id) => [id, kindOf(id)] as const));
+
+    const r = await agreement(sb, ["kind"], { where: SCOPE, threshold: 0.4 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.judged, r.json.n, r.json.kappa], ["trusted", 22, 22, 1]);
+    assert.ok(r.json.kappaCI.lo >= 0.4, JSON.stringify(r.json.kappaCI));
+    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)), [
+      ["coding.sh", "sessions", "--facets", "score.kind@judge", "--where", SCOPE],
+      ["coding.sh", "sessions", "--where", `score.kind@judge:bug (${SCOPE})`],
+      ["coding.sh", "dataset", "add", "kind-bug", "--where", `score.kind@judge:bug (${SCOPE})`, "--sample", "50", "--dry-run"],
+      ["coding.sh", "judge", "label", "kind", "--where", `(${SCOPE}) -has:score.kind@judge`, "--categories", "bug,feature,question", "--dry-run"],
+    ]);
+    const [count, read, add, rest] = r.json.next;
+
+    const counted = await runPrinted(count);
+    assert.equal(counted.error, undefined, String(counted.error));
+    assert.deepEqual(counted.json.facets["score.kind@judge"], [{ value: "bug", count: 18 }, { value: "question", count: 4 }]);
+    const listed = await runPrinted(read);
+    assert.equal(listed.error, undefined, String(listed.error));
+    assert.equal(listed.json.sessions.length, 18);
+    assert.ok(listed.json.sessions.every((s: { id: string }) => s.id.startsWith("b")), JSON.stringify(listed.json.sessions));
+    const dry = await runPrinted(add);
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.deepEqual([dry.code, dry.json.outcome, dry.json.dataset.cases], [0, "dry-run", 18]);
+    const labelled = await runPrinted(rest, [], emptyDir());
+    assert.equal(labelled.error, undefined, String(labelled.error));
+    assert.deepEqual([labelled.code, labelled.json.dryRun, labelled.json.matched], [0, true, 6]);
+
+    // The text names each step, and no review step: the CI's lower bound clears the threshold.
+    const text = await agreement(sb, ["kind"], { where: SCOPE, threshold: 0.4 }, false);
+    assert.equal(text.code, 0);
+    assert.match(text.stderr, /Count the sessions in each of the judge's categories in the sessions "title:crash OR title:how OR agent:codex" matches:/);
+    assert.match(text.stderr, /Read the sessions the judge called bug, the largest category:/);
+    assert.match(text.stderr, /Make a dataset of up to 50 of them, a case for each session\. This shows what it would add; without --dry-run it adds them:/);
+    assert.match(text.stderr, /Label the sessions the judge has not labelled in the sessions "title:crash OR title:how OR agent:codex" matches, with the categories of the kind score config\./);
+    assert.ok(!/review create|review next/.test(text.stderr), text.stderr);
+
+    // With no scope, the steps have no --where of their own.
+    const all = await agreement(sb, ["kind"], { threshold: 0.4 });
+    assert.equal(all.json.verdict, "trusted");
+    assert.deepEqual(shellWords(all.json.next[0]), ["coding.sh", "sessions", "--facets", "score.kind@judge"]);
+    assert.deepEqual(shellWords(all.json.next[2]), ["coding.sh", "dataset", "add", "kind-bug", "--where", "score.kind@judge:bug", "--sample", "50", "--dry-run"]);
+  });
+
+  test("trusted with a wide CI: the steps add a check queue in the scope, and each runs as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    await seedWithCodex();
+    // A person checks 12 of the judge's 18 bug sessions and agrees, and its 4 question sessions,
+    // one of which is a feature to them. Weighted by 18/12 and 4/4: po = 21/22,
+    // pe = (18*18 + 4*3)/22^2, kappa about 0.85, and on 16 checks the CI's lower bound is below 0.8.
+    await humanLabels("kind", "session", [...Array.from({ length: 12 }, (_, i) => `b${String(i + 1).padStart(2, "0")}`), "q01", "q02", "q03", "q04"].map((id) => [id, id === "q01" ? "feature" : kindOf(id)] as const));
+
+    const r = await agreement(sb, ["kind"], { where: SCOPE, "min-n": 10, threshold: 0.8 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.n], ["trusted", 16]);
+    const po = 21 / 22, pe = (18 * 18 + 4 * 3) / 22 ** 2;
+    assert.ok(Math.abs(r.json.kappa - (po - pe) / (1 - pe)) < 1e-12, String(r.json.kappa));
+    assert.ok(r.json.kappaCI.lo < 0.8, JSON.stringify(r.json.kappaCI));
+    const words = r.json.next.map((x: string) => shellWords(x));
+    assert.deepEqual(
+      words.map((w: string[]) => w.slice(1, 3).join(" ")),
+      ["sessions --facets", "sessions --where", "dataset add", "judge label", "review create", "review next", "judge agreement"],
+    );
+    assert.deepEqual(words.slice(4), [
+      ["coding.sh", "review", "create", "kind-check", "--where", `has:score.kind@judge -has:score.kind@human (${SCOPE})`, "--config", "kind", "--sample", "30", "--stratify", "kind"],
+      ["coding.sh", "review", "next", "kind-check"],
+      ["coding.sh", "judge", "agreement", "kind", "--where", SCOPE],
+    ]);
+    const text = await agreement(sb, ["kind"], { where: SCOPE, "min-n": 10, threshold: 0.8 }, false);
+    assert.match(text.stderr, /The kappa CI's lower bound \d\.\d\d is below 0\.8: label more sessions by hand in the sessions "title:crash OR title:how OR agent:codex" matches, the same number from each category, then compare again:/);
+
+    // The queue holds the 6 judged sessions in the scope no one labelled, and the comparison runs.
+    const [create, next, compare] = r.json.next.slice(4);
+    const made = await runPrinted(create);
+    assert.equal(made.error, undefined, String(made.error));
+    const items = await runPrinted(next);
+    assert.equal(items.error, undefined, String(items.error));
+    assert.match(items.json.next.targetId, /^b1[3-8]$/);
+    const again = await runPrinted(compare, ["--min-n", "10", "--threshold", "0.8"]);
+    assert.equal(again.error, undefined, String(again.error));
+    assert.equal(again.json.verdict, "trusted");
+    // The queue is open now: the step goes on with it.
+    assert.deepEqual(again.json.next.slice(-2).map((x: string) => shellWords(x)), [
+      ["coding.sh", "review", "next", "kind-check"],
+      ["coding.sh", "judge", "agreement", "kind", "--where", SCOPE],
+    ]);
+  });
+
+  test("trusted, turns: SQL counts and reads the turns, the dataset and the label take --grain turn, and each runs as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    // 8 sessions of three turns: a crash (bug), a widget (feature, t1 to t4) or the cache
+    // (question, t5 to t8), then thanks. The judge labels the first two turns of each (16).
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    const ev = (id: string, n: number, kind: AgentEvent["kind"], text: string): AgentEvent => ({ id: `${id}-e${n}`, v: 0, sessionId: id, ts: T0 + n * 1000, agent: "claude-code", kind, payload: { text } });
+    for (let i = 1; i <= 8; i++) {
+      const id = `t${i}`;
+      sessions.push(mkSession(id, T0 + i * 60_000));
+      events.push(ev(id, 1, "user.message", `fix the crash in module ${i}`), ev(id, 2, "assistant.message", "done"));
+      events.push(ev(id, 3, "user.message", i <= 4 ? `build a widget for page ${i}` : `how does the cache work in module ${i}`), ev(id, 4, "assistant.message", "done"));
+      events.push(ev(id, 5, "user.message", `thanks, that is all ${i}`), ev(id, 6, "assistant.message", "done"));
+    }
+    await sb.seed(sessions, events);
+    const saved = await runCmd(sqlCmd, sb, { flags: { save: "early" }, positionals: ["SELECT session_id, turn, prompt_event_id FROM turns WHERE turn <= 2"] });
+    assert.equal(saved.error, undefined, String(saved.error));
+    const judged = await runCmd({ run: (c) => label(c, { provider: byPrompt }) }, sb, { action: "label", positionals: ["kind"], flags: { where: "sql:early", categories: ["bug", "feature", "question"], grain: "turn", "max-usd": 1 }, json: true });
+    assert.equal(judged.error, undefined, String(judged.error));
+    await config();
+    // A person agrees with the judge on every judged turn.
+    await humanLabels("kind", "event", sessions.flatMap((s, i) => [[`${s.id}-e1`, "bug"], [`${s.id}-e3`, i < 4 ? "feature" : "question"]] as const));
+
+    const r = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.grain, r.json.n, r.json.kappa], ["trusted", "turn", 16, 1]);
+    // 16 checks with no misses: the CI's lower bound is about 0.67, so no review step.
+    assert.ok(r.json.kappaCI.lo >= 0.6, JSON.stringify(r.json.kappaCI));
+    assert.equal(r.json.next.length, 4, r.json.next.join("\n"));
+    const words = r.json.next.map((x: string) => shellWords(x));
+    assert.deepEqual(words[0].slice(0, 2), ["coding.sh", "sql"]);
+    assert.deepEqual(words[1].slice(0, 2), ["coding.sh", "sql"]);
+    assert.deepEqual(words[2], ["coding.sh", "dataset", "add", "kind-bug", "--where", "score.kind@judge:bug", "--grain", "turn", "--sample", "50", "--dry-run"]);
+    assert.deepEqual(words[3], ["coding.sh", "judge", "label", "kind", "--where", "-has:score.kind@judge", "--categories", "bug,feature,question", "--grain", "turn", "--dry-run"]);
+    const [count, read, add, rest] = r.json.next;
+
+    const counted = await runPrinted(count);
+    assert.equal(counted.error, undefined, String(counted.error));
+    assert.deepEqual(counted.json.rows, [{ category: "bug", turns: 8 }, { category: "feature", turns: 4 }, { category: "question", turns: 4 }]);
+    const rows = await runPrinted(read);
+    assert.equal(rows.error, undefined, String(rows.error));
+    assert.deepEqual(rows.json.rows.map((x: { prompt_event_id: string }) => x.prompt_event_id), sessions.map((s) => `${s.id}-e1`));
+    const dry = await runPrinted(add);
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.deepEqual([dry.code, dry.json.outcome, dry.json.where.grain, dry.json.dataset.cases], [0, "dry-run", "turn", 8]);
+    // The 8 thanks turns: the ones the judge did not label.
+    const labelled = await runPrinted(rest, [], emptyDir());
+    assert.equal(labelled.error, undefined, String(labelled.error));
+    assert.deepEqual([labelled.code, labelled.json.dryRun, labelled.json.grain, labelled.json.matched], [0, true, "turn", 8]);
+
+    // In a scope, the dataset and label steps keep to it; the SQL ones say they read every judged turn.
+    const text = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10, where: "agent:claude-code" }, false);
+    assert.match(text.stderr, /Count the turns in each of the judge's categories \(every judged turn: sql takes no --where\):/);
+    assert.match(text.stderr, /Read the turns the judge called bug, the largest category \(every judged turn: sql takes no --where\):/);
+    const scoped = await agreement(sb, ["kind"], { grain: "turn", "min-n": 10, where: "agent:claude-code" });
+    assert.deepEqual(shellWords(scoped.json.next[2]).slice(4, 6), ["--where", "score.kind@judge:bug agent:claude-code"]);
+    assert.deepEqual(shellWords(scoped.json.next[3]).slice(4, 6), ["--where", "agent:claude-code -has:score.kind@judge"]);
   });
 });
 

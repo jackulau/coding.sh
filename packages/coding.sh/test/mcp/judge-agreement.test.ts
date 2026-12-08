@@ -130,6 +130,11 @@ describe("judge_agreement and review_queues", () => {
     assert.ok(Math.abs(r.kappa - (22 / 24 - 304 / 576) / (1 - 304 / 576)) < 0.001, `kappa ${r.kappa}`);
     const bug = r.categories.find((c: { category: string }) => c.category === "bug");
     assert.ok(bug, JSON.stringify(r.categories));
+    // Trusted: the CLI's next steps, from counting each category to a dataset of the largest.
+    assert.equal(r.verdict, "trusted");
+    assert.match(r.next[0], /sessions --facets .?score\.kind@judge.?$/);
+    assert.match(r.next[1], /sessions --where .?score\.kind@judge:bug.?$/);
+    assert.match(r.next[2], /dataset add kind-bug --where .?score\.kind@judge:bug.? --sample 50 --dry-run$/);
     assert.deepEqual(r, await cli());
     // In a scope: only the sessions the query matches. b01 and b02 are the two the judge got wrong.
     assert.deepEqual(await call("judge_agreement", { name: "kind", where: "id:b0*" }), await cli({ where: "id:b0*" }));
