@@ -354,16 +354,20 @@ export const abCommand = (behavior: string, provider: ModelProvider | undefined)
 /**
  * The commands that take one issue through the loop: look, edit, test, keep. `n` is its 1-based rank; `provider` undefined: no model API key.
  * `ref` names the example session by a reference that opens it when pasted (core/session-ref.ts shortener; default the id).
+ * `improve` prints an improve command from its words after `improve` (["fix", "1"]): the CLI adds the --since,
+ * --agent, --repo and --headless given, so improve fix ranks the same sessions and fixes the issue shown
+ * (default: `coding.sh improve <words>`).
  */
-export function stepsFor(issue: Issue, n: number, o: { provider: ModelProvider | undefined; ref?: (id: string) => string }): Step[] {
+export function stepsFor(issue: Issue, n: number, o: { provider: ModelProvider | undefined; ref?: (id: string) => string; improve?: (words: readonly string[]) => string }): Step[] {
   const steps: Step[] = [];
   const ex = issue.examples[0];
+  const improve = o.improve ?? ((words: readonly string[]) => ["coding.sh improve", ...words].join(" "));
   if (ex) steps.push({ label: "See it happen", command: `coding.sh show ${o.ref ? o.ref(ex.sessionId) : ex.sessionId}` });
   if (issue.quietSince) {
-    steps.push({ label: `See whether ${issue.quietSince.commit} fixed it`, command: "coding.sh improve check" });
+    steps.push({ label: `See whether ${issue.quietSince.commit} fixed it`, command: improve(["check"]) });
     return steps;
   }
-  if (issue.rule) steps.push({ label: "Add the line to your instructions file (uncommitted)", command: `coding.sh improve fix ${n}` });
+  if (issue.rule) steps.push({ label: "Add the line to your instructions file (uncommitted)", command: improve(["fix", String(n)]) });
   if (issue.behavior) {
     steps.push(
       o.provider
@@ -371,7 +375,7 @@ export function stepsFor(issue: Issue, n: number, o: { provider: ModelProvider |
         : { label: `Test the edit on the moments it went wrong (${NEEDS_MODEL})`, command: `${abCommand(issue.behavior, undefined)} --dry-run` },
     );
   }
-  if (issue.rule) steps.push({ label: "Commit it, then check new sessions against it", command: "coding.sh improve check" });
+  if (issue.rule) steps.push({ label: "Commit it, then check new sessions against it", command: improve(["check"]) });
   if (issue.kind === "failure" && issue.command) steps.push({ label: "Find every time it failed", command: `coding.sh search ${JSON.stringify(issue.command)} --where 'kind:tool.end ok:false'` });
   if (issue.kind === "cost") {
     steps.push({ label: "See the cache by repo, with each cause", command: "coding.sh usage --cache --by repo" });
