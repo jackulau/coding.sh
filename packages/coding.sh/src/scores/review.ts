@@ -4,6 +4,7 @@
 // and /api/review (src/viewer/server.ts) both go through here; a done item's score is written
 // by the caller's own score path (addScore for the CLI, postScore for the API), so it is checked
 // against the config the same way a score from `coding.sh score add` or POST /api/scores is.
+import { shellQuote } from "../cli/args.ts";
 import { findSessionRef } from "../core/session-ref.ts";
 import { isEmptySession } from "../core/sessions.ts";
 import type { IndexStore, ReviewItem, ReviewQueue, Score, ScoreConfig, SessionFilter } from "../core/types.ts";
@@ -431,10 +432,20 @@ export interface NextItem {
   configs?: NextItemConfig[];
   /** What values fit the config: "true|false", "0..5", "a|b|c" or "text". */
   values: string;
-  /** The command that completes it, with a placeholder value. */
+  /** The command that completes it, with a placeholder value, quoted for sh (doneArgs). */
   command: string;
   /** Pending items this caller may take, this one included. */
   pending: number;
+}
+
+/**
+ * The arguments of the `review done` that completes item `id`, after the bin: a placeholder value
+ * such as <true|false>, or with more than one config a <name>=<values> pair for each. A shell
+ * reads | < > in a placeholder, so a printed one is quoted (cliCommand, or shellQuote for sh).
+ */
+export function doneArgs(queue: string, id: number, configs: readonly NextItemConfig[]): string[] {
+  const values = configs.length > 1 ? configs.map((c) => `${c.name}=<${c.values}>`) : [`<${configs[0]?.values ?? "value"}>`];
+  return ["review", "done", queue, String(id), ...values];
 }
 
 /** "true|false", "0..5", "a|b|c", "number" or "text". */
@@ -488,9 +499,7 @@ export async function nextItem(index: IndexStore, name: string, o: NextOptions =
     values: configValues(allConfigs.find((c) => c.name === cfgName)),
   }));
   const values = multi ? configSpecs.map((c) => `${c.name}=<${c.values}>`).join(" ") : configSpecs[0]!.values;
-  const command = multi
-    ? `coding.sh review done ${q.name} ${it.id} ${values}`
-    : `coding.sh review done ${q.name} ${it.id} <${values}>`;
+  const command = `coding.sh ${doneArgs(q.name, it.id, configSpecs).map(shellQuote).join(" ")}`;
   const about: Pick<NextItem, "sessionId" | "assignee" | "title" | "agent" | "turn" | "prompt" | "eventOffset"> = {};
   if (it.sessionId !== undefined) about.sessionId = it.sessionId;
   if (it.assignee !== undefined) about.assignee = it.assignee;

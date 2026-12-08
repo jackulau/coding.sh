@@ -522,19 +522,24 @@ Would add 4 cases to failures (4 cases)
 - **Which sessions.** Top-level sessions only, unless the query names subagents (`is:child`,
   `parent:`, `id:`). Eval run sessions only when it names a run.
 - **Left out.** Empty sessions, sessions already in the dataset (by `sourceSessionId`) and
-  sessions with no prompt, each counted on the first line. A rerun adds only new sessions.
+  sessions with no prompt, each counted on the first line.
+- **Rerun.** A rerun adds only new sessions. Cases already in from sessions the query matches
+  take those sessions' current labels, as after `score recode`, in a new version; nothing else in
+  them changes. The first line counts them.
 - **Sampling.** `--sample N` adds a seeded random N of the matching sessions; `--seed` (default
   `0`) picks the same ones each time.
 - **Cap.** One add takes at most 1000 sessions. Past that it exits 2 and asks for a narrower
   query or `--sample`.
 - **Privacy.** The prompt, reply, title and labels are redacted as capture redacts them, with
   secrets always on. `--session` does the same.
-- **JSON.** `--json` adds a `where` object with the counts and cases per label value.
+- **JSON.** `--json` adds a `where` object with the counts and cases per label value, and
+  `labelsChanged` when a rerun moved labels.
 
 With `--grain turn`, each turn of the matching sessions is a case: its prompt is the input and its
 last reply before the next prompt is `metadata.output`. `metadata.turn` and
 `metadata.inputEventId` name the turn. The case id comes from the session and the prompt event, so
-a rerun skips the turn. The labels are the turn's own, the scores on its prompt event that
+a rerun does not add the turn again; it moves the case to the turn's current labels. The labels
+are the turn's own, the scores on its prompt event that
 [`judge label --grain turn`](#labelling-sessions-with-a-model) writes.
 
 ```sh
@@ -576,9 +581,11 @@ wrong-file      1  0.0%   0.0%    0.0pp  [0.0pp, 0.0pp]
 ```
 
 A case takes its labels from its runs on either side, so an experiment run before `exp run`
-copied labels still splits against a newer one. A case whose sides disagree on a label is left out
-of that label. With no labels on either side, there is no block. Each value's interval is not
-adjusted for the number of values.
+copied labels still splits against a newer one. A case whose sides disagree on a label goes by B's
+value. Runs keep the labels their case had when they ran, so a case that a rerun of
+`dataset add --where` moved between the two runs has its old label on A. A line under the blocks
+counts those cases (`labelsChanged` in `--json`). With no labels on either side, there is no
+block. Each value's interval is not adjusted for the number of values.
 
 The MCP tool `experiment_compare` returns the same split as `labels`: one entry per label key, with
 each value's `paired`, `baseline`, `candidate`, `diff`, `lo` and `hi`, values with the most cases
@@ -1501,9 +1508,11 @@ coding.sh score recode failure-mode --map flaky=infra,timeout=infra
 ```
 
 `score recode` changes only the value. Each label keeps its id, who gave it, its comment and its
-time, so `score list` and `judge agreement` see the new category. `--map` is repeatable, or takes a
-comma list. Each new category must be in the config, or the command exits 2 and lists the
-categories. An old category that no label is in is reported, not refused.
+time, so `score list` and `judge agreement` see the new category. A dataset made with
+[`dataset add --where`](#datasets-from-a-query-with-labels) takes the new labels when that command
+runs again. `--map` is repeatable, or takes a comma list. Each new category must be in the config,
+or the command exits 2 and lists the categories. An old category that no label is in is reported,
+not refused.
 
 Only labels from people move by default. The judge chose among the old categories, so its labels
 stay, and the command says how many. Label those sessions again with `judge label`, or move them
@@ -1623,6 +1632,15 @@ event id. A session id is refused, since a session can hold several turns.
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
 item done with that score's id. In a queue of sessions, an item is its number or its session id.
+
+When a queue has no pending items, `review done`, `review skip`, `review next` and `review status`
+name what to do with its labels, one command for each config that runs as printed. A text config
+gets `judge discover --notes`, which groups your notes into categories. A config the judge has
+labelled the queue's items with gets `judge agreement`. Otherwise a categorical config gets
+`judge label --dry-run` on the queue's query, with `--examples` when the queue holds your labels,
+and a boolean config with a description gets `judge extract --type yes-no --dry-run`. Skipped items
+add their count and the `review done` command for the first one. `review status --json` lists the
+commands in `next`.
 
 `coding.sh ui` and `coding.sh serve` take the same steps at `/api/review` ([API](../reference/api.md#get-apireview-get-apireviewqueue-get-apireviewqueuenext-post-apireviewqueueitem)).
 On `serve` the person is the read key's name, and `next` shows only the items assigned to that

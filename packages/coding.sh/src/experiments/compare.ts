@@ -407,6 +407,8 @@ export interface Comparison {
    * over the value's paired cases; src/datasets/labels.ts). Absent when no paired case has a label.
    */
   labels?: Record<string, Record<string, LabelComparison>>;
+  /** Paired cases whose labels differ between A and B (the dataset's labels moved between the runs): `labels` splits them by B's. Absent when none do. */
+  labelsChanged?: number;
   /** Present with the given option (`exp compare --given`): every number above is over the kept cases only. */
   given?: ComparisonGiven;
 }
@@ -859,8 +861,9 @@ export function compareExperiments(a: ExperimentResult, b: ExperimentResult, opt
   const caseKinds = kindOf.size ? compareKinds(kindOf, ra, rb) : undefined;
   if (caseKinds) out.kinds = caseKinds;
   // The same split by each case label's values, with B − A and its paired interval per value.
-  const labels = compareLabels([...a.runs, ...b.runs], ra, rb, (caseIds, diffs) => bootstrap(caseIds, diffs, boot));
-  if (labels) out.labels = labels;
+  const labels = compareLabels({ a: a.runs, b: b.runs }, ra, rb, (caseIds, diffs) => bootstrap(caseIds, diffs, boot));
+  if (labels.labels) out.labels = labels.labels;
+  if (labels.changed) out.labelsChanged = labels.changed;
   if (opts.gate) {
     const g = acceptanceGate({ wins: improve, losses: regress, solved }, opts.gate);
     out.gate = { ...g, verdict: gateVerdict(g), lostCases, wonCases };
