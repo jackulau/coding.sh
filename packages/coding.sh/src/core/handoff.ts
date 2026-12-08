@@ -49,7 +49,10 @@ export interface HandoffCheck {
 }
 
 export interface HandoffProgress {
+  /** Up to the cap of changed files, the most recently changed ones, sorted by name. */
   filesChanged: string[];
+  /** Changed files past the cap that `filesChanged` leaves out. Absent when none. */
+  filesOmitted?: number;
   passingChecks: HandoffCheck[];
   unverifiedTailEdits?: number;
 }
@@ -426,6 +429,7 @@ export function formatHandoffMarkdown(packet: Omit<HandoffPacket, "markdown"> | 
   lines.push("", "## Verified Progress", "", "### Files Changed", "");
   if (packet.progress.filesChanged.length) {
     for (const f of packet.progress.filesChanged) lines.push(`- \`${f}\``);
+    pushFilesOmitted(lines, packet.progress);
   } else {
     lines.push("None recorded.");
   }
@@ -490,13 +494,39 @@ export function formatHandoffMarkdown(packet: Omit<HandoffPacket, "markdown"> | 
   return lines.join("\n");
 }
 
+/** The line after a capped Files Changed list: how many changed files it leaves out. */
+function pushFilesOmitted(lines: string[], progress: HandoffProgress): void {
+  const n = progress.filesOmitted;
+  if (!n) return;
+  const total = progress.filesChanged.length + n;
+  lines.push("", `${n} more changed ${n === 1 ? "file" : "files"} not listed (${total} in all).`);
+}
+
+/** The changed files a brief lists: the `maxFiles` most recently changed, sorted by name, and how many it leaves out. */
+function capFiles(filesSet: ReadonlySet<string>, redact: (s: string) => string, maxFiles: number): Pick<HandoffProgress, "filesChanged" | "filesOmitted"> {
+  // filesSet is in last-change order; newest first, so redacted paths that collide keep their latest change.
+  const all = [...new Set([...filesSet].map(redact).reverse())];
+  const filesChanged = all.slice(0, maxFiles).sort();
+  const capped: Pick<HandoffProgress, "filesChanged" | "filesOmitted"> = { filesChanged };
+  const omitted = all.length - filesChanged.length;
+  if (omitted > 0) capped.filesOmitted = omitted;
+  return capped;
+}
+
 interface TraceAccumulator {
+  /** Changed files, oldest change first: `touchFile` moves a file to the end each time it changes. */
   filesSet: Set<string>;
   passingByKey: Map<string, PassingAcc>;
   deadEndsByKey: Map<string, DeadEndAcc>;
   editsSinceCheck: number;
   checksRun: number;
   compactionsSeen: number;
+}
+
+/** Records a change to `rel`, moving it to the end of the last-change order. */
+function touchFile(acc: TraceAccumulator, rel: string): void {
+  acc.filesSet.delete(rel);
+  acc.filesSet.add(rel);
 }
 
 function createAccumulator(): TraceAccumulator {
@@ -588,11 +618,11 @@ function foldSessionEvents(
       const raw = str(p.path);
       if (!raw) continue;
       const rel = normalizeTracePath(raw, cwd);
-      if (rel) acc.filesSet.add(rel);
+      if (rel) touchFile(acc, rel);
       const moved = str(p.movedTo);
       if (moved) {
         const movedRel = normalizeTracePath(moved, cwd);
-        if (movedRel) acc.filesSet.add(movedRel);
+        if (movedRel) touchFile(acc, movedRel);
       }
       const id = str(p.toolUseId);
       if (id) fileChangeIds.add(id);
@@ -638,7 +668,7 @@ function foldSessionEvents(
       if (cmd) {
         for (const w of shellWrites(cmd)) {
           const target = normalizeTracePath(w.renamedTo ?? w.path, cwd);
-          if (target) acc.filesSet.add(target);
+          if (target) touchFile(acc, target);
         }
       }
       const call = classifyCall(e, cwd);
@@ -662,7 +692,7 @@ function foldSessionEvents(
         const rawPath = editPathOf(p.input);
         if (rawPath) {
           const rel = normalizeTracePath(rawPath, cwd);
-          if (rel) acc.filesSet.add(rel);
+          if (rel) touchFile(acc, rel);
         }
         if (!(id && fileChangeIds.has(id))) acc.editsSinceCheck++;
         markResolved(scope, call.actionKey);
@@ -780,10 +810,9 @@ export function buildHandoff(
   const acc = createAccumulator();
   foldSessionEvents(sorted, baseCwd, redact, acc);
 
-  const filesChanged = [...new Set([...acc.filesSet].map(redact))].sort().slice(0, maxFiles);
   const passingChecks = finalizePassingChecks(acc.passingByKey);
 
-  const progress: HandoffProgress = { filesChanged, passingChecks };
+  const progress: HandoffProgress = { ...capFiles(acc.filesSet, redact, maxFiles), passingChecks };
   const tailEdits = session.stats.verification !== undefined
     ? session.stats.verification.unverifiedTailEdits
     : acc.editsSinceCheck > 0 ? acc.editsSinceCheck : undefined;
@@ -1284,6 +1313,7 @@ export function formatWorkHandoffMarkdown(packet: Omit<WorkHandoffPacket, "markd
   lines.push("", "## Files Changed", "");
   if (packet.progress.filesChanged.length) {
     for (const f of packet.progress.filesChanged) lines.push(`- \`${f}\``);
+    pushFilesOmitted(lines, packet.progress);
   } else {
     lines.push("None recorded.");
   }
@@ -1387,9 +1417,8 @@ export function buildWorkHandoff(
   const timeline = buildWorkTimeline(item, ordered, sortedById, { maxSessions, shortId: opts.shortId, redact: redactor });
   const { goal, latestDirection } = extractWorkGoals(item, ordered, sortedById, redact);
 
-  const filesChanged = [...new Set([...acc.filesSet].map(redact))].sort().slice(0, maxFiles);
   const passingChecks = finalizePassingChecks(acc.passingByKey);
-  const progress: HandoffProgress = { filesChanged, passingChecks };
+  const progress: HandoffProgress = { ...capFiles(acc.filesSet, redact, maxFiles), passingChecks };
   const newest = ordered[ordered.length - 1];
   const tailEdits =
     acc.editsSinceCheck > 0

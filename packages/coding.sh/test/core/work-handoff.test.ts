@@ -307,5 +307,46 @@ describe("buildWorkHandoff and buildWorkTimeline", () => {
     assert.doesNotMatch(packet.markdown, /\*\*Latest direction:\*\*/);
     assert.doesNotMatch(packet.markdown, /## Formal Proofs/);
     assert.doesNotMatch(packet.markdown, /## Do Not Repeat/);
+    assert.ok(!("filesOmitted" in packet.progress));
+    assert.doesNotMatch(packet.markdown, /not listed/);
+  });
+
+  it("keeps the files the later session changed when the work item changed more than 40", () => {
+    // Day 1 changes README.md and 39 docs pages; day 2 changes 9 src/ files, which sort after them by name.
+    const docs = ["README.md", ...Array.from({ length: 39 }, (_, i) => `docs/page-${String(i + 1).padStart(2, "0")}.md`)];
+    const src = ["src/api/routes.ts", "src/api/server.ts", "src/auth/tokens.ts", "src/db/pool.ts", "src/db/query.ts", "src/util/log.ts", "src/util/time.ts", "src/auth/login.ts", "src/auth/session.ts"];
+    const d1 = makeSession("many-1", DAY1, [
+      ["session.start", {}],
+      ["user.message", { text: "Rework the docs." }],
+      ...docs.map((path): Step => ["file.change", { path, op: "modify" }]),
+      ["session.end", {}],
+    ]);
+    const d2 = makeSession(
+      "many-2",
+      DAY2,
+      [
+        ["session.start", {}],
+        ["user.message", { text: "Now the auth code." }],
+        ...src.map((path): Step => ["file.change", { path, op: "modify" }]),
+        ["session.end", {}],
+      ],
+      { parentSessionId: "many-1", parentType: "fork" },
+    );
+
+    const packet = buildWorkHandoff(
+      { id: workItemId("many-1"), sessionIds: ["many-1", "many-2"] },
+      [d2.session, d1.session],
+      new Map([
+        [d1.session.id, d1.events],
+        [d2.session.id, d2.events],
+      ]),
+    );
+
+    assert.equal(packet.progress.filesChanged.length, 40);
+    for (const f of src) assert.ok(packet.progress.filesChanged.includes(f), `${f} from the later session is listed`);
+    assert.ok(!packet.progress.filesChanged.includes("README.md"));
+    assert.equal(packet.progress.filesOmitted, 9);
+    assert.match(packet.markdown, /9 more changed files not listed \(49 in all\)\./);
+    assert.equal(formatWorkHandoffMarkdown(packet), packet.markdown);
   });
 });

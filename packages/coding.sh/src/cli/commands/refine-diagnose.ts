@@ -120,9 +120,18 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
       ...(c.flags.split === false || c.flags["no-split"] === true ? { split: false } : {}),
       ...(c.signal ? { signal: c.signal } : {}),
     });
+    // When --max-sessions left matching sessions out: how many, and the rerun that covers them all.
+    // The count is of the sessions selected, diagnosed or left over the token budget.
+    const cut = (): void => {
+      if (!r.matched) return;
+      out.note(`${r.plan.sessions.length} of ${plural(r.matched, "session")} (newest first, --max-sessions ${maxSessions})`);
+      out.next(`Diagnose all ${r.matched}`, rerunWith(c, fallback, "max-sessions", String(r.matched)));
+    };
     if (!provider) {
       if (out.json) {
-        out.data({ plan: true, file: signalsFile(dir), sessions: r.plan.sessions, estimatedInputTokens: r.plan.tokens, uncached: r.plan.uncached, calls: 0 });
+        const doc: Record<string, unknown> = { plan: true, file: signalsFile(dir), sessions: r.plan.sessions, estimatedInputTokens: r.plan.tokens, uncached: r.plan.uncached, calls: 0 };
+        if (r.matched) doc.matched = r.matched;
+        out.data(doc);
         return 0;
       }
       if (!r.plan.sessions.length) {
@@ -133,6 +142,7 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
       }
       out.table(["SESSION", "AGENT", "STARTED", "TOKENS"], r.plan.sessions.map((s) => [s.id, s.agent, day(s.startedAt), tokens(s.tokens)]));
       out.note(`Plan, $0: ${plural(r.plan.sessions.length, "session")}, about ${tokens(r.plan.tokens)} input tokens in ${plural(r.plan.uncached, "call")}, plus a call per new Signal`);
+      cut();
       // After --dry-run with a key set or a --provider given, the run is the same command without --dry-run.
       if (c.flags["dry-run"] === true && diagnoseProvider({ ...providerFlags, dryRun: false }, c.env)) out.next("Run it", cliCommand(c.env, noDry));
       else out.next("Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or use a logged-in CLI, to run it", rerunWith({ argv: noDry, env: c.env }, fallback, "provider", "claude-code"));
@@ -140,7 +150,7 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
     }
     const insufficient = r.results.filter((x) => x.status === "insufficient-evidence").length;
     if (out.json) {
-      out.data({
+      const doc: Record<string, unknown> = {
         file: signalsFile(dir),
         model: provider.model,
         analyzed: r.results.length,
@@ -151,7 +161,9 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
         changed: r.changed,
         hints: r.hints,
         signals: r.doc.signals,
-      });
+      };
+      if (r.matched) doc.matched = r.matched;
+      out.data(doc);
       return 0;
     }
     if (!r.doc.signals.length) out.note(`No Signal yet (${plural(r.results.length, "session")} diagnosed)`);
@@ -164,6 +176,7 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
       ...(insufficient ? [`${insufficient} with insufficient evidence`] : []),
     ];
     out.note(parts.join("; "));
+    cut();
     if (r.pending.length) out.next(`${plural(r.pending.length, "session")} left over the token budget; run again to continue`, cliCommand(c.env, typed));
     else if (r.doc.signals.length) out.next("See one Signal with its evidence", `coding.sh refine signals show ${[...r.doc.signals].sort((a, b) => b.severity.score - a.severity.score)[0]!.id}`);
     return 0;

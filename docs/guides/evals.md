@@ -4436,6 +4436,9 @@ $ coding.sh refine signals show 3fa1c2
   the model, so a rerun on unchanged sessions makes no call and leaves `signals.json` byte for byte
   the same. `--budget-tokens` stops starting new sessions past an estimated token count; the next
   run picks up the rest. Eval-run sessions are skipped unless `--include-runs`.
+- **Session cap.** `--max-sessions` (default 50) keeps the newest matching sessions, after any left
+  over the token budget. When it leaves some out, it says how many matched ("3 of 8 sessions"),
+  `--json` adds `matched`, and the next step raises the cap to cover them all.
 - **Named sessions.** `--session <id>` diagnoses exactly the sessions you name, by id, unique id
   prefix or `latest`, whatever the window, repo and agent. An id that matches no session is an
   error.
