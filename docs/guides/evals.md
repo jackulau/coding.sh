@@ -1436,6 +1436,10 @@ WHEN      TARGET          NAME         VALUE  SOURCE  BY
 just now  case:refund-03  helpfulness  4      human   alice
 ```
 
+When `--limit` (default 50) leaves scores out, `score list` says how many are stored
+(`50 of 120 scores`) and prints the rerun with `--limit 120` that shows them all; `--json` then
+has `total`, the count before the cut.
+
 `score add` prints the score id. By default there is one score per target, name, source and
 person, so scoring the same thing again replaces it, and the same value again changes nothing.
 `--id` names the score instead: the same `--id` again replaces that score whatever its target and
@@ -3227,8 +3231,11 @@ opened (listed is not enough). Exposure comes from each run's captured trace. Pe
 pass rate minus A's. An addition is KEEP when some task improved (G > 0), no task dropped by more
 than τ = 0.34 (D, one run in three), no task A solved on every run lost one, B won at least 2 runs
 net (k·N ≥ m, whole runs, so a one-run win doesn't count). When only the drop or
-the solved-task rule fails it is RECHECK with the command to re-run those tasks; a drop again kills
-it. Otherwise KILL with the failed gates. A removal is REJECT when it costs 2 runs net, drops a task
+the solved-task rule fails it is RECHECK with the command to re-run those tasks. That command keeps
+the run flags you gave (`--gateway`, `--trial-timeout`, `--retries`, `--stop-after-infra`,
+`--concurrency`, `--max-cost` or the cap `--budget` set, `--otel`, `--no-isolation`, the repair
+flags, `--repair-verdict` and `--item-gate`) and is quoted for your shell. A drop again kills it. Otherwise KILL with the failed
+gates. A removal is REJECT when it costs 2 runs net, drops a task
 by more than τ, or a task the item's arm solved every time loses a run; UNMEASURED ("keep") when the
 item never fired in the base runs, since a rare-situation rule looks like dead weight until its
 situation comes up. A removal that costs nothing is not yet ACCEPT: the gate also needs the agent to
