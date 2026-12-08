@@ -3609,6 +3609,32 @@ last commit that changed AGENTS.md or another instruction file, a rule or a skil
 before it (A, `git:<commit>^`), and says so. `--a git:<rev> --b git:<rev>` compares any two
 commits, with or without `--dry-run`.
 
+### On the turns you labelled
+
+The built-in behaviors guess where the agent goes wrong. Once you have labelled turns yourself,
+`--label` tests the edit on those turns instead. Label them with the judge, as below, or in a
+[queue of turns](#review-queues), then run the A/B:
+
+```sh
+coding.sh judge label outcome --where 'since:30d' --grain turn --categories done,partial,stuck --max-usd 1
+coding.sh exp ab --label outcome:stuck --dry-run
+coding.sh exp ab --label outcome:stuck
+```
+
+The dry run's first line counts them: `9 decision points from 7 sessions labelled outcome:stuck`.
+
+`--label <name>[@<source>]:<category>` reads the label as `--where` reads
+`score.<name>[@<source>]:<category>`: with no `@human` or `@judge`, a label from either counts. As
+`judge agreement` does, it reads each turn's newest label per source, and per person for people's
+labels. Each labelled turn becomes one case, cut before the turn's first tool call or reply, however
+old the session is: `--since`, `--repo` and `--agent` narrow the sessions only when you pass them.
+The rubric names the label and the category, and quotes the person's comment when there is one,
+with secrets redacted. The cases count toward `--limit` (40), with no cap per session. `--json`
+adds `label`: the clause and the number of labelled turns and sessions.
+
+A label that is only on whole sessions gives no case: `exp ab` exits 2 and prints the command that
+labels those sessions' turns. `--label` does not go with `--anchor` or `--behavior`.
+
 ### Replaying on a subscription
 
 `--provider claude-code` runs each next turn and each verdict through `claude -p`, and
