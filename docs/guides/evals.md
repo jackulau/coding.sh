@@ -1617,6 +1617,13 @@ coding.sh review status flagged     # flagged: 1 done, 1 skipped, 18 pending of 
 coding.sh review list
 ```
 
+`review next` also shows the notes you wrote on the item before, newest first: your text scores
+and score comments on its session, or on a turn's prompt event. It shows three, redacted, and says
+how many more there are. Your scores are the human ones with your name in `by`
+([`[user]`](../reference/config.md#user)). Scores under the queue's own configs, a judge's and other
+people's are left out. In `--json`, the next item that `review next`, `done` and `skip` print has
+them in `notes` and the count in `moreNotes`; both are absent when there are none.
+
 `--stratify <label>` with `--sample` splits the sample across the categories of a `judge label`
 label, the same number from each where a category has enough sessions. It is how you
 [check a label against your own](#checking-a-label-against-your-own).
@@ -1803,7 +1810,8 @@ of the new categories. The steps put a review queue of them before `judge label`
 `review create <name>-notes --where '<QUERY> has:score.<SCORE>@human' --config <name>`, then
 `review next <name>-notes`. The queue holds the matched items with a person's score named
 `<SCORE>`. When that name is taken, the next free one is used (`<name>-notes-2`). With more than
-100 of them, the queue takes a sample of 100. After `judge label`, `judge agreement <name>`
+100 of them, the queue takes a sample of 100. `review next` shows the notes you wrote on each item,
+so you label it with them in view. After `judge label`, `judge agreement <name>`
 compares the model's labels with the ones people gave in the queue.
 
 With no score config named `<name>`, a `score config` step that makes it comes first, since the
@@ -2322,13 +2330,16 @@ When the judge is trusted, the steps use its labels, in the comparison's `--wher
    every judged turn.
 3. Make a dataset of up to 50 of them: `dataset add <name>-<category> --sample 50 --dry-run`, with
    `--grain turn` on turns. Without `--dry-run` it adds them.
-4. Label the items the judge has not labelled, with the run's categories:
+4. For turn labels with categories, test an edit to AGENTS.md, a rule or a skill on those turns:
+   `exp ab --label <name>@judge:<category> --dry-run`. It takes no `--where`: it reads every turn
+   the judge put in that category, in any repo. Yes/no labels get no such step.
+5. Label the items the judge has not labelled, with the run's categories:
    `judge label <name> --where '-has:score.<name>@judge' --dry-run`. The step is left out when the
    judge labelled every item.
-5. While the CI's lower bound is below the threshold, label more by hand: `review create`,
+6. While the CI's lower bound is below the threshold, label more by hand: `review create`,
    `review next` and `judge agreement`, in the same scope.
 
-For step 4, pass the flags of the run you checked too (its categories file, `--prompt`, `--model`):
+For step 5, pass the flags of the run you checked too (its categories file, `--prompt`, `--model`):
 other settings make a new judge version, which the comparison did not check. For yes/no labels from
 `judge extract`, the step names the flags to pass and prints no command.
 
@@ -3770,6 +3781,10 @@ coding.sh exp ab --label outcome:stuck
 ```
 
 The dry run's first line counts them: `9 decision points from 7 sessions labelled outcome:stuck`.
+
+`--label <name>@judge:<category>` takes only the turns the judge labelled. When
+[`judge agreement`](#checking-a-label-against-your-own) finds the judge's turn labels trusted, it
+prints this command for the largest category.
 
 `--label <name>[@<source>]:<category>` reads the label as `--where` reads
 `score.<name>[@<source>]:<category>`: with no `@human` or `@judge`, a label from either counts. As

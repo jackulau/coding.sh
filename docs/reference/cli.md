@@ -2912,7 +2912,7 @@ coding.sh review <action>
 | [`create`](#codingsh-review-create) | Make a queue of the sessions a query matches, or of their turns |
 | [`list`](#codingsh-review-list) | List the queues with their done, skipped and total counts |
 | [`status`](#codingsh-review-status) | A queue's counts: done, skipped and total |
-| [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags (a turn's number and prompt too), and the command that scores it |
+| [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags (a turn's number and prompt too), your earlier notes on it, and the command that scores it |
 | [`done`](#codingsh-review-done) | Score an item with the queue's config(s) and mark it done (doing it again replaces the score) |
 | [`skip`](#codingsh-review-skip) | Skip an item; it is counted as skipped and never comes up again |
 
@@ -2986,7 +2986,7 @@ coding.sh review status codex-flagged --json
 
 ### `coding.sh review next`
 
-The next pending item: its session, title, agent and flags (a turn's number and prompt too), and the command that scores it.
+The next pending item: its session, title, agent and flags (a turn's number and prompt too), your earlier notes on it, and the command that scores it.
 
 ```text
 coding.sh review next <QUEUE>

@@ -1889,7 +1889,7 @@ export const COMMANDS: CommandSpec[] = [
       },
       {
         name: "next",
-        summary: "The next pending item: its session, title, agent and flags (a turn's number and prompt too), and the command that scores it",
+        summary: "The next pending item: its session, title, agent and flags (a turn's number and prompt too), your earlier notes on it, and the command that scores it",
         args: [{ name: "queue", desc: "The queue's name (review list)", required: true }],
         examples: ["coding.sh review next codex-flagged"],
       },
