@@ -62,8 +62,8 @@ verifier:
  1.   6  a921c754-42cd-4265-98f7-26b9fec9eddb  Fix passAllK in packages/coding.sh/src/stats/seqk.ts: packa…
          +2 premature-completion, +1 tests still failing, +2 verifier guessable, +1 last 7 days  · verifier: node --no-warnings --test packages/coding.sh/test/stats/seqk.test.ts
 
-  Turn the best ones into a suite:
-    coding.sh eval init --sessions
+  Turn this session into a suite:
+    coding.sh eval init --session a921c754-42cd-4265-98f7-26b9fec9eddb
 ```
 
 ### 2. Write the suite

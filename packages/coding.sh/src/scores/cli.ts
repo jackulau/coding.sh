@@ -7,7 +7,7 @@
 //   coding.sh score recode task-type --map question=feature --dry-run
 import { parseSince, positiveInt, UsageError } from "../cli/args.ts";
 import { autoIngest, list, num, readIngest, resolveSession, str, withContext } from "../cli/common.ts";
-import { cliCommand } from "../cli/next-steps.ts";
+import { cliCommand, rerunWith } from "../cli/next-steps.ts";
 import { ago, CliError, plural } from "../cli/output.ts";
 import type { CommandContext } from "../cli/types.ts";
 import type { Context } from "../core/context.ts";
@@ -132,7 +132,9 @@ async function add(c: CommandContext, ctx: Context): Promise<number> {
 }
 
 async function listCmd(c: CommandContext, ctx: Context): Promise<number> {
-  const f: ScoreFilter = { limit: positiveInt(c.flags.limit, "limit") ?? 50 };
+  const limit = positiveInt(c.flags.limit, "limit") ?? 50;
+  // One more than --limit says whether the list is cut; only then are the rest counted.
+  const f: ScoreFilter = { limit: limit + 1 };
   const rawTarget = str(c.flags.target);
   if (rawTarget !== undefined) Object.assign(f, await resolveTarget(ctx, rawTarget));
   const name = str(c.flags.name);
@@ -143,9 +145,15 @@ async function listCmd(c: CommandContext, ctx: Context): Promise<number> {
   if (session !== undefined) f.sessionId = (await resolveSession(ctx, session)).id;
   const since = str(c.flags.since);
   if (since !== undefined) f.since = parseSince(since);
-  const items = await listScores(ctx.index, f).catch((e) => Promise.reject(cliError(e)));
+  const found = await listScores(ctx.index, f).catch((e) => Promise.reject(cliError(e)));
+  const cut = found.length > limit;
+  const items = found.slice(0, limit);
+  // An undefined limit lists every score that matches the filters.
+  const total = cut ? (await listScores(ctx.index, { ...f, limit: undefined })).length : items.length;
   if (c.out.json) {
-    c.out.data({ items });
+    const doc: Record<string, unknown> = { items };
+    if (cut) doc.total = total;
+    c.out.data(doc);
     return 0;
   }
   if (!items.length) {
@@ -159,7 +167,8 @@ async function listCmd(c: CommandContext, ctx: Context): Promise<number> {
     ["WHEN", "TARGET", "NAME", "VALUE", "SOURCE", "BY"],
     items.map((s) => [ago(s.ts), `${s.target}:${s.targetId}`, s.name, shown(s), s.source, s.by]),
   );
-  c.out.note(plural(items.length, "score"));
+  c.out.note(cut ? `${items.length} of ${plural(total, "score")}` : plural(items.length, "score"));
+  if (cut) c.out.next(`See all ${total}`, rerunWith(c, ["score", "list"], "limit", String(total), { short: "n" }));
   return 0;
 }
 
