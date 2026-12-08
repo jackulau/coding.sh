@@ -11,10 +11,11 @@
 // the review commands. With --where the queue picks only in it and the comparison keeps it; the
 // config takes every category the judge used in the store. judge label prints the same steps
 // after a run. When the judge is trusted, it prints how to use the labels in the comparison's
-// scope: count each category, read the largest, make it a dataset, for turn labels in categories
-// A/B a harness edit on its turns (exp ab --label), label the rest, and while the kappa CI is
-// wide, check more by hand. When it is not trusted, it prints how to read the items behind the top
-// confusion in the same scope: the sessions by query, or each example turn with show --turn.
+// scope: count each category, read the largest (at turn grain, a few of its turns with show
+// --turn), make it a dataset, for turn labels in categories A/B a harness edit on its turns
+// (exp ab --label), label the rest, and while the kappa CI is wide, check more by hand. When it is
+// not trusted, it prints how to read the items behind the top confusion in the same scope: the
+// sessions by query, or each example turn with show --turn.
 // The judge_agreement MCP tool (src/judge/mcp.ts) returns what --json prints, through
 // agreementResult and agreementJson.
 //
@@ -29,7 +30,7 @@
 // own in place of kappa: how far the judge's numbers are from people's, against --tolerance
 // (judge-agreement-number.ts).
 import type { Context } from "../../core/context.ts";
-import { shortener, wholeRef } from "../../core/session-ref.ts";
+import { printedRefs, shortener, wholeRef } from "../../core/session-ref.ts";
 import type { IndexStore, Score, ScoreConfig, ScoreSource, SessionFilter } from "../../core/types.ts";
 import { agreement, readLabels, weakCategories, weakCategoryText, type AgreementBy, type AgreementOptions, type AgreementReport, type ConfusionPair, type Grain, type ReadLabelsOptions } from "../../judge/agreement.ts";
 import { ABSTAINED } from "../../judge/label.ts";
@@ -206,6 +207,11 @@ export async function agreementResult(ctx: Context, env: NodeJS.ProcessEnv, req:
   const about: StepContext = { scope, where, config };
   if ((report.verdict === "too-few" || report.verdict === "undefined") && open === undefined) about.left = await leftToLabel(ctx, env, name, grain, scope, now);
   else if (report.verdict === "trusted") about.left = await leftToLabel(ctx, env, name, grain, scope, now, { check: wideCI(report) && open === undefined });
+  const top = largest(report);
+  if (report.verdict === "trusted" && grain === "turn" && top !== undefined) {
+    const turns = await largestTurns(ctx, env, name, topClause(name, top, plan.boolean === true), scope, now);
+    if (turns) about.largest = turns;
+  }
   const next = nextSteps(env, report, plan, about);
   // Labels from more than one run: the report on each version shows which one drifted.
   if (report.versions && !req.by) {
@@ -315,7 +321,19 @@ interface StepContext {
   config: ScoreConfig | undefined;
   /** With too few pairs and no open review queue, or a trusted judge: what is left to label (leftToLabel). */
   left?: Left;
+  /** A trusted judge at turn grain: a few turns of the largest category in scope, and how many it has there (largestTurns). */
+  largest?: LargestTurns;
 }
+
+/** A few turns the judge put in one category, as show --turn opens them, and how many turns it put there. */
+interface LargestTurns {
+  /** Each turn's session, as a list prints it whole (printedRefs), and its number. Sorted by session, then turn. */
+  turns: { session: string; turn: number }[];
+  of: number;
+}
+
+/** How many turns of the largest category the trusted read step opens. */
+const READ_TURNS = 3;
 
 /** What is left to label, counted as the printed steps find it. */
 interface Left {
@@ -366,9 +384,10 @@ function nextSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, 
  * What to do with a trusted judge, in the comparison's scope: count the items in each category,
  * read the largest, make a dataset of it, at turn grain with categories test a harness edit on its
  * turns (abStep), label the rest of the scope with the judge, and while
- * the kappa CI's lower bound is below the threshold, check more by hand. At turn grain the count and
- * the read are SQL on the turns view (a turn's labels are on its prompt event); sql takes no
- * --where, so they read every judged turn, and the dataset step keeps to the scope.
+ * the kappa CI's lower bound is below the threshold, check more by hand. At turn grain the read
+ * opens a few turns of the largest category in scope with show --turn (largestTurns). The count,
+ * and the read when the turns can't be found, as off the SQLite index, are SQL on the turns view
+ * (a turn's labels are on its prompt event); sql takes no --where, so they read every judged turn.
  */
 function trustedSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, about: StepContext): NextStep[] {
   const steps: NextStep[] = [];
@@ -386,12 +405,13 @@ function trustedSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPla
   }
   const top = largest(r);
   if (top !== undefined) {
-    const label = boolean ? `${printScoreRef({ name: r.name, source: "judge" })}:${top}` : scoreClauseText(r.name, top, "judge");
-    const where = inScope(label, about.scope);
+    const where = inScope(topClause(r.name, top, boolean), about.scope);
     steps.push(
-      turn
-        ? { label: `Read the turns the judge called ${top}, the largest category${every}:`, commands: [cliCommand(env, ["sql", labelledTurnsSql(r.name, top, boolean)])] }
-        : { label: `Read the sessions the judge called ${top}, the largest category:`, commands: [cliCommand(env, ["sessions", "--where", where])] },
+      !turn
+        ? { label: `Read the sessions the judge called ${top}, the largest category:`, commands: [cliCommand(env, ["sessions", "--where", where])] }
+        : about.largest
+          ? readTurnsStep(env, top, about.largest, about.where)
+          : { label: `Read the turns the judge called ${top}, the largest category${every}:`, commands: [cliCommand(env, ["sql", labelledTurnsSql(r.name, top, boolean)])] },
     );
     const args = ["dataset", "add", `${r.name}-${top}`, "--where", where];
     if (turn) args.push("--grain", "turn");
@@ -403,6 +423,40 @@ function trustedSteps(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPla
   if (rest) steps.push(rest);
   if (wideCI(r)) steps.push(tightenStep(env, r, plan, about));
   return steps;
+}
+
+/** The judge's label `top` as a --where clause: score.<name>@judge:<top>, for a yes/no label true or false. */
+const topClause = (name: string, top: string, boolean: boolean) => (boolean ? `${printScoreRef({ name, source: "judge" })}:${top}` : scoreClauseText(name, top, "judge"));
+
+/** Open each of a few turns the judge called `top` with show --turn: they are in scope, so the label names it. */
+function readTurnsStep(env: NodeJS.ProcessEnv, top: string, read: LargestTurns, where: string | undefined): NextStep {
+  const which = read.turns.length < read.of ? `${read.turns.length} of the ${read.of} turns` : read.of === 1 ? "the turn" : `the ${read.of} turns`;
+  return {
+    label: `Read ${which} the judge called ${top}, the largest category${scopeText(where)}:`,
+    commands: read.turns.map((t) => cliCommand(env, ["show", t.session, "--turn", String(t.turn)])),
+  };
+}
+
+/**
+ * A few turns in scope with the judge label `clause` (READ_TURNS, a seeded sample), found with judge
+ * label's own item search (findItems), and how many it found. Undefined when it finds none or
+ * can't read them, as off the SQLite index: the read step is then SQL over every judged turn.
+ */
+async function largestTurns(ctx: Context, env: NodeJS.ProcessEnv, name: string, clause: string, scope: Query | undefined, now: number): Promise<LargestTurns | undefined> {
+  // judge-label.ts imports this file, so it loads here, and only when needed.
+  const { findItems } = await import("./judge-label.ts");
+  let found: Awaited<ReturnType<typeof findItems>>;
+  try {
+    found = await findItems({ action: "label", env }, ctx, { name, grain: "turn", where: inScope(clause, scope), seed: 0, dryRun: true }, () => now, READ_TURNS);
+  } catch (e) {
+    if (e instanceof CliError) return undefined;
+    throw e;
+  }
+  const picked = found.refs.flatMap((x) => (x.turn !== undefined ? [{ id: x.session.id, turn: x.turn }] : []));
+  if (!picked.length) return undefined;
+  picked.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : a.turn - b.turn));
+  const refs = await printedRefs(ctx.index, { whole: picked.map((x) => x.id) });
+  return { turns: picked.map((x) => ({ session: refs.whole(x.id), turn: x.turn })), of: found.matched };
 }
 
 /**

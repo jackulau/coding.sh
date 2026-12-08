@@ -85,6 +85,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `judge discover` names each category's examples by a short ref that opens the session, and prints the command that reads one: `coding.sh show <ref>`, with `--turn N` for a turn. `--json` adds `command` to each example. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#finding-categories-with-a-model))
 - **Evals.** `judge label --agreement-sample` names each item the two models disagree on by its session's short ref, and its turn number at `--grain turn`, and prints the `show` command that opens the first one. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#sending-unsure-labels-to-a-stronger-model))
 - **Evals.** When the judge is not trusted, the step `judge agreement` prints to read the items the judge and a person disagreed on stays in the `--where` scope, and at `--grain turn` it opens each example turn with `show --turn` instead of printing a SQL query. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
+- **Evals.** When the judge is trusted at `--grain turn`, the step `judge agreement` prints to read the largest category opens three of its turns with `show --turn`, within `--where`, instead of printing a SQL query over every judged turn. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 
 ### Fixed
 
@@ -136,6 +137,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `judge agreement --where` with too few compared labels prints check steps that run as printed: the queue picks only items in scope, the comparison keeps `--where`, and the score config lists every category the judge used. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#checking-a-label-against-your-own))
 - **Scores.** When `score config` drops categories that turn labels use, the review step it prints adds `--grain turn`, so the queue holds those turns and relabelling them replaces the old labels. Before, it queued whole sessions and the turn labels stayed in the dropped categories. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#changing-a-score-config))
 - **Experiments.** When `exp ab`'s estimate is over `--max-cost`, the command it prints is yours with a smaller `--limit`: it keeps `--label`, `--max-cost` and your other flags, so the rerun tests the same turns under the same cap. Before, it printed `exp ab --limit N` alone. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/troubleshooting.md#errors-exit-1))
+- **Scores.** With no score config, the `judge label` step that `score recode` prints names the categories left after the recode, in place of a placeholder, so it runs as printed. When fewer than two or more than 99 are left, a note says why and no step is printed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#merging-categories-with-recode))
 
 ## [0.1.8] - 2026-11-28
 

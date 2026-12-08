@@ -1525,6 +1525,10 @@ refuses as a category. The config must still allow it, so a config without it ge
 step that adds it first. When that would take the config past 100 categories, or fewer than two
 categories are left, a note says why and prints no step.
 
+With no score config, the step names the categories left after the recode: the score's values from
+every source, each old category read as its new one, `abstained` left out. When that leaves fewer
+than two, or more than the 99 `judge label` takes, a note says why and prints no step.
+
 ### Monitors
 
 A monitor scores each new session once, after `coding.sh ingest`, in the viewer and in `coding.sh
@@ -2359,10 +2363,10 @@ says why. To pass definitions, put `--categories-file <file>` in place of `--cat
 When the judge is trusted, the steps use its labels, in the comparison's `--where`:
 
 1. Count the items in each category: `sessions --facets score.<name>@judge`. On turns it is a `sql`
-   query.
+   query over every judged turn, since `sql` takes no `--where`.
 2. Read the largest category, by the estimates: `sessions --where 'score.<name>@judge:<category>'`.
-   On turns it is a `sql` query too. `sql` takes no `--where`, so on turns these two steps read
-   every judged turn.
+   On turns it opens three of its turns in the scope with `show <session> --turn N`. Off the SQLite
+   store it is a `sql` query over every judged turn.
 3. Make a dataset of up to 50 of them: `dataset add <name>-<category> --sample 50 --dry-run`, with
    `--grain turn` on turns. Without `--dry-run` it adds them.
 4. For turn labels with categories, test an edit to AGENTS.md, a rule or a skill on those turns:
