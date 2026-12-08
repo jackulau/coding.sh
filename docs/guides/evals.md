@@ -1690,7 +1690,10 @@ left are someone else's.
 `judge label` needs its categories up front. `judge discover` proposes them from a sample of what a
 [query](../reference/query.md) matches, the way error analysis does by hand. A model writes a short
 note on each sampled session, then one more call groups the notes into categories. Each category
-has a one-line definition, a count and up to three example sessions that `coding.sh show` opens.
+has a one-line definition, a count and up to three example sessions. Each example is named by the
+shortest reference that opens it. After the categories, the output prints the `coding.sh show`
+command that reads an example of the first category that has one. Read it to check that the
+category means what its definition says before you label with it.
 
 ```sh
 coding.sh judge discover failure --where 'is:flagged' --dry-run
@@ -1706,14 +1709,17 @@ A real model's notes say what went wrong.
 ```text
 4 categories from 5 notes on failure: 6 model calls, 0 cached, $0.0000 of $1.00
   mock-1  2  The items whose mock note reads: ended; some tool calls; no tool errors; flags api-stall
-             e.g. a02db658-05c8-4147-9d3b-1bceaf81e223, f3205161-efab-4b61-bb5e-4f1195467e35
+             e.g. a02db658, f3205161
   mock-2  1  The items whose mock note reads: ended; some tool calls; some tool errors; flags unapproved-action
-             e.g. 0e2d914e-f383-4ebe-9296-48220ed3ed73
+             e.g. 0e2d914e
   mock-3  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags llm-error, refusal
-             e.g. 61d9dae2-ad59-4cd4-9234-6ddfc6d1f1a7
+             e.g. 61d9dae2
   mock-4  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags no-verification, compaction
-             e.g. cd0185b0-305a-4df2-92fa-6fc6caffdb55
+             e.g. cd0185b0
   other   0  Fits none of the other categories.
+
+Read an example of mock-1:
+  coding.sh show a02db658
 
 Label all 5 sessions the query matches with these categories, estimated $0.0000 (add --dry-run to check the cost first):
   coding.sh judge label failure --where is:flagged --categories mock-1,mock-2,mock-3,mock-4,other --provider mock --max-usd 0.01
@@ -1762,8 +1768,9 @@ goes into the one grouping call. It picks items the way `judge label` does, so t
 notes the same items.
 
 `--grain turn` notes turns instead, and checks a `score.<name>` term of `--where` against each
-turn's own labels. A turn's example is its session id and turn number; with `--json` it also has
-the turn's prompt event id as `targetId`.
+turn's own labels. A turn's example is its session's short reference and turn number, and the
+command that reads it is `coding.sh show <ref> --turn N`; with `--json` it also has the turn's
+prompt event id as `targetId`.
 
 The note model reads what `judge label` sends, through the same
 [redact patterns](privacy.md#redaction), and writes one note of at most 300 characters. `--prompt`
@@ -1776,8 +1783,10 @@ a human text score named `<SCORE>`, or the comment on a human score with that na
 query matches count. With `--grain turn`, a turn's note is a score on its opening prompt event. Each
 note is redacted and cut to 300 characters, and the grouping is the one model call. `--sample N`
 groups a seeded N of the notes; the default is all of them, at most 200. A category's examples are
-the noted sessions or turns. When the matched items have no notes, the command exits 1 and prints
-the commands that write them: `review create` and `review done`, with `--grain turn` for turns.
+the noted sessions or turns, named by a short reference, and the output prints the `show` command
+that reads one, with `--turn N` for a turn. When the matched items have no notes, the command
+exits 1 and prints the commands that write them: `review create` and `review done`, with
+`--grain turn` for turns.
 
 The grouping call makes at most `--max-categories` categories (default 8, at most 8). Names become
 lowercase words joined by dashes, and two categories with the same name merge. When the model makes
@@ -1792,10 +1801,10 @@ items it left out and exits 1. Notes and the grouping go in the judge cache, so 
 sample costs nothing. The mock provider is not cached.
 
 `judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
-lasts. `--json` prints the categories with their definitions, counts and examples, each note with
-its category, the commands to run as `next`, and the label run's estimate as `labelEstimatedUsd`.
-With a score config of other categories, `choices` splits `next` into `keep` and `adopt`, each
-present when its way fits.
+lasts. `--json` prints the categories with their definitions, counts and examples, each example
+with its `command`, each note with its category, the commands to run as `next`, and the label
+run's estimate as `labelEstimatedUsd`. With a score config of other categories, `choices` splits
+`next` into `keep` and `adopt`, each present when its way fits.
 
 `judge label --categories-file` reads that output from a file and gives the label model each
 category's definition. A file of your own works too: a JSON list of names, or of
