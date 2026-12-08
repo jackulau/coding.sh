@@ -12,6 +12,7 @@ import {
   DEFAULT_MAX_WORK_DEAD_ENDS,
   DEFAULT_MAX_WORK_SESSIONS,
   handoffRedactor,
+  type HandoffProgress,
 } from "../../core/handoff.ts";
 import { indexAge } from "../../core/ingest-health.ts";
 import { readOverlay } from "../../core/work-overlay.ts";
@@ -23,6 +24,11 @@ import { findWorkItem } from "./work.ts";
 
 /** Default window for `handoff --work <id>` so multi-day work items are found cleanly. */
 export const WORK_HANDOFF_SINCE = "30d";
+
+/** Every changed file the brief counts: the ones it lists and the ones it leaves out past its cap. */
+function filesTotal(progress: HandoffProgress): number {
+  return progress.filesChanged.length + (progress.filesOmitted ?? 0);
+}
 
 export async function run(c: CommandContext): Promise<number> {
   const { out } = c;
@@ -85,7 +91,7 @@ export async function run(c: CommandContext): Promise<number> {
       });
       const doc: Record<string, unknown> = { ...packet };
       Object.assign(doc, pendingField(backlog));
-      const summaryNote = `${plural(packet.totalSessions, "session")}, ${plural(packet.spanDays, "day")}, ${plural(packet.progress.filesChanged.length, "file")}, ${plural(packet.deadEnds.length, "dead end")}`;
+      const summaryNote = `${plural(packet.totalSessions, "session")}, ${plural(packet.spanDays, "day")}, ${plural(filesTotal(packet.progress), "file")}, ${plural(packet.deadEnds.length, "dead end")}`;
 
       if (outFile) {
         const outPath = resolve(c.cwd, outFile);
@@ -137,7 +143,7 @@ export async function run(c: CommandContext): Promise<number> {
       writeFileSync(outPath, `${packet.markdown}\n`, "utf8");
       out.print(outPath);
       out.note(
-        `Wrote handoff brief for ${packet.sessionId} (${plural(packet.progress.filesChanged.length, "file")}, ${plural(packet.deadEnds.length, "dead end")})`,
+        `Wrote handoff brief for ${packet.sessionId} (${plural(filesTotal(packet.progress), "file")}, ${plural(packet.deadEnds.length, "dead end")})`,
       );
       return 0;
     }
@@ -149,7 +155,7 @@ export async function run(c: CommandContext): Promise<number> {
 
     out.print(packet.markdown);
     out.note(
-      `Handoff brief for ${packet.sessionId} (${plural(packet.progress.filesChanged.length, "file")}, ${plural(packet.deadEnds.length, "dead end")})`,
+      `Handoff brief for ${packet.sessionId} (${plural(filesTotal(packet.progress), "file")}, ${plural(packet.deadEnds.length, "dead end")})`,
     );
     return 0;
   }, { create: false });

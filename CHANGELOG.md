@@ -158,6 +158,7 @@ grouped by area, with links to the docs for the details.
 - **Search.** `coding.sh search` says when `--limit` (20) cut the matches ("Showing the first 20 matches; more match") and prints the rerun that shows more. `--json` has `"more": true`. Before, a cut list looked complete. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/explore.md#search-every-session))
 - **Evals.** The `eval run` report counts the trials you ran. When rate limits leave a task one graded trial of 3, the header no longer says `1 trial each`, the report no longer asks for `--trials 3`, and a note names the task that kept pass@k and pass^k out. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/eval-methods.md#pass-rates))
 - **Experiments.** When `refine test`, `refine run`, `refine recheck` or `refine distill` stops for approval, the command it prints is yours with `--yes` added, so `--max-cost`, `--objective`, `--rounds` and `--distiller` still apply. Before, it printed `--suite` or `--experiment` alone, and the approved run could spend past your cap. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#climbing-on-an-eval-suite))
+- **Sessions.** `handoff` and `handoff --work` say how many changed files the brief leaves out past its 40-file cap (`progress.filesOmitted` in `--json`), and keep the most recently changed files instead of the first 40 by name. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#resetting-context-with-a-handoff-brief))
 
 ## [0.1.8] - 2026-11-28
 
