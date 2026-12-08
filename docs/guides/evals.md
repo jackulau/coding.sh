@@ -1913,8 +1913,10 @@ the longest reply seen. A model with no price uses $3 per million input tokens a
 output tokens.
 
 The run stops before a call whose estimate would pass the cap. It reports how many items were left
-unlabelled and exits 1. Labels already made stay stored and cached, so a rerun with a higher cap
-picks up the rest.
+unlabelled and exits 1. It prints the command that labels the rest: yours, with `--max-usd` raised
+by the estimated cost of what is left (items not labelled, and agreement checks skipped), rounded
+up to a cent. Labels already made are cached and cost nothing on the rerun. `--json` has the same
+under `rest` (`items`, `estimatedUsd`, `maxUsd`, `command`).
 
 `--dry-run` prints the item count, how many are cached and the estimated cost, and calls no model.
 With no API key set, it prices the provider you name, or else Anthropic's default model.
