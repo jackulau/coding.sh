@@ -123,8 +123,8 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.equal(await labelByHand(sb, "kind-check"), 12);
 
     // Weighted by 18/4, 8/4 and 4/4: po = 26/30, pe = (18*18 + 8*12 + 4*0)/900 = 420/900,
-    // kappa = (26/30 - 420/900) / (1 - 420/900) = 0.75. Every resample within a category is the
-    // same 4 pairs, so the CI has no width.
+    // kappa = (26/30 - 420/900) / (1 - 420/900) = 0.75. Each category's 4 checks agree all the way
+    // or not at all, and 4 checks leave its agreement uncertain, so the CI has width.
     const few = await agreement(sb, ["kind"]);
     assert.equal(few.error, undefined, String(few.error));
     assert.equal(few.code, 1);
@@ -137,7 +137,7 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.equal(r.people, 1);
     assert.ok(Math.abs(r.agreement - 26 / 30) < 1e-12, String(r.agreement));
     assert.ok(Math.abs(r.kappa - 0.75) < 1e-12, String(r.kappa));
-    assert.ok(Math.abs(r.kappaCI.lo - 0.75) < 1e-9 && Math.abs(r.kappaCI.hi - 0.75) < 1e-9, JSON.stringify(r.kappaCI));
+    assert.ok(r.kappaCI.lo < 0.6 && r.kappaCI.hi > 0.75, JSON.stringify(r.kappaCI));
     assert.equal(r.kappaCI.level, 0.95);
     assert.equal(r.weighted, true);
     const cat = Object.fromEntries(r.categories.map((x: { category: string }) => [x.category, x]));
@@ -162,7 +162,8 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     const ok = await agreement(sb, ["kind"], { "min-n": 10 });
     assert.equal(ok.code, 0);
     assert.equal(ok.json.verdict, "trusted");
-    assert.deepEqual(ok.json.reasons, []);
+    // 4 question checks are too few to call the category, so kappa decides; the CI says to label more.
+    assert.deepEqual(ok.json.reasons, [`the κ CI's lower bound ${ok.json.kappaCI.lo.toFixed(2)} is below 0.6: label more sessions to tighten it`]);
     assert.equal(ok.json.next, undefined);
     assert.equal(ok.json.confused, undefined);
 
@@ -171,11 +172,14 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     assert.equal(text.code, 0);
     assert.match(text.stdout, /^Agreement on kind, by session: 12 compared of 30 judged, 1 person$/m);
     assert.match(text.stdout, /^ {2}agreement {2}87%$/m);
-    assert.match(text.stdout, /^ {2}kappa {6}0\.75 \(95% CI 0\.75 to 0\.75\)$/m);
+    const printed = /^ {2}kappa {6}0\.75 \(95% CI (\d\.\d\d) to (\d\.\d\d)\)$/m.exec(text.stdout);
+    assert.ok(printed, text.stdout);
+    assert.notEqual(printed[1], printed[2], "the interval is not one value");
+    assert.deepEqual([printed[1], printed[2]], [ok.json.kappaCI.lo.toFixed(2), ok.json.kappaCI.hi.toFixed(2)]);
     assert.match(text.stdout, /^CATEGORY\s+JUDGED\s+JUDGE\s+PERSON\s+PRECISION\s+RECALL\nbug\s+18\s+4\s+4\s+100%\s+100%\nfeature\s+8\s+4\s+8\s+100%\s+67%\nquestion\s+4\s+4\s+0\s+0%\s+-\n/m);
     assert.match(text.stdout, /^ {2}Weighted: each item counts JUDGED \/ JUDGE times, so the numbers stand for every item the judge labelled\.$/m);
     assert.match(text.stdout, /^ {2}question -> feature +4 {2}e\.g\. session q0[1-4]/m);
-    assert.match(text.stdout, /Trusted: kappa 0\.75 is at or above 0\.6, on 12 sessions \(at least 10\)/);
+    assert.match(text.stdout, /Trusted: kappa 0\.75 is at or above 0\.6, on 12 sessions \(at least 10\)\n {2}the κ CI's lower bound \d\.\d\d is below 0\.6: label more sessions to tighten it\n/);
 
     // A stricter threshold: not trusted, the confused pair named, and the step to read those sessions.
     const strict = await agreement(sb, ["kind"], { threshold: 0.8, "min-n": 10 }, false);
@@ -388,6 +392,36 @@ describe("judge agreement: from the judge's labels to a verdict", () => {
     const bad = await agreement(sb, ["kind"], { by: "day" });
     assert.equal(bad.error?.reason, "invalid_argument");
     assert.match(bad.error.message, /--by must be version or month, got "day"/);
+  });
+
+  test("kappa clears the threshold, but a person contradicts most of one judge category: not trusted, and the report says which", async () => {
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await judge(sb);
+    // A person labels all 30: 5 of the judge's 8 feature sessions are a bug to them, the rest match.
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    try {
+      for (const s of sessions) {
+        const value = s.id.startsWith("b") || /^f0[1-5]$/.test(s.id) ? "bug" : s.id.startsWith("f") ? "feature" : "question";
+        await addScore(index, { target: "session", targetId: s.id, name: "kind", dataType: "categorical", value }, { by: "ana", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+
+    // po = 25/30, pe = (18*23 + 8*3 + 4*4)/900 = 454/900, kappa = 296/446 = 0.66.
+    const r = await agreement(sb, ["kind"]);
+    assert.equal(r.code, 1);
+    assert.ok(Math.abs(r.json.kappa - 296 / 446) < 1e-12, String(r.json.kappa));
+    assert.equal(r.json.verdict, "not-trusted");
+    assert.deepEqual(r.json.reasons, ["the judge's feature labels match a person in 3 of 8 checks"]);
+    assert.deepEqual(r.json.confused, [{ categories: ["bug", "feature"], count: 5 }]);
+    assert.match(r.json.next[0], /sessions --where .?score\.kind@judge:feature score\.kind@human:bug.?$/);
+
+    const text = await agreement(sb, ["kind"], {}, false);
+    assert.equal(text.code, 1);
+    assert.match(text.stdout, /Not trusted: kappa 0\.66 is at or above 0\.6, but the judge's feature labels match a person in 3 of 8 checks; the counts by label are not yet a stand-in for yours/);
+    assert.match(text.stdout, /Confused most: bug and feature \(5\)\./);
   });
 
   test("labels in a category the score config dropped: score config counts them, and judge agreement warns", async () => {

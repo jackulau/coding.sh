@@ -6,10 +6,14 @@
 // A person's sample is often stratified by the judge's label (`review create --stratify`), so
 // that rare categories get items. Each compared item then stands for N/n items of its judge
 // category (N: the judge's labels in that category in scope, n: the compared ones), and
-// agreement, κ and recall are weighted by it; the bootstrap resamples within each category.
-// With every judged item compared the weights are equal and change nothing. A simple random
-// sample has about equal weights, so weighting it by category (post-stratification) changes
-// little.
+// agreement, κ and recall are weighted by it. The κ CI then draws each category's mix of the
+// person's labels from its posterior (stratifiedKappaDraws) instead of resampling items. With
+// every judged item compared the weights are equal and change nothing. A simple random sample
+// has about equal weights, so weighting it by category (post-stratification) changes little.
+//
+// κ can clear the threshold while the judge gets one category wrong almost every time, when
+// that category is small. A category with enough checks that a person mostly contradicts keeps
+// the verdict from trusted (weakCategories).
 //
 // Several people: each person's latest label per item, then the most common value that is
 // not "abstained". A tie is left out (excluded.tied), and so is an item every person marked
@@ -29,6 +33,7 @@
 // It still counts as before; a config that drops a category leaves the stored labels in it.
 import type { IndexStore, Score, ScoreFilter } from "../core/types.ts";
 import { listScores } from "../scores/scores.ts";
+import { gamma } from "../stats/posterior.ts";
 import { mulberry32 } from "../stats/prng.ts";
 import { quantileSorted } from "../stats/summary.ts";
 import { DEFAULT_KAPPA_THRESHOLD, DEFAULT_MIN_N } from "./calibrate.ts";
@@ -106,7 +111,7 @@ export interface AgreementReport {
   agreement?: number;
   /** Cohen's κ over every category (weighted). Absent when n is 0 or both used one category only. */
   kappa?: number;
-  /** Percentile bootstrap CI of κ; with no disagreement, an exact lower bound and 1. */
+  /** CI of κ: a percentile bootstrap, or on a stratified sample a draw per judge category from its posterior; with no disagreement, an exact lower bound and 1. */
   kappaCI?: { lo: number; hi: number; level: number; iters: number };
   /** True when the compared items stand for different numbers of judged items (a stratified sample). */
   weighted?: true;
@@ -120,7 +125,7 @@ export interface AgreementReport {
   abstained?: number;
   /** Items a person labelled that are not compared, by why. */
   excluded?: { noJudge?: number; judgeAbstained?: number; humanAbstained?: number; tied?: number; olderVersion?: number };
-  /** When κ is below the threshold: the pairs of categories confused most, either way round. */
+  /** When the verdict is not-trusted: the pairs of categories confused most, either way round. */
   confused?: { categories: [string, string]; count: number }[];
   /** With AgreementOptions.categories: values on compared labels that the config's categories leave out, with how many came from people and from the judge, most first. */
   offConfig?: { value: string; human: number; judge: number }[];
@@ -180,6 +185,29 @@ function kappaOf(js: ArrayLike<number>, hs: ArrayLike<number>, ws: ArrayLike<num
     col[hs[i]!]! += w;
     if (js[i] === hs[i]) agree += w;
   }
+  return kappaFrom(row, col, agree, total, k);
+}
+
+/** Cohen's κ from a k × k table of weights, judge category by row (cells[j * k + h]). */
+function kappaOfCells(cells: Float64Array, k: number): { po: number; pe: number; kappa: number } {
+  const row = new Float64Array(k);
+  const col = new Float64Array(k);
+  let total = 0;
+  let agree = 0;
+  for (let j = 0; j < k; j++) {
+    for (let h = 0; h < k; h++) {
+      const w = cells[j * k + h]!;
+      total += w;
+      row[j]! += w;
+      col[h]! += w;
+      if (j === h) agree += w;
+    }
+  }
+  return kappaFrom(row, col, agree, total, k);
+}
+
+/** κ from the weight in each judge category (row) and person category (col), the weight on which they agree, and the total. */
+function kappaFrom(row: Float64Array, col: Float64Array, agree: number, total: number, k: number): { po: number; pe: number; kappa: number } {
   if (total <= 0) return { po: NaN, pe: NaN, kappa: NaN };
   let pe = 0;
   for (let c = 0; c < k; c++) pe += (row[c]! / total) * (col[c]! / total);
@@ -189,6 +217,55 @@ function kappaOf(js: ArrayLike<number>, hs: ArrayLike<number>, ws: ArrayLike<num
   // Rounding po and pe apart can leave ±1e-16 where κ is 0; that printed as "-0.00".
   return { po, pe, kappa: Math.abs(kappa) < 1e-12 ? 0 : kappa };
 }
+
+/**
+ * κ draws for a stratified sample. Resampling items within a judge category adds no variance
+ * when its checks all agree or all disagree, so the CI had no width. Instead, each draw takes
+ * the mix of the person's categories within judge category c from its posterior,
+ * Dirichlet(count[c][h] + prior[h]), and weights cell (c, h) by c's judged items times that
+ * share. The prior gives ½ to c itself and splits ½ over the other categories, so the share
+ * that agrees is Beta(agree + ½, disagree + ½) (Jeffreys) however many categories there are;
+ * ½ on every category would add k/2 items to each category and pull κ down as k grows.
+ * Categories with no compared item are left out, as the point estimate leaves them out.
+ */
+function stratifiedKappaDraws(js: Int32Array, hs: Int32Array, population: Float64Array, k: number, iters: number, rand: () => number): number[] {
+  const counts = new Float64Array(k * k);
+  for (let i = 0; i < js.length; i++) counts[js[i]! * k + hs[i]!]!++;
+  // In category order, so the draws depend on the counts alone.
+  const strata = Array.from({ length: k }, (_, c) => c).filter((c) => js.includes(c));
+  const cells = new Float64Array(k * k);
+  const share = new Float64Array(k);
+  const out: number[] = [];
+  for (let it = 0; it < iters; it++) {
+    cells.fill(0);
+    for (const c of strata) {
+      let sum = 0;
+      for (let h = 0; h < k; h++) {
+        share[h] = gamma(counts[c * k + h]! + (h === c ? 0.5 : 0.5 / (k - 1)), rand);
+        sum += share[h]!;
+      }
+      for (let h = 0; h < k; h++) cells[c * k + h] = (population[c]! * share[h]!) / sum;
+    }
+    const kk = kappaOfCells(cells, k).kappa;
+    if (!Number.isNaN(kk)) out.push(kk);
+  }
+  return out;
+}
+
+// A judge category with at least MIN_CATEGORY_CHECKS compared items, where the person agrees
+// with fewer than MIN_CATEGORY_PRECISION of them, keeps the verdict from trusted: the judge's
+// label there is wrong more often than right. κ can still clear the threshold when the category
+// is small next to the others. Below 5 checks one or two odd items decide the share.
+const MIN_CATEGORY_CHECKS = 5;
+const MIN_CATEGORY_PRECISION = 0.5;
+
+/** The judge categories that keep a verdict from trusted (MIN_CATEGORY_CHECKS, MIN_CATEGORY_PRECISION). */
+export function weakCategories(categories: readonly CategoryAgreement[]): CategoryAgreement[] {
+  return categories.filter((c) => c.judge >= MIN_CATEGORY_CHECKS && c.both < MIN_CATEGORY_PRECISION * c.judge);
+}
+
+/** Why a weak category keeps the verdict from trusted, in the report's reasons and the printed verdict. */
+export const weakCategoryText = (c: CategoryAgreement): string => `the judge's ${c.category} labels match a person in ${c.both} of ${c.judge} checks`;
 
 /** A judge label's version key: null when it was stored without one. */
 const versionOf = (s: Score): string | null => s.judgeVersion ?? null;
@@ -366,19 +443,25 @@ function compare(judgeBy: ReadonlyMap<string, Score>, humanScores: readonly Scor
       // (Clopper-Pearson) lower limit on agreement with no misses, (α/2)^(1/n), as calibrate does.
       ci = { lo: Math.max(-1, ((alpha / 2) ** (1 / n) - pe) / (1 - pe)), hi: 1, level: 1 - alpha, iters: 0 };
     } else {
-      // Resample within each judge category when the sample was stratified, else over all items.
-      const strata = weighted ? cats.map((_, c) => pairs.flatMap((_p, i) => (js[i] === c ? [i] : []))).filter((s) => s.length) : [pairs.map((_p, i) => i)];
+      // A stratified sample: a draw per judge category from its posterior. A simple random one:
+      // the percentile bootstrap over all items, which has width whenever some items agree and
+      // some do not.
       const rand = mulberry32(o.seed ?? 0x5eed);
-      const pick = new Int32Array(n);
-      const samples: number[] = [];
-      for (let it = 0; it < iters; it++) {
-        let x = 0;
-        for (const s of strata) for (let r = 0; r < s.length; r++) pick[x++] = s[(rand() * s.length) | 0]!;
-        const kk = kappaOf(js, hs, ws, k, pick).kappa;
-        if (!Number.isNaN(kk)) samples.push(kk);
+      let samples: number[];
+      if (weighted) samples = stratifiedKappaDraws(js, hs, Float64Array.from(cats, (c) => population.get(c) ?? 0), k, iters, rand);
+      else {
+        const pick = new Int32Array(n);
+        samples = [];
+        for (let it = 0; it < iters; it++) {
+          for (let x = 0; x < n; x++) pick[x] = (rand() * n) | 0;
+          const kk = kappaOf(js, hs, ws, k, pick).kappa;
+          if (!Number.isNaN(kk)) samples.push(kk);
+        }
       }
       samples.sort((a, b) => a - b);
-      if (samples.length) ci = { lo: quantileSorted(samples, alpha / 2), hi: quantileSorted(samples, 1 - alpha / 2), level: 1 - alpha, iters };
+      // The interval holds κ itself: with most categories in full agreement, every posterior draw
+      // falls a little below it, as a Jeffreys interval for x of x stops short of 1.
+      if (samples.length) ci = { lo: Math.min(kappa, quantileSorted(samples, alpha / 2)), hi: Math.max(kappa, quantileSorted(samples, 1 - alpha / 2)), level: 1 - alpha, iters };
     }
   }
 
@@ -423,6 +506,9 @@ function compare(judgeBy: ReadonlyMap<string, Score>, humanScores: readonly Scor
   } else if (kappa < threshold) {
     verdict = "not-trusted";
     reasons.push(`κ = ${kappa.toFixed(2)} is below the ${threshold} threshold`);
+  } else if (weakCategories(categories).length) {
+    verdict = "not-trusted";
+    for (const c of weakCategories(categories)) reasons.push(weakCategoryText(c));
   } else {
     verdict = "trusted";
     if (ci && ci.lo < threshold) reasons.push(`the κ CI's lower bound ${ci.lo.toFixed(2)} is below ${threshold}: label more ${items} to tighten it`);
