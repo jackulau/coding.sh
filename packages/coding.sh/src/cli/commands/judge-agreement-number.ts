@@ -15,7 +15,7 @@ import { parseWhere, printScoreRef, type Query } from "../../query/where.ts";
 import { cliCommand } from "../next-steps.ts";
 import { plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
-import { inScope, type NextStep } from "./judge-agreement.ts";
+import { gateArgs, inScope, type NextStep } from "./judge-agreement.ts";
 
 /** How many items the check of a number field asks a person to score. */
 export const NUMBER_CHECK_SAMPLE = 30;
@@ -37,6 +37,8 @@ export interface NumberCheckPlan {
   open?: string;
   /** --tolerance as given: the comparison step passes it on. */
   tolerance?: number;
+  /** --min-n as given: the comparison step passes it on, and the queue samples at least this many items. */
+  minN?: number;
   /** The comparison's --where, as given and parsed: the review queue picks only in it, and the comparison after reads it. */
   scope?: { where: string; query: Query };
 }
@@ -45,7 +47,8 @@ export interface NumberCheckPlan {
  * The commands that get a person's numbers on a sample of the items the judge scored, then
  * compare: a numeric score config (when there is none), a review queue of the items with a judge
  * number and no person's (or review next on an open one), and judge agreement. With a scope, the
- * queue picks only in it, and the comparison reads only it.
+ * queue picks only in it, and the comparison reads only it. The comparison keeps --tolerance and
+ * --min-n, and the queue samples at least --min-n items.
  */
 export function numberCheckCommands(env: NodeJS.ProcessEnv, p: NumberCheckPlan): string[] {
   const out: string[] = [];
@@ -60,11 +63,10 @@ export function numberCheckCommands(env: NodeJS.ProcessEnv, p: NumberCheckPlan):
   else {
     const unchecked = `has:${printScoreRef({ name: p.name, source: "judge" })} -has:${printScoreRef({ name: p.name, source: "human" })}`;
     const where = p.scope ? inScope(unchecked, p.scope.query) : unchecked;
-    out.push(cliCommand(env, ["review", "create", p.queue, ...turn, "--where", where, "--config", p.name, "--sample", String(NUMBER_CHECK_SAMPLE)]));
+    out.push(cliCommand(env, ["review", "create", p.queue, ...turn, "--where", where, "--config", p.name, "--sample", String(Math.max(NUMBER_CHECK_SAMPLE, p.minN ?? 0))]));
     out.push(cliCommand(env, ["review", "next", p.queue]));
   }
-  const compare = ["judge", "agreement", p.name, ...turn];
-  if (p.tolerance !== undefined) compare.push("--tolerance", String(p.tolerance));
+  const compare = ["judge", "agreement", p.name, ...turn, ...gateArgs(p)];
   if (p.scope) compare.push("--where", p.scope.where);
   out.push(cliCommand(env, compare));
   return out;
@@ -107,6 +109,7 @@ function numberSteps(env: NodeJS.ProcessEnv, r: NumberAgreementReport, req: Numb
     const plan: NumberCheckPlan = { name: r.name, grain: r.grain, config: req.config !== undefined, queue: req.queue };
     if (req.open !== undefined) plan.open = req.open;
     if (req.tolerance !== undefined) plan.tolerance = req.tolerance;
+    if (req.minN !== undefined) plan.minN = req.minN;
     // The scope as given and parsed. agreementResult parsed it already, so it parses here too; a
     // relative time prints as typed (printWhere), so the parse needs no clock.
     if (req.where !== undefined) plan.scope = { where: req.where, query: parseWhere(req.where) };
