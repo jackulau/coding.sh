@@ -194,7 +194,7 @@ describe("improve", () => {
     assert.equal(text.error, undefined, String(text.error));
     const all = text.stdout + text.stderr;
     assert.match(all, /codingsh improve fix 1/);
-    assert.match(all, /Turn these sessions into an eval you can rerun: codingsh eval init --sessions/);
+    assert.match(all, /Turn the flagged sessions it read into an eval you can rerun: codingsh eval init --sessions --since 14d/);
     assert.doesNotMatch(all, /(^|[\s(:])coding\.sh (show|improve|exp|eval|search|usage|sessions|refine)\b/m, all);
     const j = await runCmd(improve, sb, { cwd: w.repo, platform: "win32", json: true });
     assert.equal(j.error, undefined, String(j.error));

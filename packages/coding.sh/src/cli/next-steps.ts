@@ -1,6 +1,6 @@
 // How commands name the CLI in the commands they print, so the user's shell can run them as
 // printed.
-import { shellQuote } from "./args.ts";
+import { parseAge, shellQuote } from "./args.ts";
 import type { CommandContext } from "./types.ts";
 
 /**
@@ -139,4 +139,18 @@ export function envRef(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Pl
 export function widerSince(since: number, now = Date.now()): string {
   const days = Math.round((now - since) / 86_400_000);
   return `${days < 90 ? 90 : days * 2}d`;
+}
+
+/**
+ * The --since for the `eval init` step: eval init takes a duration only (parseAge), so a date,
+ * today or yesterday becomes the days back to it, rounded up, and the suite reads at least the
+ * window the command (impact, improve) read.
+ */
+export function evalInitSince(sinceRaw: string, since: number, now: number): string {
+  try {
+    parseAge(sinceRaw, "since");
+    return sinceRaw;
+  } catch {
+    return `${Math.ceil((now - since) / 86_400_000)}d`;
+  }
 }
