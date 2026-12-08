@@ -79,27 +79,34 @@ const LOADERS: Record<RefKind, Loader> = {
         next: ["narrow the query with WHERE, or put the rest of the filter in --where"],
       });
     }
-    const col = r.columns.findIndex((c) => c.toLowerCase() === "session_id");
+    const column = (name: string): number => r.columns.findIndex((c) => c.toLowerCase() === name);
+    const col = column("session_id");
+    // A prompt_event_id column picks turns for --grain turn too (turnPicks in where.ts).
+    const turnCol = column("prompt_event_id");
     if (col < 0) {
-      throw new QueryError(`${self} returns no session_id column; its columns are ${r.columns.join(", ") || "none"}`, at, {
-        reason: "no_session_id",
-        next: ["name the column of session ids: SELECT s.id AS session_id ..."],
-      });
+      const next = ["name the column of session ids: SELECT s.id AS session_id ..."];
+      if (turnCol >= 0) next.push("to pick turns, return session_id beside prompt_event_id: SELECT session_id, prompt_event_id FROM turns ...");
+      throw new QueryError(`${self} returns no session_id column; its columns are ${r.columns.join(", ") || "none"}`, at, { reason: "no_session_id", next });
     }
     // Duplicates and NULLs are fine: each id once, no NULL.
     const ids = new Set<string>();
+    const turns = new Set<string>();
     for (const row of r.rows) {
       const v = row[col];
       if (v !== null && v !== undefined && v !== "") ids.add(String(v));
+      const p = turnCol >= 0 ? row[turnCol] : null;
+      if (p !== null && p !== undefined && p !== "") turns.add(String(p));
     }
-    return { t: "ids", ids: [...ids], from: self, at };
+    const out: Ids = { t: "ids", ids: [...ids], from: self, at };
+    if (turnCol >= 0) out.turns = [...turns];
+    return out;
   },
 };
 
 /**
  * `q` with each `view:<name>` replaced by the view's parsed query, and each `sql:<name>` by the
- * ids of the sessions the saved query returns; `q` itself when it has neither, with no store
- * read. A view at the top level (alone, or a term of the top-level AND) joins its clauses to
+ * ids of the sessions the saved query returns (and of the turns, when it returns prompt_event_id
+ * too); `q` itself when it has neither, with no store read. A view at the top level (alone, or a term of the top-level AND) joins its clauses to
  * that AND, so its since: bounds the window, and its sort: and limit: apply unless
  * `q` sets its own (a later view's win over an earlier one's). A view inside parentheses, an OR
  * or a negation must hold no sort: or limit:. Errors are QueryErrors at the outermost ref's

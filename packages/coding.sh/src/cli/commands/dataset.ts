@@ -30,7 +30,7 @@ import type { Case, CaseKind, Dataset, Split } from "../../datasets/types.ts";
 import { sampleItems } from "../../judge/label.ts";
 import { matchesSession } from "../../query/match.ts";
 import { findSessions } from "../../query/run.ts";
-import { scopesSubagents, scoreNames, splitTurnTerms, type Node, type Query } from "../../query/where.ts";
+import { scopesSubagents, scoreNames, splitTurnTerms, turnPicks, type Node, type Query } from "../../query/where.ts";
 import type { AgentEvent } from "../../schema/index.ts";
 import { DatasetConflict } from "../../store/common.ts";
 import { parseSinceWhen, positiveInt, UsageError, type FlagValue } from "../args.ts";
@@ -72,6 +72,8 @@ interface WhereReport {
   turns?: number;
   /** Of those, the turns whose own labels do not match the query's label terms. */
   labelMismatch?: number;
+  /** With a top-level sql:<name> that returns prompt_event_id: the turns left that it does not pick (turnPicks). */
+  unpicked?: number;
 }
 
 /** Capture's redaction, with secrets always on, so a case's text is redacted at least as its session was. */
@@ -111,13 +113,15 @@ async function turnCase(index: IndexStore, s: Session, events: readonly AgentEve
 /**
  * The cases `dataset add --where --grain turn` makes: each turn that opens with a prompt in the
  * non-empty matching sessions, less those whose own labels (the scores on the prompt event) miss
- * the query's label terms (`labelTerms`, from splitTurnTerms), those outside --sample and those
- * already in the dataset. Over ADD_WHERE_CAP turns is a usage error, as sessions are.
+ * the query's label terms (`labelTerms`, from splitTurnTerms), those a top-level sql:<name> does not
+ * pick (`picks`, from turnPicks), those outside --sample and those already in the dataset. Over
+ * ADD_WHERE_CAP turns is a usage error, as sessions are.
  */
 async function turnWhereCases(
   ctx: Context,
   sessions: readonly Session[],
   labelTerms: Node | undefined,
+  picks: ReturnType<typeof turnPicks>,
   existing: Dataset | undefined,
   redact: Redactor,
   o: { sample?: number; seed: number; split?: Split; kind?: CaseKind },
@@ -148,7 +152,8 @@ async function turnWhereCases(
     }
     matching = turns.filter((t) => matchesSession(labelTerms, t.s, () => [], { sessionScores: () => byPrompt.get(t.ref.promptId) ?? [] }));
   }
-  const sampled = o.sample === undefined ? matching : sampleItems(matching, o.sample, o.seed);
+  const picked = picks ? matching.filter((t) => picks.ids.has(t.ref.promptId)) : matching;
+  const sampled = o.sample === undefined ? picked : sampleItems(picked, o.sample, o.seed);
   const have = new Set((existing?.cases ?? []).map((c) => c.id));
   const fresh = sampled.filter((t) => !have.has(turnCaseId(t.s.id, t.ref.promptId)));
   if (fresh.length > ADD_WHERE_CAP) {
@@ -179,11 +184,12 @@ async function turnWhereCases(
   };
   if (o.sample !== undefined) {
     report.seed = o.seed;
-    report.unsampled = matching.length - sampled.length;
+    report.unsampled = picked.length - sampled.length;
   }
   report.grain = "turn";
   report.turns = turns.length;
   report.labelMismatch = turns.length - matching.length;
+  if (picks) report.unpicked = matching.length - picked.length;
   return { report, cases };
 }
 
@@ -247,6 +253,7 @@ function printWhere(out: Output, r: WhereReport, name: string, line: (s: string)
   const parts = [
     !turns && r.empty ? `${r.empty} empty` : "",
     r.labelMismatch ? `${r.labelMismatch} whose labels do not match` : "",
+    r.unpicked ? `${r.unpicked} the saved query does not pick` : "",
     r.unsampled ? `${r.unsampled} left out of the sample (seed ${r.seed})` : "",
     r.alreadyIn ? `${r.alreadyIn} already in ${name}` : "",
     r.noPrompt ? `${r.noPrompt} with no prompt` : "",
@@ -555,7 +562,7 @@ export async function run(c: CommandContext): Promise<number> {
           const whereOpts: Parameters<typeof whereCases>[4] = { ...caseOpts, seed };
           if (sample !== undefined) whereOpts.sample = sample;
           const existing = await store.getDataset(id);
-          const got = split ? await turnWhereCases(ctx, found.sessions, split.turn, existing, redact!, whereOpts) : await whereCases(ctx.index, found.sessions, existing, redact!, whereOpts);
+          const got = split ? await turnWhereCases(ctx, found.sessions, split.turn, turnPicks(typed.root), existing, redact!, whereOpts) : await whereCases(ctx.index, found.sessions, existing, redact!, whereOpts);
           where = got.report;
           raw.push(...got.cases);
         }

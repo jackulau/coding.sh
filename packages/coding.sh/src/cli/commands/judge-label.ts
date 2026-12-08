@@ -63,7 +63,7 @@ import type { ChatProvider, ChatRequest } from "../../judge/providers.ts";
 import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
 import { resolveWhereRefs } from "../../query/refs.ts";
-import { parseWhere, scopesSubagents, scoreClauseText } from "../../query/where.ts";
+import { parseWhere, scopesSubagents, scoreClauseText, turnPicks } from "../../query/where.ts";
 import { addScore, hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
 import { wilson } from "../../stats/interval.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
@@ -353,17 +353,20 @@ export async function turnRefs(ctx: Context, sessions: readonly Session[], cmd: 
 
 /**
  * The items a query names: each top-level session it matches (subagents too when the query
- * asks for them), or with --grain turn each turn of those that opens with a prompt. Throws
- * not_found when there are none. `all` is every one and `matched` counts them; `refs` is the
- * seeded sample of `sample` of them, or all of them without one.
+ * asks for them), or with --grain turn each turn of those that opens with a prompt (only those a
+ * top-level sql:<name> picks, when it returns prompt_event_id: turnPicks). Throws not_found when
+ * there are none. `all` is every one and `matched` counts them; `refs` is the seeded sample of
+ * `sample` of them, or all of them without one.
  */
 export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number; all: ItemRef[] }> {
   const cmd = `judge ${c.action ?? "label"}`;
   const verb = c.action === "discover" ? "sample" : c.action === "extract" ? "extract from" : "label";
   let found: Session[];
+  let picks: ReturnType<typeof turnPicks>;
   try {
     const at = now();
     const q = await resolveWhereRefs(ctx.index, parseWhere(plan.where, { now: at }), { now: at });
+    picks = turnPicks(q.root);
     const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
     const findOpts: { filter: SessionFilter; limit?: number } = { filter };
     if (q.limit !== undefined) findOpts.limit = q.limit;
@@ -378,6 +381,11 @@ export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan
   else {
     refs = await turnRefs(ctx, found, cmd);
     if (!refs.length) throw new CliError(`The ${plural(found.length, "session")} ${JSON.stringify(plan.where)} matches have no turn that opens with a prompt`, { reason: "not_found", next: ["Use whole sessions instead (leave out --grain turn)"] });
+    if (picks) {
+      const n = refs.length;
+      refs = refs.filter((r) => picks.ids.has(r.targetId));
+      if (!refs.length) throw new CliError(`None of the ${plural(n, "turn")} of the sessions ${JSON.stringify(plan.where)} matches is in the prompt_event_id column of ${picks.from.join(" and ")}`, { reason: "not_found", next: ["See the turns it returns:", cliCommand(c.env, ["sql", "--run", picks.from[0]!.slice("sql:".length)])] });
+    }
   }
   const all = refs;
   if (sample !== undefined) refs = sampleItems(refs, sample, plan.seed);

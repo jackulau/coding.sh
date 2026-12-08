@@ -549,7 +549,9 @@ Would add 4 cases to stuck-turns (4 cases)
   `score.outcome:stuck` keeps the stuck turns, `-score.outcome:stuck` the rest. The other terms
   pick the sessions. A `score.<name>` term in an `OR` or `-` group with another key exits 2.
 - **Counts.** Left out, sampling and the cap count turns. `where` in `--json` adds `grain`,
-  `turns` and `labelMismatch`. It needs the SQLite store, as `judge label --grain turn` does.
+  `turns`, `labelMismatch` and `unpicked`, the turns a [`sql:` that picks
+  turns](../reference/query.md#sqlname-in-a-query) leaves out. It needs the SQLite store, as
+  `judge label --grain turn` does.
 
 `exp run` copies each case's labels onto its runs (`labels` on each run) and adds a `label` line
 per label with the pass rate for each value (`summary.labels` in `--json`):
