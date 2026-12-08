@@ -114,6 +114,41 @@ export async function runCmd(mod: CommandModule, sb: Sandbox, opts: { action?: s
   return res;
 }
 
+/**
+ * The words a POSIX shell passes for a printed command line: split on blanks, grouped by quotes, a
+ * backslash keeping the next character, and an unquoted or double-quoted `$name` expanded to nothing.
+ */
+export function shellWords(line: string): string[] {
+  const words: string[] = [];
+  let word: string | undefined;
+  let quote: string | undefined;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      else word += ch;
+      continue;
+    }
+    if (ch === quote) {
+      quote = undefined;
+      continue;
+    }
+    if (!quote && (ch === " " || ch === "\t")) {
+      if (word !== undefined) words.push(word);
+      word = undefined;
+      continue;
+    }
+    word ??= "";
+    const variable = ch === "$" ? /^\$(\{[^}]*\}|[A-Za-z_]\w*|[0-9?#@*!$-])/.exec(line.slice(i)) : null;
+    if (variable) i += variable[0].length - 1;
+    else if (!quote && (ch === "'" || ch === '"')) quote = ch;
+    else if (ch === "\\") word += line[++i] ?? "";
+    else word += ch;
+  }
+  if (word !== undefined) words.push(word);
+  return words;
+}
+
 /** A session row with the stats most tests do not care about filled in. */
 export function mkSession(id: string, startedAt: number, extra: Omit<Partial<Session>, "stats"> & { stats?: Partial<Session["stats"]> } = {}): Session {
   const { stats, ...rest } = extra;
