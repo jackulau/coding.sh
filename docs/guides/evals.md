@@ -2064,7 +2064,7 @@ instead of making another. With the 30 labelled, the report reads:
 ```text
 Agreement on task-type, by session: 30 compared of 40 judged, 1 person
   agreement  72%
-  kappa      0.54 (95% CI 0.33 to 0.75)
+  kappa      0.54 (95% CI 0.29 to 0.72)
   Weighted: each item counts JUDGED / JUDGE times, so the numbers stand for every item the judge labelled.
 
 CATEGORY  JUDGED  JUDGE  PERSON  PRECISION  RECALL
@@ -2092,7 +2092,8 @@ How to read it:
 
 - `agreement` is the share of compared items where the judge and the person gave the same category.
 - `kappa` is Cohen's kappa over every category: agreement corrected for what chance would give.
-  The CI is a percentile bootstrap of 2,000 resamples; with no disagreement, an exact lower bound.
+  The CI is a percentile bootstrap of 2,000 resamples, or of 2,000 draws on a weighted sample;
+  with no disagreement, an exact lower bound.
 - `JUDGED` counts the judge's labels in scope, `JUDGE` and `PERSON` the compared items each put in
   the category.
 - Precision is the share of the judge's items in a category that the person put there too. Recall
@@ -2100,24 +2101,28 @@ How to read it:
 
 When the sample takes more from some categories than their share, as a stratified one does, each
 compared item stands for `JUDGED / JUDGE` items of its judge category. Agreement, kappa and recall
-are weighted that way, and the bootstrap resamples within each category, so the numbers estimate
-the whole labelled set. With every item compared, or a plain random sample, the weights are equal
-and the line is not printed.
+are weighted that way, so the numbers estimate the whole labelled set. With every item compared, or
+a plain random sample, the weights are equal and the line is not printed.
+
+On a weighted sample, each of the CI's 2,000 draws picks how a person would label each judge
+category, given its checks. A category whose few checks all agree still widens the CI.
 
 The verdict uses the same thresholds as `judge calibrate`:
 
 - **Too few to tell** when fewer than `--min-n` items (default 20) have both labels.
 - **Can't tell** when kappa is undefined: the judge and the people each used one category only.
-- **Not trusted** when kappa is below `--threshold` (default 0.6).
+- **Not trusted** when kappa is below `--threshold` (default 0.6), or when a person agrees with
+  fewer than half of a judge category's checks, given 5 or more. Kappa can pass while a small
+  category is mostly wrong.
 - **Trusted** otherwise. When the CI's lower bound is below the threshold, a line says to label
   more items to tighten it.
 
 The command exits 0 only when the label is trusted, so a script can gate on it.
 
-When kappa is low, the report names the pairs of categories confused most, either way round, and
-the sessions behind the top pair. Read a few. Two categories the person can't tell apart either
-should be one. Otherwise write a one-line definition of each in a categories file, label again with
-`--categories-file`, and compare again; the rerun replaces the judge's labels.
+When the label is not trusted, the report names the pairs of categories confused most, either way
+round, and the sessions behind the top pair. Read a few. Two categories the person can't tell apart
+either should be one. Otherwise write a one-line definition of each in a categories file, label
+again with `--categories-file`, and compare again; the rerun replaces the judge's labels.
 
 Some labels are left out, and the report says which:
 

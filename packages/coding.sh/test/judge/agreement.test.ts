@@ -107,7 +107,7 @@ describe("agreement: kappa, precision and recall", () => {
     close(r.categories.find((c) => c.category === "a")!.recall, 1);
     assert.equal(r.verdict, "trusted");
     assert.equal(r.confused, undefined, "named only when κ is below the threshold");
-    // The CI resamples within each judge category, so both stay in every resample.
+    // The CI draws each judge category's mix of the person's labels, weighted by its judged items.
     assert.ok(r.kappaCI && r.kappaCI.lo <= 0.5 && r.kappaCI.hi >= 0.5);
     assert.match(r.reasons.join(), /lower bound .* is below 0\.4: label more sessions/);
 
@@ -146,6 +146,112 @@ describe("agreement: kappa, precision and recall", () => {
     assert.deepEqual([none.n, none.agreement, none.kappa, none.verdict, none.people], [0, undefined, undefined, "too-few", 0]);
     assert.equal(none.excluded, undefined, "absent when nothing is left out");
     assert.deepEqual(none.reasons, ["no sessions have a label from the judge and from a person (need 1)"]);
+  });
+});
+
+describe("agreement: a stratified sample's CI, and a category the judge gets wrong", () => {
+  /**
+   * A stratified sample: for each judge category, how many items the judge put there and the
+   * person's labels on the checked ones, as [value, count]. Ids sort by category, then number.
+   */
+  function stratified(spec: readonly (readonly [string, number, readonly (readonly [string, number])[]])[], prefix = ""): { judge: Score[]; human: Score[] } {
+    const judge: Score[] = [];
+    const human: Score[] = [];
+    for (const [category, judged, checks] of spec) {
+      let i = 0;
+      const id = () => `${prefix}${category}${String(i++).padStart(3, "0")}`;
+      for (const [value, count] of checks) {
+        for (let x = 0; x < count; x++) {
+          const t = id();
+          judge.push(score("judge", t, category));
+          human.push(score("human", t, value));
+        }
+      }
+      while (i < judged) judge.push(score("judge", id(), category));
+    }
+    return { judge, human };
+  }
+
+  // The judge put 100 sessions in bug, 100 in feature and 40 in question; a person checked 10 of
+  // each. Bug and feature agree in all 10; every question one is a feature to the person.
+  // Weighted: bug 100, feature 100 + 40, question 0 → p_o = 200/240. Judge 100, 100, 40; person
+  // 100, 140, 0. p_e = (100·100 + 100·140) / 240² = 24000/57600. κ = (48000 − 24000) / (57600 − 24000) = 5/7.
+  const wrongQuestion = stratified([
+    ["bug", 100, [["bug", 10]]],
+    ["feature", 100, [["feature", 10]]],
+    ["question", 40, [["feature", 10]]],
+  ]);
+
+  test("a category whose checks all agree, or all disagree, still widens the CI", () => {
+    const r = agreement(wrongQuestion.judge, wrongQuestion.human, { name: "kind", grain: "session" });
+    assert.equal(r.weighted, true);
+    close(r.kappa, 5 / 7);
+    // Resampling items within each category drew the same 10 every time: a CI of 0.71 to 0.71.
+    const ci = r.kappaCI!;
+    assert.ok(ci.hi - ci.lo > 0.1, JSON.stringify(ci));
+    assert.ok(ci.lo < r.kappa! && ci.hi >= r.kappa!, JSON.stringify(ci));
+    assert.deepEqual([ci.level, ci.iters], [0.95, 2000]);
+    // The draws are seeded: the same seed, or the scores in another order, give the same CI; another seed does not.
+    assert.deepEqual(agreement([...wrongQuestion.judge].reverse(), [...wrongQuestion.human].reverse(), { name: "kind", grain: "session" }).kappaCI, ci);
+    assert.deepEqual(agreement(wrongQuestion.judge, wrongQuestion.human, { name: "kind", grain: "session", seed: 7 }).kappaCI, agreement(wrongQuestion.judge, wrongQuestion.human, { name: "kind", grain: "session", seed: 7 }).kappaCI);
+    assert.notDeepEqual(agreement(wrongQuestion.judge, wrongQuestion.human, { name: "kind", grain: "session", seed: 7 }).kappaCI, ci);
+  });
+
+  test("with every category agreeing but for one mixed item, the CI still reaches well below kappa", () => {
+    // Bug and feature: 10 of 10 agree. Question: 9 of 10. The old resampling drew variance from the
+    // question category alone, 40 of 240 judged items, and the 20 agreeing checks counted as certain.
+    // 10 of 10 is consistent with agreement near 0.7 (the exact 95% bound), so the CI must reach well below κ.
+    const { judge, human } = stratified([
+      ["bug", 100, [["bug", 10]]],
+      ["feature", 100, [["feature", 10]]],
+      ["question", 40, [["question", 9], ["feature", 1]]],
+    ]);
+    const r = agreement(judge, human, { name: "kind", grain: "session" });
+    assert.equal(r.weighted, true);
+    const ci = r.kappaCI!;
+    assert.ok(r.kappa! - ci.lo > 0.1, `κ ${r.kappa}, CI ${JSON.stringify(ci)}`);
+    assert.ok(ci.hi >= r.kappa!, JSON.stringify(ci));
+    // 9 of 10 question checks agree: not a category the judge gets wrong.
+    assert.equal(r.verdict, "trusted");
+  });
+
+  test("a judge category a person contradicts in most checks keeps the verdict from trusted", () => {
+    const r = agreement(wrongQuestion.judge, wrongQuestion.human, { name: "kind", grain: "session" });
+    assert.ok(r.kappa! >= r.threshold, "κ alone would trust it");
+    assert.equal(r.verdict, "not-trusted");
+    assert.deepEqual(r.reasons, ["the judge's question labels match a person in 0 of 10 checks"]);
+    // The pair to merge or define better.
+    assert.deepEqual(r.confused, [{ categories: ["feature", "question"], count: 10 }]);
+
+    // At 4 of 10 the rule still holds; at 5 of 10 it does not.
+    const four = stratified([
+      ["bug", 100, [["bug", 10]]],
+      ["feature", 100, [["feature", 10]]],
+      ["question", 40, [["question", 4], ["feature", 6]]],
+    ]);
+    const atFour = agreement(four.judge, four.human, { name: "kind", grain: "session" });
+    assert.deepEqual([atFour.verdict, atFour.reasons], ["not-trusted", ["the judge's question labels match a person in 4 of 10 checks"]]);
+    const five = stratified([
+      ["bug", 100, [["bug", 10]]],
+      ["feature", 100, [["feature", 10]]],
+      ["question", 40, [["question", 5], ["feature", 5]]],
+    ]);
+    assert.equal(agreement(five.judge, five.human, { name: "kind", grain: "session" }).verdict, "trusted");
+
+    // Fewer than 5 checks: too few to call the category, so κ decides.
+    const fewChecks = stratified([
+      ["bug", 100, [["bug", 10]]],
+      ["feature", 100, [["feature", 10]]],
+      ["question", 40, [["feature", 4]]],
+    ]);
+    const few = agreement(fewChecks.judge, fewChecks.human, { name: "kind", grain: "session" });
+    assert.ok(few.kappa! >= few.threshold);
+    assert.equal(few.verdict, "trusted");
+    assert.ok(!few.reasons.some((x) => x.includes("checks")), few.reasons.join("; "));
+
+    // κ below the threshold: the reason stays the κ one.
+    const low = agreement(wrongQuestion.judge, wrongQuestion.human, { name: "kind", grain: "session", threshold: 0.8 });
+    assert.deepEqual([low.verdict, low.reasons], ["not-trusted", ["κ = 0.71 is below the 0.8 threshold"]]);
   });
 });
 
