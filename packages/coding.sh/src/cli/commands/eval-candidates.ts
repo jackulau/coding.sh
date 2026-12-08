@@ -45,7 +45,21 @@ export async function evalCandidates(c: CommandContext): Promise<number> {
     out.print(formatCandidates(shown, refs.short, refs.whole));
     const rej = rejectSummary(ranked);
     if (rej && !showAll) out.note(`${ranked.length - eligible.length} session(s) can't become a task: ${rej} (--all lists them)`);
-    if (eligible.length) out.next("Turn the best ones into a suite", `coding.sh eval init --sessions${eligible[0]!.verifierGuess ? "" : " --verifier '<CMD>'"}`);
+    // The step drafts the ranked rows. eval init --sessions drafts only failed or flagged sessions: it picks the
+    // --flagged rows itself (the same pool, ranking and defaults, given the same --since, --repo and --limit),
+    // and every other list is named one session at a time, by the reference its row prints.
+    const picks = eligible.slice(0, limit);
+    if (picks.length) {
+      const draft = ["eval", "init"];
+      if (flags.flagged === true) {
+        draft.push("--sessions");
+        if (str(flags.since)) draft.push("--since", str(flags.since)!);
+        if (repo) draft.push("--repo", repo);
+        if (flags.limit !== undefined) draft.push("--limit", String(limit));
+      } else for (const x of picks) draft.push("--session", refs.whole(x.sessionId));
+      const label = picks.length === 1 ? "Turn this session into a suite" : `Turn these ${picks.length} sessions into a suite`;
+      out.next(label, `${cliCommand(c.env, draft)}${picks[0]!.verifierGuess ? "" : " --verifier '<CMD>'"}`);
+    }
     return 0;
   });
 }
