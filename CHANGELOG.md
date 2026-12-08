@@ -70,6 +70,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** `judge agreement --by version` or `--by month` reports kappa for each judge version or UTC month. When a label mixes versions, it warns and bases its verdict and exit code on the newest run only, so a pooled verdict can change. `judge label` counts items in scope with an older version and prints the command that relabels them. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#labels-from-more-than-one-judge-version))
 - **Scores.** `score config` reports labels left in categories it drops; `judge agreement` warns when compared labels fall outside the config. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#changing-a-score-config))
 - **Query.** The MCP `sql` tool and the `query-agent-sessions` skill name the `exp_runs` view, so agents can join experiment runs to sessions and labels. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/query.md#exp_runs))
+- **Scores.** A finished review queue names what to do with its labels, each a command that runs as printed: `judge discover --notes` for a text config, `judge agreement` when the judge labelled its items, or `judge label --examples`. It also counts skipped items and prints the command that scores one. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#review-queues))
 
 ### Fixed
 
