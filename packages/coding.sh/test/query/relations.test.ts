@@ -4,11 +4,13 @@
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
 import { INTERRUPT_PROMPT } from "../../src/adapters/_shared/claude-transcript.ts";
 import { aiderAdapter } from "../../src/adapters/more/aider.ts";
 import { devinAdapter } from "../../src/adapters/more/devin.ts";
 import { buildSession, DELEGATED_NOTICE, isSyntheticPrompt } from "../../src/core/sessions.ts";
+import type { Case, CaseRun, ExperimentResult } from "../../src/datasets/types.ts";
 import { toAtif, type AtifTrajectory } from "../../src/eval/atif.ts";
 import { generationEvent } from "../../src/integrations/gateway/enrich.ts";
 import { decodeLogsJson } from "../../src/otel/json.ts";
@@ -30,6 +32,9 @@ async function rows(db: string, sql: string): Promise<Row[]> {
   const r = await runSql(db, sql, OPTS);
   return r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c, row[i] ?? null])));
 }
+
+/** The SQLite types each column type of DERIVED allows: any can be NULL, and a REAL can be a whole number. */
+const ALLOWED_TYPES: Record<string, string[]> = { INTEGER: ["integer", "null"], REAL: ["integer", "real", "null"], TEXT: ["text", "null"] };
 
 const near = (a: unknown, b: unknown, what: string) => assert.ok(Math.abs(Number(a) - Number(b)) < 1e-9, `${what}: ${a} vs ${b}`);
 
@@ -170,10 +175,11 @@ describe("derived views over real captures", () => {
     const end = doc.indexOf("\n## ", start + 1);
     const section = doc.slice(start, end < 0 ? undefined : end);
     const blocks = [...section.matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]!);
-    assert.ok(blocks.length >= 3 && blocks.length <= 4, `3 or 4 worked queries, found ${blocks.length}`);
+    assert.ok(blocks.length >= 3 && blocks.length <= 5, `3 to 5 worked queries, found ${blocks.length}`);
     const results = [];
     for (const q of blocks) results.push(await rows(db, q));
     // The real captures have failing tool calls and failing tests, so those two queries find rows.
+    // They have no experiments: the exp_runs query's rows are checked on a store that has some.
     assert.ok(results[0]!.length > 0, "tool error rate");
     assert.ok(results[1]!.length > 0, "turns that ended with failing tests");
   });
@@ -792,7 +798,7 @@ describe("derived views: one session per counting rule", () => {
   test("under a filter on session_id, every read of events in every view goes through events_session_ts", async () => {
     // SQLite pushes the filter into a subquery only when all its windows share one PARTITION BY.
     for (const filter of [`= '${COPY}'`, `IN ('${COPY}', '${TWO}')`]) {
-      for (const d of DERIVED) {
+      for (const d of DERIVED.filter((x) => x.columns.some((c) => c.name === "session_id"))) {
         const plan = await runUnchecked(db, `EXPLAIN QUERY PLAN SELECT * FROM ${d.name} WHERE session_id ${filter}`, OPTS);
         const reads = plan.rows.map((r) => String(r[plan.columns.indexOf("detail")])).filter((s) => /\b(SCAN|SEARCH) e\b/.test(s));
         assert.ok(reads.length > 0, `${d.name} reads events`);
@@ -893,12 +899,12 @@ describe("derived views: one session per counting rule", () => {
   });
 
   test("every value has the type DERIVED gives its column", async () => {
-    const allowed: Record<string, string[]> = { INTEGER: ["integer", "null"], REAL: ["integer", "real", "null"], TEXT: ["text", "null"] };
-    for (const d of DERIVED) {
+    // exp_runs reads experiments, which this store has none of; its own tests check its types.
+    for (const d of DERIVED.filter((x) => x.name !== "exp_runs")) {
       const cols = d.columns.map((c) => `typeof(${c.name}) AS ${c.name}`).join(", ");
       const types = await rows(db, `SELECT DISTINCT ${cols} FROM ${d.name}`);
       assert.ok(types.length > 0, `${d.name} has rows`);
-      for (const r of types) for (const c of d.columns) assert.ok(allowed[c.type]!.includes(r[c.name] as string), `${d.name}.${c.name} is ${r[c.name]}, not ${c.type}`);
+      for (const r of types) for (const c of d.columns) assert.ok(ALLOWED_TYPES[c.type]!.includes(r[c.name] as string), `${d.name}.${c.name} is ${r[c.name]}, not ${c.type}`);
     }
   });
 });
@@ -1217,6 +1223,204 @@ describe("session_state", () => {
     const reads = plan.rows.map((r) => String(r[plan.columns.indexOf("detail")])).filter((s) => /\b(SCAN|SEARCH) s\b/.test(s));
     assert.equal(reads.length, 1);
     assert.match(reads[0]!, /^SEARCH s USING (COVERING )?INDEX \S+ \(id=\?\)$/);
+  });
+});
+
+describe("exp_runs", () => {
+  // Two versions of one dataset: case a came from a different session in each, b from the same
+  // one, c from none, and d, new in v2, from a session with no prompt event recorded. A baseline
+  // ran v1 (a graded run, a grader outage, an infrastructure error and a task error), a candidate
+  // ran v2 (a fail, a run reused from the baseline and a pass), and a third experiment ran a
+  // dataset whose row is gone from the index.
+  let env: TmpEnv;
+  let db = "";
+  const AT = T0 + 3_600_000;
+  const WRONG = { "failure@human": "wrong-file" };
+  const MISUSE = { "failure@human": "tool-misuse" };
+  const graded = (pass: boolean) => [{ graderId: "exact", result: { score: pass ? 1 : 0, pass } }];
+  const OUTAGE = [{ graderId: "judge", error: "judge timed out" }];
+  const sourced = (id: string, sid: string, eid?: string): Case => ({ id, input: `fix ${id}`, sourceSessionId: sid, metadata: eid ? { inputEventId: eid } : {} });
+
+  function experiment(id: string, name: string, dataset: string, version: string, at: number, runs: CaseRun[]): ExperimentResult {
+    return {
+      id,
+      name,
+      dataset: { id: dataset, name: dataset, version },
+      task: { kind: "command", ref: "./agent" },
+      graders: [{ id: "exact", version: "1", kind: "exact" }],
+      trials: 2,
+      createdAt: at,
+      finishedAt: at + 1000,
+      runs,
+      summary: { n: runs.length, cases: runs.length, passed: 0, errors: 0, passRate: { p: 0, lo: 0, hi: 1 }, ciMethod: "wilson", graders: [], latencyMs: { mean: 0, median: 0, p90: 0, max: 0 } },
+    };
+  }
+
+  const BASELINE: CaseRun[] = [
+    { caseId: "a", labels: WRONG, trial: 0, latencyMs: 1200.5, grades: graded(true), pass: true, startedAt: AT + 1, costUsd: 0.02 },
+    { caseId: "a", labels: WRONG, trial: 1, latencyMs: 900, grades: OUTAGE, pass: false, ungraded: true, startedAt: AT + 2 },
+    { caseId: "b", labels: MISUSE, trial: 0, error: "429 Too Many Requests", latencyMs: 50, grades: [], pass: false, ungraded: true, startedAt: AT + 3, attempts: 3, infra: "rate-limit" },
+    { caseId: "c", kind: "guard", trial: 0, error: "timed out after 60000 ms (trial timeout)", latencyMs: 60000, grades: [], pass: false, startedAt: AT + 4 },
+  ];
+  const CANDIDATE: CaseRun[] = [
+    { caseId: "a", labels: WRONG, trial: 0, latencyMs: 800, grades: graded(false), pass: false, startedAt: AT + 11, costUsd: 0.01 },
+    { caseId: "b", labels: MISUSE, trial: 0, latencyMs: 40, grades: graded(true), pass: true, startedAt: AT + 3, reusedFrom: "e1" },
+    { caseId: "d", trial: 0, latencyMs: 30, grades: graded(true), pass: true, startedAt: AT + 12 },
+  ];
+
+  before(async () => {
+    env = tmpEnv();
+    const tools = (sid: string, ok: boolean) => {
+      const end: Record<string, unknown> = { tool: "Bash", toolUseId: "t1", ok };
+      if (!ok) end.error = "exit 1";
+      return [
+        event(sid, 1, { kind: "user.message", payload: { text: `fix it in ${sid}` } }),
+        event(sid, 2, { kind: "tool.start", payload: { tool: "Bash", toolUseId: "t1" } }),
+        event(sid, 3, { kind: "tool.end", payload: end }),
+      ];
+    };
+    db = await seed(env.dataHome, {
+      sessions: ["s-a1", "s-a2", "s-b"].map((id) => session(id)),
+      events: [...tools("s-a1", true), ...tools("s-a2", false), ...tools("s-b", false)],
+    });
+    const store = await SqliteIndexStore.open(db);
+    try {
+      const v1 = [sourced("a", "s-a1", "s-a1-e1"), sourced("b", "s-b", "s-b-e1"), { id: "c", input: "fix c" }];
+      const v2 = [sourced("a", "s-a2", "s-a2-e1"), sourced("b", "s-b", "s-b-e1"), { id: "c", input: "fix c" }, sourced("d", "s-a2")];
+      await store.putDataset({ id: "ds", name: "ds", version: "v1", cases: v1 }, { now: 1 });
+      await store.putDataset({ id: "ds", name: "ds", version: "v2", cases: v2 }, { now: 2 });
+      await store.putDataset({ id: "gone", name: "gone", version: "g1", cases: [sourced("g", "s-b", "s-b-e1")] }, { now: 3 });
+      await store.putExperiment(experiment("e1", "baseline", "ds", "v1", AT, BASELINE));
+      await store.putExperiment(experiment("e2", "candidate", "ds", "v2", AT + 10, CANDIDATE));
+      await store.putExperiment(experiment("e3", "orphan", "gone", "g1", AT + 20, [{ caseId: "g", trial: 0, latencyMs: 5, grades: graded(true), pass: true, startedAt: AT + 21 }]));
+    } finally {
+      await store.close();
+    }
+    const raw = new DatabaseSync(db);
+    raw.exec("DELETE FROM datasets WHERE id = 'gone'");
+    raw.close();
+  });
+
+  after(() => env.restore());
+
+  test("one row per run, with pass NULL for a run that was not graded", async () => {
+    const row = (experiment: string, name: string, version: string, r: CaseRun, sid: string | null, eid: string | null) => ({
+      experiment_id: experiment,
+      experiment_name: name,
+      dataset_id: "ds",
+      dataset_version: version,
+      case_id: r.caseId,
+      kind: r.kind ?? null,
+      trial: r.trial,
+      pass: r.ungraded ? null : Number(r.pass),
+      error: r.error ?? null,
+      infra: r.infra ?? null,
+      latency_ms: r.latencyMs,
+      cost_usd: r.costUsd ?? null,
+      attempts: r.attempts ?? 1,
+      started_at: r.startedAt,
+      reused_from: r.reusedFrom ?? null,
+      labels: r.labels ? JSON.stringify(r.labels) : null,
+      grades: JSON.stringify(r.grades),
+      source_session_id: sid,
+      source_event_id: eid,
+    });
+    const [a0, a1, b0, c0] = BASELINE as [CaseRun, CaseRun, CaseRun, CaseRun];
+    const [ca, cb, cd] = CANDIDATE as [CaseRun, CaseRun, CaseRun];
+    assert.deepEqual(await rows(db, `SELECT * FROM exp_runs WHERE dataset_id = 'ds' ORDER BY experiment_id, case_id, trial`), [
+      row("e1", "baseline", "v1", a0, "s-a1", "s-a1-e1"),
+      row("e1", "baseline", "v1", a1, "s-a1", "s-a1-e1"),
+      row("e1", "baseline", "v1", b0, "s-b", "s-b-e1"),
+      row("e1", "baseline", "v1", c0, null, null),
+      row("e2", "candidate", "v2", ca, "s-a2", "s-a2-e1"),
+      row("e2", "candidate", "v2", cb, "s-b", "s-b-e1"),
+      row("e2", "candidate", "v2", cd, "s-a2", null),
+    ]);
+  });
+
+  test("a run whose dataset is gone from the index keeps its row, with no source", async () => {
+    assert.deepEqual(await rows(db, `SELECT experiment_id, dataset_id, dataset_version, case_id, pass, source_session_id, source_event_id FROM exp_runs WHERE experiment_id = 'e3'`), [
+      { experiment_id: "e3", dataset_id: "gone", dataset_version: "g1", case_id: "g", pass: 1, source_session_id: null, source_event_id: null },
+    ]);
+  });
+
+  test("every value has the type DERIVED gives its column", async () => {
+    const d = DERIVED.find((x) => x.name === "exp_runs")!;
+    const types = await rows(db, `SELECT DISTINCT ${d.columns.map((c) => `typeof(${c.name}) AS ${c.name}`).join(", ")} FROM exp_runs`);
+    assert.ok(types.length > 0);
+    for (const r of types) for (const c of d.columns) assert.ok(ALLOWED_TYPES[c.type]!.includes(r[c.name] as string), `${c.name} is ${r[c.name]}, not ${c.type}`);
+  });
+
+  test("the worked query in docs/reference/query.md gives each failure category's pass rate in each experiment", async () => {
+    const doc = readFileSync(join(PKG_ROOT, "..", "..", "docs", "reference", "query.md"), "utf8").replace(/\r\n/g, "\n");
+    const queries = [...doc.slice(doc.indexOf("\n### Worked queries\n")).matchAll(/```sql\n([\s\S]*?)```/g)].map((m) => m[1]!).filter((q) => /\bexp_runs\b/.test(q));
+    assert.equal(queries.length, 1);
+    assert.deepEqual(await rows(db, queries[0]!), [
+      { failure: null, experiment_name: "baseline", graded: 1, pass_rate: 0 },
+      { failure: null, experiment_name: "candidate", graded: 1, pass_rate: 1 },
+      { failure: "tool-misuse", experiment_name: "baseline", graded: 0, pass_rate: null },
+      { failure: "tool-misuse", experiment_name: "candidate", graded: 1, pass_rate: 1 },
+      { failure: "wrong-file", experiment_name: "baseline", graded: 1, pass_rate: 1 },
+      { failure: "wrong-file", experiment_name: "candidate", graded: 1, pass_rate: 0 },
+    ]);
+  });
+
+  test("a failed run joins the failed tool calls of the session its own dataset version names", async () => {
+    // Case a came from s-a1 in v1 and s-a2 in v2; only s-a2 has a failed call, and only the candidate failed a.
+    assert.deepEqual(
+      await rows(db, `SELECT r.experiment_id, r.case_id, r.trial, t.session_id, t.tool, t.error
+        FROM exp_runs r JOIN tool_calls t ON t.session_id = r.source_session_id
+        WHERE r.pass = 0 AND t.ok = 0 ORDER BY r.experiment_id, r.case_id`),
+      [{ experiment_id: "e2", case_id: "a", trial: 0, session_id: "s-a2", tool: "Bash", error: "exit 1" }],
+    );
+  });
+
+  type PlanLine = { id: number; parent: number; detail: string };
+  const plan = async (sql: string): Promise<PlanLine[]> => {
+    const r = await runUnchecked(db, `EXPLAIN QUERY PLAN ${sql}`, OPTS);
+    const col = (x: unknown[], name: string) => x[r.columns.indexOf(name)];
+    return r.rows.map((x) => ({ id: Number(col(x, "id")), parent: Number(col(x, "parent")), detail: String(col(x, "detail")) }));
+  };
+
+  test("the plan reads each experiment's runs once and probes the cases through an automatic index", async () => {
+    // A json_extract on experiments.doc evaluated per run, or a join from each run into its
+    // dataset's cases, takes tens of seconds on a few thousand runs: neither may appear.
+    for (const sql of ["SELECT * FROM exp_runs", "SELECT * FROM exp_runs WHERE experiment_id = 'e1'"]) {
+      const lines = (await plan(sql)).map((l) => l.detail);
+      const at = (re: RegExp): number => lines.findIndex((s) => re.test(s));
+      assert.ok(at(/^MATERIALIZE src_case$/) >= 0, `${sql}: the cases are materialized once\n${lines.join("\n")}`);
+      assert.ok(at(/^SEARCH d USING (COVERING )?INDEX \S+ \(id=\? AND version=\?\)$/) >= 0, `${sql}: only the dataset versions experiments use\n${lines.join("\n")}`);
+      const x = at(/^(SCAN|SEARCH) x\b/);
+      const v = at(/^SCAN v VIRTUAL TABLE/);
+      const r = at(/^SCAN r VIRTUAL TABLE/);
+      const k = at(/^SEARCH k USING AUTOMATIC (COVERING )?INDEX \(dataset_id=\? AND version=\? AND case_id=\?\)/);
+      assert.ok(x >= 0 && x < v && v < r && r < k, `${sql}: experiments, then the version, then the runs, then a lookup of the case\n${lines.join("\n")}`);
+      if (sql.includes("WHERE")) assert.match(lines[x]!, /^SEARCH x USING (COVERING )?INDEX \S+ \(id=\?\)$/, `${sql}: one experiment's runs\n${lines.join("\n")}`);
+    }
+  });
+
+  test("a join or a filter on the source runs the view on its own, not inside a loop over another table", async () => {
+    // SQLite takes a json_each to return a few rows. With the view flattened into the query, it put
+    // tool_calls or sessions inside the loop over runs and read every run again for each of their
+    // rows, which ran past a minute on a few thousand runs. And an automatic index on the view's
+    // rows leaves out source_session_id unless the column has TEXT affinity: failed runs joined to
+    // sessions then took seconds, not milliseconds.
+    for (const sql of [
+      "SELECT * FROM exp_runs r JOIN tool_calls t ON t.session_id = r.source_session_id WHERE r.pass = 0 AND t.ok = 0",
+      "SELECT * FROM tool_calls t JOIN exp_runs r ON t.session_id = r.source_session_id WHERE r.pass = 0 AND t.ok = 0",
+      "SELECT * FROM sessions s JOIN exp_runs r ON s.id = r.source_session_id WHERE s.agent = 'claude-code'",
+      "SELECT * FROM exp_runs r JOIN sessions s ON s.id = r.source_session_id WHERE r.pass = 0",
+      "SELECT * FROM exp_runs WHERE source_session_id = 's-a2'",
+    ]) {
+      const lines = await plan(sql);
+      const shown = lines.map((l) => `${l.id} ${l.parent} ${l.detail}`).join("\n");
+      const runs = lines.find((l) => /^SCAN r VIRTUAL TABLE/.test(l.detail));
+      const chain: string[] = [];
+      for (let l = runs; l; l = lines.find((p) => p.id === l!.parent)) chain.push(l.detail);
+      assert.ok(chain.some((d) => /^(CO-ROUTINE|MATERIALIZE) (exp_runs|r)$/.test(d)), `${sql}: the runs are read under the view's own node\n${shown}`);
+      const probe = lines.find((l) => /^SEARCH r USING AUTOMATIC/.test(l.detail));
+      if (probe && sql.includes("source_session_id")) assert.match(probe.detail, /source_session_id=\?/, `${sql}: rows of the view are looked up by their source\n${shown}`);
+    }
   });
 });
 

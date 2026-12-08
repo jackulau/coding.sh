@@ -7,7 +7,7 @@ import type { SqlResult } from "./sql.ts";
 export interface Relation {
   name: string;
   type: "table" | "view";
-  /** Built from events for each query (relations.ts), not kept in the index. */
+  /** Built from the stored tables for each query (relations.ts), not kept in the index. */
   derived: boolean;
   grain?: string;
   keys?: string[];
@@ -19,7 +19,7 @@ export interface Relation {
 const FIRST = ["sessions", "session_state", "turns", "steps", "llm_calls", "tool_calls", "file_changes", "tests", "subagents", "events"];
 
 /** The line under the schema text. */
-export const SCHEMA_FOOTER = "Derived views are built from events for each query; docs/reference/query.md has their joins and worked queries.";
+export const SCHEMA_FOOTER = "Derived views are built from the stored tables for each query; docs/reference/query.md has their joins and worked queries.";
 
 /** The relations: the index's tables and views from SCHEMA_SQL's rows, and the derived views. */
 export function schemaOf(r: SqlResult): Relation[] {
