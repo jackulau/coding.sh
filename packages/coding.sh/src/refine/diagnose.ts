@@ -279,8 +279,12 @@ export interface DiagnoseRunResult {
 
 const under = (dir: string, p: string | undefined): boolean => !!p && (p === dir || p.startsWith(`${dir.replace(/[\\/]+$/, "")}/`) || p.startsWith(`${dir.replace(/[\\/]+$/, "")}\\`));
 
-/** The sessions a run looks at, newest first; pending ones from the cursor go first. */
-export async function selectSessions(index: Pick<IndexStore, "listSessions" | "getSession"> & Partial<Pick<IndexStore, "listRuns" | "listExperiments">>, f: DiagnoseFilter, maxSessions: number): Promise<Session[]> {
+/**
+ * The sessions a run looks at, newest first, at most `maxSessions`. Ids in
+ * `first` (the cursor's leftovers) go first, before the cut, so newer sessions
+ * do not push them out.
+ */
+export async function selectSessions(index: Pick<IndexStore, "listSessions" | "getSession"> & Partial<Pick<IndexStore, "listRuns" | "listExperiments">>, f: DiagnoseFilter, maxSessions: number, first: ReadonlySet<string> = new Set()): Promise<Session[]> {
   if (f.sessionIds?.length) {
     const out: Session[] = [];
     for (const id of f.sessionIds) {
@@ -295,6 +299,7 @@ export async function selectSessions(index: Pick<IndexStore, "listSessions" | "g
   const trialSets = !f.includeRuns && all.some((s) => s.runId && !isTrialSession(s)) ? await loadTrialSets(index) : undefined;
   return all
     .filter((s) => (f.includeRuns || !isTrialSession(s, trialSets)) && (!f.agents?.length || f.agents.includes(String(s.agent))) && (!f.repo || under(f.repo, s.cwd) || under(f.repo, s.repo?.root)))
+    .sort((a, b) => Number(first.has(b.id)) - Number(first.has(a.id)))
     .slice(0, maxSessions);
 }
 
@@ -337,10 +342,9 @@ export const cacheDir = (dir: string): string => join(dir, "diagnose-cache");
 
 /** Plans and (with a provider) runs a diagnosis: stage 1 per session, then Signals, then signals.json. */
 export async function diagnoseRun(o: DiagnoseRunOptions): Promise<DiagnoseRunResult> {
-  const sessions = await selectSessions(o.index, o.filter ?? {}, o.maxSessions ?? 50);
+  // Sessions earlier runs left behind go first, ahead of the cut to maxSessions.
   const pendingBefore = new Set(readCursor(o.dir));
-  // Sessions the last run left behind go first.
-  sessions.sort((a, b) => Number(pendingBefore.has(b.id)) - Number(pendingBefore.has(a.id)));
+  const sessions = await selectSessions(o.index, o.filter ?? {}, o.maxSessions ?? 50, pendingBefore);
   const cache = new ReplyCache(cacheDir(o.dir));
   const model = o.provider?.model ?? "";
   const events = new Map<string, AgentEvent[]>();
@@ -375,7 +379,9 @@ export async function diagnoseRun(o: DiagnoseRunOptions): Promise<DiagnoseRunRes
   }
   const ask = cachedAsk(o.provider, cache, calls, o.signal);
   const results = await mapPool(run, o.concurrency ?? 4, (s) => diagnoseSession({ session: s, events: events.get(s.id)!, ask, isCached: (sys, user) => cache.get(cacheKey(model, sys, user)) !== undefined }));
-  writeCursor(o.dir, pending);
+  // Leftovers this run did not look at (named sessions, another agent, repo or window) stay for a later run.
+  const selected = new Set(sessions.map((s) => s.id));
+  writeCursor(o.dir, [...pending, ...[...pendingBefore].filter((id) => !selected.has(id))]);
 
   let doc = readSignals(file, catalog);
   const repoOf = o.repoOf ?? ((s: Session) => s.repo?.root ?? s.cwd ?? "");
