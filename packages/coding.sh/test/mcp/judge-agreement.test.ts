@@ -87,7 +87,7 @@ describe("judge_agreement and review_queues", () => {
     const r = await call("judge_agreement", { name: "kind" });
     assert.deepEqual([r.judged, r.n, r.people, r.verdict], [24, 0, 0, "too-few"]);
     assert.match(r.next[0], /score config kind --type categorical --categories .?bug,feature,abstained.?$/);
-    assert.match(r.next[1], /review create kind-check --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/);
+    assert.match(r.next[1], /review create kind-check --where (['\"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
     assert.deepEqual(r, await cli());
   });
 

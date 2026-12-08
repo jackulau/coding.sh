@@ -294,6 +294,17 @@ describe("review on the CLI and /api/review on the local ui", () => {
     assert.equal(n.status, 2, n.stderr);
   });
 
+  test("--sample above the matches: a line says how many of those asked for could be picked, and --json adds the number asked for", () => {
+    const short = ok(["review", "create", "short", "--where", "agent:codex", "--config", "correct", "--sample", "5"]);
+    assert.match(short.stderr, /Made review queue short: 3 sessions, scored with correct\n {2}Only 3 sessions of the 5 --sample asked for could be picked\n/);
+    const made = JSON.parse(ok(["review", "create", "short-json", "--where", "agent:codex", "--config", "correct", "--sample", "5", "--json"]).stdout);
+    assert.deepEqual([made.total, made.matched, made.sample], [3, 3, 5]);
+    // Enough matches, or no --sample: no line, and no sample in --json.
+    assert.doesNotMatch(ok(["review", "create", "enough", "--where", "agent:codex", "--config", "correct", "--sample", "3"]).stderr, /could be picked/);
+    const every = JSON.parse(ok(["review", "create", "every", "--where", "agent:codex", "--config", "correct", "--json"]).stdout);
+    assert.deepEqual(Object.keys(every), ["queue", "total", "matched"]);
+  });
+
   test("printed commands run in the user's shell: the item's command in --json, and the query that matched nothing", () => {
     // PowerShell and cmd set no MSYSTEM or SHELL; there the CLI is codingsh, and a query takes double quotes.
     const ps = { MSYSTEM: undefined, SHELL: undefined };

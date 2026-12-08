@@ -1585,6 +1585,9 @@ exist), and refuses a name that is taken. Pass multiple configs via `--config a,
 `--config` flags, and score multi-config items with `<config>=<value>` pairs. `--sample 20` keeps 20
 matches at random; `--assign alice` assigns every item to one person.
 
+When fewer items can be picked than `--sample` asks for, `review create` says how many it picked,
+and its `--json` output adds `sample`, the number asked for.
+
 ```sh
 coding.sh score config correct --type boolean
 coding.sh review create flagged --where 'is:flagged agent:codex' --config correct --sample 20
@@ -1761,7 +1764,7 @@ Count the labels by model:
   coding.sh sql 'SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = '\''session'\'' AND s.name = '\''task-type'\'' AND s.source = '\''judge'\'' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2'
 Check the labels against your own before you trust the counts: label a sample by hand, the same number from each category, then compare:
   coding.sh score config task-type --type categorical --categories bug,feature,refactor,question,abstained
-  coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+  coding.sh review create task-type-check --where 'has:score.task-type@judge -has:score.task-type@human' --config task-type --sample 30 --stratify task-type
   coding.sh review next task-type-check
   coding.sh judge agreement task-type
 List the sessions labelled bug:
@@ -2017,7 +2020,7 @@ on the items that have both.
 ```sh
 coding.sh judge agreement task-type
 coding.sh score config task-type --type categorical --categories bug,feature,question,abstained
-coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+coding.sh review create task-type-check --where 'has:score.task-type@judge -has:score.task-type@human' --config task-type --sample 30 --stratify task-type
 coding.sh review next task-type-check
 coding.sh judge agreement task-type
 ```
@@ -2026,10 +2029,14 @@ For a label on turns (`judge label --grain turn`), the steps add `--grain turn`.
 holds turns, and each of your labels goes on the turn's prompt event, next to the judge's:
 
 ```sh
-coding.sh review create intent-check --grain turn --where has:score.intent@judge --config intent --sample 30 --stratify intent
+coding.sh review create intent-check --grain turn --where 'has:score.intent@judge -has:score.intent@human' --config intent --sample 30 --stratify intent
 coding.sh review next intent-check
 coding.sh judge agreement intent --grain turn
 ```
+
+The `--where` leaves out the items a person has labelled already, so a second queue holds new items
+instead of the first ones again. In a queue of turns, each turn is checked on its own labels. When
+fewer items are left than `--sample` asks for, `review create` says how many it could pick.
 
 The examples below ran on a throwaway store of 40 sessions, labelled by `judge label --provider
 mock`, with the person's labels given through `review done`. Before anyone has labelled a session,
@@ -2040,7 +2047,7 @@ No one has labelled any of the 40 sessions the judge labelled as task-type.
 
   Label a sample of sessions by hand, the same number from each of the judge's categories, then compare:
     coding.sh score config task-type --type categorical --categories bug,feature,question,abstained
-    coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+    coding.sh review create task-type-check --where 'has:score.task-type@judge -has:score.task-type@human' --config task-type --sample 30 --stratify task-type
     coding.sh review next task-type-check
     coding.sh judge agreement task-type
 ```

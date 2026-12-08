@@ -36,7 +36,7 @@ command, or run it in a shell only after the user agrees to its cost.
 
 `judge discover` has a model write a short note on a seeded sample of the matches, 50 by default,
 then group the notes into at most 8 categories. Each category has a definition, a count and up to
-three example sessions. It stores nothing.
+3 example sessions. It stores nothing.
 
 ```sh
 coding.sh judge discover failure --where 'tool.errors>0 since:30d' --dry-run
@@ -73,24 +73,24 @@ coding.sh judge label failure --where 'tool.errors>0 since:30d' --categories-fil
 - It prints the count per category and the commands to run next.
 - `--escalate-to <MODEL>` sends only the labels the first model is unsure of to a stronger model.
 
-To label a handful of sessions yourself instead, read each with `session_get` with `sessionId`,
+To label a few sessions yourself instead, read each with `session_get` with `sessionId`,
 then store the labels with `score_add_batch` with `scores`: one `score_add` input per session,
 with `target: session`, `targetId`, `name`, `value`, `dataType: categorical` and a `comment`.
 These labels have source api.
 
 ## 4. Check the labels against your own
 
-Before you report counts, ask the user to label a sample by hand, the same number from each
+Before you report counts, ask the user to label a sample by hand, the same number per
 category, then compare. judge label prints these steps too:
 
 ```sh
-coding.sh review create failure-check --where has:score.failure@judge --config failure --sample 30 --stratify failure
+coding.sh review create failure-check --where 'has:score.failure@judge -has:score.failure@human' --config failure --sample 30 --stratify failure
 coding.sh review next failure-check
 coding.sh judge agreement failure
 ```
 
 - review create needs a categorical score config named failure; judge label prints the
-  `score config` command when there is none.
+  `score config` command if none exists.
 - judge agreement exits 0 only when kappa is at least 0.6 on 20 or more sessions. Otherwise give
   the counts as unchecked, and offer the pairs it says are confused: merge them, or sharpen their
   definitions in categories.json and label again.
@@ -159,7 +159,7 @@ LIMIT 20
 
 - Give each category with its sessions, share and cost, largest first, one example session each,
   and the command or query behind each number.
-- Open two or three sessions per category with `session_get` to check the labels.
+- Open 2 or 3 sessions per category with `session_get` to check the labels.
 - Then offer the next step: the improve-agent-setup skill finds the AGENTS.md line for the top
   category, and build-agent-evals turns its sessions into eval cases (`dataset add --where`
   keeps their labels).
