@@ -14,7 +14,7 @@ import type { ChatProvider, ChatRequest, ChatResponse } from "../../src/judge/pr
 import { findSessions } from "../../src/query/run.ts";
 import { runSql } from "../../src/query/sql.ts";
 import { parseWhere, scoreClauseText } from "../../src/query/where.ts";
-import { addScoreConfig } from "../../src/scores/scores.ts";
+import { addScore, addScoreConfig } from "../../src/scores/scores.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { mkSession, runCmd, sandbox, type Sandbox } from "./_cmd.ts";
 
@@ -337,5 +337,35 @@ describe("judge extract", () => {
     assert.equal((await flags({ type: "text", prompt: "q", "max-chars": 4001 })).error?.reason, "invalid_argument");
     const missing = await runCmd({ run: (c) => extract(c) }, sb, { action: "extract", positionals: [], flags: { where: "x", type: "text", prompt: "q", "dry-run": true } });
     assert.equal(missing.error?.reason, "missing_argument");
+  });
+});
+
+describe("judge extract --grain turn: a score term in --where is checked against each turn's own labels", () => {
+  test("has:score.<name>@judge fills the field on the 2 judged turns, not every turn of their sessions", async () => {
+    // Three sessions of two turns each (6 turns), with a judge label on s1's second turn and s2's first.
+    const sessions: Session[] = [];
+    const events: AgentEvent[] = [];
+    for (const id of ["s1", "s2", "s3"]) {
+      sessions.push(mkSession(id, T0, { model: "model-a" }));
+      events.push(ev(id, 1, "user.message", { text: `first prompt of ${id}` }), ev(id, 2, "assistant.message", { text: "done" }));
+      events.push(ev(id, 3, "user.message", { text: `second prompt of ${id}` }), ev(id, 4, "assistant.message", { text: "done" }));
+    }
+    await sb.seed(sessions, events);
+    const index = await SqliteIndexStore.open(dbPath());
+    try {
+      for (const targetId of ["s1-e3", "s2-e1"]) await addScore(index, { target: "event", targetId, name: "kind", dataType: "categorical", value: "bug" }, { by: "judge", source: "judge", now: T0 });
+    } finally {
+      await index.close();
+    }
+
+    const dry = await run(undefined, { provider: "mock", where: "has:score.kind@judge", grain: "turn", "dry-run": true });
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.deepEqual([dry.json.grain, dry.json.matched, dry.json.items], ["turn", 2, 2]);
+    const r = await run(undefined, { provider: "mock", where: "has:score.kind@judge", grain: "turn", "max-usd": 1 });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual(await sql("SELECT target, target_id FROM scores WHERE name = 'ran-tests' ORDER BY target_id"), [
+      ["event", "s1-e3"],
+      ["event", "s2-e1"],
+    ]);
   });
 });

@@ -281,10 +281,10 @@ function confusedTurnsSql(name: string, judge: string, human: string): string {
  * negation in it keeps its meaning. The scope's sort: and limit: stay: judge label then takes the
  * first N judged sessions in that order, which hold every judged session the comparison read.
  *
- * At turn grain judge label reads the has: term per session (only a top-level sql:<name> picks
- * turns), so the command labels every turn of each session with a judged turn: the same turns
- * when the first run labelled whole sessions, more when it labelled a --sample. The label says to
- * check the count with --dry-run first.
+ * At turn grain judge label checks the has: term against each turn's own labels, so the command
+ * labels the judged turns again and no other turn of their sessions. A scope that puts a
+ * score.<name> term in an OR or a negation with other keys makes judge label exit 2 there. The
+ * label says to check the count with --dry-run first.
  */
 function relabelStep(env: NodeJS.ProcessEnv, r: AgreementReport, plan: CheckPlan, scope: Query | undefined): NextStep {
   const judged = parseWhere(`has:${printScoreRef({ name: r.name, source: "judge" })}`).root!;

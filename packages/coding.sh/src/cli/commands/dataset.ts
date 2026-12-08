@@ -6,7 +6,7 @@ import { scoreNumber } from "../../alerts/measure.ts";
 import { isProofLang, PROOF_LANGS, type ProofLang } from "../../core/proof.ts";
 import { createRedactor, type Redactor } from "../../core/redact.ts";
 import { isEmptySession } from "../../core/sessions.ts";
-import type { IndexStore, Score, Session, SessionFilter } from "../../core/types.ts";
+import type { IndexStore, Session, SessionFilter } from "../../core/types.ts";
 import {
   computeDatasetStats,
   DEDUPE_METHODS,
@@ -28,10 +28,10 @@ import { isDedupeMethod } from "../../datasets/similarity.ts";
 import { FileEvalStore } from "../../datasets/store.ts";
 import type { Case, CaseKind, Dataset, Split } from "../../datasets/types.ts";
 import { sampleItems } from "../../judge/label.ts";
-import { matchesSession } from "../../query/match.ts";
 import { findSessions } from "../../query/run.ts";
-import { scopesSubagents, scoreNames, splitTurnTerms, turnPicks, type Node, type Query } from "../../query/where.ts";
+import { scopesSubagents, splitTurnTerms, turnPicks, type Node, type Query } from "../../query/where.ts";
 import type { AgentEvent } from "../../schema/index.ts";
+import { labelledTurns } from "../../scores/review.ts";
 import { DatasetConflict } from "../../store/common.ts";
 import { parseSinceWhen, positiveInt, UsageError, type FlagValue } from "../args.ts";
 import { agentScope, agentsFlag, autoIngest, jsonArg, list, num, queryCliError, readIngest, resolveSession, resolveWhere, str, whereFlag, withContext } from "../common.ts";
@@ -140,18 +140,7 @@ async function turnWhereCases(
       return { targetId: t.promptId, s, ref };
     });
   });
-  let matching = turns;
-  if (labelTerms) {
-    const byPrompt = new Map<string, Score[]>();
-    const scores = index.listScores ? await Promise.all(scoreNames(labelTerms).map((name) => index.listScores!({ name }))) : [];
-    for (const sc of scores.flat()) {
-      if (sc.target !== "event") continue;
-      const list = byPrompt.get(sc.targetId);
-      if (list) list.push(sc);
-      else byPrompt.set(sc.targetId, [sc]);
-    }
-    matching = turns.filter((t) => matchesSession(labelTerms, t.s, () => [], { sessionScores: () => byPrompt.get(t.ref.promptId) ?? [] }));
-  }
+  const matching = labelTerms ? await labelledTurns(index, labelTerms, turns, (t) => ({ session: t.s, promptId: t.ref.promptId })) : turns;
   const picked = picks ? matching.filter((t) => picks.ids.has(t.ref.promptId)) : matching;
   const sampled = o.sample === undefined ? picked : sampleItems(picked, o.sample, o.seed);
   const have = new Set((existing?.cases ?? []).map((c) => c.id));
