@@ -20,7 +20,10 @@
 // human text scores named <SCORE>, and the comments on human scores named <SCORE>,
 // on the items the query matches. They are redacted and go straight to the
 // grouping call, so the run makes one model call and none per item. The examples
-// are the noted items.
+// are the noted items. People have read those items, so they are the first check
+// of the categories: before judge label, the steps make a review queue of them
+// under the label's name, and after it run judge agreement. Not when people have
+// labelled one of them under the name already.
 //
 // Spend: as judge label (judge-label.ts), whose flags, provider choice and items
 // this command shares. While the notes are written, the grouping call's estimate
@@ -51,6 +54,7 @@ import {
 import { ABSTAINED, inputHash, LABEL_SYSTEM, labelPrompt, REPLY_TOKENS, sampleItems, type LabelItem, type LabelQuestion } from "../../judge/label.ts";
 import { estimator, metered } from "../../judge/meter.ts";
 import type { ChatRequest, ChatResponse } from "../../judge/providers.ts";
+import { andQuery, parseWhere, printScoreRef, printWhere } from "../../query/where.ts";
 import { labelCategories } from "../../scores/cli.ts";
 import { hasScores, listScoreConfigs, listScores, MAX_CATEGORIES, NAME_RE } from "../../scores/scores.ts";
 import { positiveInt, UsageError } from "../args.ts";
@@ -66,6 +70,8 @@ export const DEFAULT_SAMPLE = 50;
 export const MAX_SAMPLE = 200;
 /** The --sample of the review queue the no-notes error suggests. */
 const REVIEW_SAMPLE = 30;
+/** With --notes: the --sample of the review queue of the noted items, when they are more. */
+const NOTED_SAMPLE = 100;
 /** Example items kept per category. */
 const EXAMPLES = 3;
 const OTHER_DEFINITION = "Fits none of the other categories.";
@@ -99,6 +105,17 @@ export interface DiscoveredCategory {
 interface LabelWay {
   commands: string[];
   usd: number;
+  /** The first command is score config: it adds abstained, the found categories, or the config itself. */
+  config: boolean;
+}
+
+/** With --notes: the review queue that has a person label the noted items before the model labels every match. */
+interface NotedQueue {
+  name: string;
+  /** The query's terms and has:score.<notes>@human, AND-joined. */
+  where: string;
+  /** The items it takes before --sample: the matched items with a person's score named <notes>, which holds every noted one. */
+  noted: number;
 }
 
 /** With a categorical score config of the label's name that lacks some found categories: the two ways to label. */
@@ -158,14 +175,20 @@ interface NoteRow {
  * The notes people wrote under `name` on `refs`: each human score on one of them that carries a
  * note (scoreNote), in the items' order, then oldest first. `elsewhere` counts the notes on the
  * same sessions at the other grain (on events with session grain, on whole sessions with turn grain).
+ * `scored` holds the refs (their targetId) that has:score.<name>@human finds, with or without a
+ * note: a session with the score on it or on one of its events, a turn with it on its prompt event.
  */
-async function readNotes(index: IndexStore, name: string, refs: readonly ItemRef[], grain: "session" | "turn", redactor: Redactor): Promise<{ rows: NoteRow[]; elsewhere: number }> {
+async function readNotes(index: IndexStore, name: string, refs: readonly ItemRef[], grain: "session" | "turn", redactor: Redactor): Promise<{ rows: NoteRow[]; elsewhere: number; scored: Set<string> }> {
   const target = grain === "session" ? "session" : "event";
   const at = new Map(refs.map((r, i) => [r.targetId, i]));
   const sessions = new Set(refs.map((r) => r.session.id));
   const found: { i: number; ts: number; id: string; note: string }[] = [];
   let elsewhere = 0;
+  const scored = new Set<string>();
   for (const s of await listScores(index, { name, source: "human" })) {
+    if (grain === "session" ? (s.target === "session" || s.target === "event") && s.sessionId !== undefined && sessions.has(s.sessionId) : s.target === "event" && at.has(s.targetId)) {
+      scored.add(grain === "session" ? s.sessionId! : s.targetId);
+    }
     const note = scoreNote(s, redactor);
     if (note === undefined) continue;
     const i = s.target === target ? at.get(s.targetId) : undefined;
@@ -173,7 +196,28 @@ async function readNotes(index: IndexStore, name: string, refs: readonly ItemRef
     else if (s.target === (grain === "session" ? "event" : "session") && sessions.has(s.sessionId ?? s.targetId)) elsewhere++;
   }
   found.sort((a, b) => a.i - b.i || a.ts - b.ts || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return { rows: found.map((f) => ({ ref: refs[f.i]!, note: f.note, targetId: f.id })), elsewhere };
+  return { rows: found.map((f) => ({ ref: refs[f.i]!, note: f.note, targetId: f.id })), elsewhere, scored };
+}
+
+/**
+ * The review queue of the items people scored under `notes` (`scored`, readNotes), labelled under
+ * plan.name: <name>-notes, or the next free name. Undefined when a person labelled one of them under
+ * plan.name already, or when its query would not parse.
+ */
+async function notedQueue(index: IndexStore, plan: ItemsPlan, notes: string, scored: ReadonlySet<string>): Promise<NotedQueue | undefined> {
+  if (!scored.size) return undefined;
+  const target = plan.grain === "session" ? "session" : "event";
+  for (const s of await listScores(index, { name: plan.name, source: "human", target })) if (scored.has(s.targetId)) return undefined;
+  let where: string;
+  try {
+    const noted = parseWhere(`has:${printScoreRef({ name: notes, source: "human" })}`).root;
+    where = printWhere(andQuery(parseWhere(plan.where), noted));
+    // review create parses it again: a query past the length limit would stop it.
+    parseWhere(where);
+  } catch {
+    return undefined;
+  }
+  return { name: await notesQueue(index, plan.name), where, noted: scored.size };
 }
 
 /** A name for the review queue the no-notes error suggests that no queue has yet: <name>-notes, then <name>-notes-2 and on. */
@@ -286,12 +330,16 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     let stopped = false;
     /** With --notes: every note found on the matched items, before --sample. */
     let notesFound = 0;
+    /** With --notes: the matched items a person scored under its name (readNotes). */
+    let scored: ReadonlySet<string> = new Set();
     // One session's events are read once, for all its turns.
     let eventsOf: { id: string; events: AgentEvent[] } | undefined;
     if (notesFrom !== undefined) {
-      const { rows, elsewhere } = await readNotes(ctx.index, notesFrom, refs, plan.grain, redactor);
-      if (!rows.length) throw await noNotes(c, ctx.index, plan, notesFrom, matched, elsewhere);
+      const people = await readNotes(ctx.index, notesFrom, refs, plan.grain, redactor);
+      const { rows } = people;
+      if (!rows.length) throw await noNotes(c, ctx.index, plan, notesFrom, matched, people.elsewhere);
       notesFound = rows.length;
+      scored = people.scored;
       // An item with several notes is read once.
       const read = new Map<string, LabelItem>();
       for (const row of sampleItems(rows, sample, plan.seed)) {
@@ -445,22 +493,46 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
     let ways: LabelWays | undefined;
     /** How many categories the score config would need for the found ones, when that passes MAX_CATEGORIES: that label run is left out. */
     let full: number | undefined;
+    /** The one way to label when the found categories fit the score config, or there is none. */
+    let one: LabelWay | undefined;
+    /** A categorical score config of the label's name exists. */
+    let configured = false;
+    // People have read the items they noted, so those are the first check of the categories: a review queue
+    // of them comes before judge label, and judge agreement after it. Not when people labelled one already.
+    const queue = notesFrom !== undefined && names.length ? await notedQueue(ctx.index, plan, notesFrom, scored) : undefined;
+    const turn = plan.grain === "turn" ? ["--grain", "turn"] : [];
+    const queueSteps: string[] = [];
+    if (queue) {
+      const create = ["review", "create", queue.name, ...turn, "--where", queue.where, "--config", plan.name];
+      if (queue.noted > NOTED_SAMPLE) create.push("--sample", String(NOTED_SAMPLE));
+      queueSteps.push(cliCommand(env, create), cliCommand(env, ["review", "next", queue.name]));
+    }
+    const compareStep = queue ? [cliCommand(env, ["judge", "agreement", plan.name, ...turn])] : [];
     if (names.length) {
       labelUsd = labelCost(names);
       // judge label stores only what a categorical score config of the name allows: its categories and abstained.
       const config = hasScores(ctx.index) ? (await listScoreConfigs(ctx.index)).find((x) => x.name === plan.name && x.dataType === "categorical") : undefined;
       const have = config?.categories ?? [];
-      // Labelling with `cats`: first the score config command that adds what the config lacks, keeping every category it has.
-      // A number instead when the config can't take them: how many categories it would need.
-      const steps = (cats: string[], estimate: number): string[] | number => {
+      configured = config !== undefined;
+      // Labelling with `cats`: first the score config command that adds what the config lacks, keeping every category it has,
+      // then the review queue of the noted items, then judge label. A number instead when the config can't take them: how many
+      // categories it would need.
+      const steps = (cats: string[], estimate: number): LabelWay | number => {
         const run = config ? labelCategories(env, config, cats) : undefined;
         if (run?.over !== undefined) return run.over;
-        return run?.first ? [run.first, labelCommand(cats, estimate)] : [labelCommand(cats, estimate)];
+        // The queue's items are scored under a config of the name, so a run with none makes it first.
+        const first = run?.first ?? (queue && !config ? cliCommand(env, ["score", "config", plan.name, "--type", "categorical", "--categories", [...cats, ABSTAINED].join(",")]) : undefined);
+        const commands = first ? [first] : [];
+        commands.push(...queueSteps, labelCommand(cats, estimate));
+        return { commands, usd: estimate, config: first !== undefined };
       };
       if (!config || names.every((x) => have.includes(x))) {
         const way = steps(names, labelUsd);
         if (typeof way === "number") full = way;
-        else next.push(...way);
+        else {
+          one = way;
+          next.push(...way.commands, ...compareStep);
+        }
       } else {
         // Two ways: label with the config's categories, or widen the config to the found ones and move people's labels to them.
         const kept = have.filter((x) => x !== ABSTAINED);
@@ -479,14 +551,17 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         if (typeof adopt === "number") full = adopt;
         else {
           // Which new category each old one maps to is the person's choice: <CATEGORY> stands in for it.
-          if (moved.length) adopt.push(cliCommand(env, ["score", "recode", plan.name, "--map", moved.map((x) => `${x}=<CATEGORY>`).join(","), "--dry-run"]));
-          ways.adopt = { commands: adopt, usd: labelUsd };
+          if (moved.length) adopt.commands.push(cliCommand(env, ["score", "recode", plan.name, "--map", moved.map((x) => `${x}=<CATEGORY>`).join(","), "--dry-run"]));
+          adopt.commands.push(...compareStep);
+          ways.adopt = adopt;
         }
         // judge label needs two categories.
         if (kept.length >= 2) {
-          const usd = labelCost(kept);
-          const keep = steps(kept, usd);
-          if (typeof keep !== "number") ways.keep = { commands: keep, usd };
+          const keep = steps(kept, labelCost(kept));
+          if (typeof keep !== "number") {
+            keep.commands.push(...compareStep);
+            ways.keep = keep;
+          }
         }
         next.push(...(ways.keep?.commands ?? []), ...(ways.adopt?.commands ?? []));
       }
@@ -526,6 +601,8 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
         categories,
         next,
       };
+      // The steps hold the review queue of the noted items only when a label way is printed.
+      if (queue && next.length) data.noted = queue.noted;
       if (labelUsd !== undefined) data.labelEstimatedUsd = labelUsd;
       if (ways?.keep || ways?.adopt) {
         const choices: Record<string, string[]> = {};
@@ -566,19 +643,31 @@ export async function discover(c: CommandContext, deps: LabelDeps = {}): Promise
       // A config can't grow past MAX_CATEGORIES: no step is printed that would, only what to do instead.
       const needs = (n: number) => `the config would need ${n} categories, and a config allows ${MAX_CATEGORIES}`;
       const instead = "Label under another name, or take categories out of the config first.";
+      // The review queue of the noted items: a person labels them first.
+      const noted = queue ? `${queue.noted > NOTED_SAMPLE ? `${NOTED_SAMPLE} of the` : "the"} ${plural(queue.noted, what)} people scored with ${notesFrom}` : "";
       out.print("");
       if (!ways) {
         if (full !== undefined) out.print(`Labelling ${all} the query matches with these categories needs ${ABSTAINED}, the value an answer off the list gets, in the score config ${plan.name} too: ${needs(full)}. ${instead}`);
-        else {
-          out.print(`Label ${all} the query matches with these categories, estimated ${usd(labelUsd)} (add --dry-run to check the cost first)${next.length > 1 ? `; ${firstAbstained}` : ""}:`);
+        else if (one) {
+          if (!queue) out.print(`Label ${all} the query matches with these categories, estimated ${usd(labelUsd)} (add --dry-run to check the cost first)${one.config ? `; ${firstAbstained}` : ""}:`);
+          else {
+            const parts: string[] = [];
+            // Without a score config of the name, the first step makes one: the queue's items are scored under it.
+            if (one.config) parts.push(configured ? `add ${ABSTAINED}, the value an answer off the list gets, to the score config ${plan.name}` : `make the score config ${plan.name} with these categories and ${ABSTAINED}, the value an answer off the list gets`);
+            parts.push(`label ${noted} by hand${one.config && !configured ? "" : " with these categories"}, since they have read them`);
+            parts.push(`label ${all} the query matches with a model, estimated ${usd(labelUsd)} (add --dry-run to check the cost first)`, "compare the two");
+            const text = parts.join("; then ");
+            out.print(`${text[0]!.toUpperCase()}${text.slice(1)}:`);
+          }
           for (const cmd of next) out.print(`  ${cmd}`);
         }
       } else {
         const count = (ways.keep ? 1 : 0) + (ways.adopt ? 1 : 0);
         const how = count ? ` Label ${all} the query matches ${count === 2 ? "one of two ways" : "this way"} (add --dry-run to check the cost first).` : "";
-        out.print(`The score config ${plan.name} allows ${wordList(ways.config.categories ?? [], "and")}, not ${wordList(ways.lacks, "or")}.${how}`);
+        const byHand = count && queue ? ` ${count === 2 ? "Either way, label" : "Label"} ${noted} by hand before the model does, since they have read them; the last step compares the two.` : "";
+        out.print(`The score config ${plan.name} allows ${wordList(ways.config.categories ?? [], "and")}, not ${wordList(ways.lacks, "or")}.${how}${byHand}`);
         if (ways.keep) {
-          out.print(`Keep its categories, estimated ${usd(ways.keep.usd)}${ways.keep.commands.length > 1 ? `; ${firstAbstained}` : ""}:`);
+          out.print(`Keep its categories, estimated ${usd(ways.keep.usd)}${ways.keep.config ? `; ${firstAbstained}` : ""}:`);
           for (const cmd of ways.keep.commands) out.print(`  ${cmd}`);
         }
         if (ways.adopt) {
