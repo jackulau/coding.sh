@@ -229,7 +229,8 @@ export function labelCategories(env: NodeJS.ProcessEnv, config: ScoreConfig, cat
  * config adds at most one category besides abstained, the change reads as a merge or a rename, so it
  * names the score recode that moves the people's labels (to the one new category, else to a
  * <CATEGORY> to pick from the config's, abstained left out). A review queue of the sessions they are
- * on follows, except for a plain rename: one dropped category with labels and one new category.
+ * on follows, or of the turns when every one is on a turn's prompt event (onTurnPrompts), except for
+ * a plain rename: one dropped category with labels and one new category.
  */
 async function strandedNote(c: CommandContext, ctx: Context, config: ScoreConfig, stranded: readonly StrandedCategory[], added: readonly string[]): Promise<void> {
   const name = config.name;
@@ -261,7 +262,28 @@ async function strandedNote(c: CommandContext, ctx: Context, config: ScoreConfig
   }
   if (rename && people) return;
   const where = stranded.map((x) => scoreClauseText(name, x.category)).join(" OR ");
-  c.out.next(`${recode ? "Or review" : "Review"} the sessions they are on and relabel them`, cliCommand(ctx.env, ["review", "create", await relabelQueue(ctx, name), "--where", where, "--config", name]));
+  const args = ["review", "create", await relabelQueue(ctx, name), "--where", where, "--config", name];
+  const turns = await onTurnPrompts(ctx, name, stranded);
+  if (turns) args.push("--grain", "turn");
+  c.out.next(`${recode ? "Or review" : "Review"} the ${turns ? "turns" : "sessions"} they are on and relabel them`, cliCommand(ctx.env, args));
+}
+
+/**
+ * Whether every label in the stranded categories is on the prompt event that opens a turn
+ * (turnPrompts), so a queue of turns holds each of them. A label on a session or on another event,
+ * a store without a turns view, or an error is false: the queue of sessions.
+ */
+async function onTurnPrompts(ctx: Context, name: string, stranded: readonly StrandedCategory[]): Promise<boolean> {
+  const labels = (await listScores(ctx.index, { name }).catch(() => [])).filter((s) => stranded.some((x) => x.category === s.value));
+  if (!labels.length || labels.some((s) => s.target !== "event" || s.sessionId === undefined)) return false;
+  const prompts = await (async () => {
+    const sessions = await Promise.all([...new Set(labels.map((s) => s.sessionId!))].map((id) => ctx.index.getSession(id)));
+    const { turnPrompts } = await import("../cli/commands/judge-label.ts");
+    return turnPrompts(ctx, sessions.filter((s) => s !== undefined), "score config");
+  })().catch(() => undefined);
+  if (!prompts) return false;
+  const ids = new Set([...prompts.values()].flat().map((t) => t.promptId));
+  return labels.every((s) => ids.has(s.targetId));
 }
 
 const SOURCE_WORDS: Record<ScoreSource, string> = { human: "people", judge: "the judge", code: "code", api: "the API", monitor: "monitors" };

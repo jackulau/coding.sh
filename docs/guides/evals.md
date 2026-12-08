@@ -1482,10 +1482,11 @@ since a person picks each label's new category.
 Adding `abstained` doesn't count as adding a category, and the recode step never offers it as a
 place to move labels to: it is the value `judge label` stores for an answer off the list.
 
-Relabel them in the queue, or add the category back. A person's new label on a session replaces
-their old one, and `judge label` run again replaces the judge's. `--json` and
-`POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged or wider
-config says nothing new.
+Relabel them in the queue, or add the category back. When every one of those labels is on a turn
+(a prompt event), the step adds `--grain turn` and the queue holds those turns. A person's new label
+on a session or a turn replaces their old one, and `judge label` run again replaces the judge's.
+`--json` and `POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged
+or wider config says nothing new.
 
 #### Merging categories with recode
 
