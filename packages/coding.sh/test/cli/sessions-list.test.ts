@@ -358,7 +358,8 @@ describe("sessions -> improve step: improve reads the --since, --agent and --rep
     assert.deepEqual(await step({ repo: "demo" }), [cliCommand(sb.env, ["improve", "--repo", "demo"])]);
     const home = await step({ repo: "~/demo", agent: ["claude-code"] });
     assert.deepEqual(home, [cliCommand(sb.env, ["improve", "--agent", "claude-code", "--repo", pathPlace(demo).path!])]);
-    assert.doesNotMatch(home[0]!, /~/);
+    // Not /~/: a Windows home can hold an 8.3 short name such as RUNNER~1.
+    assert.ok(!home[0]!.includes("~/demo"), home[0]);
   });
 
   test("--where, --flag and --project have no improve flag and stay out", async () => {
