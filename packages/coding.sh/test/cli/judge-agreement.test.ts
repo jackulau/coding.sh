@@ -1298,6 +1298,78 @@ describe("judge agreement: the printed steps run as printed", () => {
     const text = await agreement(sb, ["ran-tests"], { grain: "turn", "min-n": 10 }, false);
     assert.ok(!/exp ab|replay the turns/.test(text.stderr), text.stderr);
   });
+
+  test("too few, in a scope: the check's queue picks only in it, the comparison keeps it, the config takes every category, and each step runs as printed", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const { sessions, events } = seedData();
+    await sb.seed(sessions, events);
+    await judge(sb);
+    // The scope is two title groups: the widget sessions (feature) and the how-it-works ones (question). Every bug session is outside it.
+    const where = "title:widget OR title:how";
+    const r = await agreement(sb, ["kind"], { where });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.judged, r.json.n], ["too-few", 12, 0]);
+    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)), [
+      ["coding.sh", "score", "config", "kind", "--type", "categorical", "--categories", "bug,feature,question,abstained"],
+      ["coding.sh", "review", "create", "kind-check", "--where", `has:score.kind@judge -has:score.kind@human (${where})`, "--config", "kind", "--sample", "30", "--stratify", "kind"],
+      ["coding.sh", "review", "next", "kind-check"],
+      ["coding.sh", "judge", "agreement", "kind", "--where", where],
+    ]);
+    const text = await agreement(sb, ["kind"], { where }, false);
+    assert.match(text.stderr, /Label a sample of sessions by hand in the sessions "title:widget OR title:how" matches, the same number from each of the judge's categories, then compare:/);
+
+    const [config, create, next, compare] = r.json.next;
+    const made = await runPrinted(config);
+    assert.equal(made.error, undefined, String(made.error));
+    const queued = await runPrinted(create);
+    assert.equal(queued.error, undefined, String(queued.error));
+    // The queue holds the 12 sessions in the scope, and no bug session.
+    const index = await SqliteIndexStore.open(join(sb.env.CODING_SH_HOME!, "index.db"));
+    let picked: string[];
+    try {
+      picked = (await index.listReviewItems!("kind-check")).map((it) => it.targetId).sort();
+    } finally {
+      await index.close();
+    }
+    assert.deepEqual(picked, sessions.map((s) => s.id).filter((id) => !id.startsWith("b")));
+    const first = await runPrinted(next);
+    assert.equal(first.error, undefined, String(first.error));
+    assert.match(first.json.next.targetId, /^[fq]0\d$/);
+    // A person may call a widget session a bug, a category the judge used only outside the scope: the printed config takes it.
+    const done = await runCmd(review, sb, { action: "done", positionals: ["kind-check", String(first.json.next.item), "bug"], json: true });
+    assert.equal(done.error, undefined, String(done.error));
+    const again = await runPrinted(compare);
+    assert.equal(again.error, undefined, String(again.error));
+    assert.deepEqual([again.json.verdict, again.json.judged, again.json.n], ["too-few", 12, 1]);
+    assert.deepEqual(again.json.next.map((x: string) => shellWords(x)), [
+      ["coding.sh", "review", "next", "kind-check"],
+      ["coding.sh", "judge", "agreement", "kind", "--where", where],
+    ]);
+  });
+
+  test("too few, in a scope: when a person labelled every judged session in it, the step labels more with the judge, though sessions outside it are left to check", async () => {
+    sb.env.SHELL = "/bin/sh";
+    const sessions = await seedWithCodex();
+    // A person labels the 18 bug sessions; the feature and question ones, outside the scope, have no label.
+    await humanLabels("kind", "session", sessions.filter((s) => s.id.startsWith("b")).map((s) => [s.id, "bug"] as const));
+    const where = "title:crash OR agent:codex";
+
+    const r = await agreement(sb, ["kind"], { where });
+    assert.equal(r.error, undefined, String(r.error));
+    assert.deepEqual([r.json.verdict, r.json.judged, r.json.n], ["too-few", 18, 18]);
+    assert.deepEqual(r.json.next.map((x: string) => shellWords(x)), [["coding.sh", "judge", "label", "kind", "--where", `(${where}) -has:score.kind@judge`, "--categories", "bug,feature,question", "--dry-run"]]);
+    // The 6 codex sessions: those in the scope the judge did not label.
+    const dry = await runPrinted(r.json.next[0], [], emptyDir());
+    assert.equal(dry.error, undefined, String(dry.error));
+    assert.deepEqual([dry.code, dry.json.dryRun, dry.json.matched], [0, true, 6]);
+    const text = await agreement(sb, ["kind"], { where }, false);
+    assert.match(text.stderr, /A person labelled every session the judge put in a category in the sessions "title:crash OR agent:codex" matches\. Label more sessions with the judge first/);
+    assert.ok(!text.stderr.includes("review create"), text.stderr);
+
+    // Without the scope, the 12 feature and question sessions are left to check: the step makes a queue.
+    const all = await agreement(sb, ["kind"]);
+    assert.deepEqual(all.json.next.map((x: string) => shellWords(x).slice(1, 3).join(" ")), ["review create", "review next", "judge agreement"]);
+  });
 });
 
 describe("judge agreement: number fields", () => {
