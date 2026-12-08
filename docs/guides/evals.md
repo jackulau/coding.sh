@@ -1436,6 +1436,10 @@ WHEN      TARGET          NAME         VALUE  SOURCE  BY
 just now  case:refund-03  helpfulness  4      human   alice
 ```
 
+When `--limit` (default 50) leaves scores out, `score list` says how many are stored
+(`50 of 120 scores`) and prints the rerun with `--limit 120` that shows them all; `--json` then
+has `total`, the count before the cut.
+
 `score add` prints the score id. By default there is one score per target, name, source and
 person, so scoring the same thing again replaces it, and the same value again changes nothing.
 `--id` names the score instead: the same `--id` again replaces that score whatever its target and
