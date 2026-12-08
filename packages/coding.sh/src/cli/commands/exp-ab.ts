@@ -36,7 +36,7 @@ import { hasScores, listScoreConfigs } from "../../scores/scores.ts";
 import { parseSince, positiveInt, suggest, UsageError } from "../args.ts";
 import { autoIngest, gateFlags, jsonArg, list, num, readIngest, str } from "../common.ts";
 import { infraStopNote, resumeField, resumeNote, trialTimeout } from "../jobs.ts";
-import { cliCommand, envLine } from "../next-steps.ts";
+import { cliCommand, envLine, rerunWith } from "../next-steps.ts";
 import { infraKinds, infraKindsText } from "../../jobs/retry.ts";
 import { protectJson, protectOptions, protectOverrides, rejectionLines } from "../protect.ts";
 import { CliError, plural } from "../output.ts";
@@ -983,7 +983,8 @@ export async function expAb(c: CommandContext, store: FileEvalStore, ctx: Contex
     if (o.maxCost !== undefined && est.usd !== undefined && est.usd > o.maxCost) {
       throw new CliError(`Estimated cost ${money(est.usd)} is over --max-cost ${money(o.maxCost)} (${est.uncached} uncached calls)`, {
         reason: "over_budget",
-        next: ["Run fewer cases, or raise the cap:", `coding.sh exp ab --limit ${Math.max(1, Math.floor((cases.length * o.maxCost) / est.usd))}`],
+        // Your command again with the --limit the cap pays for, so it keeps --label, --max-cost and the rest.
+        next: ["Run fewer cases (or raise --max-cost):", rerunWith(c, ["exp", "ab"], "limit", String(Math.max(1, Math.floor((cases.length * o.maxCost) / est.usd))), { short: "n" })],
       });
     }
     // Every uncached case would fail on the missing key and the run would read "not enough evidence": stop before it.
