@@ -1478,7 +1478,7 @@ function toolDefs(): PagedTool[] {
       name: "eval_candidates",
       title: "Rank sessions as eval tasks",
       description:
-        "Rank this repo's recent sessions as repo-replay eval tasks: failure flags, pushback and a guessable verifier score up; subagents, eval runs and sessions with no git start, prompt or edits are rejected.",
+        "Rank recent sessions as repo-replay eval tasks: failure flags, pushback and a guessable verifier score up; rejects subagents, eval runs and sessions with no git start, prompt or edits.",
       inputSchema: input({
         since: { type: "string", description: "30m, 12h, 7d or 2w back. Default 14d." },
         limit: LIMIT(10, 50),
@@ -1486,7 +1486,8 @@ function toolDefs(): PagedTool[] {
         flagged: { type: "boolean", description: "Only failed or flagged sessions (what eval_init drafts from)." },
         includeRejected: { type: "boolean", description: "Also list rejected sessions." },
       }),
-      // rejected and rejectedBy (a count per reject reason) cover every considered session, not just the page.
+      // rejected and rejectedBy (a count per reject reason) cover every considered session, not just the page. Considered
+      // is at most the newest 200 in the window; matched, present only when there were more, counts every one.
       outputSchema: out(
         {
           candidates: arr(out({ sessionId: S, eligible: B, reject: S, score: N, reasons: arr(S), verifierGuess: S }, ["sessionId", "eligible", "score"])),
@@ -1494,6 +1495,7 @@ function toolDefs(): PagedTool[] {
           eligible: N,
           rejected: N,
           rejectedBy: { type: "object" },
+          matched: N,
           next: S,
         },
         ["candidates", "considered", "eligible"],
@@ -1502,7 +1504,7 @@ function toolDefs(): PagedTool[] {
       async run(a, c) {
         const ctx = await c.store();
         const { rankSessions, CANDIDATE_REJECTS } = await import("../eval/candidates.ts");
-        const { recentSessions, DEFAULT_SINCE_MS } = await import("../eval/init.ts");
+        const { recentPool, DEFAULT_SINCE_MS } = await import("../eval/init.ts");
         const { repoRoot } = await import("../core/git.ts");
         const { resolve } = await import("node:path");
         const sinceArg = strArg(a, "since");
@@ -1516,9 +1518,9 @@ function toolDefs(): PagedTool[] {
         const dir = repo === "all" ? undefined : repo ? resolve(c.cwd, repo) : root;
         const group = dir ? pathPlace(dir).repo : undefined;
         const pool = group
-          ? await recentSessions({ root, since, sessionsRepo: "all" }, ctx.index, now, a.flagged === true, { root: placeNode({ path: group, repo: group }) })
-          : await recentSessions({ root, since, ...(repo ? { sessionsRepo: repo === "all" ? "all" : resolve(c.cwd, repo) } : {}) }, ctx.index, now, a.flagged === true);
-        const ranked = await rankSessions(ctx.index, pool, { now });
+          ? await recentPool({ root, since, sessionsRepo: "all" }, ctx.index, now, a.flagged === true, { root: placeNode({ path: group, repo: group }) })
+          : await recentPool({ root, since, ...(repo ? { sessionsRepo: repo === "all" ? "all" : resolve(c.cwd, repo) } : {}) }, ctx.index, now, a.flagged === true);
+        const ranked = await rankSessions(ctx.index, pool.sessions, { now });
         const eligible = ranked.filter((x) => x.eligible);
         const limit = numArg(a, "limit", 10);
         const shown = [...eligible.slice(0, limit), ...(a.includeRejected === true ? ranked.filter((x) => !x.eligible).slice(0, limit) : [])];
@@ -1528,7 +1530,7 @@ function toolDefs(): PagedTool[] {
           const n = ranked.filter((x) => x.reject === r).length;
           if (n) rejectedBy[r] = n;
         }
-        return {
+        const doc: Record<string, unknown> = {
           candidates: shown.map((x) => ({ ...x, title: clip(x.title, 100), startedAt: iso(x.startedAt) })),
           considered: ranked.length,
           eligible: eligible.length,
@@ -1537,6 +1539,8 @@ function toolDefs(): PagedTool[] {
           rejectedBy,
           ...(eligible.length ? { next: "eval_init with source: sessions and these sessionIds builds a suite from them (ask the user first)" } : {}),
         };
+        if (pool.matched > pool.sessions.length) doc.matched = pool.matched;
+        return doc;
       },
     },
     {
