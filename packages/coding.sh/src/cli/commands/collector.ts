@@ -10,7 +10,7 @@ import { isLoopbackHost, startReceiver } from "../../otel/receiver.ts";
 import { SinkMirror } from "../../server/mirror.ts";
 import { parseSince } from "../args.ts";
 import { port as portFlag, str, withContext } from "../common.ts";
-import { envLine } from "../next-steps.ts";
+import { cliCommand, envLine, replaceFlag } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -91,7 +91,7 @@ async function importRun(c: CommandContext): Promise<number> {
     throw new CliError("Say where to import from: --clickhouse <url>", {
       reason: "missing_argument",
       exitCode: 2,
-      next: ["coding.sh collector import --clickhouse http://127.0.0.1:8123/?database=otel"],
+      next: [cliCommand(c.env, ["collector", "import", "--clickhouse", "http://127.0.0.1:8123/?database=otel"])],
     });
   }
   const sinceFlag = str(c.flags.since);
@@ -121,7 +121,7 @@ async function importRun(c: CommandContext): Promise<number> {
         onPage: (p) => spin.update?.(`Read ${plural(p.spans, "span")}…`),
       });
     } catch (e) {
-      throw clickhouseCliError(e, url, c.flags);
+      throw clickhouseCliError(e, url, c);
     } finally {
       spin.stop();
     }
@@ -141,23 +141,31 @@ async function importRun(c: CommandContext): Promise<number> {
   });
 }
 
-function clickhouseCliError(e: unknown, url: string, flags: CommandContext["flags"]): unknown {
+/**
+ * The import's error, with the steps to take. Each command printed is the command line as the
+ * user gave it (every flag kept), quoted for their shell, with the URL's credentials left out.
+ */
+function clickhouseCliError(e: unknown, url: string, c: CommandContext): unknown {
   if (!(e instanceof ClickHouseError)) return e;
-  const safe = url.replace(/\/\/[^@/]*@/, "//");
+  const { flags, env } = c;
+  const safe = withoutCredentials(url);
+  // Run in-process with no command line, the flags stand in for it.
+  const fallback = ["collector", "import", "--clickhouse", url];
+  for (const f of ["table", "where", "since"]) if (str(flags[f]) !== undefined) fallback.push(`--${f}`, str(flags[f])!);
+  for (const f of ["all", "from-start", "dry-run"]) if (flags[f] === true) fallback.push(`--${f}`);
+  const base = replaceFlag(c.argv ?? fallback, "clickhouse", safe);
   if (e.status === 401 || e.status === 403 || /AUTHENTICATION_FAILED|Authentication failed|REQUIRED_PASSWORD/i.test(e.message)) {
+    // One line (a CliError has two: what it is, the command): `;` separates commands in sh and PowerShell.
     return new CliError(`ClickHouse refused the credentials: ${e.message}`, {
       reason: "clickhouse_unauthorized",
-      next: ["Pass the user and password in the URL or the environment:", `CLICKHOUSE_USER=… CLICKHOUSE_PASSWORD=… coding.sh collector import --clickhouse ${safe}`],
+      next: ["Set the user and password in the environment (or in the URL) and run it again:", [envLine(env, "CLICKHOUSE_USER", "<user>"), envLine(env, "CLICKHOUSE_PASSWORD", "<password>"), cliCommand(env, base)].join("; ")],
     });
   }
   if (e.imported) {
     // The run got part of the way: those pages and their sessions are stored, and the same command reads on.
-    const again = ["coding.sh collector import --clickhouse", shellArg(safe)];
-    for (const f of ["table", "where", "since"]) if (str(flags[f]) !== undefined) again.push(`--${f}`, shellArg(str(flags[f])!));
-    for (const f of ["all", "from-start"]) if (flags[f] === true) again.push(`--${f}`);
     return new CliError(`The import stopped after ${plural(e.imported.spans, "span")} (${plural(e.imported.sessions, "session")} stored): ${e.message}`, {
       reason: e.status === 0 ? "clickhouse_unreachable" : "clickhouse_error",
-      next: ["Run it again to read the rest (nothing is stored twice):", again.join(" ")],
+      next: ["Run it again to read the rest (nothing is stored twice):", cliCommand(env, base)],
     });
   }
   if (e.status === 0) {
@@ -169,14 +177,33 @@ function clickhouseCliError(e: unknown, url: string, flags: CommandContext["flag
   if (e.status === 404 || /UNKNOWN_TABLE|UNKNOWN_DATABASE|doesn't exist|no SpanAttributes/i.test(e.message)) {
     return new CliError(`ClickHouse has no such traces table: ${e.message}`, {
       reason: "not_found",
-      next: ["Name the database and table the collector writes to:", `coding.sh collector import --clickhouse ${safe} --table otel.otel_traces`],
+      next: ["Name the database and table the collector writes to:", cliCommand(env, replaceFlag(base, "table", "otel.otel_traces"))],
     });
   }
+  const dryRun = [...base];
+  if (!dryRun.includes("--dry-run")) dryRun.push("--dry-run");
   return new CliError(`ClickHouse error: ${e.message}`, {
     reason: "clickhouse_error",
-    next: ["Check the --where condition, or run the import with --dry-run first:", `coding.sh collector import --clickhouse ${safe} --dry-run`],
+    next: ["Check the --where condition, or run the import with --dry-run first:", cliCommand(env, dryRun)],
   });
 }
 
-/** A value as one shell word. */
-const shellArg = (v: string): string => (/^[\w@%+=:,./-]+$/.test(v) ? v : `'${v.replaceAll("'", `'\\''`)}'`);
+/**
+ * The URL without the user and password it may carry, in its userinfo or as ClickHouse's `user`
+ * and `password` query parameters, so a printed step never shows them. A URL with neither stays as
+ * given.
+ */
+function withoutCredentials(url: string): string {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return url.replace(/\/\/[^@/]*@/, "//");
+  }
+  const params = ["user", "password"].filter((k) => u.searchParams.has(k));
+  if (!u.username && !u.password && !params.length) return url;
+  u.username = "";
+  u.password = "";
+  for (const k of params) u.searchParams.delete(k);
+  return u.href;
+}

@@ -470,6 +470,37 @@ describe("collector import edge cases", () => {
     await assert.rejects(fetchSpans({ url: "ftp://ch/" }), (e: unknown) => e instanceof ClickHouseError && e.status === 0);
   });
 
+  it("a URL that does not parse is shown without its user name or password", async () => {
+    // Base64 passwords often have / ? or #, which end the authority, so the URL does not parse.
+    const parts = ["Zq9", "x7W"];
+    const hidden = (e: unknown, host: string) =>
+      e instanceof ClickHouseError &&
+      e.status === 0 &&
+      !parts.some((p) => e.message.includes(p)) &&
+      !e.message.includes("otel:") &&
+      e.message.includes(host) &&
+      /CLICKHOUSE_PASSWORD/.test(e.message);
+    for (const sep of ["/", "#", "?"]) {
+      const url = `http://otel:${parts.join(sep)}@ch:8123/?database=otel`;
+      await assert.rejects(fetchSpans({ url, env: {} }), (e: unknown) => hidden(e, "http://***@ch:8123/?database=otel"), url.replace(parts.join(sep), "<secret>"));
+    }
+    await assert.rejects(fetchSpans({ url: `http://otel:${parts.join("")}@c h:8123/`, env: {} }), (e: unknown) => hidden(e, "c h:8123"));
+    // A password= parameter is hidden too.
+    await assert.rejects(fetchSpans({ url: `http://otel:${parts.join("/")}@ch:8123/?password=${parts.join("")}&database=otel`, env: {} }), (e: unknown) => hidden(e, "?password=***&database=otel"));
+    // The import and its cursor key fail the same way before reading anything.
+    const broken = `http://otel:${parts.join("/")}@ch:8123/?database=otel`;
+    await assert.rejects(importClickHouse({ url: broken, store: new KvIndex(), blobs: new MemBlobs() }), (e: unknown) => hidden(e, "ch:8123"));
+    assert.throws(() => cursorKey({ url: broken }), (e: unknown) => hidden(e, "ch:8123"));
+    // A % that is not percent-encoding is a ClickHouseError that names no part of the URL, not a URIError.
+    const stray = ["50", "off"].join("%");
+    await assert.rejects(
+      fetchSpans({ url: `http://otel:${stray}@127.0.0.1:1/?database=otel`, env: {} }),
+      (e: unknown) => e instanceof ClickHouseError && e.status === 0 && !e.message.includes(stray) && !e.message.includes("127.0.0.1") && /percent-encod/.test(e.message),
+    );
+    // A URL with no user name or password is shown as typed, with no hint.
+    await assert.rejects(fetchSpans({ url: "127.0.0.1:8123", env: {} }), (e: unknown) => e instanceof ClickHouseError && /not a URL: 127\.0\.0\.1:8123$/.test(e.message));
+  });
+
   it("redacts secrets in imported spans, as the collector does", async () => {
     const secret = ["sk-ant-api03-", "A".repeat(80)].join("");
     const leaky = rows.map((r) => ({ ...r, SpanAttributes: { ...(r.SpanAttributes as Record<string, string>), "ai.prompt": `use ${secret}` } }));

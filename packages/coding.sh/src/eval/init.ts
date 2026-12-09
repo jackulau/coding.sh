@@ -281,14 +281,17 @@ export const isFlagged = (s: Session): boolean => failureFlags(s.flags).length >
  * With `query`, only sessions matching it, read through the store's query path (which answers event keys on SQLite).
  */
 export async function recentSessions(o: Pick<InitOpts, "root" | "since" | "sessionsRepo">, index: IndexStore, now: number, flaggedOnly = true, query?: Query): Promise<Session[]> {
+  return (await recentPool(o, index, now, flaggedOnly, query)).sessions;
+}
+
+/** recentSessions with `matched`: every session in the window, before the cut to CANDIDATE_POOL. */
+export async function recentPool(o: Pick<InitOpts, "root" | "since" | "sessionsRepo">, index: IndexStore, now: number, flaggedOnly = true, query?: Query): Promise<{ sessions: Session[]; matched: number }> {
   const since = now - (o.since ?? DEFAULT_SINCE_MS);
   const where = o.sessionsRepo;
   const filter = { ...(where ? {} : { repoRoot: o.root }), excludeTrials: true, parentSessionId: null, since };
   const all = query ? (await findSessions(index, query, { filter })).sessions : await index.listSessions(filter);
-  return all
-    .filter((s) => (!flaggedOnly || isFlagged(s)) && s.startedAt >= since && (!where || where === "all" || insideDir(where, s.repo?.root) || insideDir(where, s.cwd)))
-    .sort((a, b) => b.startedAt - a.startedAt)
-    .slice(0, CANDIDATE_POOL);
+  const kept = all.filter((s) => (!flaggedOnly || isFlagged(s)) && s.startedAt >= since && (!where || where === "all" || insideDir(where, s.repo?.root) || insideDir(where, s.cwd)));
+  return { sessions: kept.sort((a, b) => b.startedAt - a.startedAt).slice(0, CANDIDATE_POOL), matched: kept.length };
 }
 
 async function pickSessions(o: InitOpts, index: IndexStore, now: number, startReadable?: InitDeps["startReadable"]): Promise<{ sessions: Session[]; notes: string[] }> {
