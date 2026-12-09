@@ -974,6 +974,9 @@ function splitNote(t: SplitFields): string | undefined {
   return `The estimate by token type: ${parts} (estimatedCostByTokenType; shares in estimatedCostShareByTokenType).${rest.length ? ` Not split by token type: ${rest.join(" and ")}.` : ""}`;
 }
 
+/** Unpriced models the usage note names by name; the field unpricedModels has every one. */
+const UNPRICED_NAMED = 8;
+
 export async function usage(index: IndexStore, q: ScanQuery, groupBy: UsageGroup, limit: number, opts: UsageOpts = {}): Promise<Obj> {
   interface Acc {
     sessions: number;
@@ -1172,7 +1175,12 @@ export async function usage(index: IndexStore, q: ScanQuery, groupBy: UsageGroup
   }
   if (total.duplicateFetches) notes.push(`${total.duplicateFetches} read-only ${total.duplicateFetches === 1 ? "call was" : "calls were"} repeated with the same result while the earlier result was still in context (duplicateFetches, ~${total.duplicateFetchTokens} tokens re-sent).`);
   if (withBaseline) notes.push(CACHE_BASELINE_NOTE);
-  if (unpricedModels.size) notes.push(`No price for: ${[...unpricedModels].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([m, n]) => `${m} (${n})`).join(", ")}. Add [prices."<model>"] to config.toml to price them.`);
+  if (unpricedModels.size) {
+    // The note names the models with the most sessions; past those it says how many it left out, which unpricedModels lists.
+    const named = [...unpricedModels].sort((a, b) => b[1] - a[1]);
+    const rest = named.length - UNPRICED_NAMED;
+    notes.push(`No price for: ${named.slice(0, UNPRICED_NAMED).map(([m, n]) => `${m} (${n})`).join(", ")}${rest > 0 ? ` and ${rest} more (unpricedModels lists them all)` : ""}. Add [prices."<model>"] to config.toml to price them.`);
+  }
   const doc: Obj = { window: windowOf(q, total.sessions, truncated), groupBy, total: totalRow, groups: rows.slice(0, limit) };
   // The rows past the limit, only when it left some out.
   if (rows.length > limit) doc.moreGroups = rows.length - limit;

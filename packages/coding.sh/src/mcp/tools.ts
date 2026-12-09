@@ -554,6 +554,9 @@ async function forkTool(ctx: Context, env: NodeJS.ProcessEnv, s: Session, replay
 /** The status tool lists this many work items at most; `coding.sh work --json` lists the rest. */
 export const STATUS_WORK_ROWS = 5;
 
+/** The benchmarks tool's metric history lists this many content changes at most; moreContentChanges counts the rest. */
+const BENCH_CONTENT_CHANGES = 20;
+
 /**
  * work's `id`: the item it names, found as `work show` finds it (cli/commands/work.ts matchItem: an
  * item id, a unique prefix of one, or a session in the item), hidden or not. None, or a prefix several
@@ -1098,7 +1101,7 @@ function toolDefs(): PagedTool[] {
         headless: HEADLESS,
         limit: LIMIT(5, 20),
       }),
-      outputSchema: out({ repo: S, changes: arr(out({ commit: S, verdict: S, reason: S, before: out({ sessions: I, flagged: I }), after: out({ sessions: I, flagged: I, flaggedSessions: arr(out({ sessionId: S, flags: arr(S) }, ["sessionId", "flags"])), moreFlagged: I }) }, ["commit", "verdict", "reason"])) }, ["repo", "changes"]),
+      outputSchema: out({ repo: S, changes: arr(out({ commit: S, verdict: S, reason: S, moreAdded: I, moreRemoved: I, before: out({ sessions: I, flagged: I }), after: out({ sessions: I, flagged: I, flaggedSessions: arr(out({ sessionId: S, flags: arr(S) }, ["sessionId", "flags"])), moreFlagged: I }) }, ["commit", "verdict", "reason"])) }, ["repo", "changes"]),
       annotations: READ,
       async run(a, c) {
         const ctx = await c.store();
@@ -1828,6 +1831,7 @@ function toolDefs(): PagedTool[] {
         anchor: { type: "object" },
         seedCheck: { type: "object" },
         contentChanges: arr(out({ key: S, from: S, to: S }, ["key"])),
+        moreContentChanges: I,
         warnings: arr(S),
       }),
       annotations: READ,
@@ -1863,14 +1867,17 @@ function toolDefs(): PagedTool[] {
           const counted = (anchor ? all.filter((r) => r.anchor) : all).slice(-numArg(a, "limit", 30));
           const s = series(counted, metric, { anchor });
           const changes = contentChanges(all);
-          return {
+          const doc: Obj = {
             bench: name,
             metric,
             ...(anchor ? { set: "anchor" } : {}),
             runs: counted.map((r) => ({ id: r.id, date: r.date, cases: anchor ? r.anchor!.cases : r.cases.filter((x) => !x.anchor).length, sha256: anchor ? r.anchor!.sha256 : r.dataset.sha256 })),
             series: Object.fromEntries(Object.entries(s).map(([k, v]) => [k, v.map((p) => ({ date: p.date, value: p.value === null ? null : round(p.value) ?? null, n: p.n, segment: p.segment ?? 0 }))])),
-            ...(changes.length ? { contentChanges: changes.slice(0, 20).map((x) => ({ key: clip(x.key, 120), anchor: x.anchor, from: x.from.date, to: x.to.date })) } : {}),
+            ...(changes.length ? { contentChanges: changes.slice(0, BENCH_CONTENT_CHANGES).map((x) => ({ key: clip(x.key, 120), anchor: x.anchor, from: x.from.date, to: x.to.date })) } : {}),
           };
+          // The changes past the first ones, only when some were left out.
+          if (changes.length > BENCH_CONTENT_CHANGES) doc.moreContentChanges = changes.length - BENCH_CONTENT_CHANGES;
+          return doc;
         }
         const ref = strArg(a, "run") ?? "latest";
         const r = ref === "latest" ? (historyRuns(runs).at(-1) ?? runs.at(-1)) : await getRun(name, ref, c.env);

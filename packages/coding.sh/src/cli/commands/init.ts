@@ -417,7 +417,11 @@ async function importHistory(c: CommandContext, agents: Adapter[]): Promise<Impo
   });
 }
 
-function reportImport(out: Output, r: ImportOutcome, bin: string): void {
+/** Import errors init prints; past these it says how many it left out. */
+const IMPORT_ERRORS_SHOWN = 3;
+
+/** Prints the import's outcome: what it imported, what is left, and its first errors with a count of the rest. */
+export function reportImport(out: Output, r: ImportOutcome, bin: string): void {
   const from = joinNames(r.agents.map((id) => ADAPTERS.find((a) => a.id === id)?.displayName ?? id));
   const secs = `${(r.ms / 1000).toFixed(1)} s`;
   if (r.background && !r.pendingFiles) out.ok("Past sessions: an import is already running in the background");
@@ -427,7 +431,9 @@ function reportImport(out: Output, r: ImportOutcome, bin: string): void {
     else out.warn(`Imported ${plural(r.sessions, "past session")} from ${from}; ${rest}. Import them: ${bin} ingest --backfill`);
   } else if (r.sessions) out.ok(`Imported ${plural(r.sessions, "past session")} from ${from} in ${secs}`);
   // Nothing found or nothing new: say nothing, so init still ends in its three lines.
-  for (const e of r.errors.slice(0, 3)) out.note(e);
+  for (const e of r.errors.slice(0, IMPORT_ERRORS_SHOWN)) out.note(e);
+  // Only --json carries them all and nothing keeps them after the run: say how many were left out, so three are not read as all.
+  if (r.errors.length > IMPORT_ERRORS_SHOWN) out.note(`…and ${plural(r.errors.length - IMPORT_ERRORS_SHOWN, "more error")}`);
 }
 
 /** A dry run's command line without --dry-run and --diff: the run that applies its plan. */
