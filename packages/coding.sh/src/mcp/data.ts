@@ -691,24 +691,28 @@ export function turnIndex(turns: AgentEvent[][], startedAt: number): TurnInfo[] 
 export interface FailuresOut extends Obj {
   window: Obj;
   flaggedSessions: Obj[];
+  moreFlaggedSessions?: number;
   flagCounts: Record<string, number>;
   topToolErrors: Obj[];
+  moreToolErrors?: number;
   pushback: Obj[];
+  morePushback?: number;
 }
 
 export async function failures(index: IndexStore, q: ScanQuery, limit: number): Promise<FailuresOut> {
   const { sessions, truncated } = await collectSessions(index, { ...q, topLevel: false });
   const flagCounts: Record<string, number> = {};
   for (const s of sessions) for (const f of failureFlags(s.flags)) flagCounts[f] = (flagCounts[f] ?? 0) + 1;
-  const bad = sessions.filter((s) => failureFlags(s.flags).length || s.stats.toolErrors > 0 || (s.stats.testsFailed ?? 0) > 0);
-  const flaggedSessions = bad
-    .filter((s) => failureFlags(s.flags).length || (s.stats.testsFailed ?? 0) > 0)
+  const flagged = sessions.filter((s) => failureFlags(s.flags).length || (s.stats.testsFailed ?? 0) > 0);
+  const flaggedSessions = flagged
     .slice(0, limit)
     .map((s) => ({ id: s.id, agent: s.agent, title: clip(s.title, 100), startedAt: iso(s.startedAt), flags: failureFlags(s.flags), toolErrors: s.stats.toolErrors, testsFailed: s.stats.testsFailed, parentSessionId: s.parent?.sessionId }));
 
   // Event-level: tool errors and pushback over the most recent sessions that have any.
   const byTool = new Map<string, { tool: string; count: number; sessions: Set<string>; sample?: string; sampleSession?: string; sampleInput?: string }>();
   const pushback: Obj[] = [];
+  // Pushback prompts the scanned sessions had past the first `limit`.
+  let morePushback = 0;
   let scanned = 0;
   for (const s of sessions) {
     if (scanned >= EVENT_SCAN_CAP) break;
@@ -737,8 +741,9 @@ export async function failures(index: IndexStore, q: ScanQuery, limit: number): 
       } else if (e.kind === "user.message") {
         prompts++;
         const text = str(e.payload.text);
-        if (prompts > 1 && text && isPushback(text) && pushback.length < limit) {
-          pushback.push({ sessionId: s.id, agent: s.agent, at: iso(e.ts), text: clip(text, 200) });
+        if (prompts > 1 && text && isPushback(text)) {
+          if (pushback.length < limit) pushback.push({ sessionId: s.id, agent: s.agent, at: iso(e.ts), text: clip(text, 200) });
+          else morePushback++;
         }
       }
     }
@@ -747,13 +752,18 @@ export async function failures(index: IndexStore, q: ScanQuery, limit: number): 
     .sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool))
     .slice(0, limit)
     .map((g) => ({ tool: g.tool, errors: g.count, sessions: g.sessions.size, sample: g.sample, sampleInput: g.sampleInput, sampleSessionId: g.sampleSession }));
-  return {
+  const doc: FailuresOut = {
     window: windowOf(q, sessions.length, truncated || scanned >= EVENT_SCAN_CAP),
     flaggedSessions,
     flagCounts,
     topToolErrors,
     pushback,
   };
+  // How many each list left out past `limit`, only when it left some out.
+  if (flagged.length > limit) doc.moreFlaggedSessions = flagged.length - limit;
+  if (byTool.size > limit) doc.moreToolErrors = byTool.size - limit;
+  if (morePushback) doc.morePushback = morePushback;
+  return doc;
 }
 
 function windowOf(q: ScanQuery, sessions: number, truncated: boolean): Obj {

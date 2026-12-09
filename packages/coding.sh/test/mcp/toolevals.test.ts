@@ -114,7 +114,8 @@ describe("tool evals against the coding.sh MCP server", () => {
     // add about 0.22 KB, 0.15 KB of it descriptions.
     // eval_candidates' matched (every session in the window, past the newest 200 it ranks) adds 28 bytes, 17 of them
     // paid for by a shorter eval_candidates description.
-    assert.ok(s.surfaceBytes < 49_090, `surface is ${s.surfaceBytes} bytes`);
+    // failures' moreFlaggedSessions, moreToolErrors and morePushback (the rows each list left out past limit) add 111 bytes.
+    assert.ok(s.surfaceBytes < 49_201, `surface is ${s.surfaceBytes} bytes`);
     assert.ok(s.descriptionBytes < 11_850, `descriptions are ${s.descriptionBytes} bytes`);
     for (const it of s.items) assert.ok(it.bytes < 4_000, `${it.name} is ${it.bytes} bytes`);
   });
