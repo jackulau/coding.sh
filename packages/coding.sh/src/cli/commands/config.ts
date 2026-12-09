@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, defaultConfigToml, loadConfig, readUserConfigTable, validateUserName } from "../../core/config.ts";
 import { paths } from "../../core/paths.ts";
+import { maskStoreUrl } from "../../core/store-url.ts";
 import { parseToml, stringifyToml, TomlError } from "../../core/toml.ts";
 import { upstreamProblem } from "../../proxy/state.ts";
 import { section as refineSection } from "../../refine/config.ts";
@@ -79,6 +80,20 @@ function getPath(obj: unknown, key: string): unknown {
     cur = (cur as Record<string, unknown>)[part];
   }
   return cur;
+}
+
+/**
+ * A value as `config get` and `config set` print it: a URL's password and its secret query values
+ * as `***` (maskStoreUrl, as `status` and `doctor` print a store URL), and every header value as `***`.
+ * `path` is the key's parts (`["sinks", "0", "headers"]`); the items of an array keep the array's path.
+ */
+function shown(v: unknown, path: readonly string[]): unknown {
+  if (v === undefined) return v;
+  if (path.at(-2) === "headers") return "***";
+  if (typeof v === "string") return maskStoreUrl(v);
+  if (Array.isArray(v)) return v.map((x) => shown(x, path));
+  if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, shown(x, [...path, k])]));
+  return v;
 }
 
 /** True when two loaded configs differ at most at the dotted path `key`. */
@@ -186,8 +201,9 @@ export async function run(c: CommandContext): Promise<number> {
         }
         cur[parts[parts.length - 1]!] = structuredClone(v);
       }
-      if (out.json) out.data({ config: full });
-      else out.print(stringifyToml(full).trimEnd());
+      const masked = shown(full, []) as Record<string, unknown>;
+      if (out.json) out.data({ config: masked });
+      else out.print(stringifyToml(masked).trimEnd());
       return 0;
     }
     let value = getPath(config, key);
@@ -219,8 +235,9 @@ export async function run(c: CommandContext): Promise<number> {
       const s = suggest(key, [...new Set<string>([...SETTABLE, ...FILE_KEYS])]) ?? SETTABLE.find((k) => k.endsWith(`.${key.split(".").pop() ?? ""}`));
       throw new UsageError(`Unknown config key ${JSON.stringify(key)}`, { reason: "unknown_key", suggestion: s ? `coding.sh config get ${s}` : undefined });
     }
-    if (out.json) out.data({ key, value });
-    else out.print(typeof value === "string" ? value : JSON.stringify(value));
+    const masked = shown(value, key.split("."));
+    if (out.json) out.data({ key, value: masked });
+    else out.print(typeof masked === "string" ? masked : JSON.stringify(masked));
     return 0;
   }
 
@@ -324,24 +341,26 @@ export async function run(c: CommandContext): Promise<number> {
   if (c.flags["dry-run"] === true) {
     if (out.json) out.data({ outcome: change ? "planned" : "unchanged", key, path: file, before: before ?? null, after });
     else if (change) printChanges(out, [change]);
-    else out.ok(`${key} is already ${raw}`);
+    else out.ok(`${key} is already ${maskStoreUrl(raw)}`);
     return 0;
   }
   if (change) {
     const { atomicWrite } = await import("../../adapters/_shared/files.ts");
     await atomicWrite(file, after, 0o600);
   }
-  const value = getPath(loadConfig({ env }), key) ?? getPath(readUserConfigTable(env).table, key);
+  const parts = key.split(".");
+  const value = shown(getPath(loadConfig({ env }), key) ?? getPath(readUserConfigTable(env).table, key), parts);
+  const prior = shown(previous, parts);
   const show = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
   if (out.json) {
     const doc: Record<string, unknown> = { outcome: change ? "updated" : "unchanged", key, value };
-    if (previous !== undefined) doc.previous = previous;
+    if (prior !== undefined) doc.previous = prior;
     doc.path = file;
     out.data(doc);
   }
   else {
-    out.ok(change ? `Set ${key}${previous !== undefined ? ` (was ${show(previous)})` : ""}` : `${key} is already ${raw}`);
-    out.print(typeof value === "string" ? value : JSON.stringify(value));
+    out.ok(change ? `Set ${key}${prior !== undefined ? ` (was ${show(prior)})` : ""}` : `${key} is already ${maskStoreUrl(raw)}`);
+    out.print(show(value));
   }
   return 0;
 }
