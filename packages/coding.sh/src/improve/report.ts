@@ -120,9 +120,12 @@ export async function readScope(index: IndexStore, s: ImproveScope, o: { match?:
   return { sessions: kept.slice(0, max), notRead: Math.max(0, kept.length - max), headlessLeftOut };
 }
 
-/** What the cap left out, as a sentence: `read` sessions were read and `notRead` older ones were not. "" when none was left out. */
-export const notReadLine = (read: number, notRead: number): string =>
-  notRead ? `Read the newest ${read} sessions in scope; ${notRead} older ${notRead === 1 ? "session" : "sessions"} not read. A shorter --since reads them all.` : "";
+/**
+ * What the cap left out, as a sentence: `read` sessions were read and `notRead` older ones were not,
+ * then `hint` ("" for none). "" when none was left out.
+ */
+export const notReadLine = (read: number, notRead: number, hint = "A shorter --since reads them all."): string =>
+  notRead ? `Read the newest ${read} sessions in scope; ${notRead} older ${notRead === 1 ? "session" : "sessions"} not read.${hint ? ` ${hint}` : ""}` : "";
 
 /** The sessions in scope, newest first (readScope without the count past the cap). */
 export async function scopeSessions(index: IndexStore, s: ImproveScope): Promise<Session[]> {
