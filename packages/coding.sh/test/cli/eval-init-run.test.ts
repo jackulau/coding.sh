@@ -200,6 +200,18 @@ describe("eval init + eval run: skill", () => {
     assert.equal(cli(["eval", "init", "--skill", ".claude/skills/pdf", "--force-all"]).status, 0);
     assert.doesNotMatch(readFileSync(toml, "utf8"), /merge these two PDFs/);
   });
+  it("quotes a skill path with a space in the draft step, so it runs as printed", () => {
+    mkdirSync(join(proj, ".claude", "skills", "pdf tools"), { recursive: true });
+    writeFileSync(join(proj, ".claude", "skills", "pdf tools", "SKILL.md"), "---\nname: pdftools\ndescription: Split and rotate PDF pages\n---\nUse qpdf.\n");
+    const init = cli(["eval", "init", "--skill", ".claude/skills/pdf tools", "--json"]);
+    assert.equal(init.status, 0, init.stderr);
+    // The suite is named after the skill dir.
+    assert.equal((JSON.parse(init.stdout) as { name: string }).name, "pdf-tools");
+    const run = cli(["eval", "run", "pdf-tools", "--yes"]);
+    assert.equal(run.status, 1, run.stderr);
+    const step = cliCommand(env, ["eval", "init", "pdf-tools", "--skill", ".claude/skills/pdf tools", "--draft", "--force"]);
+    assert.ok(run.stderr.includes(step), run.stderr);
+  });
 });
 
 describe("eval init: no source", () => {
@@ -261,6 +273,18 @@ describe("eval init: no source", () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /No suites in/);
     assert.match(r.stderr, /(?:coding\.sh|codingsh) eval init/);
+  });
+  it("eval run's step for a tasks suite with no tasks quotes the suite name", () => {
+    const dir = join(proj, "evals", "no-tasks");
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(join(dir, "suite.json"), JSON.stringify({ name: "my tasks", tasks: "tasks" }) + "\n");
+      const r = cli(["eval", "run", "evals/no-tasks", "--json"]);
+      assert.equal(r.status, 1, r.stderr);
+      assert.deepEqual(failure(r).next, ["Draft tasks from failed sessions:", cliCommand(env, ["eval", "init", "my tasks", "--sessions"])]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
