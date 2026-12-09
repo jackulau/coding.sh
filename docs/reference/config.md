@@ -46,6 +46,10 @@ String values in `store.*`, `sinks.*.endpoint`, `sinks.*.headers` and `gateway.a
 `${NAME}`; it is replaced with that environment variable, and an unset variable is an error. Use it to
 keep tokens out of the file.
 
+`config get` and `config set` print a password in a URL, a query value named like one (`password`,
+`token`, `api_key`, ...) and every header value as `***`, as `status` and `doctor` do. This includes
+values filled in from `${NAME}` or `CODING_SH_STORE_URL`. `config path` names the file that holds them.
+
 ## `[store]`
 
 | Key | Default | Settable | What |
