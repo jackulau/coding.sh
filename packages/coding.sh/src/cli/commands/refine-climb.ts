@@ -47,10 +47,11 @@ import { checkProtected, protectedLines, type ProtectCheck } from "../../refine/
 import { defaultTarget, skillOf, targetLoad, targetLoadText, targetPath, withMemoryRoots } from "../../refine/target.ts";
 import { AGENT_NAMES } from "../../core/harness-paths.ts";
 import { SUITES_DIR } from "../../eval/suite-spec.ts";
+import { RESUME_ID } from "../../jobs/flags.ts";
 import type { ReuseOpts } from "../../runner/cells.ts";
 import { parseAge, positiveInt, UsageError } from "../args.ts";
 import { list, requireConsent, str } from "../common.ts";
-import { rerunWithYes } from "../next-steps.ts";
+import { cliCommand, rerunWithYes } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { money, newSpend, unloadedEdits, type Arm, type Spend } from "./exp-ab.ts";
@@ -131,10 +132,10 @@ function canaryPlanLine(p: ReturnType<typeof canaryPlan>): string {
 const floorOf = (e: Env, f: Fitness, o: ClimbOpts) => suiteFloor(f.tasks.length, { objectives: o.objectives, margin: o.margin, alpha: e.gate.alpha ?? 0.05 });
 
 /** --until-plateau on a suite that can keep nothing would spend rounds until the detector stops it. */
-function refuseUntilPlateau(o: ClimbOpts, floor: SuiteFloor): never {
+function refuseUntilPlateau(env: NodeJS.ProcessEnv, o: ClimbOpts, floor: SuiteFloor): never {
   throw new UsageError(
     `Suite ${o.suite} has ${plural(floor.tasks, "task")}: the smallest one-sided p is 2^-${floor.tasks}, not below α ${floor.alpha}, so no round can keep an edit and --until-plateau would only spend. A significant gain needs at least ${floor.improve} tasks to improve: add tasks to the suite`,
-    { reason: "invalid_argument", suggestion: `coding.sh refine run --suite ${o.suite} --dry-run` },
+    { reason: "invalid_argument", suggestion: cliCommand(env, ["refine", "run", "--suite", o.suite, "--dry-run"]) },
   );
 }
 
@@ -367,7 +368,7 @@ async function climbRound(c: CommandContext, e: Env, f: Fitness, o: ClimbOpts, b
 
 async function proposeCut(e: Env, f: Fitness, o: ClimbOpts, base: Arm, path: string, spend: Spend): Promise<{ cand: Candidate; edits: number; drivers: string[] }> {
   const target = base.files.find((x) => x.path === path);
-  if (!target) refuseNoFile(f, path, base);
+  if (!target) refuseNoFile(e.c.env, f, path, base);
   const { drivers } = await driversFor(e, f, o, base, path);
   const rejected = climbTests(readLedger(e.dir), { suite: o.suite, primary: o.primary, path })
     .filter((t) => t.verdict !== "keep")
@@ -406,7 +407,7 @@ function climbTarget(c: CommandContext, e: Env, f: Fitness, base: Arm, cut: bool
   const given = targetPath(str(c.flags.target), e.root);
   if (!given || targetLoad(agent, given, withMemoryRoots(e.root, base.files)) !== "no") {
     const path = given ?? fallback;
-    if (cut && !base.files.some((x) => x.path === path)) refuseNoFile(f, path, base);
+    if (cut && !base.files.some((x) => x.path === path)) refuseNoFile(c.env, f, path, base);
     return path;
   }
   const fix = agent === "claude-code" && given === "AGENTS.md" ? `Edit ${fallback}, or add a line \`@AGENTS.md\` to CLAUDE.md` : `Edit ${fallback}, the file it loads`;
@@ -414,7 +415,7 @@ function climbTarget(c: CommandContext, e: Env, f: Fitness, base: Arm, cut: bool
 }
 
 /** A cut climb on a file the repo does not have: say how to start one that can run. */
-function refuseNoFile(f: Fitness, path: string, base: Arm): never {
+function refuseNoFile(env: NodeJS.ProcessEnv, f: Fitness, path: string, base: Arm): never {
   const agent = f.harness.agent;
   const name = f.suite.spec.name;
   const add = `climb with --objective pass to add lines to a new ${path}`;
@@ -422,7 +423,7 @@ function refuseNoFile(f: Fitness, path: string, base: Arm): never {
     agent === "claude-code" && path === "CLAUDE.md" && base.files.some((x) => x.path === "AGENTS.md")
       ? `Claude Code (the agent of suite ${name}) loads CLAUDE.md, and this repo has none, so a cut has nothing to cut. To cut AGENTS.md, add a CLAUDE.md with the line \`@AGENTS.md\`; or ${add}`
       : `${path} is not in this repo, so a cut has nothing to cut. Create it, or ${add}`;
-  throw new UsageError(how, { reason: "not_found", suggestion: `coding.sh refine run --suite ${name} --objective pass` });
+  throw new UsageError(how, { reason: "not_found", suggestion: cliCommand(env, ["refine", "run", "--suite", name, "--objective", "pass"]) });
 }
 
 /** Refuses a candidate that changes only files the suite's agent never loads: its round would be an A/A test. */
@@ -456,6 +457,29 @@ async function driversFor(e: Env, f: Fitness, o: ClimbOpts, base: Arm, path: str
 // ---------------------------------------------------------------- commands
 
 const isResume = (c: CommandContext) => c.flags.resume !== undefined && c.flags.resume !== false;
+
+/** `--yes` and `-y`, with or without `=value`, and `--no-yes`. */
+const YES_ARG = /^(?:--yes|-y)(?:=.*)?$|^--no-yes$/;
+
+/**
+ * The command line that continues a stopped `refine run` round: `argv` with every `--resume`,
+ * `--resume=<x>`, `--resume <ID>`, `--yes` and `-y` dropped and `--resume --yes` added, so the
+ * user's other flags (--max-cost, --rounds, --canary…) still apply. An ID is not kept: it names
+ * the job the first round continued, which may have finished since; a bare --resume finds the
+ * newest unfinished job with the stopped round's config. Arguments after `--` stay last.
+ */
+export function resumeArgs(argv: readonly string[]): string[] {
+  const end = argv.includes("--") ? argv.indexOf("--") : argv.length;
+  const kept: string[] = [];
+  for (let i = 0; i < end; i++) {
+    const t = argv[i]!;
+    if (t === "--resume") {
+      if (i + 1 < end && RESUME_ID.test(argv[i + 1]!)) i++;
+    } else if (!t.startsWith("--resume=") && !YES_ARG.test(t)) kept.push(t);
+  }
+  kept.push("--resume", "--yes", ...argv.slice(end));
+  return kept;
+}
 
 export async function climbTest(c: CommandContext, e: Env): Promise<number> {
   const { out } = c;
@@ -536,7 +560,7 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
   const f = await loadFitness(c, e.ctx, e.root, o.suite);
   checkCanary(o, f.harness);
   const floor = floorOf(e, f, o);
-  if (untilPlateau && !floor.canKeep) refuseUntilPlateau(o, floor);
+  if (untilPlateau && !floor.canKeep) refuseUntilPlateau(c.env, o, floor);
   const start = baseArm(e.root);
   const mode = o.primary === "pass" ? "add" : "cut";
   const path = climbTarget(c, e, f, start, mode === "cut" && !given.length);
@@ -573,7 +597,7 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
   let resumeCand: string | undefined;
   if (isResume(c)) {
     if (!pending) throw new CliError("No unfinished refine round to resume in this repo", { reason: "not_found", next: ["See the rounds:", "coding.sh refine log"] });
-    if (pending.suite !== o.suite) throw new CliError(`The unfinished round ran suite ${pending.suite}, not ${o.suite}`, { reason: "invalid_argument", next: ["Resume it with:", `coding.sh refine run --suite ${pending.suite} --resume`] });
+    if (pending.suite !== o.suite) throw new CliError(`The unfinished round ran suite ${pending.suite}, not ${o.suite}`, { reason: "invalid_argument", next: ["Resume it with:", cliCommand(c.env, ["refine", "run", "--suite", pending.suite, "--resume"])] });
     const now = new Map(start.files.map((b) => [b.path, sha(b.text)]));
     const moved = pending.base.filter((b) => now.get(b.path) !== b.sha).map((b) => b.path);
     if (moved.length || pending.base.length !== start.files.length) throw new CliError(`The harness files changed since the unfinished round started (${moved.join(", ") || "files added or removed"}); its runs would mix two bases`, { reason: "config_changed", next: ["Start a new round instead (without --resume)"] });
@@ -581,7 +605,9 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
   } else if (pending && !out.json) out.note(`Round ${pending.candidate} did not finish; starting a new round (continue that one with --resume)`);
   // The command line, for a run in-process without one.
   const asRun = ["refine", "run", "--suite", o.suite];
+  if (o.objectives.length > 1 || o.primary !== "pass") asRun.push("--objective", o.objectives.join(","));
   if (untilPlateau) asRun.push("--until-plateau");
+  if (e.timeoutMs !== undefined) asRun.push("--trial-timeout", String(e.timeoutMs / 1000));
   await requireConsent(
     c,
     `Run ${plural(perRound, "agent session")} a round (${o.suite}: ${roundsText(f)})${untilPlateau ? " until the climb plateaus" : `, up to ${plural(given.length ? Math.min(given.length, maxRounds) : maxRounds, "round")}`}?`,
@@ -653,7 +679,7 @@ export async function climbRun(c: CommandContext, e: Env): Promise<number> {
     if (r.stopped) {
       stopped = r.stopped;
       if (r.stopped === "infra") infra = r.run;
-      resume = `coding.sh refine run --suite ${o.suite}${o.objectives.length > 1 || o.primary !== "pass" ? ` --objective ${o.objectives.join(",")}` : ""}${untilPlateau ? " --until-plateau" : ""}${e.timeoutMs !== undefined ? ` --trial-timeout ${e.timeoutMs / 1000}` : ""} --resume --yes`;
+      resume = cliCommand(c.env, resumeArgs(c.argv ?? asRun));
       break;
     }
     const t = r.entry!;
@@ -757,7 +783,7 @@ export async function climbRecheck(c: CommandContext, e: Env): Promise<number> {
   if (!t.suite?.base || !t.suite.cand) throw new CliError(`Round ${t.id} did not run a suite, so there are no arms to re-run`, { reason: "invalid_argument", next: ["refine recheck re-runs a --suite round; test the edit on a suite first:", `coding.sh refine test ${t.id} --suite <name>`] });
   const A0 = await e.ctx.index.getBundle(t.suite.base);
   const B0 = await e.ctx.index.getBundle(t.suite.cand);
-  if (!A0 || !B0) throw new CliError(`The harness bundles of round ${t.id} are no longer in the store`, { reason: "not_found", next: ["Test the edit again on the suite:", `coding.sh refine test ${t.id} --suite ${t.suite.name}`] });
+  if (!A0 || !B0) throw new CliError(`The harness bundles of round ${t.id} are no longer in the store`, { reason: "not_found", next: ["Test the edit again on the suite:", cliCommand(c.env, ["refine", "test", t.id, "--suite", t.suite.name])] });
   const why = canaryRefusal(A0, !!getAdapter(A0.agent)?.run);
   if (why) throw new CliError(why, { reason: "unsupported_agent" });
   const f = await loadFitness(c, e.ctx, e.root, t.suite.name);
