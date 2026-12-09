@@ -6,10 +6,17 @@ import { describe, it } from "node:test";
 import { parseArgs } from "../../src/cli/args.ts";
 import { COMMANDS, findCommand, type ActionSpec, type CommandSpec } from "../../src/cli/registry.ts";
 
+interface Token {
+  text: string;
+  /** The characters of the word that sat outside quotes. */
+  bare: string;
+}
+
 /** Shell-style split: single and double quotes group, backslash escapes inside double quotes. */
-export function words(line: string): string[] {
-  const out: string[] = [];
+function tokens(line: string): Token[] {
+  const out: Token[] = [];
   let cur = "";
+  let bare = "";
   let has = false;
   let q: string | undefined;
   for (let i = 0; i < line.length; i++) {
@@ -22,13 +29,39 @@ export function words(line: string): string[] {
       q = ch;
       has = true;
     } else if (/\s/.test(ch)) {
-      if (has || cur) out.push(cur);
+      if (has || cur) out.push({ text: cur, bare });
       cur = "";
+      bare = "";
       has = false;
-    } else cur += ch;
+    } else {
+      cur += ch;
+      bare += ch;
+    }
   }
-  if (has || cur) out.push(cur);
+  if (has || cur) out.push({ text: cur, bare });
   return out;
+}
+
+export function words(line: string): string[] {
+  return tokens(line).map((t) => t.text);
+}
+
+// Outside quotes the shell reads these: globs (zsh stops at a glob that matches
+// nothing), redirects, separators, subshells, braces and history. `$` is left out:
+// the serve example means its $KEY and $READ.
+const SHELL_CHARS = new Set([..."?*[]><&;()|{}!"]);
+// A word that is only one of these is the example's own pipe or redirect.
+const OPERATORS = new Set(["|", "||", "&&", ">", ">>", "<", "2>&1"]);
+const PLACEHOLDER = /^<[A-Za-z][\w.:-]*>$/;
+// Globs an example means the shell to expand.
+const INTENDED_GLOBS = new Set(["tasks/*/"]);
+
+/** The words of a line with a shell character outside quotes, other than operators, placeholders and intended globs. */
+export function unquotedShell(line: string): string[] {
+  return tokens(line)
+    .filter((t) => [...t.bare].some((ch) => SHELL_CHARS.has(ch)))
+    .map((t) => t.text)
+    .filter((w) => !OPERATORS.has(w) && !PLACEHOLDER.test(w) && !INTENDED_GLOBS.has(w));
 }
 
 interface Example {
@@ -52,6 +85,14 @@ describe("registry examples parse", () => {
   it("finds examples to check", () => assert.ok(list.length > 50));
   it("examples use coding.sh itself, never a made-up company", () => {
     assert.deepEqual(list.filter((e) => /acme/i.test(e.line)).map((e) => e.line), []);
+  });
+  it("unquotedShell finds what the shell would read and skips operators, placeholders and intended globs", () => {
+    assert.deepEqual(unquotedShell("a x>=1 'y>=1' \"u?v\" w?x a[b] c;d | e 2>&1 > f <ID> tasks/*/ $KEY"), ["x>=1", "w?x", "a[b]", "c;d"]);
+  });
+  it("examples quote the characters the shell would read", () => {
+    // Pasted as printed, `--min-score quality>=0.8` sent its output to a file named
+    // `=0.8` and failed, and zsh stopped at the `?` of an unquoted URL.
+    assert.deepEqual(list.flatMap((e) => unquotedShell(e.line).map((w) => `${e.where}: ${w}`)), []);
   });
   for (const ex of list) {
     it(`${ex.where}: ${ex.line}`, () => {
