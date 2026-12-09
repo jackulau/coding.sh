@@ -16,7 +16,7 @@ export interface Logger {
 
 const redactor = createRedactor();
 
-/** A store URL safe to print (no password, no query secrets). */
+/** A store or forward URL safe to print: redactUrl (no password, query or path token). */
 export const safeUrl = (url: string): string => redactUrl(url);
 
 export function createLogger(o: { format: "json" | "text"; write?: (line: string) => void; now?: () => number } = { format: "json" }): Logger {

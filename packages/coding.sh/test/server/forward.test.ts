@@ -656,3 +656,37 @@ describe("the local collector mirrors OTLP events to [[sinks]]", () => {
     }
   });
 });
+
+describe("a collector URL with a token in its path", () => {
+  // Made up: shaped like a key (letters and digits, 24 or more), no known secret prefix.
+  const TOKEN = "fake0token0for0tests0only0";
+  const endpoint = `https://collector.example.com/ingest/${TOKEN}/v1/traces`;
+  const rs = () => [{ resource: { attributes: {} }, scopeSpans: [{ scope: { name: "t", attributes: {} }, spans: [{ traceId: TRACE, spanId: "3333333333333333", name: "x", kind: 1, startTimeUnixNano: "1", endTimeUnixNano: "2", attributes: {}, events: [], links: [], status: { code: 0 } }] }] }];
+
+  it("is masked in the log lines of a refused batch, a failed POST and a shutdown that drops spans", async () => {
+    const refused = (async () => new Response(`no route ${new URL(endpoint).pathname}`, { status: 400 })) as typeof fetch;
+    const thrown = (async () => {
+      throw new TypeError(`fetch failed for ${endpoint}`);
+    }) as typeof fetch;
+    const from = logs.length;
+    for (const fetch of [refused, thrown]) {
+      const metrics = new ServeMetrics();
+      const f = new OtlpForwarder({ config: { endpoint, headers: {}, mode: "metadata", maxBufferSpans: 100 }, redactor: createRedactor(), metrics, log: quiet(), fetch, flushMs: 10_000, minBackoffMs: 60_000 });
+      f.enqueue(rs(), "default");
+      await f.pump();
+      await f.close(0);
+      metrics.close();
+    }
+    const lines = logs.slice(from).join("\n");
+    for (const msg of ["refused forwarded traces", "forwarding traces failed", "still unforwarded"]) assert.ok(lines.includes(msg), `no "${msg}" in: ${lines}`);
+    assert.ok(!lines.includes(TOKEN), lines);
+    assert.ok(lines.includes("https://collector.example.com/ingest/***/v1/traces"), lines);
+  });
+
+  it("is masked in the error for an endpoint that is not a URL", () => {
+    assert.throws(
+      () => resolveServeConfig({ port: 0 }, tmpEnv({ CODING_SH_FORWARD_URL: `https://collector example.com/ingest/${TOKEN}` })),
+      (e: Error) => e instanceof ConfigError && e.message.includes("/ingest/***") && !e.message.includes(TOKEN),
+    );
+  });
+});

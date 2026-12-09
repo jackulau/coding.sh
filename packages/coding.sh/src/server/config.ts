@@ -6,6 +6,7 @@ import type { TomlTable } from "../core/toml.ts";
 import { isLoopbackHost } from "../otel/receiver.ts";
 import { proxySettings, upstreamProblem } from "../proxy/state.ts";
 import type { Upstreams } from "../proxy/server.ts";
+import { redactUrl } from "../sinks/post.ts";
 import { type BasicCredential, type Credentials, KeyFormatError, keyHash, parseBasicAuth, parseIngestKeys, parseReadKeys } from "./auth.ts";
 import { DEFAULT_PROJECT, isProjectId } from "./project.ts";
 
@@ -298,7 +299,7 @@ function resolveForward(serve: TomlTable | undefined, env: NodeJS.ProcessEnv, ca
   try {
     url = new URL(endpoint);
   } catch {
-    throw new ConfigError(`CODING_SH_FORWARD_URL / serve.forward.endpoint is not a URL: ${JSON.stringify(endpoint.replace(/\/\/[^@/]*@/, "//…@"))}`);
+    throw new ConfigError(`CODING_SH_FORWARD_URL / serve.forward.endpoint is not a URL: ${JSON.stringify(redactUrl(endpoint))}`);
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new ConfigError(`CODING_SH_FORWARD_URL / serve.forward.endpoint must be an http:// or https:// OTLP endpoint, got ${url.protocol}//`);

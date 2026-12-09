@@ -10,7 +10,7 @@ import { LockBusyError } from "../../core/lock.ts";
 import { type AlertResult, payloadOf, recordDelivery, runAlertChecks } from "../../alerts/check.ts";
 import { parseMeasure } from "../../alerts/measure.ts";
 import { deliver, type DeliverOptions, SIGNING_NOTES, targetText } from "../../alerts/notify.ts";
-import { ALERT_WINDOWS, type AlertDef, type AlertState, type AlertTarget, type AlertWindow, isAlertName, loadAlerts, MAX_FAILED_DELIVERIES, NO_DATA_POLICIES, type NoDataPolicy, type PublicAlert, publicAlert, saveAlerts, withAlertsLock } from "../../alerts/store.ts";
+import { ALERT_WINDOWS, type AlertDef, type AlertState, type AlertTarget, type AlertWindow, isAlertName, loadAlerts, MAX_FAILED_DELIVERIES, NO_DATA_POLICIES, type NoDataPolicy, type PublicAlert, publicAlert, saveAlerts, shownDeliveryError, withAlertsLock } from "../../alerts/store.ts";
 import { UsageError } from "../args.ts";
 import { autoIngest, num, readIngest, str, whereFlag, withContext } from "../common.ts";
 import { cliCommand } from "../next-steps.ts";
@@ -172,8 +172,8 @@ async function list(c: CommandContext, file: string): Promise<number> {
   );
   for (const a of doc.alerts) {
     if (a.delivery.disabledAt !== undefined) {
-      out.warn(`${a.name}: notifications are off after ${MAX_FAILED_DELIVERIES} failed deliveries in a row (${a.delivery.lastError ?? "no error recorded"}). Fix the target, then run: ${cliCommand(c.env, ["alert", "test", a.name])}`);
-    } else if (a.delivery.failures) out.warn(`${a.name}: the last ${plural(a.delivery.failures, "delivery", "deliveries")} failed (${a.delivery.lastError ?? "no error recorded"})`);
+      out.warn(`${a.name}: notifications are off after ${MAX_FAILED_DELIVERIES} failed deliveries in a row (${shownDeliveryError(a) ?? "no error recorded"}). Fix the target, then run: ${cliCommand(c.env, ["alert", "test", a.name])}`);
+    } else if (a.delivery.failures) out.warn(`${a.name}: the last ${plural(a.delivery.failures, "delivery", "deliveries")} failed (${shownDeliveryError(a) ?? "no error recorded"})`);
   }
   return 0;
 }

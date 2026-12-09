@@ -2,7 +2,7 @@
 // on a command's stdin. Each delivery tries 3 times, waiting 1 s, then 2 s.
 import { spawn } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { redactUrl } from "../sinks/post.ts";
+import { bodyExcerpt, redactUrl, redactUrlsIn } from "../sinks/post.ts";
 import type { AlertState, AlertTarget } from "./store.ts";
 
 export const SIGNATURE_HEADER = "X-Coding-Sh-Signature";
@@ -75,7 +75,7 @@ export interface Delivery {
   error?: string;
 }
 
-/** The target, for messages: a webhook URL without credentials or query. */
+/** The target, for messages: a webhook URL as redactUrl prints it (no credentials, query or path token). */
 export function targetText(t: AlertTarget): string {
   return t.kind === "webhook" ? `webhook ${redactUrl(t.url)}` : `command ${t.command}`;
 }
@@ -100,11 +100,11 @@ async function postOnce(url: string, body: string, o: DeliverOptions): Promise<s
     const res = await (o.fetch ?? globalThis.fetch)(url, { method: "POST", headers, body, redirect: "manual", signal: o.signal ? AbortSignal.any([timeout, o.signal]) : timeout });
     const text = await res.text().catch(() => "");
     if (res.status >= 200 && res.status < 300) return undefined;
-    return `POST ${redactUrl(url)} → ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`;
+    return `POST ${redactUrl(url)} → ${res.status}${text ? `: ${bodyExcerpt(text, url, 200)}` : ""}`;
   } catch (err) {
     const e = err as Error;
     const reason = e.name === "TimeoutError" ? `timed out after ${o.timeoutMs ?? WEBHOOK_TIMEOUT_MS}ms` : ((e.cause as Error | undefined)?.message ?? e.message);
-    return `POST ${redactUrl(url)} failed: ${reason}`;
+    return `POST ${redactUrl(url)} failed: ${redactUrlsIn(reason, url)}`;
   }
 }
 
