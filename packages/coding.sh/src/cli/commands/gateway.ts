@@ -9,7 +9,7 @@ import { enrichSessions } from "../../integrations/gateway/enrich.ts";
 import { GATEWAY_AGENT } from "../../integrations/gateway/ids.ts";
 import { lookupClient } from "../../integrations/gateway/lookups.ts";
 import { gatewayFlag, GATEWAYS, isGatewayId, type GatewayId } from "../../integrations/gateway/providers.ts";
-import type { Session } from "../../core/types.ts";
+import type { IndexStore, Session, SessionFilter } from "../../core/types.ts";
 import { parseSince, positiveInt, UsageError } from "../args.ts";
 import { autoIngest, list, resolveSession, str, withContext, readIngest } from "../common.ts";
 import { cliCommand, envLine, envRef } from "../next-steps.ts";
@@ -20,6 +20,18 @@ const usd = (n: number) => `$${n.toFixed(n !== 0 && Math.abs(n) < 0.01 ? 4 : 2)}
 
 /** Row label: the name without "AI Gateway" / "proxy" / "(router.com)", so it fits the label column. */
 const label = (id: GatewayId) => GATEWAYS[id].name.replace(/ (AI Gateway|proxy|\(router\.com\))$/, "");
+
+const COUNT_PAGE = 1000;
+
+/** How many sessions match `f` (and `keep`), read a page at a time so no call loads them all. */
+async function countSessions(index: IndexStore, f: SessionFilter, keep: (s: Session) => boolean = () => true): Promise<number> {
+  let n = 0;
+  for (let offset = 0; ; offset += COUNT_PAGE) {
+    const page = await index.listSessions({ ...f, limit: COUNT_PAGE, offset });
+    n += page.filter(keep).length;
+    if (page.length < COUNT_PAGE) return n;
+  }
+}
 
 const keyOf = (g: GatewayConfig) => (g.apiKey ? { set: true, source: g.keySource } : { set: false, env: g.apiKeyEnv });
 
@@ -44,8 +56,8 @@ export async function run(c: CommandContext): Promise<number> {
       const configured = detectGatewaySetups(env, c.cwd, (n) => envRef(env, n)).filter((f) => !only || f.gateway === only);
       const counts = await withContext(c, async (ctx) => {
         const per: Partial<Record<GatewayId, number>> = {};
-        for (const g of configs) per[g.id] = (await ctx.index.listSessions({ flag: gatewayFlag(g.id), limit: 1000 })).filter((s) => s.agent !== GATEWAY_AGENT).length;
-        const drained = !only || only === "vercel" ? (await ctx.index.listSessions({ agent: GATEWAY_AGENT, limit: 1000 })).length : 0;
+        for (const g of configs) per[g.id] = await countSessions(ctx.index, { flag: gatewayFlag(g.id) }, (s) => s.agent !== GATEWAY_AGENT);
+        const drained = !only || only === "vercel" ? await countSessions(ctx.index, { agent: GATEWAY_AGENT }) : 0;
         return { per, drained };
       });
       // Credits: the named gateway, else every gateway with a credits API and a key.
@@ -97,7 +109,12 @@ export async function run(c: CommandContext): Promise<number> {
         const rest = configs.filter((g) => !shown.includes(g)).map((g) => g.id);
         if (rest.length) out.note(`Also supported: ${rest.join(", ")}. Set its key or a [gateway.<name>] table to see it here.`);
       }
-      if (Object.values(counts.per).some(Boolean)) out.next("Attach billed cost and serving provider to those sessions", "coding.sh gateway enrich");
+      if (Object.values(counts.per).some(Boolean)) {
+        // --gateway only when the user named one: enrich --gateway cliproxyapi empties its usage queue.
+        const args = ["gateway", "enrich"];
+        if (only) args.push("--gateway", only);
+        out.next("Attach billed cost and serving provider to those sessions", cliCommand(env, args));
+      }
       return 0;
     }
     case "enrich": {
