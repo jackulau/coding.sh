@@ -11,8 +11,10 @@ import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "../../src/cli/args.ts";
 import * as ingestCmd from "../../src/cli/commands/ingest.ts";
 import * as monitorCmd from "../../src/cli/commands/monitor.ts";
+import { findCommand } from "../../src/cli/registry.ts";
 import * as scoreCmd from "../../src/scores/cli.ts";
 import { openContext } from "../../src/core/context.ts";
 import { paths } from "../../src/core/paths.ts";
@@ -21,8 +23,9 @@ import type { ChatProvider } from "../../src/judge/providers.ts";
 import { monitorVersion, NO_PROVIDER, parseOutput, runMonitors, sampleKey } from "../../src/monitor/run.ts";
 import { localDay, readMonitors, shownUrl, updateMonitors } from "../../src/monitor/state.ts";
 import { startMonitorTimer } from "../../src/monitor/timer.ts";
-import { mkSession, runCmd, sandbox, type Sandbox } from "../cli/_cmd.ts";
+import { mkSession, runCmd, sandbox, shellWords, type Sandbox } from "../cli/_cmd.ts";
 
+const ADD_FLAGS = findCommand("monitor")!.actions!.find((a) => a.name === "add")!.flags!;
 const HOOK = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "src", "spool", "hook.ts");
 const NODE = `"${process.execPath}"`;
 const boxes: Sandbox[] = [];
@@ -199,6 +202,36 @@ describe("monitor --run", () => {
     assert.deepEqual(readMonitors(paths(sb.env).monitors).monitors, []);
     const gone = await runCmd(monitorCmd, sb, { action: "rm", positionals: ["m"] });
     assert.match(String(gone.error?.message), /no monitor named m/);
+  });
+
+  it("a name in use prints the command as given plus --force, and that command replaces the monitor", async () => {
+    const sb = box();
+    // A POSIX shell, so shellWords reads the printed step as the shell would on every platform.
+    sb.env.SHELL = "/bin/sh";
+    await add(sb, "tests-pass", { run: "node check.mjs" });
+    const flags = { run: "node check2.mjs", where: "agent:claude-code", sample: 0.5 };
+    const argv = ["monitor", "add", "tests-pass", "--run", "node check2.mjs", "--where", "agent:claude-code", "--sample", "0.5"];
+    const next = ["Replace it (its cursor starts again; its scores stay):", "coding.sh monitor add tests-pass --run 'node check2.mjs' --where agent:claude-code --sample 0.5 --force"];
+    // In-process with no command line (the flags stand in for it), then from main() with one.
+    for (const given of [undefined, argv]) {
+      const dup = await runCmd(monitorCmd, sb, { action: "add", positionals: ["tests-pass"], flags, argv: given });
+      assert.match(String(dup.error?.message), /monitor tests-pass exists/);
+      assert.deepEqual(dup.error?.next, next);
+    }
+    assert.equal(readMonitors(paths(sb.env).monitors).monitors[0]!.command, "node check.mjs");
+    const [bin, ...words] = shellWords(next[1]!);
+    assert.equal(bin, "coding.sh");
+    assert.deepEqual(words.slice(0, 2), ["monitor", "add"]);
+    const parsed = parseArgs(words.slice(2), ADD_FLAGS, { maxPositionals: 1 });
+    const r = await runCmd(monitorCmd, sb, { action: "add", positionals: parsed.positionals, flags: parsed.flags, json: true });
+    assert.equal(r.error, undefined, String(r.error?.message));
+    assert.equal(r.json.replaced, true);
+    const monitors = readMonitors(paths(sb.env).monitors).monitors;
+    assert.equal(monitors.length, 1);
+    assert.equal(monitors[0]!.name, "tests-pass");
+    assert.equal(monitors[0]!.command, "node check2.mjs");
+    assert.equal(monitors[0]!.where, "agent:claude-code");
+    assert.equal(monitors[0]!.sample, 0.5);
   });
 });
 
