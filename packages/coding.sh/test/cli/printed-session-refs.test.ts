@@ -129,12 +129,15 @@ describe("eval init names each session by a reference that opens it", () => {
     assert.equal(await opens(sb, draft), SPACED);
   });
 
-  test("eval_init over MCP names the eval new command by a reference that opens the session", async () => {
+  test("eval_init over MCP names eval_from_session's sessionId by a reference that opens the session", async () => {
     const r = await mcpCall(sb, repo.root, "eval_init", { name: "mcp-refs", confirm: true, source: "sessions", sessionIds: [SPACED] });
     assert.equal(r.isError, true, r.text);
-    const draft = /eval new (\S+) --instruction/.exec(r.text)?.[1];
+    assert.doesNotMatch(r.text, /coding\.sh eval new|--instruction/, "eval_init's caller drafts the task with eval_from_session, not the CLI");
+    const draft = /eval_from_session, passing `sessionId` (\S+) and an `instruction`/.exec(r.text)?.[1];
     assert.ok(draft, r.text);
     assert.equal(await opens(sb, draft), SPACED);
+    // eval_from_session finds the session before it asks for confirm.
+    assert.match((await mcpCall(sb, repo.root, "eval_from_session", { sessionId: draft, confirm: false })).text, /confirm: true/);
   });
 });
 

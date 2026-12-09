@@ -198,20 +198,34 @@ export async function fitPage(limit: number, render: (n: number) => Obj | Promis
   return best;
 }
 
+/** `coding.sh eval new <ref> --instruction "..."`, and the `--verifier` it repeats (one sh-quoted word), in an eval init note. */
+const EVAL_NEW_HINT = /coding\.sh eval new (\S+) --instruction "<what the agent was asked to do>"( --verifier (?:[A-Za-z0-9_@%+=:,./-]+|'(?:[^']|'\\'')*'))?/g;
+
 /**
- * eval init's errors name its CLI flags; over MCP they name eval_init's arguments,
- * so the calling agent can fix its call, and the command that lists the sessions it drafts from
- * names the eval_candidates tool. Flags with no argument stay as they are.
+ * eval init's notes and errors name its CLI flags and commands; over MCP they name eval_init's
+ * arguments and the MCP tools that do the same, so the calling agent can act on them. Each rewrite
+ * matches the CLI text exactly, so prose passes through. A flag no tool has (--force-all, --repo,
+ * --draft) is left out or replaced by what the agent can do; a command only the user runs, such
+ * as `coding.sh eval validate`, stays.
  */
-export function initErrorArgs(msg: string): string {
-  return msg
+export function initTextForMcp(text: string): string {
+  return text
+    // eval_init drafts from failed or flagged sessions only (it takes no where), so the ones left out are flagged.
+    .replace(/coding\.sh eval candidates --all\b/g, "eval_candidates with `flagged: true` and `includeRejected: true`")
     .replace(/coding\.sh eval candidates --flagged/g, "eval_candidates with `flagged: true`")
+    // eval_init takes no repo or since: eval_candidates lists sessions there, to pass in sessionIds.
+    .replace(/, or look in another checkout with --repo <DIR\|all>/g, ", such as those eval_candidates lists with `repo` (another checkout, or all) or a longer `since`")
+    // eval_init takes no instruction: eval_from_session drafts one session with one.
+    .replace(EVAL_NEW_HINT, (_m, ref: string, verifier: string | undefined) => `eval_from_session, passing \`sessionId\` ${ref} and an \`instruction\` (what the agent was asked to do)${verifier ? ", and the same `verifier`" : ""}`)
+    // eval_init has no forceAll: it never deletes files it did not write.
+    .replace(/, or ask the user and pass --force-all \(it deletes them\) only once they approve/g, ", once the user approves: eval_init does not delete files it did not write")
+    // eval_init has no --draft: the calling agent writes the prompts or cases itself.
+    .replace(/, or rerun with --draft to have a model write them/g, ", or write them and call eval_init again with `should`, `shouldNot` and `force: true`")
     .replace(/--command '<cmd>'/g, "`command`")
     .replace(/--url <URL>/g, "`url`")
     .replace(/--skill <DIR>/g, "`skill`")
     .replace(/--session <id>/g, "`sessionIds`")
     .replace(/--cases <FILE> \(JSONL of \{"input", "expected"\}\)/g, '`cases` ([{"input", "expected"}])')
-    // eval_init has no --draft: the calling agent writes the cases itself.
     .replace(/, or --describe '<what the app does>' --draft to have a model write them/g, "")
     .replace(/--(command|url)\b(?!-)/g, "`$1`")
     .replace(/--force\b(?!-)/g, "`force: true`");
@@ -1456,7 +1470,7 @@ function toolDefs(): PagedTool[] {
           );
         } catch (e) {
           // The message says when replacing needs the user's approval; a structured field would cost context on every turn.
-          if (e instanceof InitError) throw new ToolError(initErrorArgs(e.message));
+          if (e instanceof InitError) throw new ToolError(initTextForMcp(e.message));
           throw e;
         }
         const rel = relative(c.cwd, r.dir);
@@ -1466,7 +1480,7 @@ function toolDefs(): PagedTool[] {
           kind: r.kind,
           purpose: r.purpose,
           files: r.files,
-          notes: r.notes,
+          notes: r.notes.map(initTextForMcp),
           drafted: r.drafted,
           todo: r.todo,
           run: r.run,
