@@ -7,10 +7,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
+import * as refineCmd from "../../src/cli/commands/refine.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import type { EvalTask, RunResult } from "../../src/core/types.ts";
 import { pathOf } from "../_bin.ts";
 import { putSession, sessionEvents } from "../helpers-decision.ts";
 import { CLI } from "../_cli.ts";
+import { runCmd, sandbox } from "./_cmd.ts";
 
 const posix = process.platform !== "win32";
 let root = "";
@@ -157,6 +160,44 @@ describe("refine distill", () => {
     assert.match(r.stderr, /needs confirmation from the user/);
     assert.match(r.stderr, /(?:coding\.sh|codingsh) refine distill --experiment exp_big --max-cost 1 --model m1 --yes\n/);
     assert.deepEqual(seen(), [], "no distiller started");
+  });
+
+  it("a refused experiment names your command with the bar at this corpus, so --max-cost and --model still apply", () => {
+    const plan = JSON.parse(cli(["refine", "distill", "--experiment", "exp_small", "--dry-run", "--json"]).stdout) as { corpus: { episodes: number; failures: number } };
+    assert.deepEqual([plan.corpus.episodes, plan.corpus.failures], [8, 4]);
+    const r = cli(["refine", "distill", "--experiment", "exp_small", "--max-cost", "1", "--model", "m1"]);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /Not enough to distill from: the corpus has 8 episodes/);
+    assert.ok(r.stderr.includes(`Run more tasks, or lower the bar:\n    ${cliCommand(env, ["refine", "distill", "--experiment", "exp_small", "--max-cost", "1", "--model", "m1", "--min-episodes", "8", "--min-failures", "4"])}\n`), r.stderr);
+    assert.deepEqual(seen(), [], "no distiller started");
+  });
+
+  it("refused sessions name your command further back and in every repo, so --agent, --distiller and --max-cost still apply", () => {
+    // The seeded sessions are not codex sessions: 0 episodes.
+    const r = cli(["refine", "distill", "--agent", "codex", "--since", "7d", "--distiller", "codex", "--max-cost", "1"]);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.match(r.stderr, /Not enough to distill from: the corpus has 0 episodes/);
+    assert.ok(r.stderr.includes(`Look further back, or in every repo:\n    ${cliCommand(env, ["refine", "distill", "--agent", "codex", "--distiller", "codex", "--max-cost", "1", "--since", "90d", "--repo", "all"])}\n`), r.stderr);
+    assert.deepEqual(seen(), [], "no distiller started");
+  });
+
+  it("refused sessions over a window of 90 days or more look twice as far back, with --repo all once", () => {
+    const r = cli(["refine", "distill", "--since", "120d", "--repo", "all", "--agent", "codex"]);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.ok(r.stderr.includes(`Look further back:\n    ${cliCommand(env, ["refine", "distill", "--agent", "codex", "--since", "240d", "--repo", "all"])}\n`), r.stderr);
+    assert.doesNotMatch(r.stderr, /in every repo/);
+    assert.deepEqual(seen(), [], "no distiller started");
+  });
+
+  it("run in-process, the refusal step is built from the flags", async () => {
+    const sb = sandbox();
+    try {
+      const r = await runCmd(refineCmd, sb, { action: "distill", flags: { agent: "codex", since: "7d", "max-cost": "1" } });
+      assert.equal(r.error?.reason, "insufficient_data", String(r.error));
+      assert.equal(r.error.next[1], cliCommand(sb.env, ["refine", "distill", "--max-cost", "1", "--agent", "codex", "--since", "90d", "--repo", "all"]));
+    } finally {
+      sb.cleanup();
+    }
   });
 
   it("ledgers the skill as a proposed candidate (exit 0); a draw that writes nothing exits 1 with no entry", (t) => {

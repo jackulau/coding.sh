@@ -13,7 +13,7 @@ import { ledgerFile, refineDir } from "../../refine/ledger.ts";
 import { parseSince, positiveInt, UsageError } from "../args.ts";
 import { list, num, requireConsent, str, withContext } from "../common.ts";
 import { trialTimeout } from "../jobs.ts";
-import { rerunWithYes } from "../next-steps.ts";
+import { cliCommand, replaceFlag, rerunWithYes, widerSince } from "../next-steps.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { gitRoot, harnessFilesIn, money } from "./exp-ab.ts";
@@ -25,6 +25,21 @@ function count(v: unknown, name: string, dflt: number): number {
   const n = Number(v);
   if (!Number.isInteger(n) || n < 0) throw new UsageError(`--${name} takes a whole number of at least 0, got ${JSON.stringify(v)}`, { reason: "invalid_argument" });
   return n;
+}
+
+/**
+ * This command from its flags: what the printed steps rerun when it runs in-process, with no
+ * command line (c.argv). From main() the steps rerun the command line as given.
+ */
+function distillArgs(c: CommandContext): string[] {
+  const args = ["refine", "distill"];
+  for (const flag of ["experiment", "repo", "since", "distiller", "model", "n", "max-cost", "min-episodes", "min-failures", "keep-corpus", "trial-timeout"]) {
+    const v = c.flags[flag];
+    if (typeof v === "string" || typeof v === "number") args.push(`--${flag}`, String(v));
+  }
+  for (const flag of ["dry-run", "yes"]) if (c.flags[flag] === true) args.push(`--${flag}`);
+  for (const a of list(c.flags.agent)) args.push("--agent", a);
+  return args;
 }
 
 export async function refineDistill(c: CommandContext): Promise<number> {
@@ -79,18 +94,19 @@ export async function refineDistill(c: CommandContext): Promise<number> {
         return 0;
       }
       if (refusal) {
+        // Your command again with the bar at this corpus, or further back (at least 90 days) in every repo, so --distiller, --max-cost, --model and --agent still apply.
+        const given = c.argv ?? distillArgs(c);
+        const again = experiment
+          ? replaceFlag(replaceFlag(given, "min-episodes", String(corpus.episodes)), "min-failures", String(corpus.failures))
+          : replaceFlag(replaceFlag(given, "since", widerSince(since)), "repo", "all");
         throw new CliError(`Not enough to distill from: ${refusal}`, {
           reason: "insufficient_data",
-          next: experiment ? ["Run more tasks, or lower the bar:", `coding.sh refine distill --experiment ${experiment} --min-episodes ${corpus.episodes} --min-failures ${corpus.failures}`] : ["Look further back, or in every repo:", "coding.sh refine distill --since 90d --repo all"],
+          next: [experiment ? "Run more tasks, or lower the bar:" : repoFlag === "all" ? "Look further back:" : "Look further back, or in every repo:", cliCommand(c.env, again)],
         });
       }
       const adapter = getAdapter(distiller);
       if (!adapter?.run) throw new CliError(`Agent ${distiller} has no headless driver here`, { reason: "unsupported_agent" });
-      // The command line, for a run in-process without one.
-      const asRun = ["refine", "distill"];
-      if (experiment) asRun.push("--experiment", experiment);
-      if (n > 1) asRun.push("--n", String(n));
-      await requireConsent(c, `Start ${plural(n, `${distiller} session`)} on ${plural(corpus.episodes, "episode")} (up to ${money(maxCost)})?`, rerunWithYes(c, asRun));
+      await requireConsent(c, `Start ${plural(n, `${distiller} session`)} on ${plural(corpus.episodes, "episode")} (up to ${money(maxCost)})?`, rerunWithYes(c, distillArgs(c)));
       const spin = out.spin(`Distilling from ${plural(corpus.episodes, "episode")}…`);
       const distillOpts: Parameters<typeof distill>[0] = { corpusDir, adapter, n, maxCostUsd: maxCost, workRoot: join(work, "draws"), base: prompt, skillsDir };
       if (model) distillOpts.model = model;
