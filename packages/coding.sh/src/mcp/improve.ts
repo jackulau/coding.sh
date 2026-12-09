@@ -62,6 +62,17 @@ async function place(ctx: Context, repo: string | undefined, cwd: string, env: N
 const FLAGGED_LIST = 5;
 const FLAGGED_COMMIT = 20;
 
+/** A change's lines harness_changes lists: the first added and removed ones. moreAdded and moreRemoved count the rest. */
+const ADDED_LINES = 8;
+const REMOVED_LINES = 5;
+
+/** The first `max` of a change's added or removed lines, and how many more there are under `more`. */
+function changedLines(lines: readonly string[], key: string, max: number, more: string): Obj {
+  const doc: Obj = { [key]: lines.slice(0, max).map((l) => clip(l, 200)) };
+  if (lines.length > max) doc[more] = lines.length - max;
+  return doc;
+}
+
 /** The newest `max` flagged sessions in a group (id, start, flags, title), and how many more there are. */
 function flaggedList(g: GroupStats, max: number): Obj {
   const list = g.flaggedSessions;
@@ -89,8 +100,8 @@ export function changeSummary(e: ChangeEffect, o: { full?: boolean; flagged?: nu
     ...(o.headlessLeftOut ? { headlessLeftOut: o.headlessLeftOut } : {}),
     ...(o.full
       ? {
-          added: c.added.slice(0, 8).map((l) => clip(l, 200)),
-          removed: c.removed.slice(0, 5).map((l) => clip(l, 200)),
+          ...changedLines(c.added, "added", ADDED_LINES, "moreAdded"),
+          ...changedLines(c.removed, "removed", REMOVED_LINES, "moreRemoved"),
           before: { sessions: e.before.sessions, flagged: e.before.flagged, byFlag: e.before.byFlag },
           after: { sessions: e.after.sessions, flagged: e.after.flagged, byFlag: e.after.byFlag, examples: e.after.examples.slice(0, 3), ...flaggedList(e.after, o.flagged ?? FLAGGED_LIST) },
           ...(e.p !== undefined ? { p: Math.round(e.p * 1000) / 1000 } : {}),
