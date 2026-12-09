@@ -181,6 +181,7 @@ grouped by area, with links to the docs for the details.
 - **Work.** When `work` cannot find an item or its id matches more than one, the step it prints quotes `--since` for your shell, so `--since "2026-12-01 10:00"` runs as printed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#surfaces))
 - **Workflows.** When more than 3 runs fail to import, `workflows list` says how many more failed and points to `workflows import`, which lists them all. `--json` returns every failure as `errors`. Before, the rest were dropped without a word. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/workflows.md#capture-and-measure-a-run))
 - **CLI.** The `collector import` and `dataset mine` help examples quote the ClickHouse URL and `'quality>=0.8'`. Pasted as printed, the `dataset mine` example sent its output to a file named `=0.8` and failed, and zsh stopped at the `?` in the URL. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/cli.md#codingsh-dataset-mine))
+- **Refine.** When `refine run --suite` stops early, the command it prints to continue the round is yours with `--resume --yes`, so `--max-cost`, `--rounds`, `--canary` and your other flags still apply, and the suite name is quoted for your shell. Before, it rebuilt the command and dropped them. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#climbing-on-an-eval-suite))
 
 ## [0.1.8] - 2026-11-28
 

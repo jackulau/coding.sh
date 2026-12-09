@@ -22,8 +22,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { which } from "../../src/adapters/_shared/detect.ts";
+import { resumeArgs } from "../../src/cli/commands/refine-climb.ts";
 import { taskPairs } from "../../src/cli/commands/refine-suite.ts";
-import { nextStepBin } from "../../src/cli/next-steps.ts";
+import { cliCommand, nextStepBin } from "../../src/cli/next-steps.ts";
 import type { EvalTask, RunResult } from "../../src/core/types.ts";
 import { armPoint, climbFront, DEFAULT_MIN_GAIN, judgeObjectives } from "../../src/refine/objectives.ts";
 import { posixShell } from "../../src/core/spawn.ts";
@@ -201,6 +202,18 @@ describe("refine --suite: flags", () => {
     assert.equal(test.status, 2, test.stdout + test.stderr);
     assert.match(test.stderr, /(?:coding\.sh|codingsh) refine test \S+ --suite chores --objective size --max-cost 2 --yes\n/);
     assert.ok(test.stderr.includes(` refine test ${cand} --suite`), test.stderr);
+  });
+
+  it("the command that continues a stopped round drops every --resume and --yes and adds them once", () => {
+    const tail = ["--resume", "--yes"];
+    assert.deepEqual(resumeArgs(["refine", "run", "--suite", "s", "--max-cost", "5", "-y", "--json"]), ["refine", "run", "--suite", "s", "--max-cost", "5", "--json", ...tail]);
+    // An id names the job the first round continued; a later round runs another, so it is not kept.
+    assert.deepEqual(resumeArgs(["refine", "run", "--resume", "exp_0123456789", "--yes=true", "--no-yes", "--rounds", "2", "-y=1"]), ["refine", "run", "--rounds", "2", ...tail]);
+    assert.deepEqual(resumeArgs(["refine", "run", "--resume=2026-12-01", "--suite", "s", "--resume", "--yes"]), ["refine", "run", "--suite", "s", ...tail]);
+    // A token after a bare --resume that is no job id is the next flag, not its value.
+    assert.deepEqual(resumeArgs(["refine", "run", "--resume", "--canary", "off"]), ["refine", "run", "--canary", "off", ...tail]);
+    // Arguments after `--` stay last, as given.
+    assert.deepEqual(resumeArgs(["refine", "run", "--yes", "--", "--yes", "--resume"]), ["refine", "run", ...tail, "--", "--yes", "--resume"]);
   });
 });
 
@@ -383,5 +396,36 @@ describe("refine --suite: a logged-out agent", () => {
       rmSync(bin, { force: true });
       if (existsSync(aside)) renameSync(aside, bin);
     }
+  });
+
+  it("refine run: the command that continues the stopped round is the one given, with --resume --yes once", (t) => {
+    if (!gitBin) return t.skip("needs git");
+    writeFileSync(join(root, "dead-run.mjs"), `process.stderr.write("Invalid API key. Please run /login\\n");\nprocess.exit(1);\n`);
+    const h = join(root, "dead-run-harness");
+    mkdirSync(join(h, ".claude"), { recursive: true });
+    writeFileSync(join(h, ".claude", "settings.json"), "{}\n");
+    writeFileSync(join(h, "harness.toml"), `name = "dead-run"\nagent = "wrapper"\nflags = ${JSON.stringify([process.execPath, join(root, "dead-run.mjs")])}\ninclude = [".claude/**"]\n`);
+    const snap = cli(["harness", "snapshot", "--file", join(h, "harness.toml"), "--json"]);
+    assert.equal(snap.status, 0, snap.stdout + snap.stderr);
+    // Flags the command used to rebuild without: --harness, --candidate, --rounds, --canary, --max-cost, --concurrency, --stop-after-infra.
+    const given = ["refine", "run", "--suite", "chores", "--harness", "dead-run", "--objective", "wall", "--candidate", draft("dead-run-trim", `${TRIMMED}- Keep commits small.\n`), "--rounds", "2", "--canary", "off", "--max-cost", "5", "--concurrency", "1", "--stop-after-infra", "2"];
+    const want = cliCommand(env, [...given, "--json", "--resume", "--yes"]);
+    const r = cli([...given, "--yes", "--json"]);
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    const doc = JSON.parse(r.stdout) as { stopped?: string; infraStop?: { after: number }; resume?: string; askUser?: boolean };
+    assert.deepEqual([doc.stopped, doc.infraStop?.after, doc.askUser], ["infra", 2, true]);
+    assert.equal(doc.resume, want);
+    // Run as printed: the round stops on the login again, and the command still has --resume and --yes once each.
+    const again = cli([...given, "--resume", "--yes", "--json"]);
+    assert.equal(again.status, 1, again.stdout + again.stderr);
+    const doc2 = JSON.parse(again.stdout) as { stopped?: string; resume?: string };
+    assert.equal(doc2.stopped, "infra");
+    assert.equal(doc2.resume, want);
+    // The unfinished round is on chores: resuming another suite names the command that resumes it.
+    const other = cli(["refine", "run", "--suite", "tiny", "--objective", "wall", "--resume", "--yes", "--json"]);
+    assert.equal(other.status, 1, other.stdout + other.stderr);
+    const err = JSON.parse(other.stderr.trim().split("\n").pop()!) as { message: string; next: string[] };
+    assert.match(err.message, /The unfinished round ran suite chores, not tiny/);
+    assert.ok(err.next.includes(cliCommand(env, ["refine", "run", "--suite", "chores", "--resume"])), err.next.join("\n"));
   });
 });

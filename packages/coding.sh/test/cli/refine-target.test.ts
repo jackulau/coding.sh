@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { which } from "../../src/adapters/_shared/detect.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { posixShell } from "../../src/core/spawn.ts";
 import { pathOf } from "../_bin.ts";
 import { CLI } from "../_cli.ts";
@@ -38,15 +39,15 @@ before(() => {
 });
 after(() => rmSync(root, { recursive: true, force: true }));
 
-/** A repo with these instruction files and a 6-task suite `chores` run by `agent`. */
-function repo(name: string, agent: string, files: Record<string, string>): string {
+/** A repo with these instruction files and a suite (`chores`, 6 tasks unless given) run by `agent`. */
+function repo(name: string, agent: string, files: Record<string, string>, suiteName = "chores", tasks = 6): string {
   const dir = join(root, name);
   mkdirSync(dir);
   for (const [p, text] of Object.entries(files)) writeFileSync(join(dir, p), text);
-  const suite = join(dir, "evals", "chores");
+  const suite = join(dir, "evals", suiteName);
   mkdirSync(suite, { recursive: true });
-  writeFileSync(join(suite, "suite.json"), JSON.stringify({ name: "chores", purpose: "regression", trials: 2, tasks: "tasks", agent }));
-  for (let i = 0; i < 6; i++) {
+  writeFileSync(join(suite, "suite.json"), JSON.stringify({ name: suiteName, purpose: "regression", trials: 2, tasks: "tasks", agent }));
+  for (let i = 0; i < tasks; i++) {
     const t = join(suite, "tasks", `chore-${i}`);
     mkdirSync(t, { recursive: true });
     writeFileSync(join(t, "task.json"), JSON.stringify({ name: `chore-${i}`, verifier: { command: "true" } }));
@@ -122,5 +123,17 @@ describe("refine --suite: the target file", { skip: !gitBin && "needs git" }, ()
     const given = cli(dir, ["refine", "run", "--suite", "chores", "--target", "CLAUDE.md", "--dry-run"]);
     assert.equal(given.status, 2, given.stdout + given.stderr);
     assert.match(given.stderr, /Codex \(the agent of suite chores\) does not load CLAUDE\.md/);
+  });
+
+  it("a refusal's command quotes a suite name the shell would split", () => {
+    const dir = repo("spaced", "claude-code", { "AGENTS.md": RULES }, "my chores", 3);
+    const lastErr = (r: ReturnType<typeof cli>) => JSON.parse(r.stderr.trim().split("\n").pop()!) as { next: string[] };
+    // 3 tasks can keep nothing, so --until-plateau is refused with a dry run to try instead.
+    const plateau = cli(dir, ["refine", "run", "--suite", "my chores", "--until-plateau", "--dry-run", "--json"]);
+    assert.equal(plateau.status, 2, plateau.stdout + plateau.stderr);
+    assert.ok(lastErr(plateau).next.includes(cliCommand(env, ["refine", "run", "--suite", "my chores", "--dry-run"])), plateau.stderr);
+    const cut = cli(dir, ["refine", "run", "--suite", "my chores", "--objective", "cost", "--dry-run", "--json"]);
+    assert.equal(cut.status, 2, cut.stdout + cut.stderr);
+    assert.ok(lastErr(cut).next.includes(cliCommand(env, ["refine", "run", "--suite", "my chores", "--objective", "pass"])), cut.stderr);
   });
 });
