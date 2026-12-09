@@ -37,7 +37,7 @@ import type { TriggerRunResult } from "./eval-trigger.ts";
 import { DEFAULT_TRIALS, resolveSuites, SuiteError, taskDirs, type LoadedSuite } from "../../eval/suite-spec.ts";
 import { positiveInt, unknownAgent, UsageError } from "../args.ts";
 import { requireConsent, str, withContext } from "../common.ts";
-import { nextStepBin, rerunWithYes } from "../next-steps.ts";
+import { cliCommand, nextStepBin, rerunWithYes } from "../next-steps.ts";
 import { ensureHookBin } from "../hookbin.ts";
 import { infraStopNote, retryFlag, trialTimeout } from "../jobs.ts";
 import { CliError, plural } from "../output.ts";
@@ -179,7 +179,7 @@ export async function suiteHarness(c: CommandContext, ctx: Context, s: LoadedSui
 async function runTaskSuite(c: CommandContext, ctx: Context, s: LoadedSuite, k: number, root: string): Promise<SuiteOutcome> {
   const { out } = c;
   const dirs = taskDirs(s);
-  if (!dirs.length) throw new CliError(`Suite ${s.spec.name} has no tasks in ${resolve(s.dir, s.spec.tasks ?? "tasks")}`, { reason: "no_tasks", next: ["Draft tasks from failed sessions:", `coding.sh eval init ${s.spec.name} --sessions`] });
+  if (!dirs.length) throw new CliError(`Suite ${s.spec.name} has no tasks in ${resolve(s.dir, s.spec.tasks ?? "tasks")}`, { reason: "no_tasks", next: ["Draft tasks from failed sessions:", cliCommand(c.env, ["eval", "init", s.spec.name, "--sessions"])] });
   const tasks: EvalTask[] = [];
   for (const d of dirs) {
     try {
@@ -308,7 +308,7 @@ async function runTriggers(c: CommandContext, s: LoadedSuite, k: number): Promis
     throw new CliError(`Suite ${s.spec.name}: ${plural(todo, "prompt")} in ${toPosix(relative(c.cwd, specFile)) || specFile} still say ${TODO}`, {
       reason: "draft_suite",
       askUser: true,
-      next: ["Write real prompts there, or have a model draft them (replaces the file and calls a model):", `coding.sh eval init ${s.spec.name} --skill ${toPosix(relative(c.cwd, resolve(s.dir, s.spec.skill!))) || "."} --draft --force`],
+      next: ["Write real prompts there, or have a model draft them (replaces the file and calls a model):", cliCommand(c.env, ["eval", "init", s.spec.name, "--skill", toPosix(relative(c.cwd, resolve(s.dir, s.spec.skill!))) || ".", "--draft", "--force"])],
     });
   }
   const flags = { ...c.flags, spec: specFile, k, ...(s.spec.agent && c.flags.agent === undefined ? { agent: s.spec.agent } : {}), ...(s.spec.model && c.flags.model === undefined ? { model: s.spec.model } : {}) };

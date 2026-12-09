@@ -19,7 +19,7 @@ import { rejectFlagTypos } from "../../query/flag-typos.ts";
 import { parseSinceWhen, positiveInt, UsageError } from "../args.ts";
 import { agentScope, agentsFlag, agentsWithoutSessions, autoIngest, rejectAgentTypos, emptyStateNext, queryCliError, resolveWhere, scanCap, stoppedAfter, str, timeWindow, whereFlag, windowJson, windowNote, withContext, pendingField, readIngest } from "../common.ts";
 import { Output, bytes, duration, plural, usd } from "../output.ts";
-import { rerunWith } from "../next-steps.ts";
+import { rerunWith, widerSince } from "../next-steps.ts";
 import type { CommandContext } from "../types.ts";
 import type { IndexStore } from "../../core/types.ts";
 import type { Session } from "../../schema/index.ts";
@@ -153,6 +153,30 @@ function seeAll(c: CommandContext, by: string, r: Cut): void {
   c.out.next(`See all ${all}`, rerunWith(c, ["usage", "--by", by], "limit", String(all), { short: "n" }));
 }
 
+/**
+ * This command from its flags: what the empty state's step reruns in-process, with no command line
+ * (c.argv). From main() it reruns the command line as given. --since is left out: the step sets it.
+ * --by goes in only when typed.
+ */
+function usageArgs(c: CommandContext): string[] {
+  const args = ["usage"];
+  const by = str(c.flags.by);
+  if (by !== undefined) args.push("--by", by);
+  for (const a of agentsFlag(c)) args.push("--agent", a);
+  for (const f of ["repo", "where"]) {
+    const v = str(c.flags[f]);
+    if (v !== undefined) args.push(`--${f}`, v);
+  }
+  const limit = c.flags.limit;
+  if (typeof limit === "number" || typeof limit === "string") args.push("--limit", String(limit));
+  if (c.flags.cache === true) args.push("--cache");
+  if (c.flags.baseline === true) args.push("--baseline");
+  return args;
+}
+
+/** The empty state's step: further back than the window given (widerSince), with the same filters. */
+const widen = (c: CommandContext, since: number) => ({ label: "Widen the window", command: rerunWith(c, usageArgs(c), "since", widerSince(since)) });
+
 export async function run(c: CommandContext): Promise<number> {
   const { out } = c;
   const { usage, USAGE_GROUPS, TOTALS_SCAN_CAP } = await import("../../mcp/data.ts");
@@ -201,7 +225,7 @@ export async function run(c: CommandContext): Promise<number> {
       windowNote(out, window);
       if (!r.groups.length) {
         out.note(ATTRIBUTED_EMPTY[by as AttributedGroup]);
-        await emptyStateNext(out, c.env, ctx.index, { label: "Widen the window", command: `coding.sh usage --by ${by} --since 90d` });
+        await emptyStateNext(out, c.env, ctx.index, widen(c, since));
         return 0;
       }
       renderAttributed(out, by as AttributedGroup, r);
@@ -230,7 +254,7 @@ export async function run(c: CommandContext): Promise<number> {
       // An --agent with no session at all emptied it, not the window: point at every agent's usage instead.
       const noneAtAll = agents.length > 0 && (await agentsWithoutSessions(ctx.index, agents)).length === agents.length;
       out.note(noneAtAll ? `No sessions from ${agents.join(", ")} in the store` : "No sessions in this window");
-      await emptyStateNext(out, c.env, ctx.index, noneAtAll ? { label: "See every agent's usage", command: "coding.sh usage" } : { label: "Widen the window", command: "coding.sh usage --since 90d" });
+      await emptyStateNext(out, c.env, ctx.index, noneAtAll ? { label: "See every agent's usage", command: "coding.sh usage" } : widen(c, since));
       return 0;
     }
     if (c.flags.cache === true) {
