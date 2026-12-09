@@ -7,7 +7,11 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as config from "../../src/cli/commands/config.ts";
 import { FILE_KEYS, SETTABLE } from "../../src/cli/commands/config.ts";
-import { runCmd, sandbox, type Sandbox } from "./_cmd.ts";
+import { runCmd, sandbox, shellWords, type Sandbox } from "./_cmd.ts";
+
+// The CLI a printed command names: the sandbox sets no SHELL or MSYSTEM, which on Windows is
+// PowerShell or cmd, where only codingsh runs.
+const BIN = process.platform === "win32" ? "codingsh" : "coding.sh";
 
 const doc = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../../../docs/reference/config.md"), "utf8");
 let sb: Sandbox;
@@ -138,7 +142,31 @@ test("config get <section> prints a file-only section ([refine]) like the others
 test("config get suggests a close key, as config set does", async () => {
   const g = await runCmd(config, sb, { action: "get", positionals: ["capture.mod"] });
   assert.equal(g.error?.reason, "unknown_key");
-  assert.equal(g.error?.suggestion, "coding.sh config get capture.mode");
+  assert.equal(g.error?.suggestion, `${BIN} config get capture.mode`);
   const s = await runCmd(config, sb, { action: "set", positionals: ["capture.mod", "full"] });
-  assert.equal(s.error?.suggestion, "coding.sh config set capture.mode full");
+  assert.equal(s.error?.suggestion, `${BIN} config set capture.mode full`);
+});
+
+test("config set's suggestion quotes the value as the user's shell needs", async () => {
+  // SHELL set: sh on every platform. The value stays one argument, and the shell reads none of & ; > # $ or a quote in it.
+  const sh = sandbox({ SHELL: "/bin/bash" });
+  try {
+    const r = await runCmd(config, sh, { action: "set", positionals: ["capture.mod", "a b&c"] });
+    assert.equal(r.error?.suggestion, "coding.sh config set capture.mode 'a b&c'");
+    for (const value of ["a b&c", "x;y > out # z", "$HOME", "it's", 'say "hi"', "https://example.com/v1?a=1&b=2"]) {
+      const v = await runCmd(config, sh, { action: "set", positionals: ["serve.forward.endpont", value] });
+      assert.deepEqual(shellWords(v.error?.suggestion), ["coding.sh", "config", "set", "serve.forward.endpoint", value], value);
+    }
+    const g = await runCmd(config, sh, { action: "get", positionals: ["capture.mod"] });
+    assert.equal(g.error?.suggestion, "coding.sh config get capture.mode");
+  } finally {
+    sh.cleanup();
+  }
+  if (process.platform === "win32") {
+    // No SHELL on Windows: PowerShell or cmd, which keep a b&c in double quotes, and $ only in single quotes.
+    const r = await runCmd(config, sb, { action: "set", positionals: ["capture.mod", "a b&c"] });
+    assert.equal(r.error?.suggestion, 'codingsh config set capture.mode "a b&c"');
+    const d = await runCmd(config, sb, { action: "set", positionals: ["capture.mod", "$HOME x"] });
+    assert.equal(d.error?.suggestion, "codingsh config set capture.mode '$HOME x'");
+  }
 });

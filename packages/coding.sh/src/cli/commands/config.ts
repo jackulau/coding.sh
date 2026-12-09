@@ -9,12 +9,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, defaultConfigToml, loadConfig, readUserConfigTable, validateUserName } from "../../core/config.ts";
 import { paths } from "../../core/paths.ts";
-import { maskStoreUrl } from "../../core/store-url.ts";
+import { maskStoreUrl, maskUrlsIn } from "../../core/store-url.ts";
 import { parseToml, stringifyToml, TomlError } from "../../core/toml.ts";
 import { upstreamProblem } from "../../proxy/state.ts";
 import { section as refineSection } from "../../refine/config.ts";
 import { UsageError } from "../args.ts";
 import { printChanges } from "../changes.ts";
+import { cliCommand } from "../next-steps.ts";
 import { CliError } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -233,7 +234,7 @@ export async function run(c: CommandContext): Promise<number> {
       // A close key, as a command to run, like `config set` and an unknown command.
       const { suggest } = await import("../args.ts");
       const s = suggest(key, [...new Set<string>([...SETTABLE, ...FILE_KEYS])]) ?? SETTABLE.find((k) => k.endsWith(`.${key.split(".").pop() ?? ""}`));
-      throw new UsageError(`Unknown config key ${JSON.stringify(key)}`, { reason: "unknown_key", suggestion: s ? `coding.sh config get ${s}` : undefined });
+      throw new UsageError(`Unknown config key ${JSON.stringify(key)}`, { reason: "unknown_key", suggestion: s ? cliCommand(c.env, ["config", "get", s]) : undefined });
     }
     const masked = shown(value, key.split("."));
     if (out.json) out.data({ key, value: masked });
@@ -246,7 +247,11 @@ export async function run(c: CommandContext): Promise<number> {
   if (!(SETTABLE as readonly string[]).includes(key)) {
     const { suggest } = await import("../args.ts");
     const s = suggest(key, SETTABLE);
-    throw new UsageError(`Can't set ${JSON.stringify(key)}. Settable keys: ${SETTABLE.join(", ")}`, { reason: "unknown_key", suggestion: s ? `coding.sh config set ${s} ${raw}` : undefined });
+    // The command again with the key it meant, the value quoted for the user's shell. A value that holds a
+    // secret stays <VALUE>: one `config set` prints as *** (shown), or one with a URL password in it (maskUrlsIn).
+    const secret = shown(raw, key.split(".")) !== raw || maskUrlsIn(raw) !== raw;
+    const suggestion = !s ? undefined : secret ? `${cliCommand(c.env, ["config", "set", s])} <VALUE>` : cliCommand(c.env, ["config", "set", s, raw]);
+    throw new UsageError(`Can't set ${JSON.stringify(key)}. Settable keys: ${SETTABLE.join(", ")}`, { reason: "unknown_key", suggestion });
   }
   const before = existsSync(file) ? readFileSync(file, "utf8") : undefined;
   // A file that is not TOML at all: say so about the user's file, as `config get` does, not about the value.
@@ -330,7 +335,7 @@ export async function run(c: CommandContext): Promise<number> {
       const choices = m ? [...m[1]!.matchAll(/"([^"]+)"/g)].map((x) => x[1]!) : [];
       const { suggest } = await import("../args.ts");
       const s = m && choices.length ? suggest(m[2]!, choices) : undefined;
-      throw new UsageError(`Invalid value for ${key}: ${e.message.replace(/^.*?: /, "")}`, { reason: "invalid_value", suggestion: s ? `coding.sh config set ${key} ${s}` : undefined });
+      throw new UsageError(`Invalid value for ${key}: ${e.message.replace(/^.*?: /, "")}`, { reason: "invalid_value", suggestion: s ? cliCommand(c.env, ["config", "set", key, s]) : undefined });
     }
     throw e;
   } finally {

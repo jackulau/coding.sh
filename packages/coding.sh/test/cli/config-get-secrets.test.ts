@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
+import { UsageError } from "../../src/cli/args.ts";
 import { run } from "../../src/cli/commands/config.ts";
 import { Output } from "../../src/cli/output.ts";
 import type { CommandContext } from "../../src/cli/types.ts";
@@ -49,7 +50,8 @@ function home(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   return e;
 }
 
-async function config(e: NodeJS.ProcessEnv, action: string, positionals: string[], opts: { json?: boolean; dryRun?: boolean } = {}): Promise<{ code: number | void; stdout: string; stderr: string; text: string }> {
+/** Runs `config`. With `fails`, an error it throws is printed as main prints it (Output.error) and returned. */
+async function config(e: NodeJS.ProcessEnv, action: string, positionals: string[], opts: { json?: boolean; dryRun?: boolean; fails?: boolean } = {}): Promise<{ code: number | void; stdout: string; stderr: string; text: string; error?: UsageError }> {
   let stdout = "";
   let stderr = "";
   const out = new Output({
@@ -60,8 +62,18 @@ async function config(e: NodeJS.ProcessEnv, action: string, positionals: string[
     stdin: { isTTY: false },
   });
   const c: CommandContext = { action, flags: opts.dryRun ? { "dry-run": true } : {}, positionals, rest: [], out, env: e, cwd: e.HOME!, debug: false, signal: new AbortController().signal };
-  const code = await run(c);
-  return { code, stdout, stderr, text: stdout + stderr };
+  if (!opts.fails) {
+    const code = await run(c);
+    return { code, stdout, stderr, text: stdout + stderr };
+  }
+  try {
+    await run(c);
+  } catch (err) {
+    assert.ok(err instanceof UsageError, String(err));
+    const code = out.error(err);
+    return { code, stdout, stderr, text: stdout + stderr, error: err };
+  }
+  assert.fail(`config ${action} ${positionals.join(" ")} did not fail`);
 }
 
 function assertNoSecret(text: string, secrets: readonly string[] = SECRETS): void {
@@ -154,5 +166,35 @@ describe("config set masks the value it was, the value it is now and the value i
     assert.equal(doc.value, "postgres://u:***@h/db");
     assert.equal(doc.previous, "postgres://u:***@h/db");
     assertNoSecret(j.text, ["NEWPW"]);
+  });
+});
+
+describe("config set with a misspelled key never repeats a secret value", () => {
+  test("a URL password, a secret query value or a URL password in an array: the suggestion names the key and <VALUE>", async () => {
+    // SHELL set: sh, so the printed command names coding.sh on every platform.
+    const e = home({ SHELL: "/bin/sh" });
+    const url = withPassword("postgres", "u", "made-up-pw", "h/db");
+    const cases: [string, string, string][] = [
+      ["store.indx", url, "store.index"],
+      ["serve.forward.endpont", "https://fwd.example.com/v1?token=made-up-pw", "serve.forward.endpoint"],
+      ["capture.exclud", JSON.stringify([url]), "capture.exclude"],
+    ];
+    for (const [key, value, meant] of cases) {
+      const want = `coding.sh config set ${meant} <VALUE>`;
+      const r = await config(e, "set", [key, value], { fails: true });
+      assert.equal(r.code, 2);
+      assertNoSecret(r.text, ["made-up-pw"]);
+      assert.equal(r.error?.suggestion, want);
+      assert.ok(r.stderr.includes(`Did you mean ${want}?`), r.stderr);
+      const j = await config(e, "set", [key, value], { json: true, fails: true });
+      assertNoSecret(j.text, ["made-up-pw"]);
+      assert.deepEqual(JSON.parse(j.stderr).next, ["Did you mean:", want]);
+    }
+  });
+
+  test("a URL with no secret in it is printed, quoted for the shell", async () => {
+    const e = home({ SHELL: "/bin/sh" });
+    const r = await config(e, "set", ["store.indx", "postgres://db.example.com/cs?sslmode=require&application_name=cs"], { fails: true });
+    assert.equal(r.error?.suggestion, "coding.sh config set store.index 'postgres://db.example.com/cs?sslmode=require&application_name=cs'");
   });
 });

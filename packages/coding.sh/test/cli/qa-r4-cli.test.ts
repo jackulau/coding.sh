@@ -80,7 +80,7 @@ describe("config set", () => {
   test("a misspelled key gets a suggestion", async () => {
     const r = await runCmd(config, box(), { action: "set", positionals: ["retention.keepSpoolDay", "7"] });
     assert.ok(r.error instanceof UsageError);
-    assert.equal(r.error.suggestion, "coding.sh config set retention.keepSpoolDays 7");
+    assert.equal(r.error.suggestion, `${process.platform === "win32" ? "codingsh" : "coding.sh"} config set retention.keepSpoolDays 7`);
   });
 });
 
