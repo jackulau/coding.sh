@@ -31,6 +31,16 @@ function isLiteralSecret(v: string): boolean {
   return !/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(v);
 }
 
+// Added on purpose with url-secret's bare key= and auth=: a value shaped like a key.
+function isKeyShaped(v: string): boolean {
+  const s = v.replace(/\\\//g, "/");
+  if (s.length < 16 || !/^[A-Za-z0-9._~+/=%-]+$/.test(s) || /%(?!2[BF]|3D)/i.test(s)) return false;
+  for (const run of s.replace(/%[0-9A-F]{2}/gi, " ").split(/[^A-Za-z0-9]+/)) {
+    if (run.length >= 8 && /[A-Za-z]/.test(run) && /\d/.test(run)) return true;
+  }
+  return false;
+}
+
 const RULES: Rule[] = [
   {
     kind: "private-key",
@@ -106,9 +116,15 @@ const RULES: Rule[] = [
   },
   {
     kind: "url-secret",
-    // Updated on purpose: the signature of a signed URL (sig=, X-Amz-Signature=).
-    pattern: new RegExp(`([?&](?:[a-z0-9_-]*[_-])?(?:${SECRET_NAME}|sig|signature)=)(?!\\[redacted:[a-z0-9-]+\\](?:[&\\s#"'<>]|$))[^&\\s#"'<>]+`, "gi"),
-    replace: keepPrefix("url-secret"),
+    // Updated on purpose: the signature of a signed URL (sig=, X-Amz-Signature=), and a bare
+    // key= or auth= whose value is shaped like a key.
+    pattern: new RegExp(`([?&](?:[a-z0-9_-]*[_-])?(?:${SECRET_NAME}|sig|signature)=)(?!\\[redacted:[a-z0-9-]+\\](?:[&\\s#"'<>]|$))[^&\\s#"'<>]+|([?&](?:key|auth)=)([^?&\\s#"'<>]+)`, "gi"),
+    replace: (m, pre, bare, v) => {
+      if (pre !== undefined) return `${pre}${marker("url-secret")}`;
+      const end = v.search(/\\(?!\/)/);
+      const value = end < 0 ? v : v.slice(0, end);
+      return isKeyShaped(value) ? `${bare}${marker("url-secret")}${v.slice(value.length)}` : m;
+    },
   },
   {
     kind: "secret-assignment",

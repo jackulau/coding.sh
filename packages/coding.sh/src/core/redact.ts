@@ -163,6 +163,28 @@ function isLiteralSecret(v: string): boolean {
   return !/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(v);
 }
 
+/**
+ * True when the value of a bare `key=` or `auth=` URL parameter is shaped like a credential.
+ * Those two names also carry plain values (`?key=en-US`, `?auth=true`, `?key=uploads/a.png`), so
+ * the value must be 16 or more characters, each a letter, a digit, one of - _ . ~ + / = or an
+ * escaped + / = (%2B %2F %3D), as hex, base62, base64, base64url and JWT text are. It must also
+ * hold a run of 8 or more letters and digits, with no other character in it, that has both a
+ * letter and a digit, as a generated key does. A word, a number, a boolean, a name made of words
+ * (`user_profile_settings_v2`), a version (`release-2024.12.08-final`), a path, a placeholder
+ * (`YOUR_API_KEY_HERE`, `${KEY}`) and a marker don't pass. A key of letters only, or one in groups
+ * shorter than 8 (`AB12-CD34-EF56-GH78`), doesn't pass either. A `\/` (a slash in JSON text) is a slash.
+ * Each test is a character class or a search, with no repeated group, so a value of many megabytes
+ * doesn't overflow the regex stack.
+ */
+function isKeyShaped(v: string): boolean {
+  const s = v.replace(/\\\//g, "/");
+  if (s.length < 16 || !/^[A-Za-z0-9._~+/=%-]+$/.test(s) || /%(?!2[BF]|3D)/i.test(s)) return false;
+  for (const run of s.replace(/%[0-9A-F]{2}/gi, " ").split(/[^A-Za-z0-9]+/)) {
+    if (run.length >= 8 && /[A-Za-z]/.test(run) && /\d/.test(run)) return true;
+  }
+  return false;
+}
+
 function holdsAny(s: string, needles: readonly string[]): boolean {
   for (const n of needles) if (s.includes(n)) return true;
   return false;
@@ -533,7 +555,7 @@ export const SECRET_NEEDLES: Readonly<Record<string, RuleNeedles>> = {
   "auth-header": { any: ["authorization"], fold: true },
   cookie: { any: ["cookie"], fold: true },
   password: { any: ["://"] },
-  "url-secret": { any: [...SECRET_NAME_NEEDLES, "sig"], fold: true },
+  "url-secret": { any: [...SECRET_NAME_NEEDLES, "sig", "auth"], fold: true },
   "secret-assignment": { any: ["KEY", "SECRET", "TOKEN", "PASSW", "CREDENTIAL"] },
   "secret-field": { any: SECRET_NAME_NEEDLES, fold: true },
   "prose-secret": { any: ["pat", "token", "pass", "key", "secret"], fold: true },
@@ -650,11 +672,19 @@ function builtInSecretRules(): RedactRule[] {
       replace: (_m, pre, _pw, at) => `${pre}${marker("password")}${at}`,
     },
     // ?password=…&token=… in URLs and form bodies, and the signature of a signed URL
-    // (Azure SAS sig=, S3 X-Amz-Signature=, GCS X-Goog-Signature=).
+    // (Azure SAS sig=, S3 X-Amz-Signature=, GCS X-Goog-Signature=). A bare ?key= or &auth= (a maps
+    // or search API key, a socket's auth token) only when its value is shaped like a key
+    // (isKeyShaped). The match ends at "?" too. Its value ends at a backslash other than the one of
+    // `\/`, so the part replaced never ends inside a JSON escape; the rest of the match stays.
     {
       kind: "url-secret",
-      pattern: new RegExp(`([?&](?:[a-z0-9_-]*[_-])?(?:${SECRET_NAME}|sig|signature)=)(?!\\[redacted:[a-z0-9-]+\\](?:[&\\s#"'<>]|$))[^&\\s#"'<>]+`, "gi"),
-      replace: keepPrefix("url-secret"),
+      pattern: new RegExp(`([?&](?:[a-z0-9_-]*[_-])?(?:${SECRET_NAME}|sig|signature)=)(?!\\[redacted:[a-z0-9-]+\\](?:[&\\s#"'<>]|$))[^&\\s#"'<>]+|([?&](?:key|auth)=)([^?&\\s#"'<>]+)`, "gi"),
+      replace: (m, pre, bare, v) => {
+        if (pre !== undefined) return `${pre}${marker("url-secret")}`;
+        const end = v.search(/\\(?!\/)/);
+        const value = end < 0 ? v : v.slice(0, end);
+        return isKeyShaped(value) ? `${bare}${marker("url-secret")}${v.slice(value.length)}` : m;
+      },
     },
     // FOO_API_KEY=value / export DB_PASSWORD="value" (shell, .env). No spaces
     // around "=" (that's code, not env), value isn't a $reference or a number.

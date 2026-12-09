@@ -60,13 +60,13 @@ tool calls with their input and output, file changes, errors, model names, token
 
 ## Redaction
 
-Redaction runs at ingest (before the index, blobs or sinks) and on `export scores` text and
-comments. Matches become `[redacted:<kind>]`.
+Redaction runs at ingest and on `export scores` text and comments. Matches become
+`[redacted:<kind>]`.
 
 - Values nested past 64 levels use the same rules. Past stack depth, the rest becomes
   `[redacted:too-deep]`, including in the spool.
-- A private key's `BEGIN` line without `END` is redacted to the end when key data follows it. A
-  `BEGIN` line in prose stays as is.
+- A private key's `BEGIN` line without `END` is redacted to the end only when key data follows
+  it.
 - In JSON text inside a string, such as an OTLP log body, rules also match after escapes such as
   `\n` and keep each escape whole.
 - A quote at either end of a `redactPatterns` match stays, with its leading backslashes, so JSON
@@ -74,7 +74,7 @@ comments. Matches become `[redacted:<kind>]`.
 
 | `[capture] redact` | Replaces | On by default |
 | --- | --- | --- |
-| `secrets` | Private keys, also in base64; API keys and tokens from over thirty services and tools, such as Anthropic, OpenAI, GitHub and AWS; JWTs; `Authorization` headers; cookies; passwords and signatures in URLs; `.netrc` passwords; values next to names like `password` or `client_secret` | yes |
+| `secrets` | Private keys, also in base64; API keys and tokens from over thirty services and tools, such as Anthropic, OpenAI, GitHub and AWS; JWTs; `Authorization` headers; cookies; passwords, keys and signatures in URLs; `.netrc` passwords; values next to names like `password` or `client_secret` | yes |
 | `env` | The values of your environment variables whose names hold `KEY`, `TOKEN`, `SECRET`, `PASSW`, `PWD`, `CREDENTIAL`, `AUTH`, `COOKIE` or `SESSION` | no |
 | `pii` | Email addresses, phone numbers, card numbers, IBANs and national ids | no |
 | `email`, `phone`, `card`, `iban`, `national-id` | One kind of personal data | no |
@@ -91,11 +91,13 @@ exclude = ["~/work/secret-client/**"]    # never capture sessions in these folde
 :::more How the rules avoid false matches
 - `env` skips variables that hold a place, not a secret: `PWD`, `OLDPWD`, and names ending in
   `_PATH`, `_DIR`, `_FILE` or `_SOCK`, such as `SSH_AUTH_SOCK`.
-- `env` also skips values shorter than 8 characters, and values that are existing paths on this
-  machine, so your working directory is not replaced wherever it appears.
+- `env` also skips values shorter than 8 characters and paths that exist on this machine, such as
+  your working directory.
 - Card numbers must have a known issuer prefix and pass the Luhn check. IBANs must have their
   country's length and a valid check. So ids, versions, dates and timestamps pass through.
 - National ids are a US SSN, a UK National Insurance number or a Canadian SIN.
+- A URL's `key=` or `auth=` value must be 16 or more characters, 8 in a row mixing letters and
+  digits.
 - A span or log record that `coding.sh serve` or `coding.sh collector --keep-raw` keeps as a
   blob is redacted one string at a time, so the blob, history blocks included, hides what its
   events hide.
