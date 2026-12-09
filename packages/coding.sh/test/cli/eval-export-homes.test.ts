@@ -10,6 +10,7 @@ import { after, before, describe, it } from "node:test";
 import { which } from "../../src/adapters/_shared/detect.ts";
 import { pathOf } from "../_bin.ts";
 import { CLI } from "../_cli.ts";
+import { shellWords } from "./_cmd.ts";
 
 const gitBin = which("git") ?? "";
 let root = "";
@@ -93,5 +94,49 @@ describe("eval export, then import in another home", () => {
     assert.equal(imp.status, 1, imp.stdout + imp.stderr);
     assert.match(imp.stderr + imp.stdout, /start snapshot/);
     assert.match(imp.stderr + imp.stdout, /eval export/);
+  });
+});
+
+describe("eval export: the command a step prints is the one the user ran", () => {
+  /** A home (sh, so printed commands use sh quoting) with the says-yes task imported. */
+  function seeded(name: string): Record<string, string> {
+    const env = { ...homeEnv(name), SHELL: "/bin/sh" };
+    const src = join(root, `${name}-task`);
+    writeTask(src);
+    const imp = cli(env, ["eval", "import", src, "--json"]);
+    assert.equal(imp.status, 0, imp.stdout + imp.stderr);
+    return env;
+  }
+
+  it("--out that is not empty: the approval step keeps --format and quotes the folder, and running it replaces the folder", (t) => {
+    if (!gitBin) return t.skip("needs git");
+    const env = seeded("not-empty");
+    const out = join(env.TMPDIR!, "my out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "keep.txt"), "mine\n");
+    const exp = cli(env, ["eval", "export", "says-yes", "--out", "my out", "--format", "harbor", "--json"]);
+    assert.equal(exp.status, 1, exp.stdout + exp.stderr);
+    const err = JSON.parse(exp.stderr) as { reason: string; askUser?: boolean; next: string[] };
+    assert.equal(err.reason, "conflict");
+    assert.equal(err.askUser, true);
+    assert.equal(err.next[1], "coding.sh eval export says-yes --out 'my out' --format harbor --json --force");
+    assert.ok(existsSync(join(out, "keep.txt")), "nothing is deleted before the user approves");
+
+    const words = shellWords(err.next[1]!);
+    assert.equal(words[0], "coding.sh");
+    const again = cli(env, words.slice(1));
+    assert.equal(again.status, 0, again.stdout + again.stderr);
+    assert.ok(existsSync(join(out, "task.toml")), "the approved command exports in the harbor format");
+    assert.equal(existsSync(join(out, "keep.txt")), false);
+  });
+
+  it("an atif export with no source session: the harbor step keeps every other flag", (t) => {
+    if (!gitBin) return t.skip("needs git");
+    const env = seeded("atif");
+    const exp = cli(env, ["eval", "export", "says-yes", "--out", "atif out", "--format", "atif", "--force", "--json"]);
+    assert.equal(exp.status, 1, exp.stdout + exp.stderr);
+    const err = JSON.parse(exp.stderr) as { reason: string; next: string[] };
+    assert.equal(err.reason, "not_found");
+    assert.deepEqual(shellWords(err.next[1]!), ["coding.sh", "eval", "export", "says-yes", "--out", "atif out", "--force", "--json", "--format", "harbor"]);
   });
 });

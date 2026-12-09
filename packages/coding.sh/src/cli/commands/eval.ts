@@ -31,7 +31,7 @@ import { git } from "../../runner/git.ts";
 import { providerFromSpec, type LlmProviderSpec } from "../../graders/index.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, jsonArg, list, notFoundWithBacklog, oneLine, resolveSession, resolveTask, str, withContext } from "../common.ts";
-import { nextStepBin, runCommand } from "../next-steps.ts";
+import { cliCommand, nextStepBin, rerunWith, runCommand } from "../next-steps.ts";
 import { ago, CliError, clean } from "../output.ts";
 import { findCommand } from "../registry.ts";
 import type { CommandContext } from "../types.ts";
@@ -469,8 +469,17 @@ export async function run(c: CommandContext): Promise<number> {
         const outDir = str(c.flags.out);
         if (!outDir) throw new UsageError("Missing --out <DIR>", { reason: "missing_argument" });
         const dir = resolve(c.cwd, outDir);
+        // The command as given, for a step that reruns it. Run in-process with no command line, its flags stand in.
+        const exportArgs = (): string[] => {
+          const args = ["eval", "export", c.positionals[0]!, "--out", outDir];
+          const f = str(c.flags.format);
+          if (f) args.push("--format", f);
+          if (c.flags.force === true) args.push("--force");
+          return args;
+        };
         if (existsSync(dir) && readdirSync(dir).length && c.flags.force !== true) {
-          throw new CliError(`Can't export to ${dir}: the directory is not empty`, { reason: "conflict", askUser: true, next: ["Replace its contents (deletes what is there):", `coding.sh eval export ${task.id} --out ${outDir} --force`] });
+          // What the user approves: the command as given, every flag kept, plus --force.
+          throw new CliError(`Can't export to ${dir}: the directory is not empty`, { reason: "conflict", askUser: true, next: ["Replace its contents (deletes what is there):", cliCommand(c.env, [...(c.argv ?? exportArgs()), "--force"])] });
         }
         const format = str(c.flags.format) ?? "coding.sh";
         // The source session as an ATIF-v1.8 trajectory: the whole export for atif, solution/trajectory.json for harbor.
@@ -482,7 +491,7 @@ export async function run(c: CommandContext): Promise<number> {
           trajectory = await atifFromStore(ctx.index, task.sourceSessionId, { redactor: createRedactor({ redact: cfg.redact, patterns: cfg.redactPatterns, env: c.env }), ...(cfg.mode === "metadata" ? { mode: "metadata" as const } : {}) });
         }
         if (format === "atif" && !trajectory) {
-          throw new CliError(`${task.name} has no source session in the store to export as a trajectory`, { reason: "not_found", next: ["Export the task itself:", `coding.sh eval export ${task.id} --out ${outDir} --format harbor`] });
+          throw new CliError(`${task.name} has no source session in the store to export as a trajectory`, { reason: "not_found", next: ["Export the task itself:", rerunWith(c, exportArgs(), "format", "harbor")] });
         }
         const replaced = existsSync(dir) && readdirSync(dir).length > 0;
         if (replaced) await rm(dir, { recursive: true, force: true });
