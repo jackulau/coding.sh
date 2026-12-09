@@ -316,7 +316,9 @@ CLICKHOUSE_USER=otel CLICKHOUSE_PASSWORD=… \
 - It keeps its place per table and row filter. The next run starts an hour before it. `--since` or
   `--from-start` reads from that time again; leave both out of a scheduled import.
 - It stores 5,000 rows at a time and retries a dropped connection or a 502, 503 or 504 three
-  times. A run that still fails prints the command to run again.
+  times.
+- A run that still fails prints the command to run again. It quotes the URL for your shell and
+  keeps every flag you gave, but leaves out the URL's user and password.
 - Both the default `Map(String, String)` columns and `json: true` columns work.
 
 Every flag is on [coding.sh collector](https://coding.sh/docs/cli/collector).
