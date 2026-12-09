@@ -28,6 +28,9 @@ coding.sh workflows stats <run>
 | `show` | The run tree with time, cost and status per node. `--gantt` prints the timeline. |
 | `stats` | Wall time, the critical path, how many agents ran at once, idle time at barriers, failures, cache hits on a resumed run, and cost per phase. |
 
+When runs fail to import, `list` prints the first 3 errors and how many more failed, `--json`
+returns every one as `errors`, and `workflows import` prints them all.
+
 `<run>` is a run id as `list` prints it, or a unique prefix of 4 or more characters, `wf_` or
 `wfr_` included. `show`, `stats`, `score` and `replay` take either. A prefix that several runs
 share fails and lists them.

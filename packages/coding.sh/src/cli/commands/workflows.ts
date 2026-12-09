@@ -175,6 +175,8 @@ async function listRuns(c: CommandContext): Promise<number> {
     throw new UsageError(`--framework must be one of ${FRAMEWORKS.join(", ")}`, { reason: "invalid_value" });
   }
   let pending: { runs: number; importing: boolean } | undefined;
+  // Every run dir the import before the list could not read: the text prints the first 3, --json every one.
+  let importErrors: ImportResult["errors"] = [];
   if (c.flags.import !== false) {
     const root = claudeProjectsDir(c.env);
     if (existsSync(root)) {
@@ -187,7 +189,12 @@ async function listRuns(c: CommandContext): Promise<number> {
       }
       if (r.scanComplete === false) out.note("Still looking for workflow runs in your Claude Code projects; run again, or run coding.sh workflows import, to finish");
       if (r.imported.length) out.note(`Imported ${plural(r.imported.length, "workflow run")}`);
+      importErrors = r.errors;
       for (const e of r.errors.slice(0, 3)) out.warn(`Couldn't import ${e.path}: ${e.error}`);
+      if (r.errors.length > 3) {
+        out.warn(`${plural(r.errors.length - 3, "more workflow run")} couldn't be imported`);
+        out.next("See every import error", cliCommand(c.env, ["workflows", "import"]));
+      }
     }
   }
   // The filters other than --since, which the empty state looks past.
@@ -200,7 +207,7 @@ async function listRuns(c: CommandContext): Promise<number> {
   if (since !== undefined) query.since = since;
   const runs = await store.listRuns(query);
   if (out.json) {
-    out.data({ runs: runs.map(runJson), pending });
+    out.data({ runs: runs.map(runJson), pending, errors: importErrors.length ? importErrors : undefined });
     return 0;
   }
   if (!runs.length) {
