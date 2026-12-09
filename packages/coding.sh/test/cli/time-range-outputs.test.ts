@@ -75,7 +75,7 @@ describe("CLI output and common formatting date range handling", () => {
   });
 
   it("jobJson returns null for out-of-range createdAt and updatedAt", () => {
-    const j = jobJson({
+    const j = jobJson({}, {
       header: {
         id: "j1",
         kind: "exp run",

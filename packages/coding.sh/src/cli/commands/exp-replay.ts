@@ -165,7 +165,7 @@ export async function expReplay(c: CommandContext, store: FileEvalStore, ctx: Co
   const sa = side(ab.a);
   const sb = side(ab.b);
   if (out.json) {
-    out.data({ calls: cases.map((x) => x.call.event.id), skipped, arms: { a: arms[0].label, b: arms[1].label }, n, experiments: { a: ab.a.id, b: ab.b.id }, perCall: { a: sa, b: sb }, comparison: cmp, ...resumeField(job) });
+    out.data({ calls: cases.map((x) => x.call.event.id), skipped, arms: { a: arms[0].label, b: arms[1].label }, n, experiments: { a: ab.a.id, b: ab.b.id }, perCall: { a: sa, b: sb }, comparison: cmp, ...resumeField(c.env, job) });
     return 0;
   }
   out.print(`A ${arms[0].label}   B ${arms[1].label}   ${plural(cases.length, "call")} × ${n}`);

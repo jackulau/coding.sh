@@ -10,6 +10,7 @@
 import { isoMs } from "../core/dates.ts";
 import { positiveInt, UsageError } from "./args.ts";
 import { num, str } from "./common.ts";
+import { cliCommand } from "./next-steps.ts";
 import { ago, CliError, duration, plural, usd } from "./output.ts";
 import type { CommandContext } from "./types.ts";
 import { configChanges } from "../jobs/config.ts";
@@ -49,15 +50,14 @@ function commandLine(c: CommandContext): string[] | undefined {
   return out;
 }
 
-/** `coding.sh <command> --resume <id>`, the way to continue a job. */
-export function resumeCommand(h: { id: string; command?: string[]; kind: JobKind; name: string }): string {
-  if (h.kind === "bench run") return `coding.sh bench run ${h.name} --resume ${h.id}`;
-  const base = h.command?.length ? h.command.map(shellWord).join(" ") : h.kind;
-  return `coding.sh ${base} --resume ${h.id}`;
-}
-
-function shellWord(w: string): string {
-  return /^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`;
+/**
+ * The way to continue a job, as the user's shell runs it (cliCommand): the command line it started
+ * with (its kind's words when it has none; `bench run <name>` for a bench run), then
+ * `--resume <id>`.
+ */
+export function resumeCommand(env: NodeJS.ProcessEnv, h: { id: string; command?: string[]; kind: JobKind; name: string }, platform: NodeJS.Platform = process.platform): string {
+  const words = h.kind === "bench run" ? ["bench", "run", h.name] : h.command?.length ? h.command : h.kind.split(" ");
+  return cliCommand(env, [...words, "--resume", h.id], platform);
 }
 
 function mismatch(v: JobView, now: JobConfig): CliError {
@@ -87,7 +87,7 @@ export async function openJob(c: CommandContext, o: { kind: JobKind; name: strin
   if (ref) {
     const v = await store.find(ref);
     if (!v) throw new CliError(`No run ${JSON.stringify(ref)} to resume`, { reason: "not_found", next: ["List runs and their progress:", "coding.sh exp status"] });
-    if (v.header.kind !== o.kind) throw new CliError(`${v.header.id} is a ${v.header.kind} run, not ${o.kind}`, { reason: "invalid_argument", next: ["Resume it with:", resumeCommand(v.header)] });
+    if (v.header.kind !== o.kind) throw new CliError(`${v.header.id} is a ${v.header.kind} run, not ${o.kind}`, { reason: "invalid_argument", next: ["Resume it with:", resumeCommand(c.env, v.header)] });
     if (v.status === "completed") throw new CliError(`${v.header.id} already finished; nothing to resume`, { reason: "already_complete" });
     if (v.status === "running") {
       const s = v.header.sessions.at(-1);
@@ -108,7 +108,7 @@ export async function openJob(c: CommandContext, o: { kind: JobKind; name: strin
     if (c.out.interactive) {
       if (await c.out.confirm(`An unfinished run with the same config exists: ${describe(same)}. Resume it?`, { defaultYes: true })) return store.resume(same.header.id, opts);
     } else {
-      c.out.note(`An unfinished run with the same config exists: ${describe(same)}. Starting a new one; to continue it instead: ${resumeCommand({ ...same.header, ...(command ? { command } : {}) })}`);
+      c.out.note(`An unfinished run with the same config exists: ${describe(same)}. Starting a new one; to continue it instead: ${resumeCommand(c.env, { ...same.header, ...(command ? { command } : {}) })}`);
     }
   }
   return store.create({ id: o.newId(), kind: o.kind, name: o.name, config: o.config, total: 0, concurrency: o.concurrency, ...(command ? { command } : {}) });
@@ -143,9 +143,9 @@ export function infraStopNote(c: CommandContext, stop: InfraStopReport | undefin
 }
 
 /** For --json output: how to continue a run that stopped short. */
-export function resumeField(job: Job): { resume?: string } {
+export function resumeField(env: NodeJS.ProcessEnv, job: Job): { resume?: string } {
   const s = job.header.status;
-  return s === "completed" || s === "running" ? {} : { resume: resumeCommand(job.header) };
+  return s === "completed" || s === "running" ? {} : { resume: resumeCommand(env, job.header) };
 }
 
 /** After a run: say how to pick it up again when it stopped short. */
@@ -154,7 +154,7 @@ export function resumeNote(c: CommandContext, job: Job): void {
   if (s === "completed" || s === "running") return;
   const n = job.infraCount();
   const why = s === "incomplete" ? `${plural(n, "trial")} still hit infrastructure errors after retries` : "interrupted";
-  c.out.note(`${why}; finished trials are saved. Continue with: ${resumeCommand(job.header)}`);
+  c.out.note(`${why}; finished trials are saved. Continue with: ${resumeCommand(c.env, job.header)}`);
 }
 
 /** The kind `exp status` prints: an A/B that `exp run --arm` started reads "exp run (A/B)", not "exp ab". */
@@ -163,8 +163,8 @@ export function kindLabel(h: { kind: JobKind; command?: string[] }): string {
   return h.kind === "exp ab" && i >= 0 && h.command![i + 1] === "run" ? "exp run (A/B)" : h.kind;
 }
 
-/** One job as `exp status --json` reports it. */
-export function jobJson(v: JobView) {
+/** One job as `exp status --json` reports it, `resume` named for the shell `env` comes from. */
+export function jobJson(env: NodeJS.ProcessEnv, v: JobView) {
   const h = v.header;
   const p = v.progress;
   const open = v.status === "interrupted" || v.status === "incomplete";
@@ -187,7 +187,7 @@ export function jobJson(v: JobView) {
     updatedAt: isoMs(h.updatedAt) ?? null,
     config: h.config.hash.slice(0, 12),
     records: h.refs,
-    resume: open ? resumeCommand(h) : null,
+    resume: open ? resumeCommand(env, h) : null,
   };
 }
 
@@ -200,10 +200,10 @@ export async function statusCommand(c: CommandContext): Promise<number> {
     const v = await store.find(ref);
     if (!v) throw new CliError(`No run ${JSON.stringify(ref)}`, { reason: "not_found", next: ["List runs:", "coding.sh exp status"] });
     if (out.json) {
-      out.data({ run: jobJson(v) });
+      out.data({ run: jobJson(c.env, v) });
       return 0;
     }
-    const j = jobJson(v);
+    const j = jobJson(c.env, v);
     const rows: [string, string][] = [
       ["run", `${j.id} (${kindLabel(v.header)} ${j.name})`],
       ["status", j.status],
@@ -222,7 +222,7 @@ export async function statusCommand(c: CommandContext): Promise<number> {
   const limit = positiveInt(c.flags.limit, "limit") ?? 20;
   const all = (await store.list()).slice(0, limit);
   if (out.json) {
-    out.data({ runs: all.map(jobJson) });
+    out.data({ runs: all.map((v) => jobJson(c.env, v)) });
     return 0;
   }
   if (!all.length) {
@@ -237,6 +237,6 @@ export async function statusCommand(c: CommandContext): Promise<number> {
     }),
   );
   const open = all.filter((v) => v.status === "interrupted" || v.status === "incomplete");
-  for (const v of open) out.note(`resume ${v.header.id}: ${resumeCommand(v.header)}`);
+  for (const v of open) out.note(`resume ${v.header.id}: ${resumeCommand(c.env, v.header)}`);
   return 0;
 }

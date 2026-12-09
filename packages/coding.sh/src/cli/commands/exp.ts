@@ -952,12 +952,12 @@ async function storedNone(store: FileEvalStore, v: JobView): Promise<boolean> {
 }
 
 /** What `exp list` and `exp show` say about such a run, with its next step. */
-function storedNoneStep(v: JobView): { text: string; next: [string, string] } {
+function storedNoneStep(env: NodeJS.ProcessEnv, v: JobView): { text: string; next: [string, string] } {
   const h = v.header;
   const p = v.progress;
   const state = v.status === "running" ? "is still running" : v.status === "incomplete" ? "is incomplete" : "was interrupted";
   const done = p.done ? `${p.done} of ${p.total} trials finished` : "no trial finished";
-  const next: [string, string] = v.status === "running" ? ["See its progress", `coding.sh exp status ${h.id}`] : ["Continue it", resumeCommand(h)];
+  const next: [string, string] = v.status === "running" ? ["See its progress", `coding.sh exp status ${h.id}`] : ["Continue it", resumeCommand(env, h)];
   return { text: `${h.id} (${kindLabel(h)} ${h.name}) ${state} with ${done}, and has stored no experiment yet`, next };
 }
 
@@ -1051,7 +1051,7 @@ export async function run(c: CommandContext): Promise<number> {
           const replay = ab.a.task.kind === "continuation" ? replayNoise(ab.a, new Map(loaded.dataset.cases.map((x) => [x.id, x]))) : undefined;
           const cmp = compareExperiments(ab.a, ab.b, { force: true, ...(replay ? { replay } : {}) });
           if (out.json) {
-            out.data({ outcome: ab.a.infraStop ? "stopped" : cancelled ? "cancelled" : "completed", pair: { id: ab.pairId, seed: ab.seed }, experiments: [ab.a, ab.b], comparison: cmp, ...(ab.sequential ? { sequential: ab.sequential } : {}), ...resumeField(job) });
+            out.data({ outcome: ab.a.infraStop ? "stopped" : cancelled ? "cancelled" : "completed", pair: { id: ab.pairId, seed: ab.seed }, experiments: [ab.a, ab.b], comparison: cmp, ...(ab.sequential ? { sequential: ab.sequential } : {}), ...resumeField(c.env, job) });
           } else {
             out.print(renderComparison(cmp, { color: out.color, a: ab.a, b: ab.b, cases: caseLabels(loaded.dataset.cases) }));
             out.print(`${ab.a.id} ${ab.b.id}`);
@@ -1089,7 +1089,7 @@ export async function run(c: CommandContext): Promise<number> {
         }
         const { result, job, loaded } = await runSpec(c, store, c.positionals[0], { adaptive, ...(baseline ? { baseline } : {}), ...(llm ? { llm: llm.opts } : {}) });
         if (result.regression) {
-          if (out.json) out.data({ outcome: "regression", experiment: result, regression: result.regression, ...resumeField(job) });
+          if (out.json) out.data({ outcome: "regression", experiment: result, regression: result.regression, ...resumeField(c.env, job) });
           else {
             out.print(renderExperiment(result, { color: out.color, cases: caseLabels(loaded.dataset.cases) }));
             out.print(result.id);
@@ -1100,7 +1100,7 @@ export async function run(c: CommandContext): Promise<number> {
         const series = cancelled ? undefined : await seriesStatus(store, seriesFlag(c));
         // In an experiment session: the run joins its timeline and is compared with the previous one.
         const joined = cancelled ? undefined : await session.recordRun(c, store, result, loaded);
-        if (out.json) out.data({ outcome: result.infraStop ? "stopped" : cancelled ? "cancelled" : "completed", experiment: result, ...(series ? { plateau: series } : {}), ...(joined ? { session: joined } : {}), ...resumeField(job) });
+        if (out.json) out.data({ outcome: result.infraStop ? "stopped" : cancelled ? "cancelled" : "completed", experiment: result, ...(series ? { plateau: series } : {}), ...(joined ? { session: joined } : {}), ...resumeField(c.env, job) });
         else {
           out.print(renderExperiment(result, { color: out.color, cases: caseLabels(loaded.dataset.cases) }));
           out.print(result.id);
@@ -1249,7 +1249,7 @@ export async function run(c: CommandContext): Promise<number> {
           );
           infraStopNote(c, ab.a.infraStop);
           resumeNote(c, job);
-          aaResume = resumeField(job);
+          aaResume = resumeField(c.env, job);
           if (ab.a.status === "cancelled") {
             if (out.json) out.data({ outcome: ab.a.infraStop ? "stopped" : "cancelled", pair: { id: ab.pairId, seed: ab.seed }, experiments: [ab.a, ab.b], ...aaResume });
             cancelledWarning(c, ab.a);
@@ -1318,7 +1318,7 @@ export async function run(c: CommandContext): Promise<number> {
           spin.stop();
         }
         await finishJob(job, result.status === "cancelled", result.infraStop);
-        if (out.json) out.data({ outcome: result.status, sweep: result, ...resumeField(job) });
+        if (out.json) out.data({ outcome: result.status, sweep: result, ...resumeField(c.env, job) });
         else out.print(renderSweep(result, { color: out.color }));
         infraStopNote(c, result.infraStop);
         resumeNote(c, job);
@@ -1352,8 +1352,8 @@ export async function run(c: CommandContext): Promise<number> {
           const jobs = JobStore.forEnv(env);
           const v = (await jobs.find(ref).catch(() => undefined)) ?? (await jobs.list({ unfinished: true }).catch(() => [])).find((j) => j.header.name === ref && j.header.kind.startsWith("exp "));
           if (v && (await storedNone(store, v))) {
-            const s = storedNoneStep(v);
-            throw new CliError(s.text, { reason: "not_found", next: [`${s.next[0]}:`, s.next[1]], data: { run: jobJson(v) } });
+            const s = storedNoneStep(env, v);
+            throw new CliError(s.text, { reason: "not_found", next: [`${s.next[0]}:`, s.next[1]], data: { run: jobJson(env, v) } });
           }
           throw new CliError(`Can't find experiment ${JSON.stringify(ref)}`, { reason: "not_found", next: ["List experiments:", "coding.sh exp list"] });
         }
@@ -1384,12 +1384,12 @@ export async function run(c: CommandContext): Promise<number> {
           const checkpoints = await checkpointSessions(ctx.index, all.map((e) => weightsOf(e)));
           const experiments = all.map((e) => withSessions(stampedWith({ id: e.id, name: e.name, status: e.status ?? "completed", ...(isCheckpoint(e) ? { partial: true } : {}), dataset: e.dataset, trials: e.trials, runs: e.runs.length, createdAt: isoMs(e.createdAt) ?? null, summary: e.summary }, weightsOf(e)), checkpoints));
           // `unfinished` holds those runs as `exp status --json` gives them; no key when there are none.
-          out.data(open.length ? { experiments, unfinished: open.map(jobJson) } : { experiments });
+          out.data(open.length ? { experiments, unfinished: open.map((v) => jobJson(env, v)) } : { experiments });
           return 0;
         }
         const notes = () => {
           for (const v of open) {
-            const s = storedNoneStep(v);
+            const s = storedNoneStep(env, v);
             out.note(s.text);
             out.next(...s.next);
           }

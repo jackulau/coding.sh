@@ -403,7 +403,7 @@ export async function run(c: CommandContext): Promise<number> {
       if (r.cancelled) {
         // A partial A/B is not a comparison; main.ts exits 130 (143 for SIGTERM).
         const finished = job.lines.size;
-        if (out.json) out.data({ outcome: r.infraStop ? "stopped" : "cancelled", experimentId, finished, total: runs, infraStop: r.infraStop, ...resumeField(job) });
+        if (out.json) out.data({ outcome: r.infraStop ? "stopped" : "cancelled", experimentId, finished, total: runs, infraStop: r.infraStop, ...resumeField(c.env, job) });
         else if (r.infraStop) {
           infraStopNote(c, r.infraStop);
           resumeNote(c, job);
@@ -414,7 +414,7 @@ export async function run(c: CommandContext): Promise<number> {
         return 1;
       }
       if (!out.json) resumeNote(c, job);
-      resume = resumeField(job);
+      resume = resumeField(c.env, job);
       // Pull in the sessions the runs' hooks captured.
       await ctx.ingest().catch(() => undefined);
     }

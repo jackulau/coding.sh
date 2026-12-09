@@ -163,7 +163,7 @@ export async function replayWithControl(c: CommandContext, store: FileEvalStore,
   await storeControlNoise(store, ab.a, source);
   const cmp = compareExperiments(ab.a, ab.b, { force: true });
   const cancelled = ab.a.status === "cancelled";
-  if (c.out.json) c.out.data({ outcome: cancelled ? "cancelled" : "completed", pair: { id: ab.pairId, seed: ab.seed }, experiments: [ab.a, ab.b], comparison: cmp, ...resumeField(job) });
+  if (c.out.json) c.out.data({ outcome: cancelled ? "cancelled" : "completed", pair: { id: ab.pairId, seed: ab.seed }, experiments: [ab.a, ab.b], comparison: cmp, ...resumeField(c.env, job) });
   else {
     c.out.print(renderComparison(cmp, { color: c.out.color, a: ab.a, b: ab.b }));
     c.out.print(`${ab.a.id} ${ab.b.id}`);
