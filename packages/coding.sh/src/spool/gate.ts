@@ -9,13 +9,15 @@
 // (--token) matches only text that holds a fixed part: a vendor prefix with the token
 // characters after it (sk- and 20 more, ghp_ and 36 more, ...), AccountKey=, a private key's
 // BEGIN line or its base64, a secret word (token, password, api_key, ...) followed by a
-// character that ends a word, a signature name with "=" (sig=, signature=), Bearer with a
-// token, or "://" with a password after an optional user. VENDOR and WORDS below look for
-// those parts. The engine works on the strings of the parsed payload, and in the payload's
-// JSON text each character of a string appears as it is or as an escape:
+// character that ends a word, a signature name with "=" (sig=, signature=), key= or auth= after
+// "?" or "&", Bearer with a token, or "://" with a password after an optional user. VENDOR and
+// WORDS below look for those parts. The engine works on the strings of the parsed payload, and
+// in the payload's JSON text each character of a string appears as it is or as an escape:
 //
 // - A \uXXXX escape of a character the tests look for (a letter, a digit, space, or one of
-//   + - . / : = @ \ _ ~) makes the answer true (escapesNeedle).
+//   + - . / : = @ \ _ ~) makes the answer true (escapesNeedle). The "?" or "&" before key= and
+//   auth= is found as itself or as its \u escape (\u003f, \u0026), which some serializers write
+//   for "&".
 // - A slash may be written \/. The two tests that look for one (Bearer's token and "://")
 //   accept a slash after any number of backslashes. A vendor format whose token characters
 //   include a slash (sntrys_, glc_, AccountKey=, the base64 BEGIN line) is found by its
@@ -59,12 +61,13 @@ const VENDOR =
 /**
  * The secret words of the case-insensitive rules and the secret keys (SECRET_NAME, the
  * prose-secret words, Authorization, Cookie), each followed by a character that ends a word
- * (`\b` after a letter), and a signature name with its "=" (url-secret's sig= and signature=).
- * PAT also needs a word break before it, as the prose-secret rule does. Without the `u` flag,
- * \b and \W know only the ASCII letters, digits and "_" as word characters, with or without `i`.
+ * (`\b` after a letter), a signature name with its "=" (url-secret's sig= and signature=), and
+ * key= or auth= after "?" or "&" or its \u escape (url-secret's bare key= and auth=). PAT also
+ * needs a word break before it, as the prose-secret rule does. Without the `u` flag, \b and \W
+ * know only the ASCII letters, digits and "_" as word characters, with or without `i`.
  */
 const WORDS =
-  /(?:api[ ._-]?key|private[._-]?key|access[._-]?key(?:[._-]?id)?|secret(?:[._-]?key)?|token|pass(?:w(?:or)?d|code| ?phrase)|authorization|cookie)\b|pat(?<=(?:^|\W|\\[bfnrt]|\\u[0-9a-f]{4})pat)\b|sig(?:nature)?=/i;
+  /(?:api[ ._-]?key|private[._-]?key|access[._-]?key(?:[._-]?id)?|secret(?:[._-]?key)?|token|pass(?:w(?:or)?d|code| ?phrase)|authorization|cookie)\b|pat(?<=(?:^|\W|\\[bfnrt]|\\u[0-9a-f]{4})pat)\b|sig(?:nature)?=|(?:[?&]|\\u00(?:26|3f))(?:key|auth)=/i;
 
 /**
  * The first pass for VENDOR: every text VENDOR matches holds one of these. A prefix that ends
@@ -80,7 +83,7 @@ const VENDOR_PARTS =
  * The first pass for WORDS: every text WORDS matches holds one of these. Bare "key" and
  * "pass" would also find keyboard and bypassPermissions, which many payloads hold.
  */
-const WORD_PARTS = /(?:api|private|access)[ ._-]?key|secret|token\b|passw|passcode|pass ?phrase|authorization|cookie|pat\b|sig(?:nature)?=/i;
+const WORD_PARTS = /(?:api|private|access)[ ._-]?key|secret|token\b|passw|passcode|pass ?phrase|authorization|cookie|pat\b|sig(?:nature)?=|(?:[?&]|\\u00(?:26|3f))(?:key|auth)=/i;
 
 /** A character the tests above look for: a letter, a digit, space or one of + - . / : = @ \ _ ~ */
 function isNeedleCode(c: number): boolean {

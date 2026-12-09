@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { AgentEvent, Session } from "../../src/schema/index.ts";
-import { createRedactor, isSecretAttrKey, redactArgv, redactBlobValue, redactionTally, SECRET_NEEDLES, secretRules, sessionToMetadata, toMetadata, type RedactRule } from "../../src/core/redact.ts";
+import { countMarkers, createRedactor, isSecretAttrKey, redactArgv, redactBlobValue, redactionTally, SECRET_NEEDLES, secretRules, sessionToMetadata, toMetadata, type RedactRule } from "../../src/core/redact.ts";
 import { originalSecretRedact } from "../fixtures/redact/original-secret-rules.ts";
 import { median, timeMs } from "../helpers-timing.ts";
 
@@ -92,6 +92,11 @@ const ENCODED_KEY = pemBase64(["RSA PRIVATE", "KEY"].join(" "));
 const ENCODED_CERT = pemBase64("CERTIFICATE");
 /** Two BEGIN lines that share five dashes, with key data and no END line after the second. */
 const OVERLAPPING_BEGIN = [["-----BEGIN", "PRIVATE", "KEY-----BEGIN", "PRIVATE", "KEY-----"].join(" "), fill(B64, 64)].join("");
+/** A made-up key for a bare ?key=: 39 letters and digits, with no vendor's prefix. */
+const URL_KEY = ["Zq81mXk3Tn5Pw7Rv9", "Lb2Hc4Jd6Fs8Gy0AeQ4uW1"].join("");
+const b64url = (s: string): string => Buffer.from(s).toString("base64url");
+/** A JWT-shaped value for a bare &auth=. Its payload starts "ewog" (an indented object), not "eyJ", so the jwt rule leaves it. */
+const URL_AUTH = [b64url('{"alg":"HS256"}'), b64url('{\n  "sub": "demo-user-0042"\n}'), ["Tq3Wm8Zr5Kx1Lp7", "Nv4Bc9Hd2Fg6Js0", "Ya7Ue2Wi9Oo4"].join("")].join(".");
 
 const positives: [string, string, string][] = [
   ...VENDOR_VALUES.map(([kind, value]): [string, string, string] => [`${kind} ${value.slice(0, 5)}`, `key ${value} end`, kind]),
@@ -106,6 +111,8 @@ const positives: [string, string, string][] = [
   ["url password with no user", `redis://:${fill(B62, 16, "Pw7")}@cache.internal:6379/0`, "password"],
   ["signed url sig", `https://demo.blob.core.windows.net/c/f.txt?sv=2022-11-02&ss=b&sig=${fill(B62, 40)}%3D`, "url-secret"],
   ["signed url signature", `https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=${fill(HEX, 64)}`, "url-secret"],
+  ["url key shaped like a key", `https://maps.example.com/api/geocode?address=1+Main+St&key=${URL_KEY}`, "url-secret"],
+  ["url auth shaped like a JWT", `wss://rt.example.com/socket?v=2&auth=${URL_AUTH}#top`, "url-secret"],
   ["netrc", `machine api.example.invalid login demo password ${fill(B62, 13, "Pw7")}`, "netrc"],
   ["netrc on several lines", `machine api.example.invalid\n  login demo\n  password ${fill(B62, 13, "Pw7")}`, "netrc"],
   ["dotenv with spaces", `DB_PASSWORD = ${fill(B62, 13, "Pw9")}`, "secret-value"],
@@ -176,6 +183,18 @@ const negatives = [
   "DB_PASSWORD = ${DB_PASSWORD_V2}",
   `client-certificate-data: ${ENCODED_CERT}`,
   `integrity sha512-${fill(B64, 86)}==`,
+  // A bare key= or auth= whose value is not shaped like a key, and names that only end in key.
+  "https://maps.example.com/api?key=en-US",
+  "https://x.example.com/v1?key=value&auth=1",
+  "https://x.example.com/v1?auth=true",
+  "https://x.example.com/v1?key=12345678901234567890",
+  `https://x.example.com/v1?monkey=${URL_KEY}&keyboard=${URL_KEY}`,
+  "https://x.example.com/v1?key=user_profile_settings_v2&auth=oauth2",
+  "https://x.example.com/v1?key=release-2024.12.08-final",
+  "https://cdn.example.com/get?key=uploads/2024/12/photo1.jpg",
+  "https://x.example.com/v1?key=YOUR_API_KEY_HERE",
+  "https://x.example.com/v1?key=AB12-CD34-EF56-GH78",
+  "https://x.example.com/v1?key=abcdefghijklmnopqrstuvwxyz",
 ];
 
 describe("redact: secrets", () => {
@@ -196,6 +215,46 @@ describe("redact: secrets", () => {
     assert.equal(r.string("Authorization: Bearer abc123def456ghi789jkl"), "Authorization: Bearer [redacted:bearer]");
     assert.equal(r.string("export GITHUB_TOKEN=abcdef123456"), "export GITHUB_TOKEN=[redacted:secret-assignment]");
     assert.equal(r.string("?token=abc&x=1"), "?token=[redacted:url-secret]&x=1");
+  });
+
+  it("redacts a bare key= or auth= in a URL when its value is shaped like a key, once", () => {
+    const url = `https://x.example.com/v1?key=${URL_KEY}&auth=${URL_AUTH}&lang=en-US`;
+    const tally = redactionTally();
+    const once = r.string(url, tally);
+    assert.equal(once, "https://x.example.com/v1?key=[redacted:url-secret]&auth=[redacted:url-secret]&lang=en-US");
+    assert.deepEqual(tally.kinds, { "url-secret": 2 });
+    // A second pass changes nothing and tallies nothing, and the output holds each marker once.
+    const again = redactionTally();
+    assert.equal(r.string(once, again), once);
+    assert.deepEqual(again.kinds, {});
+    const markers: Record<string, number> = {};
+    assert.equal(countMarkers(once, markers), 2);
+    assert.deepEqual(markers, { "url-secret": 2 });
+
+    const hex = ["3f9a1c7e5b2d4086", "e1f3a5c7b9d20486"].join("");
+    const cases: [string, string][] = [
+      [`wss://rt.example.com/socket?auth=${URL_AUTH}#top`, "wss://rt.example.com/socket?auth=[redacted:url-secret]#top"],
+      [`https://x.example.com/v1?KEY=${URL_KEY}&Auth=${URL_KEY}`, "https://x.example.com/v1?KEY=[redacted:url-secret]&Auth=[redacted:url-secret]"],
+      [`https://x.example.com/v1?key=${hex}&q=coffee`, "https://x.example.com/v1?key=[redacted:url-secret]&q=coffee"],
+      ["https://x.example.com/v1?key=123e4567-e89b-12d3-a456-426614174000", "https://x.example.com/v1?key=[redacted:url-secret]"],
+      // base64 with its + / = escaped, and a \/ (a slash in JSON text) inside the value.
+      [`https://x.example.com/v1?key=${URL_KEY}%2Bq%2F%3D`, "https://x.example.com/v1?key=[redacted:url-secret]"],
+      [`{"u":"https:${BS}/${BS}/x.example.com?key=${URL_KEY.slice(0, 10)}${BS}/${URL_KEY.slice(10)}"}`, `{"u":"https:${BS}/${BS}/x.example.com?key=[redacted:url-secret]"}`],
+      // In JSON text the value ends at the backslash of an escape, which stays whole.
+      [`{"cmd":"curl ${BS}"https://x.example.com/a?key=${URL_KEY}${BS}" -s"}`, `{"cmd":"curl ${BS}"https://x.example.com/a?key=[redacted:url-secret]${BS}" -s"}`],
+      [`{"text":"see https://x.example.com/a?key=${URL_KEY}${BS}nnext line"}`, `{"text":"see https://x.example.com/a?key=[redacted:url-secret]${BS}nnext line"}`],
+      // The value ends at "?", so a name after it is still found.
+      [`https://x.example.com/v1?key=${URL_KEY}?token=abc123def456`, "https://x.example.com/v1?key=[redacted:url-secret]?token=[redacted:url-secret]"],
+    ];
+    for (const [input, out] of cases) {
+      assert.equal(r.string(input), out, input);
+      assert.equal(r.string(out), out, `twice: ${input}`);
+    }
+    // A whole JWT after auth= keeps the jwt rule's kind.
+    const jwt = [b64url('{"alg":"HS256"}'), b64url('{"sub":"demo-user-0042"}'), ["Tq3Wm8Zr5Kx1Lp7", "Nv4Bc9Hd2Fg6Js0"].join("")].join(".");
+    const jwtTally = redactionTally();
+    assert.equal(r.string(`https://x.example.com/v1?auth=${jwt}`, jwtTally), "https://x.example.com/v1?auth=[redacted:jwt]");
+    assert.deepEqual(jwtTally.kinds, { jwt: 1 });
   });
 
   it("keeps the name, scheme and separators around a value the wider rules replace", () => {
@@ -497,10 +556,23 @@ describe("redact: linear time on long input", () => {
     [`a run of backslashes + 'nAPI_KEY=x1'`, (n) => `${BS.repeat(n - 11)}nAPI_KEY=x1`],
     [`repeated '${BS.repeat(4)}u0041API_KEY='x1 '`, (n) => `${BS.repeat(4)}u0041API_KEY='x1 `.repeat(Math.floor(n / 21))],
     [`repeated '${BS.repeat(4)}nAPI_KEY=x1y2z3w4${BS.repeat(8)}t '`, (n) => `${BS.repeat(4)}nAPI_KEY=x1y2z3w4${BS.repeat(8)}t `.repeat(Math.floor(n / 31))],
+    // A bare key= or auth=: a value of 1 MB, one made of \/ or of escapes, and many short ones.
+    ["'?key=' + base64url", (n) => `?key=${randomFrom(rand, B64URL, n - 5)}`],
+    [`'?key=' + repeated 'a1${BS}/'`, (n) => `?key=${`a1${BS}/`.repeat(Math.floor(n / 4))}`],
+    [`'?key=' + repeated 'a1${BS}n'`, (n) => `?key=${`a1${BS}n`.repeat(Math.floor(n / 4))}`],
+    ["'?key=' + repeated 'a1%2B'", (n) => `?key=${"a1%2B".repeat(Math.floor(n / 5))}`],
+    ["repeated '?key='", (n) => "?key=".repeat(Math.floor(n / 5))],
+    ["repeated '&auth=Ab12'", (n) => "&auth=Ab12".repeat(Math.floor(n / 10))],
   ];
   for (const [name, make] of cases) {
     it(`redacts 1 MB of ${name} in linear time (under 500 ms, else linear growth)`, () => assertLinear(name, make));
   }
+
+  // The value of a bare key= is a character class, and isKeyShaped tests it with classes and
+  // searches. A repeated group of alternatives there overflowed the regex stack at 16 MB.
+  it("redacts a 16 MB value of a bare ?key= without overflowing the regex stack", () => {
+    assert.equal(r.string(`?key=${"Ab12Cd34Ef56Gh78".repeat(1 << 20)}`), "?key=[redacted:url-secret]");
+  });
 
   // A custom pattern's match keeps a quote at either end, with the run of backslashes before it.
   const quoted = createRedactor({ redact: ["none"], patterns: [`${BS}${BS}*"Zq8[A-Za-z0-9]+${BS}${BS}*"`] });
@@ -608,6 +680,14 @@ describe("redact: same output as the original secret rules", () => {
     "-----BEGIN PRIVATE KEY-----\na\n-----BEGIN PRIVATE KEY-----\nb\n-----END PRIVATE KEY-----END PRIVATE KEY-----",
     "-----END PRIVATE KEY----- -----BEGIN EC PRIVATE KEY-----\nxyz\n-----END EC PRIVATE KEY BLOCK-----tail",
     OVERLAPPING_BEGIN,
+    `https://x.example.com/v1?key=${URL_KEY}&auth=${URL_AUTH}&lang=en-US`,
+    `https://x.example.com/v1?KEY=${URL_KEY}&Auth=${URL_KEY}`,
+    `{"u":"https:${BS}/${BS}/x.example.com?key=${URL_KEY.slice(0, 10)}${BS}/${URL_KEY.slice(10)}"}`,
+    `{"cmd":"curl ${BS}"https://x.example.com/a?key=${URL_KEY}${BS}" -s"}`,
+    `{"text":"see https://x.example.com/a?key=${URL_KEY}${BS}nnext line"}`,
+    `https://x.example.com/v1?key=${URL_KEY}?token=abc123def456`,
+    `https://x.example.com/v1?key=${URL_KEY}%2Bq%2F%3D&key=${URL_KEY}%41`,
+    `?key=[redacted:url-secret]&auth=[redacted:jwt]&key=${URL_KEY}`,
   ];
 
   it("on the hand-written redaction examples", () => {
@@ -645,7 +725,7 @@ describe("redact: same output as the original secret rules", () => {
     // The other vendor formats, by prefix, and the start of an Azure connection string's key.
     formats: ["hf_", "gsk_", "r8_", "xai-", "pplx-", "ya29.", "GOCSPX-", "SG.", "dop_v1_", "shpat_", "pypi-AgE", "dckr_pat_", "lin_api_", "hvs.", "whsec_", "ATATT3", "dapi", "AGE-SECRET-KEY-1", "PMAK-", "sntrys_", "pcsk_", "lsv2_pt_", "tvly-", "nvapi-", "glsa_", "glc_", "figd_", "gldt-", "glrt-", "xapp-1-", "AccountKey=", ";", ".", "-", "_"],
     headers: ["Bearer ", "bearer\t", "Bearer\n", "Authorization: Basic ", "authorization:basic  ", "Authorization: Bearer ", "=", "==", "/", "+", "~", "Authorization: Token ", "authorization: ", '"Authorization": "', "Proxy-Authorization: ", "ApiKey ", "Cookie: ", "Set-Cookie: ", "cookie:", "sid=", "; "],
-    urls: ["https://", "postgres://", "a+b.c-d://", "-x://", "1a://", "x.", "a-", "://", "u:", ":", "@", "@h", "/", "?", "&", "#", "?password=", "&access_token=", "?client-secret=", "&my_api_key=", "?x_token=", "<", ">", "redis://:", "&sig=", "?X-Amz-Signature=", "&signature="],
+    urls: ["https://", "postgres://", "a+b.c-d://", "-x://", "1a://", "x.", "a-", "://", "u:", ":", "@", "@h", "/", "?", "&", "#", "?password=", "&access_token=", "?client-secret=", "&my_api_key=", "?x_token=", "<", ">", "redis://:", "&sig=", "?X-Amz-Signature=", "&signature=", "?key=", "&key=", "&auth=", "?auth=", "?monkey=", "%2B", "%3D", "%41", "eyJhbGciOiJIUzI1NiJ9.ewog"],
     env: ["export ", "MY_API_KEY=", "DB_PASSWORD=\"", "GITHUB_TOKEN='", "AWS_ACCESS_KEY_ID=", "CREDENTIALS=", "SECRET_KEY=", "MAX_TOKENS=", "API_KEY=$", "TOKEN=", "_", "|", "&", ";"],
     fields: ['"api_key": "', "'client_secret': '", 'x-api-key: "', "token:'", 'password : "', "secret_key", "access-token", "my_", "x-", "Xtoken", '"', "'", ": ", ":", "DB_PASSWORD = ", "client_secret: ", 'api_key = "', "X-Api-Key: ", "secret=", "token = "],
     netrc: ["machine ", "machine api.test", " login ", "login demo", " password ", "password ", "default login ", "default", "\n  ", " ", "$"],
@@ -654,7 +734,7 @@ describe("redact: same output as the original secret rules", () => {
     pem: ["-----BEGIN PRIVATE KEY-----", "-----BEGIN RSA PRIVATE KEY-----\n", "-----END PRIVATE KEY-----", "-----END RSA PRIVATE KEY-----", "-----END ", "-----BEGIN ", "PRIVATE KEY", " BLOCK", "-----", "RSA ", "EC ", "MIIEow\n", Buffer.from(["-----BEGIN", "PRIVATE", "KEY-----"].join(" ")).toString("base64"), "LS0tLS1CRUdJTi"],
     // Upper- and mixed-case text for the rules that ignore case, "BEARER " for one that does not, and
     // words with \u017F (long s) and \u212A (Kelvin sign), which only a `u` regex matches with s and k.
-    case: ["AUTHORIZATION: BASIC ", "Authorization:basic ", "BEARER ", "?PASSWORD=", "&Api_Key=", "?ACCESS-TOKEN=", "&X_SECRET=", '"API_KEY": "', "'Client_Secret': '", '"PassWord" : "', "TOKEN: ", "Token is ", "PASSPHRASE: ", "Personal Access Token: ", "API KEY = ", "SECRET IS ", "Pat: ", "pa\u017F\u017Fword: ", "to\u212Aen: ", "\u212Aey=", "AUTHORIZATION: TOKEN ", "COOKIE: ", "&SIG=", "Machine ", "PASSWORD = ", "accountkey="],
+    case: ["AUTHORIZATION: BASIC ", "Authorization:basic ", "BEARER ", "?PASSWORD=", "&Api_Key=", "?ACCESS-TOKEN=", "&X_SECRET=", '"API_KEY": "', "'Client_Secret': '", '"PassWord" : "', "TOKEN: ", "Token is ", "PASSPHRASE: ", "Personal Access Token: ", "API KEY = ", "SECRET IS ", "Pat: ", "pa\u017F\u017Fword: ", "to\u212Aen: ", "\u212Aey=", "AUTHORIZATION: TOKEN ", "COOKIE: ", "&SIG=", "Machine ", "PASSWORD = ", "accountkey=", "?KEY=", "&Auth=", "&AUTH=", "?Key="],
   };
   const all = Object.values(families).flat();
 

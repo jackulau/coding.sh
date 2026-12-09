@@ -32,7 +32,7 @@ const KINDS = [
  * sha256 of the secret rules and of the lines in src/core/redact.ts that name secret keys and
  * flags or start a match of a rule's level pass.
  */
-const RULES_HASH = "2bcc34743fa0034138167f7e8a9f814f53f7d0f1fd441d7f58a9de83e94eea95";
+const RULES_HASH = "2b3be622a1f094ede9ad9907fa6d28871429ac4a79d8f6fb84dcb190242cb030";
 
 function rulesHash(): string {
   const source = readFileSync(join(PKG_ROOT, "src", "core", "redact.ts"), "utf8").split(/\r?\n/);
@@ -157,12 +157,13 @@ function payloads(s: string, r: Rand): string[] {
 
 /**
  * JSON strings for `s` with one character written as a \u escape, one for each character the
- * gate looks for, and no other such escape in the text (escapesNeedle answers for the text).
+ * gate looks for, and no other such escape in the text (escapesNeedle answers for the text, and
+ * WORDS for the "?" or "&" before key= and auth=).
  */
 function oneEscaped(s: string): string[] {
   const out: string[] = [];
   for (let i = 0; i < s.length; i++) {
-    if (!/[A-Za-z0-9 +\-./:=@\\_~]/.test(s[i]!)) continue;
+    if (!/[A-Za-z0-9 +\-./:=@\\_~?&]/.test(s[i]!)) continue;
     out.push(JSON.stringify(s.slice(0, i)).slice(0, -1) + esc(s.charCodeAt(i), i % 2 === 1) + JSON.stringify(s.slice(i + 1)).slice(1));
   }
   return out;
@@ -259,6 +260,8 @@ describe("mayHoldSecret on payloads the default rules change", () => {
       ["url-secret", `https://api.test/v1?access_token=${v(20)}&x=1`],
       ["url-secret", `https://demo.blob.core.windows.net/c/f.txt?sv=2022-11-02&sig=${v(40)}%3D`],
       ["url-secret", `https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=${draw(r, HEX, 63)}1`],
+      ["url-secret", `https://maps.test/api/geocode?address=1+Main+St&key=${v(32)}`],
+      ["url-secret", `wss://rt.test/socket?v=2&auth=${v(40)}#top`],
       ["secret-assignment", `export OPENAI_API_KEY=${v()}`],
       ["secret-assignment", `GOOGLE_CREDENTIALS=${v(20)}`],
       ["secret-field", `client_secret: '${v(20)}'`],
@@ -310,6 +313,9 @@ describe("mayHoldSecret on payloads the default rules change", () => {
       ["secret-field", `{"d":"{${BS}"token${BS}":${BS}"v1${BS}"}"}`],
       ["secret-assignment", `{"d":"{${BS}"out${BS}":${BS}"ok${BS}${BS}nGOOGLE_CREDENTIALS=${v()}${BS}"}"}`],
       ["secret-value", `{"d":"{${BS}"out${BS}":${BS}"ok${BS}${BS}nDB_PASSWORD = ${v()}${BS}"}"}`],
+      // Some serializers write "&" (and "?") as a \u escape.
+      ["url-secret", `{"u":"https://maps.test/api?v=1${esc(0x26)}key=${v()}"}`],
+      ["url-secret", `{"u":"wss://rt.test/socket${esc(0x3f, true)}auth=${v()}"}`],
     ];
     for (const [kind, text] of cases) assert.ok(check(text).includes(kind), `${kind} in ${text}`);
     // Three documents deep: a name and "=" after an escaped newline, escaped again at each level.
@@ -507,7 +513,7 @@ const SECRET_WORDS = ["token", "pat", "password", "passwd", "passcode", "pass ph
 const SEPS = [": ", ":", " : ", "=", " = ", " is ", "\tis ", '": "', "': '", '"', "'", ": '", '="', " here ya go: ", "\t:", "-", "_", " ", "", ch(0xa0) + ":"];
 const VALUES = ["$VAR", "${TOKEN}", "12345678", "abcdefgh", "[x]", "hunter22", "a1b2c3d4e5", "x"];
 const ENV_NAMES = ["MY_API_KEY=", "DB_PASSWORD=", "GITHUB_TOKEN=", "AWS_ACCESS_KEY_ID=", "GOOGLE_CREDENTIALS=", "CREDENTIAL=", "SECRET=", "MAX_TOKENS=", "APIKEY=", "API_KEY=$", "export ", "TOKEN='", 'PASSWORD="'];
-const URL_PARTS = ["https://api.test/v1", "?", "&", "?password=", "&access_token=", "?client-secret=", "&my_api_key=", "?x_token=", "#", "&sig=", "?sv=1&sig=", "?X-Amz-Signature=", "&x-goog-signature="];
+const URL_PARTS = ["https://api.test/v1", "?", "&", "?password=", "&access_token=", "?client-secret=", "&my_api_key=", "?x_token=", "#", "&sig=", "?sv=1&sig=", "?X-Amz-Signature=", "&x-goog-signature=", "?key=", "&auth=", "&KEY=", "?Auth="];
 const SCHEMES = ["postgres://", "https://", "a+b.c-d://", "1a://", "mongodb+srv://", "-x://", "://", "redis://"];
 /** Header names and secret names before a value, for auth-header, cookie and secret-value. */
 const LABELS = ["Authorization: Token ", "authorization: ApiKey ", "Proxy-Authorization: ", '"Authorization": "', "Authorization:", "Cookie: sid=", "Set-Cookie: session=", "cookie:a=", "COOKIE: x.y-z=", "DB_PASSWORD = ", "client_secret: ", 'api_key = "', "X-Api-Key: ", "access_token:\t"];
