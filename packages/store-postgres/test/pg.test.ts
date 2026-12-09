@@ -43,6 +43,15 @@ describe("postgres URL handling", () => {
     assert.equal(redactUrl("postgres://host/db"), "postgres://host/db");
   });
 
+  it("redacts a password that holds an unencoded / or @, and keeps it out of parse errors", () => {
+    const url = (password: string, rest: string) => ["postgres://u:", password, rest].join("");
+    assert.equal(redactUrl(url("pa/ss", "@127.0.0.1:1/db")), "postgres://u:***@127.0.0.1:1/db");
+    assert.equal(redactUrl(url("p@ss", "@h:5432/db")), "postgres://u:***@h:5432/db");
+    assert.equal(redactUrl(url("12/ss", "@h/db?sslpassword=zz")), "postgres://u:***@h/db?sslpassword=***");
+    assert.equal(redactUrl("postgres://h:5432/db?application_name=me@x"), "postgres://h:5432/db?application_name=me@x");
+    assert.throws(() => parsePgUrl(url("pa/ss", "@h:5432/db")), (err: Error) => /invalid postgres URL/.test(err.message) && !err.message.includes("pa/ss"));
+  });
+
   it("builds a tsquery from letters and digits only, with the last term a prefix", () => {
     assert.deepEqual(tsQuery("Café  zürich!"), { query: "cafe & zurich:*", terms: ["cafe", "zurich"] });
     assert.equal(tsQuery("'); DROP TABLE x; --")?.query, "drop & table & x:*");
