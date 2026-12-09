@@ -7,7 +7,7 @@ import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { parseTriggerSpec } from "../../src/eval/trigger.ts";
 import { draftCases, draftTriggers, DraftError } from "../../src/eval/draft.ts";
 import { CANDIDATE_POOL } from "../../src/eval/candidates.ts";
-import { chooseGraders, ciWorkflow, initSuite, InitError, isFlagged, recentSessions, suiteName } from "../../src/eval/init.ts";
+import { chooseGraders, ciWorkflow, initSuite, InitError, isFlagged, NOT_READ_HINT, recentSessions, suiteName } from "../../src/eval/init.ts";
 import { notReadLine } from "../../src/improve/report.ts";
 import { commandsForShell } from "../../src/cli/commands/eval.ts";
 import { quoteArg } from "../../src/cli/next-steps.ts";
@@ -310,7 +310,9 @@ describe("initSuite: sessions", () => {
     const r = await initSuite({ name: "capped", root, source: "sessions", since: 5_000, limit: 1 }, { ...w, now: 12_000 });
     assert.deepEqual(r.tasks!.map((t) => t.sessionId), ["failed"]);
     // 203 flagged sessions in the window ("failed" and 202 extras); the newest 200 were ranked.
-    assert.ok(r.notes.includes(notReadLine(CANDIDATE_POOL, 3)), r.notes.join("\n"));
+    assert.ok(r.notes.includes(notReadLine(CANDIDATE_POOL, 3, NOT_READ_HINT)), r.notes.join("\n"));
+    // A shorter --since drops the older sessions instead of reaching them: the note does not say to.
+    assert.ok(!r.notes.some((n) => n.includes("--since")), r.notes.join("\n"));
     assert.match(r.notes[0]!, /^left out 199 flagged session\(s\) that can't become a task/, "the reject note stays first");
   });
 
@@ -325,7 +327,8 @@ describe("initSuite: sessions", () => {
     );
     assert.ok(err instanceof InitError, String(err));
     assert.match(err.message, /no failed or flagged sessions that can become a task \(left out 200 flagged session\(s\) that can't become a task: /);
-    assert.ok(err.message.endsWith(`. ${notReadLine(CANDIDATE_POOL, 3)}`), err.message);
+    assert.ok(err.message.endsWith(`. ${notReadLine(CANDIDATE_POOL, 3, "")}`), err.message);
+    assert.ok(!err.message.includes("--since"), err.message);
   });
 
   it("leaves out a session whose repository is gone from this machine, and says so", async () => {
