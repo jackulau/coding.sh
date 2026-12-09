@@ -343,6 +343,21 @@ describe("coding.sh dataset mine", () => {
     assert.equal(badScore.status, 2);
     assert.match(badScore.stderr, /--min-score/);
   });
+
+  it("says the shell may have cut an unquoted >= filter and shows the forms that work", () => {
+    // `--min-score quality>=0.8` unquoted: the shell reads > as a redirect and passes `quality` on.
+    const r = runCli(["dataset", "mine", "cut", "--min-score", "quality", "--dry-run"]);
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /--min-score "quality" has no value: the shell may have read > as a redirect/);
+    // The >= form is quoted for the user's shell: 'x' in sh, "x" in PowerShell (the test env sets no SHELL).
+    assert.match(r.stderr, /Use --min-score quality=0\.8, which needs no quotes, or --min-score (['"])quality>=0\.8\1\./);
+
+    const json = runCli(["dataset", "mine", "cut", "--min-score", "quality", "--dry-run", "--json"]);
+    assert.equal(json.status, 2);
+    const err = JSON.parse(json.stderr) as { reason: string; message: string };
+    assert.equal(err.reason, "invalid_argument");
+    assert.match(err.message, /may have read > as a redirect.*--min-score quality=0\.8, which needs no quotes/);
+  });
 });
 
 describe("coding.sh dataset stats", () => {
