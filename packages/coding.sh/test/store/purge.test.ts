@@ -435,6 +435,10 @@ describe("purge input and store checks", () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /rewrites the SQLite index/);
     assert.ok(!r.stderr.includes("s3cretpw"));
+    const slash = cli(["purge", "--literal", "-"], { CODING_SH_STORE_URL: "postgres://admin:s3cr/etpw@db.example/csh" }, `${SECRET}\n`);
+    assert.equal(slash.status, 1);
+    assert.match(slash.stderr, /this store is postgres:\/\/admin:\*\*\*@db\.example\/csh/);
+    assert.ok(!slash.stderr.includes("etpw"), slash.stderr);
   });
 });
 

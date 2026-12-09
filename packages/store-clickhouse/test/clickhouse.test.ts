@@ -53,6 +53,25 @@ describe("clickhouse URL and parameters", () => {
     assert.throws(() => parseChUrl(url("pa/ss", "@h:8123/db")), (err: Error) => /invalid clickhouse URL/.test(err.message) && !err.message.includes("pa/ss"));
   });
 
+  it("redacts a password with an @ and then a / ? or #, and keeps a path or query value's @", () => {
+    const url = (password: string, rest: string) => ["clickhouse://u:", password, rest].join("");
+    assert.equal(redactUrl(url("p@ss/word", "@ch.example.com/db")), "clickhouse://u:***@ch.example.com/db");
+    assert.equal(redactUrl(url("p@ss?word", "@ch.example.com:8123/db?select_sequential_consistency=1")), "clickhouse://u:***@ch.example.com:8123/db?select_sequential_consistency=1");
+    assert.equal(redactUrl(url("p@ss#word", "@ch.example.com/db?quota_name=me@x")), "clickhouse://u:***@ch.example.com/db?quota_name=me@x");
+    assert.equal(redactUrl("clickhouse://u@h/db?quota_name=me@x"), "clickhouse://u@h/db?quota_name=me@x");
+    assert.equal(redactUrl("sqlite:///home/me@corp/index.db"), "sqlite:///home/me@corp/index.db");
+    const mysql = ["mysql://u:", "p@ss/word", "@ch.example.com/db"].join("");
+    assert.throws(() => parseChUrl(mysql), (err: Error) => /scheme/.test(err.message) && err.message.includes("u:***@ch.example.com/db") && !err.message.includes("ss/word"));
+  });
+
+  it("redacts query values whose name is or ends in a secret word, and keeps other settings", () => {
+    for (const name of ["sessionToken", "X-Amz-Security-Token", "X-Amz-Signature", "access_token", "auth_token", "sig", "client_secret", "private_key", "auth", "api_key"]) {
+      assert.equal(redactUrl(`clickhouse://h/db?x=1&${name}=zz9`), `clickhouse://h/db?x=1&${name}=***`, name);
+    }
+    const kept = "clickhouse://h/db?sslkey=/path/client.key&sslrootcert=/path/ca.pem&secure=1&database=x&max_threads=4";
+    assert.equal(redactUrl(kept), kept);
+  });
+
   it("encodes parameters so no value can end its own placeholder", () => {
     assert.equal(encodeParam("a\\b\tc\nd\0"), "a\\\\b\\tc\\nd\\0");
     assert.equal(encodeParam(null), "\\N");

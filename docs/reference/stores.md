@@ -25,6 +25,11 @@ The viewer, CLI, MCP tools, datasets and experiments all work on the same store 
 created and migrated on first start. One serve process writes at a time; the others wait to take
 over.
 
+`status`, `doctor`, the MCP `status` tool, store errors and the serve log print a store URL with
+the password as `***`. A query value whose name is or ends in password, secret, token, key, sig
+or auth, such as `sessionToken` or `access_token`, shows as `***` too. The file paths in `sslkey`,
+`sslcert`, `sslrootcert`, `sslcrl` and `passfile` stay shown.
+
 ## Postgres
 
 ```sh

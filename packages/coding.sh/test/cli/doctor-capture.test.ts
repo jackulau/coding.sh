@@ -212,9 +212,36 @@ describe("maskStoreUrl", () => {
     assert.equal(maskUrlsIn(`cannot open ${pg("pa/ss", "@h/db")}: boom`), "cannot open postgres://u:***@h/db: boom");
   });
 
+  test("hides a password that holds an @ and then a / ? or #, which the parser reads as host and path", () => {
+    const pg = (password: string, rest: string) => ["postgres://u:", password, rest].join("");
+    assert.equal(maskStoreUrl(pg("p@ss/word", "@db.example.com/app")), "postgres://u:***@db.example.com/app");
+    assert.equal(maskStoreUrl(pg("p@ss?word", "@db.example.com:5432/app?sslmode=require")), "postgres://u:***@db.example.com:5432/app?sslmode=require");
+    assert.equal(maskStoreUrl(pg("p@ss#word", "@db.example.com/app")), "postgres://u:***@db.example.com/app");
+    assert.equal(maskStoreUrl(pg("p@ss/word", "@db.example.com/app?application_name=me@x")), "postgres://u:***@db.example.com/app?application_name=me@x");
+    assert.equal(maskStoreUrl(["clickhouses://u:", "p@ss/word", "@ch.example.com/db"].join("")), "clickhouses://u:***@ch.example.com/db");
+    // A store plugin's own scheme, or a mistyped one, gets the same rule.
+    assert.equal(maskStoreUrl(["mysql://u:", "p@ss/word", "@db.example.com/app"].join("")), "mysql://u:***@db.example.com/app");
+    // The parser reads "12" as a port; an @ in a query value after the host still leaves the password hidden.
+    assert.equal(maskStoreUrl(pg("12/ss", "@h/db?application_name=me@x")), "postgres://u:***@h/db?application_name=me@x");
+    assert.equal(maskStoreUrl(pg("pw", "@h/db?application_name=me@x")), "postgres://u:***@h/db?application_name=me@x");
+    assert.equal(maskUrlsIn(`cannot open ${pg("p@ss/word", "@db.example.com/app")}: refused`), "cannot open postgres://u:***@db.example.com/app: refused");
+  });
+
   test("leaves an @ that is not the end of a password as it is", () => {
     assert.equal(maskStoreUrl("postgres://h:5432/db?application_name=me@x"), "postgres://h:5432/db?application_name=me@x");
+    assert.equal(maskStoreUrl("postgres://u@h/db?application_name=me@x"), "postgres://u@h/db?application_name=me@x");
     assert.equal(maskStoreUrl("postgres://me@h/db"), "postgres://me@h/db");
     assert.equal(maskStoreUrl("sqlite:///home/me@corp/.coding.sh/index.db"), "sqlite:///home/me@corp/.coding.sh/index.db");
+    assert.equal(maskStoreUrl("sqlite:///home/me@corp/index.db"), "sqlite:///home/me@corp/index.db");
+  });
+
+  test("hides query values whose name is or ends in a secret word, and keeps libpq file paths and settings", () => {
+    for (const name of ["sessionToken", "session_token", "X-Amz-Security-Token", "X-Amz-Signature", "access_token", "auth_token", "sig", "signature", "client_secret", "private_key", "privateKey", "auth", "api_key", "apikey", "sslpassword"]) {
+      assert.equal(maskStoreUrl(`postgres://h/db?${name}=zz9`), `postgres://h/db?${name}=***`, name);
+    }
+    const kept = "postgres://h/db?sslkey=/path/client.key&sslrootcert=/path/ca.pem&sslcert=/path/client.crt&sslcrl=/path/root.crl&passfile=/path/pgpass&require_auth=scram-sha-256&schema=public&pool_max=4&database=x";
+    assert.equal(maskStoreUrl(kept), kept);
+    // A masked value leaves the rest of the URL as written: no percent-encoded paths.
+    assert.equal(maskStoreUrl("postgres://h/db?sslkey=/path/client.key&sessionToken=zz9#f"), "postgres://h/db?sslkey=/path/client.key&sessionToken=***#f");
   });
 });

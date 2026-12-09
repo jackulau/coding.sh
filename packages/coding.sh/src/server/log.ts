@@ -2,6 +2,7 @@
 // line), JSON by default when not on a TTY. Store URLs go through redactUrl and
 // strings through the secret redactor, so keys and passwords never reach logs.
 import { createRedactor } from "../core/redact.ts";
+import { maskStoreUrl } from "../core/store-url.ts";
 import { redactUrl } from "../sinks/post.ts";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
@@ -16,8 +17,12 @@ export interface Logger {
 
 const redactor = createRedactor();
 
-/** A store URL safe to print (no password, no query secrets). */
-export const safeUrl = (url: string): string => redactUrl(url);
+/**
+ * A store URL safe to print (no password, no query secrets). maskStoreUrl goes first: redactUrl
+ * returns a URL it cannot parse as it is, and keeps the part of a password the parser reads as
+ * the host (postgres://u:p@ss/word@h).
+ */
+export const safeUrl = (url: string): string => redactUrl(maskStoreUrl(url));
 
 export function createLogger(o: { format: "json" | "text"; write?: (line: string) => void; now?: () => number } = { format: "json" }): Logger {
   const write = o.write ?? ((line: string) => process.stderr.write(line + "\n"));
