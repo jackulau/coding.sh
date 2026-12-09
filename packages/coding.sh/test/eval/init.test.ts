@@ -6,7 +6,9 @@ import { after, describe, it } from "node:test";
 import type { AgentEvent, Session } from "../../src/core/types.ts";
 import { parseTriggerSpec } from "../../src/eval/trigger.ts";
 import { draftCases, draftTriggers, DraftError } from "../../src/eval/draft.ts";
-import { chooseGraders, ciWorkflow, initSuite, InitError, isFlagged, recentSessions, suiteName } from "../../src/eval/init.ts";
+import { CANDIDATE_POOL } from "../../src/eval/candidates.ts";
+import { chooseGraders, ciWorkflow, initSuite, InitError, isFlagged, NOT_READ_HINT, recentSessions, suiteName } from "../../src/eval/init.ts";
+import { notReadLine } from "../../src/improve/report.ts";
 import { commandsForShell } from "../../src/cli/commands/eval.ts";
 import { quoteArg } from "../../src/cli/next-steps.ts";
 import { loadSuite } from "../../src/eval/suite-spec.ts";
@@ -230,19 +232,19 @@ describe("initSuite: sessions", () => {
   const ROOT = "/work/toy";
   let seq = 0;
   const ev = (sessionId: string, kind: AgentEvent["kind"], payload: Record<string, unknown>, extra: Partial<AgentEvent> = {}): AgentEvent => ({ id: `e${++seq}`, v: 0, sessionId, ts: 1000 + seq, agent: "claude-code", kind, payload, ...extra });
+  const session = (id: string, extra: Partial<Session>): Session => ({
+    id,
+    agent: "claude-code",
+    repo: { root: ROOT, head: "abc", snapshot: "start" },
+    startedAt: 10_000,
+    stats: { events: 0, turns: 1, toolCalls: 1, toolErrors: 0, filesChanged: 1 },
+    flags: [],
+    endSnapshot: "end",
+    ...extra,
+  });
   async function world() {
     const d = deps();
     const git = new FakeSnapshots().add("start", BUGGY).add("end", { ...FIXED, "src/add.js": "wrong\n", "test/add.test.js": HIDDEN_TEST }).add("good", FIXED);
-    const session = (id: string, extra: Partial<Session>): Session => ({
-      id,
-      agent: "claude-code",
-      repo: { root: ROOT, head: "abc", snapshot: "start" },
-      startedAt: 10_000,
-      stats: { events: 0, turns: 1, toolCalls: 1, toolErrors: 0, filesChanged: 1 },
-      flags: [],
-      endSnapshot: "end",
-      ...extra,
-    });
     await d.index.upsertSession(session("failed", { flags: ["test-failures", "skill:pdf"] }));
     await d.index.upsertSession(session("tagged-only", { flags: ["skill:pdf"], endSnapshot: "good" }));
     await d.index.upsertSession(session("old", { flags: ["test-failures"], startedAt: 1 }));
@@ -267,6 +269,7 @@ describe("initSuite: sessions", () => {
     assert.equal(existsSync(join(taskDir, "reference.patch")), false);
     assert.match(await readFile(join(taskDir, "near-misses", "001.patch"), "utf8"), /wrong/);
     assert.ok(r.notes.some((n) => /near-misses\/001\.patch/.test(n)));
+    assert.ok(!r.notes.some((n) => /not read/.test(n)), "the window holds fewer sessions than the pool: nothing to say");
     const t = await importTaskDir(taskDir, w.blobs);
     assert.ok(t.tags.includes("suite:failures"));
     assert.equal(t.verifier.command, "node test/add.test.js");
@@ -297,6 +300,35 @@ describe("initSuite: sessions", () => {
     const r = await initSuite({ name: "ranked", root, source: "sessions", since: 5_000 }, { ...w, now: 12_000 });
     assert.deepEqual(r.tasks!.map((t) => t.sessionId), ["failed"]);
     assert.ok(r.notes.some((n) => /left out 2 flagged session\(s\) that can't become a task: 1 subagent, 1 with no user prompt/.test(n)), r.notes.join("\n"));
+  });
+
+  it("says how many older sessions it did not read when the window holds more than the pool", async () => {
+    const root = await project();
+    const w = await world();
+    // Flagged, in the window and older than "failed"; no events, so none can become a task.
+    for (let i = 0; i < CANDIDATE_POOL + 2; i++) await w.index.upsertSession(session(`extra-${i}`, { flags: ["test-failures"], startedAt: 9_000 - i }));
+    const r = await initSuite({ name: "capped", root, source: "sessions", since: 5_000, limit: 1 }, { ...w, now: 12_000 });
+    assert.deepEqual(r.tasks!.map((t) => t.sessionId), ["failed"]);
+    // 203 flagged sessions in the window ("failed" and 202 extras); the newest 200 were ranked.
+    assert.ok(r.notes.includes(notReadLine(CANDIDATE_POOL, 3, NOT_READ_HINT)), r.notes.join("\n"));
+    // A shorter --since drops the older sessions instead of reaching them: the note does not say to.
+    assert.ok(!r.notes.some((n) => n.includes("--since")), r.notes.join("\n"));
+    assert.match(r.notes[0]!, /^left out 199 flagged session\(s\) that can't become a task/, "the reject note stays first");
+  });
+
+  it("names the older sessions it did not read when none of the pool can become a task", async () => {
+    const root = await project();
+    const w = await world();
+    // Newer than "failed", so it falls past the newest 200.
+    for (let i = 0; i < CANDIDATE_POOL + 2; i++) await w.index.upsertSession(session(`extra-${i}`, { flags: ["test-failures"], startedAt: 11_000 + i }));
+    const err: unknown = await initSuite({ name: "capped", root, source: "sessions", since: 5_000 }, { ...w, now: 12_000 }).then(
+      () => assert.fail("expected an InitError"),
+      (e: unknown) => e,
+    );
+    assert.ok(err instanceof InitError, String(err));
+    assert.match(err.message, /no failed or flagged sessions that can become a task \(left out 200 flagged session\(s\) that can't become a task: /);
+    assert.ok(err.message.endsWith(`. ${notReadLine(CANDIDATE_POOL, 3, "")}`), err.message);
+    assert.ok(!err.message.includes("--since"), err.message);
   });
 
   it("leaves out a session whose repository is gone from this machine, and says so", async () => {

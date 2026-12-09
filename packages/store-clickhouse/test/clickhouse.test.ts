@@ -45,6 +45,14 @@ describe("clickhouse URL and parameters", () => {
     assert.equal(redactUrl("clickhouse://host/db"), "clickhouse://host/db");
   });
 
+  it("redacts a password that holds an unencoded / # or @, and keeps it out of parse errors", () => {
+    const url = (password: string, rest: string) => ["clickhouse://u:", password, rest].join("");
+    assert.equal(redactUrl(url("pa/ss", "@h:8123/db")), "clickhouse://u:***@h:8123/db");
+    assert.equal(redactUrl(url("pa#ss", "@h:8123/db?password=zz")), "clickhouse://u:***@h:8123/db?password=***");
+    assert.equal(redactUrl(url("p@ss", "@h:8123/db")), "clickhouse://u:***@h:8123/db");
+    assert.throws(() => parseChUrl(url("pa/ss", "@h:8123/db")), (err: Error) => /invalid clickhouse URL/.test(err.message) && !err.message.includes("pa/ss"));
+  });
+
   it("encodes parameters so no value can end its own placeholder", () => {
     assert.equal(encodeParam("a\\b\tc\nd\0"), "a\\\\b\\tc\\nd\\0");
     assert.equal(encodeParam(null), "\\N");

@@ -133,6 +133,18 @@ describe("doctor and status: capture problems", () => {
     assert.ok(!(report.stdout + report.stderr).includes(PASSWORD));
   });
 
+  test("status and doctor mask a store URL password that holds a /", () => {
+    for (const password of ["pa/ss", "12/ss"]) {
+      const extra = { CODING_SH_STORE_URL: ["memory://demo:", password, "@db.example.invalid/x"].join("") };
+      const status = run(["status", "--json"], extra);
+      assert.equal(status.status, 0, status.stderr);
+      assert.equal((JSON.parse(status.stdout) as { store: string }).store, "memory://demo:***@db.example.invalid/x");
+      const report = run(["doctor", "--agent", "claude-code"], extra);
+      assert.ok(report.stdout.includes("demo:***@"), report.stdout);
+      assert.ok(!(report.stdout + report.stderr).includes(password), report.stdout);
+    }
+  });
+
   test("status says how many spool files ingest has yet to read, as --json does", async () => {
     const dir = join(env.dataHome, "spool", "claude-code");
     writeFile(join(dir, "2026-01-03.jsonl"), `${JSON.stringify({ v: 0, agent: "claude-code", event: "Stop", ts: Date.UTC(2026, 0, 3), pid: 1, cwd: "/w", raw: { session_id: "pending-1" } })}\n`);
@@ -183,5 +195,26 @@ describe("maskStoreUrl", () => {
     assert.equal(maskStoreUrl("postgres://db.local/cs"), "postgres://db.local/cs");
     assert.equal(maskStoreUrl("/home/user/.coding.sh/index.db"), "/home/user/.coding.sh/index.db");
     assert.equal(maskUrlsIn(`cannot open postgres://coding:${PASSWORD}@db.local/cs: refused`), "cannot open postgres://coding:***@db.local/cs: refused");
+  });
+
+  test("hides a password that holds an unencoded / ? # or @, which ends the URL's authority early", () => {
+    const pg = (password: string, rest: string) => ["postgres://u:", password, rest].join("");
+    assert.equal(maskStoreUrl(pg("pa/ss", "@h:5432/db?sslmode=require")), "postgres://u:***@h:5432/db?sslmode=require");
+    assert.equal(maskStoreUrl(pg("pa?ss", "@h:5432/db")), "postgres://u:***@h:5432/db");
+    assert.equal(maskStoreUrl(pg("pa#ss", "@h:5432/db")), "postgres://u:***@h:5432/db");
+    assert.equal(maskStoreUrl(pg("p@ss", "@h:5432/db")), "postgres://u:***@h:5432/db");
+    // Digits then / or ?: the parser reads "12" as a port and finds no password.
+    assert.equal(maskStoreUrl(pg("12/ss", "@h/db")), "postgres://u:***@h/db");
+    assert.equal(maskStoreUrl(pg("12?ss", "@h/db")), "postgres://u:***@h/db");
+    assert.equal(maskStoreUrl(pg("pa/ss=", "@h/db")), "postgres://u:***@h/db");
+    assert.equal(maskStoreUrl(pg("pa/ss", "@h/db?password=zz")), "postgres://u:***@h/db?password=***");
+    assert.equal(maskStoreUrl(pg("p%40w", "@h/db?application_name=me@x")), "postgres://u:***@h/db?application_name=me@x");
+    assert.equal(maskUrlsIn(`cannot open ${pg("pa/ss", "@h/db")}: boom`), "cannot open postgres://u:***@h/db: boom");
+  });
+
+  test("leaves an @ that is not the end of a password as it is", () => {
+    assert.equal(maskStoreUrl("postgres://h:5432/db?application_name=me@x"), "postgres://h:5432/db?application_name=me@x");
+    assert.equal(maskStoreUrl("postgres://me@h/db"), "postgres://me@h/db");
+    assert.equal(maskStoreUrl("sqlite:///home/me@corp/.coding.sh/index.db"), "sqlite:///home/me@corp/.coding.sh/index.db");
   });
 });

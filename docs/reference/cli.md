@@ -341,7 +341,7 @@ coding.sh collector [action] [options]
 ```sh
 coding.sh collector
 coding.sh otel --port 0
-coding.sh collector import --clickhouse http://127.0.0.1:8123/?database=otel
+coding.sh collector import --clickhouse 'http://127.0.0.1:8123/?database=otel'
 ```
 
 - Prints the OTEL_\* environment to stdout; status goes to stderr.
@@ -367,9 +367,9 @@ coding.sh collector import [options]
 | `--dry-run` |  | Show the exact changes without writing anything. |
 
 ```sh
-coding.sh collector import --clickhouse http://127.0.0.1:8123/?database=otel
+coding.sh collector import --clickhouse 'http://127.0.0.1:8123/?database=otel'
 coding.sh collector import --clickhouse https://ch.example.com:8443/ --table otel.otel_traces --since 30d --dry-run
-coding.sh collector import --clickhouse http://127.0.0.1:8123/?database=otel --from-start
+coding.sh collector import --clickhouse 'http://127.0.0.1:8123/?database=otel' --from-start
 ```
 
 ## `coding.sh proxy`
@@ -2050,7 +2050,7 @@ coding.sh dataset mine <NAME> [options]
 | `-r, --repo <DIR|NAME>` |  | Only sessions in this repo or under this directory. |
 | `-n, --limit <N>` |  | Maximum cases to keep. |
 | `--min-turns <N>` |  | Only sessions with at least this many turns. |
-| `--min-score <NAME=VAL>` |  | Only sessions whose numeric or boolean score meets this minimum, e.g. quality=0.8 or quality&gt;=0.8 (repeatable) |
+| `--min-score <NAME=VAL>` |  | Only sessions whose numeric or boolean score meets this minimum, e.g. quality=0.8 or 'quality&gt;=0.8' (repeatable; quote a &gt;= filter, or the shell reads &gt; as a redirect) |
 | `--exclude-flagged` |  | Exclude sessions with a failure flag (notes compaction, step-retried and resumed, and colon tags are kept) |
 | `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this similarity threshold, e.g. 0.8 (in addition to exact dedup) |
 | `--dedupe-method <METHOD>` | `jaccard` | Near-duplicate similarity algorithm: 5-shingle jaccard, 64-bit simhash, or 64-perm minhash. One of: `jaccard`, `simhash`, `minhash`. |
@@ -2065,7 +2065,7 @@ coding.sh dataset mine <NAME> [options]
 
 ```sh
 coding.sh dataset mine clean --where 'agent:claude-code' --min-turns 2 --exclude-flagged --dedupe-near 0.8
-coding.sh dataset mine high-score --min-score quality>=0.8 --limit 50 --dry-run
+coding.sh dataset mine high-score --min-score 'quality>=0.8' --limit 50 --dry-run
 coding.sh dataset mine proof-bench --proof-steps --proof-lang lean,rocq
 coding.sh dataset mine stuck-proofs --proof-steps --proof-outcome stuck --dry-run
 ```
