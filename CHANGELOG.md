@@ -174,6 +174,7 @@ grouped by area, with links to the docs for the details.
 - **Export.** When `eval export` stops because `--out` is not empty, the command it prints for approval is the one you ran plus `--force`, so it keeps `--format` and quotes a folder name with a space. The harbor step for an atif export with no source session keeps your flags too. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#session-to-eval))
 - **Evals.** When `monitor add` stops because the name is in use, the command it prints for approval is the one you ran plus `--force`. Before, it printed `monitor add <name> ... --force`, which fails, and the flags you gave were lost. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#monitors))
 - **Privacy.** A store URL whose password holds a `/`, `?`, `#` or `@` shows the password as `***` in `status`, `doctor`, the MCP status tool and the errors of the Postgres and ClickHouse plugins. Before, the password was printed in clear. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/stores.md#pick-a-store))
+- **Evals.** The steps `eval run` prints for a suite with no tasks or with placeholder prompts quote the suite name and skill path for your shell, so a path with a space runs as printed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#a-skill))
 
 ## [0.1.8] - 2026-11-28
 
