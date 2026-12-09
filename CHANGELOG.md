@@ -178,6 +178,7 @@ grouped by area, with links to the docs for the details.
 - **Privacy.** `config get` and `config set` print store and sink URL passwords, secret query values and header values as `***`, as `status` and `doctor` do. Before, they printed them, including values filled in from `${NAME}` and `CODING_SH_STORE_URL`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#where-settings-come-from))
 - **Evals.** `eval init --sessions` says how many older sessions it did not read when the window holds more than the 200 it ranks, in its notes and in the error when none of the 200 can become a task. Before, it left them out without a word. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#your-agents-failed-sessions))
 - **Gateways.** `gateway status` counts every tagged session; before, it stopped at 1000. With `--gateway`, its next step keeps the flag, so `--gateway cliproxyapi` leads to the command that reads the usage queue. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/cli.md#codingsh-gateway-status))
+- **Work.** When `work` cannot find an item or its id matches more than one, the step it prints quotes `--since` for your shell, so `--since "2026-12-01 10:00"` runs as printed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/design/work.md#surfaces))
 
 ## [0.1.8] - 2026-11-28
 
