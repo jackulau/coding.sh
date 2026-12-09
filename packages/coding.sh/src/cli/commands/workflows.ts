@@ -867,7 +867,7 @@ async function runExperiment(c: CommandContext): Promise<number> {
       runs: result.runs.map((r) => ({ ...runJson(r), score: result.scores.get(r.id) ?? null })),
       failed,
       ...(infra ? { infra } : {}),
-      ...resumeField(job),
+      ...resumeField(c.env, job),
     });
     return result.cancelled ? 1 : 0;
   }

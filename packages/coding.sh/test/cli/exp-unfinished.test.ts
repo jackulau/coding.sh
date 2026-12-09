@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import * as exp from "../../src/cli/commands/exp.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { openContext } from "../../src/core/context.ts";
 import { createDataset } from "../../src/datasets/dataset.ts";
 import { FileEvalStore } from "../../src/datasets/store.ts";
@@ -19,7 +20,8 @@ const exact: Grader = { id: "exact", version: "1", kind: "custom", grade: async 
 // The A/B that `exp run --arm` started, as its job remembers the command line.
 const AB = ["exp", "run", "spec.json", "--arm", "a=a.json", "--arm", "b=b.json"];
 const KILLED = "pair_killed (exp run (A/B) ab-killed) was interrupted with 1 of 4 trials finished, and has stored no experiment yet";
-const KILLED_RESUME = "coding.sh exp run spec.json --arm a=a.json --arm b=b.json --resume pair_killed";
+// The sandbox sets no SHELL, MSYSTEM or npm_command: sh, or codingsh in PowerShell on Windows.
+const KILLED_RESUME = cliCommand({}, [...AB, "--resume", "pair_killed"]);
 const LIVE = "exp_live (exp run still-going) is still running with no trial finished, and has stored no experiment yet";
 
 describe("exp list and exp show: a run that has stored no experiment yet", () => {
@@ -151,7 +153,7 @@ describe("exp list: when nothing is stored", () => {
       assert.equal(r.code, 0, r.error?.message);
       assert.ok(r.stderr.includes("No experiments stored yet"), r.stderr);
       assert.ok(r.stderr.includes("mxrun_m (exp matrix grid) was interrupted with no trial finished, and has stored no experiment yet"), r.stderr);
-      assert.ok(r.stderr.includes("coding.sh exp run grid.json --resume mxrun_m"), r.stderr);
+      assert.ok(r.stderr.includes(cliCommand({}, ["exp", "run", "grid.json", "--resume", "mxrun_m"])), r.stderr);
       assert.ok(!r.stderr.includes("Run one from a spec file"), r.stderr);
     } finally {
       sb.cleanup();

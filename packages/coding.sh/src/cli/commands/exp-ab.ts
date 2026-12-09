@@ -1034,7 +1034,7 @@ export async function expAb(c: CommandContext, store: FileEvalStore, ctx: Contex
     const fixed = cases.filter((x) => pa.get(x.id) === false && pb.get(x.id) === true).map((x) => x.id);
     const broke = cases.filter((x) => pa.get(x.id) === true && pb.get(x.id) === false).map((x) => x.id);
     const itemLine = itemGateFor(a, b, ab, caseMap);
-    const resume = resumeField(job).resume;
+    const resume = resumeField(c.env, job).resume;
     return {
       provider: setup.provider,
       comparison,

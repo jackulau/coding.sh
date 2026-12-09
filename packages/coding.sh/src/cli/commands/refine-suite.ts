@@ -222,7 +222,7 @@ export async function runSuiteRound(c: CommandContext, ctx: Context, f: Fitness,
   const tampered = { base: runs.filter((x) => x.bundleId === A.id && x.pass && x.tamper?.flagged).length, cand: runs.filter((x) => x.bundleId === B.id && x.pass && x.tamper?.flagged).length };
   const base = { experimentId: r.experimentId, tampered, skipped: r.budget?.skipped ?? 0, spentUsd: r.budget?.spentUsd ?? spent, unpriced: r.budget?.unpriced ?? unpriced, pairs, arms, sizes, ...(reused.baseline || reused.candidate ? { reused } : {}) };
   const status = job.header.status;
-  const resume = status === "completed" || status === "running" ? undefined : resumeCommand(job.header);
+  const resume = status === "completed" || status === "running" ? undefined : resumeCommand(c.env, job.header);
   if (r.cancelled || (r.budget?.skipped ?? 0) > 0) return { ...base, cancelled: r.cancelled, infraStop: r.infraStop, resume };
   // Every run lost to infrastructure (a dead login, a broken setup): no outcome, so no verdict either way.
   if (lost.length && !runs.some(counted)) return { ...base, cancelled: false, void: { runs: lost.length, kinds: infraKinds(lost) }, resume };
