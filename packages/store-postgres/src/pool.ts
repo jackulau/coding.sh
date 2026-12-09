@@ -49,7 +49,44 @@ export function parsePgUrl(url: string): PgUrl {
 
 /** The URL with its password masked, for errors and logs. */
 export function redactUrl(url: string): string {
-  return url.replace(/^([a-z][a-z0-9+.-]*:\/\/[^:/?#@]*):[^@/?#]*@/i, "$1:***@").replace(/([?&](?:password|sslpassword)=)[^&#]*/gi, "$1***");
+  return hidePassword(url).replace(/([?&](?:password|sslpassword)=)[^&#]*/gi, "$1***");
+}
+
+// A copy of hidePassword in coding.sh's core/store-url.ts: this package runs on any coding.sh
+// release, and coding.sh/store does not export it.
+function parse(s: string): URL | undefined {
+  try {
+    return new URL(s);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Where the password of scheme://user:password@host ends (the `@` before the host), or -1.
+ * A `/`, `?` or `#` written as is in the password ends the authority, so the parser throws
+ * (postgres://u:pa/ss@h) or reads a port (postgres://u:12/ss@h); then the last `@` ends it.
+ */
+function passwordEnd(value: string): number {
+  const start = value.indexOf("://") + 3;
+  const url = parse(value);
+  const auth = value.slice(start).search(/[/?#]/);
+  const authEnd = auth < 0 ? value.length : start + auth;
+  if (url && (url.username || url.password)) return url.password ? value.lastIndexOf("@", authEnd) : -1;
+  const at = value.lastIndexOf("@");
+  if (at < start) return -1;
+  if (!url) return at;
+  // Parsed with no user info: after an authority that ends in a port or a bare `:` (u:12, u:), an `@`
+  // ends a password unless a query value holds it (?application_name=me@x).
+  return /:\d*$/.test(value.slice(start, authEnd)) && !value.slice(start, at).includes("=") ? at : -1;
+}
+
+function hidePassword(value: string): string {
+  const at = passwordEnd(value);
+  if (at < 0) return value;
+  const start = value.indexOf("://") + 3;
+  const user = /^[^/?#@:]*(?=:)/.exec(value.slice(start, at));
+  return `${value.slice(0, start)}${user ? `${user[0]}:` : ""}***${value.slice(at)}`;
 }
 
 /** Double-quoted SQL identifier. Schema names are validated by SCHEMA_RE as well. */

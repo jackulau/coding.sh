@@ -55,7 +55,10 @@ the value of `-p`, `--prompt`, `--print`, `--message`, `--instruction`, `--task`
 it has a space in it, or else the last argument with a space in it that is not code (`sh -c`), a
 `NAME=value` setting or a path. The rest go best first: a failure flag, the user pushing back, a
 verifier guessable from the commands the session ran, a test edited after a failing run, more than
-one turn and a recent start each add to the score.
+one turn and a recent start each add to the score. Only the newest 200 sessions in the window are
+ranked, as in `eval candidates`. When the window holds more, a note says how many older ones were
+not read, and so does the error when none of the 200 can become a task. `--session <id>` drafts from
+one of them.
 
 `--where '<query>'` takes the sessions a [query](../reference/query.md) matches instead of every
 flagged one, for example `--where 'flag:premature-completion repo:api'`. `--validate` runs
