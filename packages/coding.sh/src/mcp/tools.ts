@@ -1138,9 +1138,12 @@ function toolDefs(): PagedTool[] {
         {
           window: WINDOW_OUT,
           flaggedSessions: arr(out({ id: S, flags: arr(S) }, ["id"])),
+          moreFlaggedSessions: I,
           flagCounts: { type: "object" },
           topToolErrors: arr(out({ tool: S, errors: I, sample: S }, ["tool", "errors"])),
+          moreToolErrors: I,
           pushback: arr(out({ sessionId: S, text: S }, ["sessionId"])),
+          morePushback: I,
         },
         ["window", "flaggedSessions", "topToolErrors", "pushback"],
       ),

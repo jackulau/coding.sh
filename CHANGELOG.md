@@ -178,6 +178,7 @@ grouped by area, with links to the docs for the details.
 - **Privacy.** `config get` and `config set` print store and sink URL passwords, secret query values and header values as `***`, as `status` and `doctor` do. Before, they printed them, including values filled in from `${NAME}` and `CODING_SH_STORE_URL`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#where-settings-come-from))
 - **Evals.** `eval init --sessions` says how many older sessions it did not read when the window holds more than the 200 it ranks, in its notes and in the error when none of the 200 can become a task. Before, it left them out without a word. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#your-agents-failed-sessions))
 - **Gateways.** `gateway status` counts every tagged session; before, it stopped at 1000. With `--gateway`, its next step keeps the flag, so `--gateway cliproxyapi` leads to the command that reads the usage queue. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/cli.md#codingsh-gateway-status))
+- **MCP.** The MCP `failures` tool says how many flagged sessions, erroring tools and pushback prompts its `limit` left out, as `moreFlaggedSessions`, `moreToolErrors` and `morePushback`. Before, an agent took the cut lists for the whole. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/cli.md#codingsh-mcp))
 
 ## [0.1.8] - 2026-11-28
 
