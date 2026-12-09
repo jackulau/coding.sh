@@ -176,6 +176,7 @@ grouped by area, with links to the docs for the details.
 - **Privacy.** A store URL whose password holds a `/`, `?`, `#` or `@` shows the password as `***` in `status`, `doctor`, the MCP status tool and the errors of the Postgres and ClickHouse plugins. Before, the password was printed in clear. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/stores.md#pick-a-store))
 - **Evals.** The steps `eval run` prints for a suite with no tasks or with placeholder prompts quote the suite name and skill path for your shell, so a path with a space runs as printed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#a-skill))
 - **Privacy.** `config get` and `config set` print store and sink URL passwords, secret query values and header values as `***`, as `status` and `doctor` do. Before, they printed them, including values filled in from `${NAME}` and `CODING_SH_STORE_URL`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#where-settings-come-from))
+- **Config.** When `config set` suggests the key you meant, the command it prints quotes your value for your shell, and shows `<VALUE>` in place of a value that holds a URL password or a secret query value. Before, it printed the value as typed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#where-settings-come-from))
 
 ## [0.1.8] - 2026-11-28
 

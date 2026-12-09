@@ -126,7 +126,7 @@ describe("hints that name what the user typed", () => {
     const r = await runCmd(config, box(), { action: "set", positionals: ["capture.mode", "ful"] });
     assert.ok(r.error instanceof UsageError, String(r.error));
     assert.match(r.error.message, /must be one of/);
-    assert.equal(r.error.suggestion, "coding.sh config set capture.mode full");
+    assert.equal(r.error.suggestion, `${process.platform === "win32" ? "codingsh" : "coding.sh"} config set capture.mode full`);
   });
 
   test("config get prints nothing on stdout for a known key that is not set", async () => {
