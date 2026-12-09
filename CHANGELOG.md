@@ -177,6 +177,7 @@ grouped by area, with links to the docs for the details.
 - **Evals.** The steps `eval run` prints for a suite with no tasks or with placeholder prompts quote the suite name and skill path for your shell, so a path with a space runs as printed. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#a-skill))
 - **Privacy.** `config get` and `config set` print store and sink URL passwords, secret query values and header values as `***`, as `status` and `doctor` do. Before, they printed them, including values filled in from `${NAME}` and `CODING_SH_STORE_URL`. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/config.md#where-settings-come-from))
 - **Evals.** `eval init --sessions` says how many older sessions it did not read when the window holds more than the 200 it ranks, in its notes and in the error when none of the 200 can become a task. Before, it left them out without a word. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/evals.md#your-agents-failed-sessions))
+- **MCP.** The notes and errors `eval_init` returns name its own arguments and the MCP tools to call, such as `sessionIds` and `eval_candidates`. Before, its notes and some errors named CLI flags, including `--repo`, which the tool does not take. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/how-to/session-to-eval.md#limits))
 
 ## [0.1.8] - 2026-11-28
 

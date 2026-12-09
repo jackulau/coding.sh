@@ -8,7 +8,7 @@ import { openContext } from "../../src/core/context.ts";
 import { buildSession } from "../../src/core/sessions.ts";
 import { splitTurns } from "../../src/mcp/data.ts";
 import { createCodingShMcp, type CodingShMcp } from "../../src/mcp/server.ts";
-import { initErrorArgs } from "../../src/mcp/tools.ts";
+import { initTextForMcp } from "../../src/mcp/tools.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
 import { schemaViolations } from "../../src/toolevals/jsonschema.ts";
 import { cleanup, makeWorld, type World } from "./helpers.ts";
@@ -212,10 +212,10 @@ describe("eval_init errors over MCP", () => {
   });
 
   it("maps the other flags eval init names to eval_init arguments", () => {
-    assert.equal(initErrorArgs("give --command or --url, not both"), "give `command` or `url`, not both");
-    assert.equal(initErrorArgs("ask the user, and pass --force only once they approve"), "ask the user, and pass `force: true` only once they approve");
-    assert.equal(initErrorArgs("pass --force-all (it deletes them)"), "pass --force-all (it deletes them)");
-    assert.equal(initErrorArgs("a skill suite needs the skill dir (--skill <DIR>)"), "a skill suite needs the skill dir (`skill`)");
-    assert.equal(initErrorArgs("in the last 14 days (coding.sh eval candidates --flagged lists them)"), "in the last 14 days (eval_candidates with `flagged: true` lists them)");
+    assert.equal(initTextForMcp("give --command or --url, not both"), "give `command` or `url`, not both");
+    assert.equal(initTextForMcp("ask the user, and pass --force only once they approve"), "ask the user, and pass `force: true` only once they approve");
+    assert.equal(initTextForMcp("pass --force-all (it deletes them)"), "pass --force-all (it deletes them)");
+    assert.equal(initTextForMcp("a skill suite needs the skill dir (--skill <DIR>)"), "a skill suite needs the skill dir (`skill`)");
+    assert.equal(initTextForMcp("in the last 14 days (coding.sh eval candidates --flagged lists them)"), "in the last 14 days (eval_candidates with `flagged: true` lists them)");
   });
 });
