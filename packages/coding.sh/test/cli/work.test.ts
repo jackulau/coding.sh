@@ -9,6 +9,7 @@ import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { UsageError } from "../../src/cli/args.ts";
 import * as work from "../../src/cli/commands/work.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { CliError } from "../../src/cli/output.ts";
 import { findCommand } from "../../src/cli/registry.ts";
 import { recordLastIngest } from "../../src/core/ingest-health.ts";
@@ -330,7 +331,7 @@ describe("work show, ack and snooze take a prefix of an item id", () => {
     assert.equal(r.error.exitCode, 1);
     assert.equal(r.error.reason, "ambiguous");
     assert.match(r.error.message, new RegExp(`^Work item id prefix "${prefix}" is ambiguous\\. It matches:\\n {2}${workItemId(b)} {2}claude-code {2}\\d+m ago {2}second of a pair\\n {2}${workItemId(a)} {2}claude-code {2}\\d+m ago {2}first of a pair$`));
-    assert.deepEqual(r.error.next, ["Pass one of these ids, more of the id, or list work items:", "coding.sh work --all --since 7d"]);
+    assert.deepEqual(r.error.next, ["Pass one of these ids, more of the id, or list work items:", cliCommand(sb.env, ["work", "--all", "--since", "7d"])]);
     const data = r.error.data as { candidates: { id: string; agent: string; startedAt: string; title: string | null }[]; more: boolean };
     assert.deepEqual(data, {
       candidates: [
@@ -341,6 +342,28 @@ describe("work show, ack and snooze take a prefix of an item id", () => {
     });
     const ack = await runCmd(work, sb, { action: "ack", positionals: [prefix], json: true });
     assert.equal(ack.error?.reason, "ambiguous");
+  });
+
+  test("the step a missing or ambiguous id prints quotes --since, so the shell passes it as one argument", async () => {
+    // Pasted unquoted, the shell splits a --since with a space and `work` exits 2 on the time.
+    const missing = await runCmd(work, sb, { action: "show", positionals: ["w000000"], flags: { since: "2026-12-01 10:00" }, json: true });
+    assert.ok(missing.error instanceof CliError, String(missing.error));
+    assert.equal(missing.error.reason, "not_found");
+    assert.deepEqual(missing.error.next, ["List work items, hidden ones too:", cliCommand(sb.env, ["work", "--all", "--since", "2026-12-01 10:00"])]);
+    assert.match(missing.error.next[1]!, / --since (["'])2026-12-01 10:00\1$/);
+    // A day back in local time, so the pair is in the window.
+    const d = new Date(now - 86400e3);
+    const two = (n: number) => String(n).padStart(2, "0");
+    const since = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+    const r = await runCmd(work, sb, { action: "show", positionals: [workItemId(a).slice(0, 4)], flags: { since } });
+    assert.ok(r.error instanceof CliError, String(r.error));
+    assert.equal(r.error.reason, "ambiguous");
+    assert.deepEqual(r.error.next, ["Pass one of these ids, more of the id, or list work items:", cliCommand(sb.env, ["work", "--all", "--since", since])]);
+    // So does the snooze a missing duration suggests, for an id the shell would split.
+    const z = await runCmd(work, sb, { action: "snooze", positionals: ["w00 0"] });
+    assert.ok(z.error instanceof UsageError, String(z.error));
+    assert.equal(z.error.suggestion, cliCommand(sb.env, ["work", "snooze", "w00 0", "2h"]));
+    assert.match(z.error.suggestion!, / snooze (["'])w00 0\1 2h$/);
   });
 
   test("a shorter prefix, or one no item's id starts with, is not found", async () => {
