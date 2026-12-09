@@ -11,7 +11,7 @@ import { createAuthenticator, generateKey, keyHash, parseBasicAuth, parseIngestK
 import { checkExposure, resolveServeConfig, ServeRefusal } from "../../src/server/config.ts";
 import { scopeEvents, scopeSessionId, sdkEventId } from "../../src/server/project.ts";
 import { parseNativeBatch } from "../../src/server/native.ts";
-import { createLogger } from "../../src/server/log.ts";
+import { createLogger, safeUrl } from "../../src/server/log.ts";
 import { applyPricing, BUILTIN_PRICES, lookupPrice, priceTable } from "../../src/core/pricing.ts";
 import { loadConfig } from "../../src/core/config.ts";
 import type { AgentEvent } from "../../src/schema/index.ts";
@@ -259,6 +259,14 @@ describe("logs", () => {
     assert.equal(doc.level, "info");
     assert.doesNotMatch(lines[0]!, /hunter2/);
     assert.ok(!lines[0]!.includes(key), "ingest key is redacted");
+  });
+
+  it("prints a store URL with no part of a password that holds an @ and a / ? or #", () => {
+    for (const password of ["p@ss/word", "p@ss?word", "p@ss#word", "pa/ss@word"]) {
+      const shown = safeUrl(["postgres://u:", password, "@db.example.com/app"].join(""));
+      assert.match(shown, /^postgres:\/\/(?:[^@/]*@)?db\.example\.com\/app$/, password);
+      assert.doesNotMatch(shown, /ss|word/, password);
+    }
   });
 });
 

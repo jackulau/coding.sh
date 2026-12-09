@@ -150,8 +150,15 @@ describe("coding.sh sql", () => {
   test("a non-SQLite store gets a clear error with the export alternative", () => {
     const r = cli(["sql", "select 1", "--store", "postgres://user:secret@db.example:5432/coding"]);
     assert.equal(r.status, 1);
-    assert.match(r.stderr, /reads the SQLite index; this store is postgres:\/\/…@db\.example/);
+    assert.match(r.stderr, /reads the SQLite index; this store is postgres:\/\/user:\*\*\*@db\.example/);
     assert.doesNotMatch(r.stderr, /secret/);
     assert.match(r.stderr, /coding\.sh export sessions/);
+  });
+
+  test("the error hides a password that holds a / and a secret query value", () => {
+    const r = cli(["sql", "select 1", "--store", "postgres://user:se/cr@db.example:5432/coding?sessionToken=zz9"]);
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /this store is postgres:\/\/user:\*\*\*@db\.example:5432\/coding\?sessionToken=\*\*\*/);
+    assert.doesNotMatch(r.stderr, /se\/cr|zz9/);
   });
 });

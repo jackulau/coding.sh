@@ -52,6 +52,25 @@ describe("postgres URL handling", () => {
     assert.throws(() => parsePgUrl(url("pa/ss", "@h:5432/db")), (err: Error) => /invalid postgres URL/.test(err.message) && !err.message.includes("pa/ss"));
   });
 
+  it("redacts a password with an @ and then a / ? or #, and keeps a path or query value's @", () => {
+    const url = (password: string, rest: string) => ["postgres://u:", password, rest].join("");
+    assert.equal(redactUrl(url("p@ss/word", "@db.example.com/app")), "postgres://u:***@db.example.com/app");
+    assert.equal(redactUrl(url("p@ss?word", "@db.example.com:5432/app?sslmode=require")), "postgres://u:***@db.example.com:5432/app?sslmode=require");
+    assert.equal(redactUrl(url("p@ss#word", "@db.example.com/app?application_name=me@x")), "postgres://u:***@db.example.com/app?application_name=me@x");
+    assert.equal(redactUrl("postgres://u@h/db?application_name=me@x"), "postgres://u@h/db?application_name=me@x");
+    assert.equal(redactUrl("sqlite:///home/me@corp/index.db"), "sqlite:///home/me@corp/index.db");
+    const mysql = ["mysql://u:", "p@ss/word", "@db.example.com/app"].join("");
+    assert.throws(() => parsePgUrl(mysql), (err: Error) => /scheme/.test(err.message) && err.message.includes("u:***@db.example.com/app") && !err.message.includes("ss/word"));
+  });
+
+  it("redacts query values whose name is or ends in a secret word, and keeps libpq file paths", () => {
+    for (const name of ["sessionToken", "X-Amz-Security-Token", "X-Amz-Signature", "access_token", "auth_token", "sig", "client_secret", "private_key", "auth", "api_key"]) {
+      assert.equal(redactUrl(`postgres://h/db?x=1&${name}=zz9`), `postgres://h/db?x=1&${name}=***`, name);
+    }
+    const kept = "postgres://h/db?sslkey=/path/client.key&sslrootcert=/path/ca.pem&sslcert=/path/client.crt&sslcrl=/path/root.crl&passfile=/path/pgpass&schema=public&pool_max=4&database=x";
+    assert.equal(redactUrl(kept), kept);
+  });
+
   it("builds a tsquery from letters and digits only, with the last term a prefix", () => {
     assert.deepEqual(tsQuery("Café  zürich!"), { query: "cafe & zurich:*", terms: ["cafe", "zurich"] });
     assert.equal(tsQuery("'); DROP TABLE x; --")?.query, "drop & table & x:*");

@@ -19,6 +19,7 @@ import { basename, resolve } from "node:path";
 import { loadConfig } from "../../core/config.ts";
 import { acquireLock } from "../../core/lock.ts";
 import { paths } from "../../core/paths.ts";
+import { maskStoreUrl } from "../../core/store-url.ts";
 import { readTextFileSync } from "../../core/text-file.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { findRuleMatches, MAX_FILE_BYTES, MAX_RULE_VALUES, MIN_LITERAL_LENGTH, purgeLiterals, removeIndexCopies, RuleTooBroad, type PurgeResult } from "../../store/purge.ts";
@@ -28,8 +29,6 @@ import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
 type Copies = Pick<PurgeResult, "copiesRemoved" | "copiesKept">;
-
-const safeUrl = (url: string): string => url.replace(/\/\/[^@/]*@/, "//…@");
 
 /**
  * How long purge waits for another process's read of the index or the blob pack before it reports
@@ -103,7 +102,7 @@ export async function run(c: CommandContext): Promise<number> {
   const config = loadConfig({ env: c.env });
   const { scheme, rest } = parseStoreUrl(config.store.index);
   if (scheme !== "sqlite" || rest === ":memory:") {
-    throw new CliError(`coding.sh purge rewrites the SQLite index; this store is ${safeUrl(config.store.index)}`, {
+    throw new CliError(`coding.sh purge rewrites the SQLite index; this store is ${maskStoreUrl(config.store.index)}`, {
       reason: "unsupported_store",
       askUser: true,
       next: [`Remove the value with the ${scheme} database's own tools, then rotate it.`],

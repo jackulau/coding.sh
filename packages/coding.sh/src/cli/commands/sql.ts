@@ -7,6 +7,7 @@
 // index (src/query/saved-sql.ts) and --run runs it again, its :name placeholders bound from
 // --param. Other stores get a clear error: query them with their own client.
 import { loadConfig } from "../../core/config.ts";
+import { maskStoreUrl } from "../../core/store-url.ts";
 import { csvRow } from "../../query/csv.ts";
 import { SCHEMA_SQL } from "../../query/relations.ts";
 import { bindParams, getSavedQuery, parseParams, removeSavedQuery, savedQueryStore, saveQuery, SavedQueryError } from "../../query/saved-sql.ts";
@@ -18,9 +19,6 @@ import { autoIngest, list, oneLine, readIngest, withContext } from "../common.ts
 import { cliCommand } from "../next-steps.ts";
 import { ago, CliError, clean, forTerminal } from "../output.ts";
 import type { CommandContext } from "../types.ts";
-
-/** Redacts the user:password part of a store URL for messages. */
-const safeUrl = (url: string): string => url.replace(/\/\/[^@/]*@/, "//…@");
 
 /** A SavedQueryError as the CLI reports it: an unknown name exits 1, a bad name, query or parameter exits 2. */
 export function savedQueryCliError(e: unknown): unknown {
@@ -70,7 +68,7 @@ export async function run(c: CommandContext): Promise<number> {
   const url = loadConfig({ env: c.env }).store.index;
   const { scheme, rest } = parseStoreUrl(url);
   if (scheme !== "sqlite" || rest === ":memory:") {
-    throw new CliError(`coding.sh sql reads the SQLite index; this store is ${safeUrl(url)}`, {
+    throw new CliError(`coding.sh sql reads the SQLite index; this store is ${maskStoreUrl(url)}`, {
       reason: "unsupported_store",
       next: [
         "Export rows from any store instead:",
