@@ -280,4 +280,26 @@ describe("eval import + compare --tag", () => {
     assert.equal(missing.status, 2);
     assert.match(missing.stderr, /CODING_SH_AGENT_OUTPUT/);
   });
+
+  it("the compare step after eval import quotes the tag or task id the task.json gave, around the placeholders", (t) => {
+    if (!gitBin) return t.skip("needs git");
+    const tagged = taskDir("spaced-tag", ["my suite"], false);
+    // In sh (SHELL set), and with no SHELL on Windows, PowerShell or cmd.
+    const sh = cli(["eval", "import", tagged], home, { SHELL: "/bin/sh" });
+    assert.equal(sh.status, 0, sh.stdout + sh.stderr);
+    assert.ok(sh.stderr.includes("coding.sh compare <A> <B> --tag 'my suite'\n"), sh.stderr);
+    if (process.platform === "win32") {
+      const ps = cli(["eval", "import", tagged]);
+      assert.equal(ps.status, 0, ps.stdout + ps.stderr);
+      assert.ok(ps.stderr.includes('codingsh compare <A> <B> --tag "my suite"\n'), ps.stderr);
+    }
+    // No tags: the task's id, here one a hand-written task.json named.
+    const d = join(root, "tasks", "spaced-id");
+    mkdirSync(d, { recursive: true });
+    writeFileSync(join(d, "task.json"), JSON.stringify({ id: "spaced id", name: "spaced-id", verifier: { command: "exit 0" } }));
+    writeFileSync(join(d, "instruction.md"), "Do nothing.\n");
+    const byId = cli(["eval", "import", d], home, { SHELL: "/bin/sh" });
+    assert.equal(byId.status, 0, byId.stdout + byId.stderr);
+    assert.ok(byId.stderr.includes("coding.sh compare <A> <B> --task 'spaced id'\n"), byId.stderr);
+  });
 });

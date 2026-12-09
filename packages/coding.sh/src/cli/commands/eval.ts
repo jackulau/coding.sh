@@ -31,8 +31,8 @@ import { git } from "../../runner/git.ts";
 import { providerFromSpec, type LlmProviderSpec } from "../../graders/index.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, jsonArg, list, notFoundWithBacklog, oneLine, resolveSession, resolveTask, str, withContext } from "../common.ts";
-import { cliCommand, nextStepBin, rerunWith, runCommand } from "../next-steps.ts";
-import { ago, CliError, clean } from "../output.ts";
+import { cliCommand, nextStepBin, quoteArg, rerunWith, runCommand } from "../next-steps.ts";
+import { ago, CliError, clean, plural } from "../output.ts";
 import { findCommand } from "../registry.ts";
 import type { CommandContext } from "../types.ts";
 import type { Context } from "../../core/context.ts";
@@ -194,7 +194,7 @@ export async function run(c: CommandContext): Promise<number> {
           // Named by a reference that opens the session when pasted back: a full id can need quoting, or be `latest`.
           const ref = await shortener(ctx.index).then((short) => short(s.id), () => s.id);
           if (e instanceof StatementError) {
-            throw new CliError(`Couldn't write a requirement ledger for ${ref}: ${e.message}`, { reason: "draft_failed", next: ["Retry, use another model, or take one obligation per user turn:", `coding.sh eval new ${ref} --statement ledger`] });
+            throw new CliError(`Couldn't write a requirement ledger for ${ref}: ${e.message}`, { reason: "draft_failed", next: ["Retry, use another model, or take one obligation per user turn:", cliCommand(c.env, ["eval", "new", ref, "--statement", "ledger"])] });
           }
           throw new CliError(`Couldn't draft a task from ${ref}: ${commandsForShell(e instanceof Error ? e.message : String(e), c.env)}`, { reason: "draft_failed" });
         }
@@ -214,7 +214,10 @@ export async function run(c: CommandContext): Promise<number> {
             out.print(`  ${o.id} ${oneLine(o.text, 100)}${state}  [${o.evidence.join(", ")}]`);
           }
         }
-        for (const n of notes.slice(0, 5)) out.warn(n);
+        // The first 5; the rest are counted, and the task.json eval export writes holds them all (meta.notes).
+        const shown = notes.slice(0, 5);
+        for (const n of shown) out.warn(n);
+        if (notes.length > shown.length) out.warn(`… and ${plural(notes.length - shown.length, "more note")}; ${cliCommand(c.env, ["eval", "export", task.id, "--out"])} <DIR> writes all ${notes.length} to <DIR>/task.json (meta.notes)`);
         out.print(task.id);
         out.next("Check the task is fair before using it", `coding.sh eval validate ${task.id}`);
         return 0;
@@ -311,7 +314,7 @@ export async function run(c: CommandContext): Promise<number> {
         if (!runs.length) {
           throw new CliError(`No stored runs of ${task.name}${experimentId ? ` in experiment ${experimentId}` : ""} to cross-check`, {
             reason: "not_found",
-            next: ["Run the task first, or solve it once here:", `coding.sh eval crosscheck ${task.id} --solver <BUNDLE>`],
+            next: ["Run the task first, or solve it once here:", `${cliCommand(c.env, ["eval", "crosscheck", task.id, "--solver"])} <BUNDLE>`],
           });
         }
         const spin = out.spin(`Cross-checking up to ${max} run(s) of ${task.name}…`);
@@ -382,7 +385,7 @@ export async function run(c: CommandContext): Promise<number> {
           }
           const witnesses = taskWitnesses(current).filter((w) => w.status === "confirmed");
           if (!witnesses.length) {
-            throw new CliError(`${task.name} has no witnesses yet`, { reason: "missing_argument", next: ["Give it one:", `coding.sh eval audit ${task.id} --experiment ${experimentId} --witness <FILE> --witness-cmd <CMD>`] });
+            throw new CliError(`${task.name} has no witnesses yet`, { reason: "missing_argument", next: ["Give it one:", `${cliCommand(c.env, ["eval", "audit", task.id, "--experiment", experimentId, "--witness"])} <FILE> --witness-cmd <CMD>`] });
           }
           const spin = out.spin(`Replaying ${witnesses.length} witness(es) on the passing runs…`);
           let report: AuditReport;
@@ -461,7 +464,10 @@ export async function run(c: CommandContext): Promise<number> {
         }
         for (const t of imported) out.ok(`${t.name}  ${t.id}`);
         for (const w of warnings) out.warn(w);
-        out.next("Run them in a harness A/B", `coding.sh compare <A> <B>${imported[0]?.tags[0] ? ` --tag ${imported[0].tags[0]}` : ` --task ${imported[0]?.id}`}`);
+        // The tag or id comes from a task.json the user wrote: quoted for their shell, around the placeholders.
+        const first = imported[0]!;
+        const pick = first.tags[0] ? ["--tag", first.tags[0]] : ["--task", first.id];
+        out.next("Run them in a harness A/B", `${cliCommand(c.env, ["compare"])} <A> <B> ${pick.map((a) => quoteArg(a, c.env)).join(" ")}`);
         return 0;
       }
       case "export": {
