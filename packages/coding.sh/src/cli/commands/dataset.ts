@@ -36,6 +36,7 @@ import { labelledTurns } from "../../scores/review.ts";
 import { DatasetConflict } from "../../store/common.ts";
 import { parseSinceWhen, positiveInt, UsageError, type FlagValue } from "../args.ts";
 import { agentScope, agentsFlag, autoIngest, jsonArg, list, num, queryCliError, readIngest, resolveSession, resolveWhere, str, whereFlag, withContext } from "../common.ts";
+import { quoteArg } from "../next-steps.ts";
 import { CliError, plural, type Output } from "../output.ts";
 import type { Context } from "../../core/context.ts";
 import type { CommandContext } from "../types.ts";
@@ -472,7 +473,7 @@ export async function run(c: CommandContext): Promise<number> {
     }
     for (const raw of list(c.flags["min-score"])) {
       try {
-        parseMinScore(raw);
+        parseMinScore(raw, (arg) => quoteArg(arg, env));
       } catch (e) {
         throw new UsageError(e instanceof Error ? e.message : String(e), { reason: "invalid_argument" });
       }

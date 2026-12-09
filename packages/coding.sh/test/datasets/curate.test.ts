@@ -13,6 +13,7 @@ import {
   sessionComplexity,
   validateThreshold,
 } from "../../src/datasets/curate.ts";
+import { quoteArg } from "../../src/cli/next-steps.ts";
 import { createDataset, DatasetError, normalizeCase } from "../../src/datasets/dataset.ts";
 import type { AgentEvent, Session } from "../../src/schema/index.ts";
 
@@ -124,6 +125,32 @@ describe("parseMinScore", () => {
     assert.throws(() => parseMinScore("quality>0.8"), DatasetError);
     assert.throws(() => parseMinScore("quality=abc"), DatasetError);
     assert.throws(() => parseMinScore("=0.8"), DatasetError);
+  });
+
+  it("says the shell may have cut a bare name at > and shows the = form, which needs no quotes", () => {
+    // An unquoted `quality>=0.8`: sh and PowerShell read > as a redirect and pass `quality` on.
+    assert.throws(() => parseMinScore("quality"), (e: unknown) => {
+      assert.ok(e instanceof DatasetError);
+      assert.match(e.message, /the shell may have read > as a redirect/);
+      assert.match(e.message, /a file whose name starts with =/);
+      assert.match(e.message, /Use quality=0\.8, which needs no quotes, or put quality>=0\.8 in quotes\.$/);
+      return true;
+    });
+    // With the user's shell, the >= form is quoted as that shell needs it.
+    const sh = (arg: string) => quoteArg(arg, { SHELL: "/bin/sh" }, "linux");
+    assert.throws(() => parseMinScore("judge:helpful", sh), /Use --min-score judge:helpful=0\.8, which needs no quotes, or --min-score 'judge:helpful>=0\.8'\.$/);
+    const powershell = (arg: string) => quoteArg(arg, {}, "win32");
+    assert.throws(() => parseMinScore("quality", powershell), /Use --min-score quality=0\.8, which needs no quotes, or --min-score "quality>=0\.8"\.$/);
+  });
+
+  it("keeps the generic message for a value that is not a bare name", () => {
+    for (const raw of ["quality>0.8", "quality=abc", "quality="]) {
+      assert.throws(() => parseMinScore(raw), (e: unknown) => {
+        assert.ok(e instanceof DatasetError);
+        assert.equal(e.message, `invalid --min-score ${JSON.stringify(raw)}; use <name>=<value> or <name>>=<value> (e.g. quality=0.8)`);
+        return true;
+      });
+    }
   });
 });
 

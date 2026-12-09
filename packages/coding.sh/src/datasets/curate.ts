@@ -298,10 +298,22 @@ export interface MinScoreFilter {
   min: number;
 }
 
-/** Parses `<name>=<value>` or `<name>>=<value>` for `--min-score`. */
-export function parseMinScore(raw: string): MinScoreFilter {
+/**
+ * Parses `<name>=<value>` or `<name>>=<value>` for `--min-score`. A bare name is what sh and
+ * PowerShell pass on from an unquoted `quality>=0.8`: they read `>` as a redirect. Its error says
+ * so and shows the `=` form, which needs no quotes, and the `>=` form quoted with `quote` (the
+ * user's shell); without `quote` it says to quote in words.
+ */
+export function parseMinScore(raw: string, quote?: (arg: string) => string): MinScoreFilter {
   const m = /^([\w.:/-]+)\s*(?:>=|=)\s*(-?\d+(?:\.\d+)?)$/.exec(raw.trim());
   if (!m) {
+    const name = /^[\w.:/-]+$/.exec(raw.trim())?.[0];
+    if (name !== undefined) {
+      const fix = quote
+        ? `Use --min-score ${quote(`${name}=0.8`)}, which needs no quotes, or --min-score ${quote(`${name}>=0.8`)}`
+        : `Use ${name}=0.8, which needs no quotes, or put ${name}>=0.8 in quotes`;
+      throw new DatasetError(`--min-score ${JSON.stringify(raw)} has no value: the shell may have read > as a redirect and written a file whose name starts with =. ${fix}.`);
+    }
     throw new DatasetError(`invalid --min-score ${JSON.stringify(raw)}; use <name>=<value> or <name>>=<value> (e.g. quality=0.8)`);
   }
   const min = Number(m[2]!);
