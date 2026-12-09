@@ -6,7 +6,7 @@
 import type { IndexStore } from "../core/types.ts";
 import { type AlertPayload, deliver, type DeliverOptions } from "./notify.ts";
 import { type Reading, readMeasure } from "./measure.ts";
-import { type AlertDef, type AlertState, type GroupState, loadAlerts, MAX_FAILED_DELIVERIES, MAX_NOTIFIED_IDS, saveAlerts, withAlertsLock } from "./store.ts";
+import { type AlertDef, type AlertState, type GroupState, loadAlerts, MAX_FAILED_DELIVERIES, MAX_NOTIFIED_IDS, saveAlerts, shownDeliveryError, withAlertsLock } from "./store.ts";
 
 /** Maximum violating session ids included in one alert payload. */
 export const MAX_PAYLOAD_SESSIONS = 20;
@@ -200,7 +200,7 @@ async function checkOne(def: AlertDef, o: CheckOptions, now: number): Promise<Al
     } else r.failed++;
   }
   r.disabled = def.delivery.disabledAt !== undefined;
-  if (def.delivery.lastError && def.delivery.failures) r.deliveryError = def.delivery.lastError;
+  if (def.delivery.lastError && def.delivery.failures) r.deliveryError = shownDeliveryError(def);
   return r;
 }
 

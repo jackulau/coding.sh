@@ -278,7 +278,9 @@ when serve starts. Past 500 label sets a counter puts new label values under `ot
 comes a minute after serve starts. A `--role viewer` replica and a standby run none.
 [Alerts](how-to/alerts.md) shows how to add one and verify its webhook.
 
-**Logs.** One JSON line per event. Store URLs pass through `redactUrl` (`src/sinks/post.ts`).
+**Logs.** One JSON line per event. Store and forward URLs pass through `redactUrl`
+(`src/sinks/post.ts`), which drops the user name, password, query string and fragment and puts
+`***` in place of a path token.
 There is one summary line per minute (events in/out, throttled, queue depth).
 
 ### 1.8 Code layout and refactors (core package)

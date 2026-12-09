@@ -626,3 +626,48 @@ describe("alert parts", () => {
     assert.equal(stderrLine(" \r\n"), "");
   });
 });
+
+describe("a webhook token in the URL path", () => {
+  // Made up, and built from parts so no line reads as a real Slack webhook.
+  const parts = ["T00FAKE", "B00FAKE", "not-a-real-token-just-a-test"];
+  const url = ["https://hooks.slack.com/services/", parts.join("/")].join("");
+  const shown = "https://hooks.slack.com/services/***";
+  const payload = { alert: "a", state: "ALERT" as const, previous: "OK" as const, value: 1, threshold: 0, window: "1h", at: new Date(0).toISOString() };
+  const holdsNoPart = (text: string) => {
+    for (const p of parts) assert.ok(!text.includes(p), `${p} in: ${text}`);
+  };
+
+  it("is masked in a delivery error, from a status with a body that echoes the path or a thrown fetch", async () => {
+    const refused = (async () => new Response(`Cannot POST ${new URL(url).pathname}`, { status: 500 })) as typeof fetch;
+    const thrown = (async () => {
+      throw new TypeError(`Request cannot be constructed from a URL that includes credentials: ${url}`);
+    }) as typeof fetch;
+    for (const fetch of [refused, thrown]) {
+      const d = await deliver({ kind: "webhook", url }, payload, { fetch, backoffMs: 1 });
+      assert.equal(d.ok, false);
+      holdsNoPart(d.error!);
+      assert.ok(d.error!.startsWith(`POST ${shown} `), d.error);
+    }
+  });
+
+  it("is masked in alert list and its --json, also in an error saved before the mask", async () => {
+    const sb = sandbox();
+    try {
+      const file = join(sb.env.CODING_SH_HOME!, "alerts.json");
+      const def: AlertDef = { name: "slack", measure: "failure-rate", over: 0.5, window: "1h", notify: { kind: "webhook", url }, createdAt: 0, states: {}, delivery: { failures: 2, lastError: `POST ${url} → 404: no_service` } };
+      await saveAlerts(file, { v: 1, alerts: [def] });
+      const list = await runCmd(alertCmd, sb, { action: "list" });
+      assert.equal(list.code, 0);
+      holdsNoPart(list.stdout + list.stderr);
+      assert.match(list.stdout, /webhook https:\/\/hooks\.slack\.com\/services\/\*\*\*/);
+      const json = await runCmd(alertCmd, sb, { action: "list", json: true });
+      holdsNoPart(JSON.stringify(json.json));
+      const [a] = (json.json as { alerts: { notify: { url: string }; delivery: { lastError: string } }[] }).alerts;
+      assert.deepEqual([a!.notify.url, a!.delivery.lastError], [shown, `POST ${shown} → 404: no_service`]);
+      // alerts.json keeps the URL it posts to.
+      assert.deepEqual(loadAlerts(file).alerts[0]!.notify, { kind: "webhook", url });
+    } finally {
+      sb.cleanup();
+    }
+  });
+});

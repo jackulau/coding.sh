@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { dirname } from "node:path";
 import { acquireLock } from "../core/lock.ts";
 import { renameOver } from "../store/durable.ts";
+import { redactUrl, redactUrlsIn } from "../sinks/post.ts";
 
 export const ALERT_STATES = ["OK", "WARNING", "ALERT", "NO_DATA"] as const;
 export type AlertState = (typeof ALERT_STATES)[number];
@@ -139,12 +140,25 @@ export type PublicGroupState = { agent?: string } & GroupState;
 export type PublicAlert = Omit<AlertDef, "secret" | "states"> & { states: PublicGroupState[] };
 
 /**
- * The alert as list and add print it with --json: everything but the secret, and the states
- * as a list, one per group, like `alert check --json` gives its groups. Not keyed by group:
- * the whole window's key is "", which Windows PowerShell 5.1's ConvertFrom-Json refuses.
- * alerts.json keeps the keys.
+ * The last delivery error as list and check print it: each URL in it as redactUrl prints it, and
+ * the webhook's path token masked, so an error saved by an older version shows no token either.
+ */
+export function shownDeliveryError(a: AlertDef): string | undefined {
+  const e = a.delivery.lastError;
+  return e === undefined ? undefined : redactUrlsIn(e, a.notify.kind === "webhook" ? a.notify.url : undefined);
+}
+
+/**
+ * The alert as list and add print it with --json: everything but the secret, the webhook URL as
+ * redactUrl prints it, and the states as a list, one per group, like `alert check --json` gives
+ * its groups. Not keyed by group: the whole window's key is "", which Windows PowerShell 5.1's
+ * ConvertFrom-Json refuses. alerts.json keeps the full URL and the keys.
  */
 export function publicAlert(a: AlertDef): PublicAlert {
   const { secret: _secret, ...rest } = a;
-  return { ...rest, states: Object.entries(a.states).map(([key, g]) => (a.by ? { agent: key, ...g } : { ...g })) };
+  const out: PublicAlert = { ...rest, states: Object.entries(a.states).map(([key, g]) => (a.by ? { agent: key, ...g } : { ...g })) };
+  if (a.notify.kind === "webhook") out.notify = { kind: "webhook", url: redactUrl(a.notify.url) };
+  const lastError = shownDeliveryError(a);
+  if (lastError !== undefined) out.delivery = { ...a.delivery, lastError };
+  return out;
 }

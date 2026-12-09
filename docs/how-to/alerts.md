@@ -196,6 +196,10 @@ codingsh alert add failures --measure failure-rate --over 0.5 --window 1d --noti
 Each notification is tried 3 times, 1 s and then 2 s apart. `alert check` warns about each one that
 failed, with the reason: the HTTP status, or the command's exit code and stderr.
 
+In the reason and in `alert list`, a webhook URL has no user name, password, query string or
+fragment. It shows `***` in place of a Slack or Discord webhook token, or a path part shaped like a
+key (24 or more letters and digits). `alerts.json` keeps the full URL.
+
 The new state is saved either way, and `alert list` shows it. Each check sends the change again
 until a delivery gets through, with `previous` set to the state the target last got. Its line in
 `alert check` ends `was OK (not delivered before)`. If the state goes back to the one the target

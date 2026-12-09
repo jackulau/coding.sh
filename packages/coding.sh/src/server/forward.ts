@@ -19,7 +19,7 @@ import type { OpenSession } from "../core/types.ts";
 import { otlpTracesUrl, toOtlpOpenSessionRequest, toOtlpRequest } from "../sinks/otlp.ts";
 import { scrubbingHomePaths } from "../sinks/home-paths.ts";
 import { parseWeights, WEIGHTS_CHECKPOINT_ATTRS, WEIGHTS_CHECKPOINT_KIND, WEIGHTS_EDIT_CONTENT_ATTRS } from "../core/weights.ts";
-import { DEFAULT_TIMEOUT_MS, parseRetryAfter, redactUrl } from "../sinks/post.ts";
+import { bodyExcerpt, DEFAULT_TIMEOUT_MS, parseRetryAfter, redactUrl, redactUrlsIn } from "../sinks/post.ts";
 import type { ForwardConfig } from "./config.ts";
 import type { Logger } from "./log.ts";
 import type { ServeMetrics } from "./metrics.ts";
@@ -449,11 +449,11 @@ export class OtlpForwarder {
     } catch (err) {
       const e = err as Error;
       const reason = e.name === "TimeoutError" ? `timed out after ${timeout}ms` : ((e.cause as Error | undefined)?.message ?? e.message);
-      return { ok: false, retry: true, error: `POST ${redactUrl(this.url)} failed: ${reason}` };
+      return { ok: false, retry: true, error: `POST ${redactUrl(this.url)} failed: ${redactUrlsIn(reason, this.url)}` };
     }
     const text = await res.text().catch(() => "");
     if (res.ok) return { ok: true };
-    const error = `POST ${redactUrl(this.url)} → ${res.status}${text ? `: ${text.slice(0, 300)}` : ""}`;
+    const error = `POST ${redactUrl(this.url)} → ${res.status}${text ? `: ${bodyExcerpt(text, this.url, 300)}` : ""}`;
     if (res.status === 429 || res.status === 408 || res.status >= 500) {
       const afterMs = parseRetryAfter(res.headers.get("retry-after"));
       return { ok: false, retry: true, error, ...(afterMs !== undefined ? { afterMs } : {}) };
