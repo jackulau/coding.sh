@@ -718,7 +718,11 @@ export OTEL_SERVICE_NAME=checkout-api                              # becomes the
 - **Railway and Render check `/healthz`, not `/readyz`.** Both start the new instance and wait for its
   check while the old one still runs and holds the writer lock, so a `/readyz` check would never pass.
   Fly (in-place replacement), compose and Kubernetes readiness use `/readyz`.
-- Quickstarts live in `docs/production/` (README, compose, fly, railway, render, serverless).
+- **Floo** ([production/floo.md](production/floo.md)): no template or config file in this repo. An
+  agent connected to Floo's MCP server creates the app from the `Dockerfile` and a managed Postgres
+  database, sets the store URL and the keys as app environment and secrets, and deploys one replica.
+  Blobs default to the same Postgres.
+- Quickstarts live in `docs/production/` (README, compose, fly, railway, render, floo, serverless).
 
 ### 5.1 Serverless (Vercel Functions)
 
@@ -737,8 +741,8 @@ the AI Gateway drain posts to serve. The ingest routes can also run as a Functio
 - Limits: OTLP mapping keeps per-instance trace state, so spans of one trace that land on different
   instances can map less well than on one serve. Each instance opens its own store connection.
 
-Run serve as a long-running service (Fly, Railway, Render, or any container) when you also want the
-viewer, retention and `/metrics` in one place.
+Run serve as a long-running service (Fly, Railway, Render, Floo, or any container) when you also
+want the viewer, retention and `/metrics` in one place.
 
 ## 6. Build, test and ownership
 
