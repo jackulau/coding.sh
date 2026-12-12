@@ -266,17 +266,24 @@ order.
   parse, with the same id and other content (a host link with no `launch`), is replaced. The re-parse runs
   once after the T3 adapter's parse version changes, once on a store an older coding.sh kept, and on
   `ingest --rebuild`.
+- **One read at a time:** one process at a time reads the T3 store. An import that finds another reading it
+  reads nothing and records nothing, so the next import reads what changed. A lock whose process is gone, or
+  that nothing has refreshed for 30 minutes, is taken over.
 - **Store reads:** while the T3 store is in WAL mode and its `-wal` and `-shm` files exist, as they do while
   T3 Code has it open, it is read where it is: read-only, with no copy. Each thread's rows are read in one
   short read transaction, so they come from one snapshot of the store. A WAL reader doesn't block the writer,
   so T3 Code keeps writing during the read. The read writes nothing to the store or its WAL; like any reader,
-  it keeps its read locks in `-shm`.
+  it keeps its read locks in `-shm`. When T3 Code holds the store locked, the read tries again four times,
+  250 ms apart, before it makes a copy.
 - **Store copies:** otherwise the store is read from a copy in the temp directory: in rollback-journal mode,
-  with no `-wal` or `-shm`, or when the store is locked. A copy is made only when the temp directory's volume
-  would still have as much space free as the copy takes, up to 2 GB. When it wouldn't, the backfill fails
-  with an error that names the space needed, the space free and the folder; a copy that fails is a backfill
-  error too. The next read removes copies a killed read left. A read that kills its import child at its
-  deadline waits up to a second for the child to let go of its copy, then removes it.
+  with no `-wal` or `-shm`, or when the store stays locked. One process at a time copies a database. A copy
+  is made only when the temp directory's volume would still have as much space free as the copy takes, up to
+  2 GB. When it wouldn't, the backfill fails with an error that names the space needed, the space free and
+  the folder; a copy that fails is a backfill error too. Every `ingest`, and every read that copies a
+  database, first removes the copies that killed or crashed reads left: those whose process is gone, those
+  made more than 6 hours ago, and those with no owner file that are more than an hour old. A read that kills
+  its import child at its deadline waits up to a second for the child to let go of its copy, then removes
+  it.
 
 ## Known breakage to design around
 
@@ -375,7 +382,9 @@ order.
   - Copy SQLite databases before reading (WAL locks): `openSqliteCopy` in `more/_util.ts`, which makes no
     copy that would leave less space free in the temp directory than it takes, up to 2 GB. A big database
     its agent keeps open in WAL mode can be read in place with `openSqliteInPlace`, which falls back to a
-    copy when the database is not in WAL mode or has no `-wal` and `-shm` files.
+    copy when the database is not in WAL mode or has no `-wal` and `-shm` files, or stays locked for about a
+    second. One process at a time copies a database: `openSqliteCopy` waits up to 30 s for another copy of a
+    database under 256 MB, and returns nothing at once for a bigger one.
   - Backfill follows symlinks and Windows junctions in transcript directories (a mirror of another
     machine's `~/.claude/projects`, say) and skips links that point nowhere.
   - A time out of the Date range (more than 8.64e15 ms either side of 1970) is read as missing, as when the

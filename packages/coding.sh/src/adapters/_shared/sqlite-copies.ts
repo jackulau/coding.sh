@@ -6,10 +6,18 @@
 // removes it: a read's tail import runs in a child that the read kills at its deadline,
 // and on Windows a kill runs no cleanup at all. So whoever opens the next copy, and the
 // read that killed the child, removes the copies whose owner is no longer running.
-// Only node: built-ins and core/remove.ts here: the read's process imports this without the adapters.
+//
+// One process at a time copies a given database, and one at a time imports T3 Code's store: a lock
+// file per source database in tmpdir() (sourceLockPath, core/lock.ts). Several agents ending
+// sessions together each start a background ingest; without the locks each made its own copy of a
+// store of several GB, and they slowed each other down for half an hour. A lock whose holder died
+// is broken by the next process that wants it.
+// Only node: built-ins, core/lock.ts and core/remove.ts here: the read's process imports this without the adapters.
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { acquireLock, type Lock } from "../../core/lock.ts";
 import { removeSync } from "../../core/remove.ts";
 
 export const SQLITE_COPY_PREFIX = "csh-sqlite-";
@@ -17,6 +25,12 @@ export const SQLITE_COPY_PREFIX = "csh-sqlite-";
 export const SQLITE_COPY_OWNER = "owner.pid";
 /** A copy dir without an owner file (made before owner files, or being made right now) is removed once it is this old. */
 export const UNOWNED_COPY_AGE_MS = 60 * 60 * 1000;
+/**
+ * A copy dir made longer ago than this is removed even when a process with its owner's pid runs: no read
+ * holds a copy that long, and Windows soon gives a killed owner's pid to another process. On Windows a
+ * copy still open can't be removed, so a live owner keeps it either way.
+ */
+export const OWNED_COPY_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 
 /** Copies this process made and has not removed yet: removed at exit, and never reaped while open. */
 const live = new Map<string, () => void>();
@@ -67,9 +81,10 @@ function newestMtime(dir: string): number {
 }
 
 /**
- * Removes the copy dirs in tmpdir() whose owner process is no longer running, and those
- * without an owner file older than UNOWNED_COPY_AGE_MS. Never touches this process's open
- * copies or another live process's. `killed`: a child this process has just killed, whose
+ * Removes the copy dirs in tmpdir() whose owner process is no longer running, those
+ * without an owner file older than UNOWNED_COPY_AGE_MS, and those made longer ago than
+ * OWNED_COPY_MAX_AGE_MS. Never touches this process's open copies, or another live
+ * process's younger ones. `killed`: a child this process has just killed, whose
  * copies go even if it is still exiting. Returns how many it removed. Never throws.
  */
 export function reapSqliteCopies(o: { now?: number; killed?: number } = {}): number {
@@ -87,7 +102,8 @@ export function reapSqliteCopies(o: { now?: number; killed?: number } = {}): num
     const dir = join(root, name);
     if (live.has(dir)) continue;
     try {
-      if (!statSync(dir).isDirectory()) continue;
+      const st = statSync(dir);
+      if (!st.isDirectory()) continue;
       let owner: number | undefined;
       try {
         const pid = Number(readFileSync(join(dir, SQLITE_COPY_OWNER), "utf8").trim());
@@ -96,7 +112,7 @@ export function reapSqliteCopies(o: { now?: number; killed?: number } = {}): num
         // no owner file
       }
       const killed = owner !== undefined && owner === o.killed;
-      const stale = owner !== undefined ? killed || owner === process.pid || !pidAlive(owner) : now - newestMtime(dir) > UNOWNED_COPY_AGE_MS;
+      const stale = owner !== undefined ? killed || owner === process.pid || now - st.mtimeMs > OWNED_COPY_MAX_AGE_MS || !pidAlive(owner) : now - newestMtime(dir) > UNOWNED_COPY_AGE_MS;
       if (!stale) continue;
       // A child killed a moment ago can hold its files open until it is gone: wait up to a second for that.
       if (remove(dir, killed ? 6 : 3)) n++;
@@ -140,5 +156,40 @@ export function releaseSqliteCopyDir(dir: string): void {
     close?.();
   } finally {
     remove(dir);
+  }
+}
+
+/** Lock files in tmpdir(), one per source database and use: <prefix><hash>.<kind>.lock. Not copies: the reap leaves them. */
+export const SOURCE_LOCK_PREFIX = "csh-source-";
+/**
+ * A source lock whose holder's file is older than this is stale even if its pid runs (a pid reused
+ * after its holder was killed). The holder refreshes it every 15 s while its event loop runs; a copy
+ * of several GB, or a long synchronous read, can hold that back for minutes.
+ */
+export const SOURCE_LOCK_STALE_MS = 30 * 60 * 1000;
+
+/**
+ * The lock file for one source database: `copy` is held while a copy of it exists, `read` while an
+ * import reads it. Keyed by the database's absolute path (case-folded on Windows).
+ */
+export function sourceLockPath(dbPath: string, kind: "copy" | "read"): string {
+  const abs = resolve(dbPath);
+  const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+  const hash = createHash("sha256").update(key).digest("hex").slice(0, 16);
+  return join(tmpdir(), `${SOURCE_LOCK_PREFIX}${hash}.${kind}.lock`);
+}
+
+/**
+ * Takes the `kind` lock of a source database, waiting up to `waitMs` while another live process holds
+ * it. Undefined when it is still held then. When the lock can't be written at all (no temp directory),
+ * the caller goes on without it: a lock that can't be taken is not a reason to stop reading.
+ */
+export async function lockSource(dbPath: string, kind: "copy" | "read", waitMs: number): Promise<Lock | undefined> {
+  const path = sourceLockPath(dbPath, kind);
+  try {
+    return await acquireLock(path, { waitMs, staleMs: SOURCE_LOCK_STALE_MS });
+  } catch (e) {
+    if ((e as Error).name === "LockBusyError") return undefined;
+    return { path, assertHeld() {}, release() {} };
   }
 }

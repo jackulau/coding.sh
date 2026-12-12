@@ -2,7 +2,7 @@
 // built in a temp HOME next to Codex and Claude transcripts T3 "ran".
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, afterEach, before, beforeEach, describe, it } from "node:test";
@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import { claudeCode } from "../../src/adapters/claude-code.ts";
 import { codex } from "../../src/adapters/codex.ts";
-import { SQLITE_COPY_OWNER, SQLITE_COPY_PREFIX } from "../../src/adapters/_shared/sqlite-copies.ts";
+import { sourceLockPath, SQLITE_COPY_OWNER, SQLITE_COPY_PREFIX } from "../../src/adapters/_shared/sqlite-copies.ts";
 import { ADAPTERS } from "../../src/adapters/index.ts";
 import { backfillT3, providerAgent, t3code, turnUsage, V2_ACTIVITY } from "../../src/adapters/t3code.ts";
 import { defaultConfig } from "../../src/core/config.ts";
@@ -29,6 +29,7 @@ import { CLI } from "../_cli.ts";
 import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { FIXTURES, assertWellFormed, collect, testCtx, tmpEnv, type TmpEnv, writeFile } from "./_helpers.ts";
+import { holdSourceLock } from "./_sqlite-writer.ts";
 
 const CODEX_ID = "0193aaaa-1111-7222-8333-444455556666";
 const CLAUDE_ID = "11111111-2222-4333-8444-555555555555";
@@ -1220,6 +1221,31 @@ describe("T3 store copies", () => {
     const again = await run(index);
     assert.equal(again.events, 0, "the store is unchanged");
     assert.deepEqual(copies(), []);
+  });
+
+  // Several agents ending sessions together each start a background ingest. Each made its own copy of the
+  // store (8 GB), and the copies read side by side for half an hour.
+  it("one import at a time reads the store: another reads nothing and records nothing, and a dead holder's lock is broken", { timeout: 60_000 }, async () => {
+    const store = join(env.home, ".t3", "userdata", "statev2.sqlite");
+    const index = new MemoryIndexStore();
+    const holder = await holdSourceLock(store, "read");
+    try {
+      const busy = await run(index);
+      assert.deepEqual(busy.errors, []);
+      assert.equal(busy.events, 0, "the store is being read by another process");
+      assert.deepEqual(copies(), [], "and this one made no copy of it");
+      // Killed while it reads (a read's tail child at its deadline): no cleanup runs, and the lock stays.
+      await holder.kill();
+      assert.ok(existsSync(sourceLockPath(store, "read")));
+      // The busy import recorded nothing, so this one reads the unchanged store, past the dead holder's lock.
+      const next = await run(index);
+      assert.deepEqual(next.errors, []);
+      assert.ok(next.events > 0);
+      assert.equal(existsSync(sourceLockPath(store, "read")), false, "the import released the lock");
+      assert.deepEqual(copies(), []);
+    } finally {
+      await holder.kill();
+    }
   });
 
   it("a store it can't copy is a backfill error, not an import of nothing", async () => {

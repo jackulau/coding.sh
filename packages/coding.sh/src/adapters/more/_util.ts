@@ -12,6 +12,7 @@ import { spawn, execFile } from "../../core/spawn.ts";
 import { randomBytes } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, statfsSync, statSync, writeFileSync, chmodSync } from "node:fs";
 import { createReadStream } from "node:fs";
+import { copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { splitLines } from "../_shared/jsonl.ts";
@@ -30,7 +31,7 @@ import { resolveWriteTarget } from "../_shared/files.ts";
 import { buildHookCommand } from "../_shared/hooks.ts";
 import { skillFieldsOf } from "../_shared/tools.ts";
 import { parseTestOutput, runsTests, type TestSummary } from "../_shared/heuristics.ts";
-import { makeSqliteCopyDir, onSqliteCopyRelease, reapSqliteCopies, releaseSqliteCopyDir } from "../_shared/sqlite-copies.ts";
+import { lockSource, makeSqliteCopyDir, onSqliteCopyRelease, reapSqliteCopies, releaseSqliteCopyDir } from "../_shared/sqlite-copies.ts";
 import { editJsonc, parseJsonc as parseJsoncShared } from "../_shared/jsonc.ts";
 import { isolatedHome } from "../_shared/overlay.ts";
 import { PROBE_TIMEOUT_MS } from "../_shared/detect.ts";
@@ -1073,40 +1074,72 @@ const sizeOf = (path: string): number => statSync(path, { throwIfNoEntry: false 
 const isFile = (path: string): boolean => statSync(path, { throwIfNoEntry: false })?.isFile() === true;
 
 /**
+ * A copy of a database smaller than this waits up to COPY_LOCK_WAIT_MS for another process's copy of
+ * it to go; a bigger one doesn't wait, so a process that can't copy now ends rather than holds on.
+ */
+const SMALL_COPY_BYTES = 256e6;
+const COPY_LOCK_WAIT_MS = 30_000;
+
+/**
  * Open a COPY of a SQLite database read-only (WAL/SHM included) so the agent's
  * live writer never sees our lock. Caller must call close(). The copy lives in
  * tmpdir() until close() or this process's exit; copies left by a killed
  * process are removed by the next open (_shared/sqlite-copies.ts).
+ * One process at a time holds a copy of a database (its `copy` source lock): another
+ * process's copy of a small database is waited for, a big one's is not (`lockWaitMs` sets the wait).
  * No copy is made when it would leave less than copyMargin free in tmpdir()
  * (`room` measures it; replaced in tests). A copy that is refused or fails
  * resolves undefined, or throws with `throwOnError`: a caller for which the
  * database is its only source says so.
  */
-export async function openSqliteCopy(dbPath: string, o: { throwOnError?: boolean; room?: FreeSpace } = {}): Promise<{ db: import("node:sqlite").DatabaseSync; close: () => void } | undefined> {
+export async function openSqliteCopy(dbPath: string, o: { throwOnError?: boolean; room?: FreeSpace; lockWaitMs?: number } = {}): Promise<{ db: import("node:sqlite").DatabaseSync; close: () => void } | undefined> {
   if (!existsSync(dbPath)) return undefined;
   const sqlite = await loadSqlite();
   if (!sqlite) return undefined;
   reapSqliteCopies();
   const into = tmpdir();
-  const need = sizeOf(dbPath) + sizeOf(`${dbPath}-wal`) + sizeOf(`${dbPath}-shm`);
+  const sizeNow = () => sizeOf(dbPath) + sizeOf(`${dbPath}-wal`) + sizeOf(`${dbPath}-shm`);
+  const lock = await lockSource(dbPath, "copy", o.lockWaitMs ?? (sizeNow() < SMALL_COPY_BYTES ? COPY_LOCK_WAIT_MS : 0));
+  if (!lock) {
+    if (o.throwOnError) throw new Error(`could not copy ${dbPath} to ${into}: another process is copying it now`);
+    return undefined;
+  }
+  const need = sizeNow();
   const free = (o.room ?? statfsFree)(into);
   const margin = copyMargin(need);
   if (free !== undefined && free - need < margin) {
+    lock.release();
     if (o.throwOnError) throw new Error(`could not copy ${dbPath} to ${into}: that needs ${bytes(need + margin)} free (${bytes(need)} for the copy and ${bytes(margin)} left over), and ${bytes(free)} is free`);
     return undefined;
   }
-  const dir = makeSqliteCopyDir();
-  const dst = join(dir, basename(dbPath));
+  let dir: string;
   try {
-    copyFileSync(dbPath, dst);
-    for (const sfx of ["-wal", "-shm"]) if (existsSync(dbPath + sfx)) copyFileSync(dbPath + sfx, dst + sfx);
+    dir = makeSqliteCopyDir();
+  } catch (e) {
+    lock.release();
+    if (o.throwOnError) throw new Error(`could not copy ${dbPath} to ${into}: ${(e as Error).message}`, { cause: e });
+    return undefined;
+  }
+  const dst = join(dir, basename(dbPath));
+  // The lock goes once the copy is removed, so a second copy never starts beside one still being deleted.
+  const release = () => {
+    try {
+      releaseSqliteCopyDir(dir);
+    } finally {
+      lock.release();
+    }
+  };
+  try {
+    // Asynchronous: a copy of several GB takes minutes, and the lock's heartbeat runs meanwhile.
+    await copyFile(dbPath, dst);
+    for (const sfx of ["-wal", "-shm"]) if (existsSync(dbPath + sfx)) await copyFile(dbPath + sfx, dst + sfx);
     // Read-only: a writable connection's close folds the copied WAL into the copy before it is deleted
     // (seconds for T3 Code's 600 MB store). A read-only one still reads the WAL, through its own -shm.
     const db = new sqlite.DatabaseSync(dst, { readOnly: true });
     onSqliteCopyRelease(dir, () => db.close());
-    return { db, close: () => releaseSqliteCopyDir(dir) };
+    return { db, close: release };
   } catch (e) {
-    releaseSqliteCopyDir(dir);
+    release();
     if (o.throwOnError) throw new Error(`could not copy ${dbPath} to ${into}: ${(e as Error).message}`, { cause: e });
     return undefined;
   }
@@ -1114,6 +1147,9 @@ export async function openSqliteCopy(dbPath: string, o: { throwOnError?: boolean
 
 /** How long a read of a database opened in place waits for a lock before it fails (SQLITE_BUSY). */
 const IN_PLACE_BUSY_MS = 100;
+/** A database opened in place that is busy is tried this many more times, this far apart, before it is copied. */
+const IN_PLACE_RETRIES = 4;
+const IN_PLACE_RETRY_MS = 250;
 
 /** A WAL-mode database (header bytes 18 and 19 are 2) whose -wal and -shm files exist: its writer has it open. */
 function walOpen(dbPath: string): boolean {
@@ -1138,14 +1174,15 @@ function walOpen(dbPath: string): boolean {
  * database and its WAL are never written (a WAL reader takes its read locks in -shm, as every reader does).
  * Anything else is opened as a copy (openSqliteCopy, with the same options): a database in
  * rollback-journal mode, whose readers would block its writer; a WAL database without -wal or -shm,
- * which opening it in place would create next to it; and one whose open or first read fails (locked,
- * or held in exclusive locking mode). `inPlace` says which it got.
+ * which opening it in place would create next to it; and one whose open or first read fails (still
+ * locked after IN_PLACE_RETRIES more tries, or held in exclusive locking mode). `inPlace` says which it got.
  */
 export async function openSqliteInPlace(dbPath: string, o: { throwOnError?: boolean; room?: FreeSpace } = {}): Promise<{ db: import("node:sqlite").DatabaseSync; close: () => void; inPlace: boolean } | undefined> {
   if (!existsSync(dbPath)) return undefined;
   const sqlite = await loadSqlite();
   if (!sqlite) return undefined;
-  if (walOpen(dbPath)) {
+  // A store that is busy for a moment (its writer checkpointing) is tried again: a copy of it can take GBs.
+  for (let attempt = 0; walOpen(dbPath); attempt++) {
     let db: import("node:sqlite").DatabaseSync | undefined;
     try {
       db = new sqlite.DatabaseSync(dbPath, { readOnly: true });
@@ -1162,12 +1199,14 @@ export async function openSqliteInPlace(dbPath: string, o: { throwOnError?: bool
         },
         inPlace: true,
       };
-    } catch {
+    } catch (e) {
       try {
         db?.close();
       } catch {
         // never opened
       }
+      if (!sqliteBusy(e) || attempt >= IN_PLACE_RETRIES) break;
+      await new Promise((r) => setTimeout(r, IN_PLACE_RETRY_MS));
     }
   }
   const copy = await openSqliteCopy(dbPath, o);

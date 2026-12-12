@@ -8,8 +8,8 @@ import { addUsage, copyMargin, emitToolEnd, Emitter, envVar, fileTouches, findBi
 import type { TmpEnv } from "../_helpers.ts";
 import { fakeBinary, moreEnv, testCtx } from "./_helpers.ts";
 import { nodeBin } from "../../_bin.ts";
-import { startWriter, type Writer } from "../_sqlite-writer.ts";
-import { reapSqliteCopies, SQLITE_COPY_OWNER, SQLITE_COPY_PREFIX, UNOWNED_COPY_AGE_MS } from "../../../src/adapters/_shared/sqlite-copies.ts";
+import { holdSourceLock, startWriter, type Writer } from "../_sqlite-writer.ts";
+import { OWNED_COPY_MAX_AGE_MS, reapSqliteCopies, sourceLockPath, SQLITE_COPY_OWNER, SQLITE_COPY_PREFIX, UNOWNED_COPY_AGE_MS } from "../../../src/adapters/_shared/sqlite-copies.ts";
 
 const TMP_KEYS = ["TMPDIR", "TEMP", "TMP"] as const;
 /** Points os.tmpdir() at a fresh dir for the test's copies; returns it and a restore. */
@@ -72,6 +72,29 @@ describe("openSqliteCopy", () => {
 });
 
 describe("openSqliteCopy temp copies", () => {
+  it("removes a copy made more than OWNED_COPY_MAX_AGE_MS ago even when a process with its owner's pid runs", { timeout: 30_000 }, async () => {
+    const t = ownTmpdir();
+    const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    const exited = new Promise<void>((resolve) => sleeper.once("exit", () => resolve()));
+    try {
+      // Windows gives a killed owner's pid to the next process: the pid runs, the copy is long orphaned.
+      for (const [name, age] of [["reused", OWNED_COPY_MAX_AGE_MS + 60_000], ["recent", 60_000]] as const) {
+        const dir = join(t.dir, `${SQLITE_COPY_PREFIX}${name}`);
+        mkdirSync(dir);
+        writeFileSync(join(dir, "statev2.sqlite"), "x");
+        writeFileSync(join(dir, SQLITE_COPY_OWNER), String(sleeper.pid));
+        const then = (Date.now() - age) / 1000;
+        utimesSync(dir, then, then);
+      }
+      assert.equal(reapSqliteCopies(), 1);
+      assert.deepEqual(copies(t.dir), [`${SQLITE_COPY_PREFIX}recent`]);
+    } finally {
+      sleeper.kill();
+      await exited;
+      t.restore();
+    }
+  });
+
   it("removes a copy whose owner was killed before it could, and keeps live owners' copies", async () => {
     const t = ownTmpdir();
     const src = mkdtempSync(join(t.dir, "src-"));
@@ -363,6 +386,39 @@ describe("openSqliteInPlace", () => {
     }
   });
 
+  it("reads a database its writer locks for a moment in place once the lock goes, with no copy", { timeout: 60_000 }, async () => {
+    const t = ownTmpdir();
+    const src = mkdtempSync(join(t.dir, "src-"));
+    const path = join(src, "agent.sqlite");
+    // The writer holds the exclusive lock for 400 ms, then goes back to normal locking with -wal and -shm still there.
+    const script = `const { DatabaseSync } = require("node:sqlite"); const w = new DatabaseSync(${JSON.stringify(path)}); w.exec("PRAGMA busy_timeout = 0; PRAGMA journal_mode = WAL; CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1)"); w.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; INSERT INTO t VALUES (2); COMMIT"); process.stdout.write("ready\\n"); setTimeout(() => { w.exec("PRAGMA locking_mode = NORMAL"); w.prepare("SELECT count(*) FROM t").get(); }, 400); process.stdin.resume(); process.stdin.on("end", () => { w.close(); process.exit(0); });`;
+    const child = spawn(process.execPath, ["--no-warnings", "-e", script], { stdio: ["pipe", "pipe", "inherit"] });
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        child.stdout!.setEncoding("utf8").on("data", (d: string) => {
+          out += d;
+          if (out.includes("ready")) resolve();
+        });
+        child.once("exit", (code) => reject(new Error(`the writer exited (${code})`)));
+      });
+      const h = await openSqliteInPlace(path);
+      assert.ok(h);
+      try {
+        assert.equal(h.inPlace, true);
+        assert.deepEqual(copies(t.dir), []);
+        assert.equal(count(h.db), 2);
+      } finally {
+        h.close();
+      }
+    } finally {
+      child.stdin!.end();
+      await exited;
+      t.restore();
+    }
+  });
+
   it("reads a WAL database whose writer was killed in place, and leaves the database and its -wal as they were", { timeout: 60_000 }, async () => {
     const t = ownTmpdir();
     const src = mkdtempSync(join(t.dir, "src-"));
@@ -386,6 +442,50 @@ describe("openSqliteInPlace", () => {
       assert.deepEqual(copies(t.dir), []);
     } finally {
       await w?.kill();
+      t.restore();
+    }
+  });
+});
+
+describe("one copy of a database at a time", () => {
+  it("makes no copy while another process copies the database, waits for it when asked, and breaks a dead holder's lock", { timeout: 60_000 }, async () => {
+    const t = ownTmpdir();
+    const src = mkdtempSync(join(t.dir, "src-"));
+    const holders: { kill: () => Promise<void> }[] = [];
+    try {
+      const path = await makeDb(src);
+      const holder = await holdSourceLock(path, "copy");
+      holders.push(holder);
+      // Not waiting (what a big database gets): no copy, and the caller that needs one hears why.
+      assert.equal(await openSqliteCopy(path, { lockWaitMs: 0 }), undefined);
+      await assert.rejects(openSqliteCopy(path, { throwOnError: true, lockWaitMs: 0 }), /another process is copying it now/);
+      assert.deepEqual(copies(t.dir), []);
+      // A small database waits: the copy starts once the other process lets go.
+      const waiting = openSqliteCopy(path);
+      await sleep(300);
+      assert.deepEqual(copies(t.dir), [], "no second copy while the first holds the lock");
+      await holder.release();
+      const h = await waiting;
+      assert.ok(h);
+      try {
+        assert.equal(h.db.prepare("SELECT count(*) AS n FROM t").get()?.n, 1);
+        assert.equal(copies(t.dir).length, 1);
+      } finally {
+        h.close();
+      }
+      assert.deepEqual(copies(t.dir), []);
+      assert.equal(existsSync(sourceLockPath(path, "copy")), false, "close releases the lock");
+      // A holder killed with the lock (no cleanup ran): its pid is gone, so the next copy breaks the lock at once.
+      const dead = await holdSourceLock(path, "copy");
+      holders.push(dead);
+      await dead.kill();
+      assert.ok(existsSync(sourceLockPath(path, "copy")), "the killed holder left its lock");
+      const again = await openSqliteCopy(path, { lockWaitMs: 0 });
+      assert.ok(again);
+      again.close();
+      assert.deepEqual(copies(t.dir), []);
+    } finally {
+      for (const h of holders) await h.kill();
       t.restore();
     }
   });

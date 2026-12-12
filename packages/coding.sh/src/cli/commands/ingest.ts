@@ -16,7 +16,13 @@
 //
 // The foreground run also folds sessions that have events but no row, and rows
 // tagged fold:error (core/ingest.ts repairSessions): the repair `doctor` names.
+//
+// Every run first removes the copies of agents' SQLite stores that killed or crashed
+// runs left in the temp directory (adapters/_shared/sqlite-copies.ts reapSqliteCopies):
+// a copy of T3 Code's store can be several GB, and an ingest that reads no SQLite
+// store would otherwise never remove one.
 import { existsSync } from "node:fs";
+import { reapSqliteCopies } from "../../adapters/_shared/sqlite-copies.ts";
 import { parseSince } from "../args.ts";
 import { list, lockContention, oneLine, str, tailIngest, underImportLock, withContext } from "../common.ts";
 import { CliError, plural, type Output } from "../output.ts";
@@ -38,6 +44,7 @@ export async function run(c: CommandContext): Promise<number> {
   const since = str(c.flags.since) !== undefined ? parseSince(str(c.flags.since)!) : undefined;
   const background = c.flags.background === true;
   const rebuild = c.flags.rebuild === true;
+  reapSqliteCopies();
   // After `npm i -g` of a newer version, bring ~/.coding.sh/bin up to this CLI.
   await healHookBin(c.env);
   if (!background) return ingest(c, { agents, since, background, rebuild });
