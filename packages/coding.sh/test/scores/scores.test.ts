@@ -100,6 +100,49 @@ describe("scores", () => {
     assert.equal((await add(3)).score.dataType, "numeric");
   });
 
+  it("a config that drops categories counts the stored labels left in them", async () => {
+    const index = new MemoryIndexStore();
+    for (const id of ["s1", "s2", "s3", "s4"]) await index.upsertSession(fixtureSession({ id }));
+    await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "flaky", "slow", "other"] }, 0);
+    const label = (sessionId: string, value: string, o: { by: string; source: "human" | "judge" } = { by: "ann", source: "human" }) => addScore(index, { sessionId, name: "kind", value }, { ...o, now: 1000 });
+    await label("s1", "flaky");
+    await label("s2", "flaky");
+    await label("s3", "flaky", { by: "judge-x", source: "judge" });
+    await label("s1", "slow", { by: "bob", source: "human" });
+    await label("s4", "bug");
+    await addScore(index, { sessionId: "s1", name: "tone", value: "flaky", dataType: "categorical" }, d);
+
+    // Unchanged or widened: nothing is stranded.
+    const same = await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "flaky", "slow", "other"] }, 1);
+    assert.equal(same.stranded, undefined);
+    const wider = await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "flaky", "slow", "other", "docs"] }, 2);
+    assert.equal(wider.stranded, undefined);
+    assert.equal("stranded" in wider, false, "absent, not empty");
+
+    // Dropping flaky, slow and other: each used category with its count, most first; other has no labels.
+    const r = await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "docs"] }, 3);
+    assert.equal(r.created, false);
+    assert.deepEqual(r.stranded, [
+      { category: "flaky", count: 3, sources: { human: 2, judge: 1 } },
+      { category: "slow", count: 1, sources: { human: 1 } },
+    ]);
+  });
+
+  it("a config with no labels in the categories it drops reports nothing", async () => {
+    const index = new MemoryIndexStore();
+    await index.upsertSession(fixtureSession({ id: "s1" }));
+    const fresh = await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "flaky"] }, 0);
+    assert.deepEqual([fresh.created, "stranded" in fresh], [true, false]);
+    const dropped = await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug"] }, 1);
+    assert.deepEqual([dropped.created, "stranded" in dropped], [false, false], "no prior labels");
+    await addScore(index, { sessionId: "s1", name: "kind", value: "bug" }, d);
+    const kept = await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "other"] }, 2);
+    assert.equal("stranded" in kept, false, "the labels are in a kept category");
+    // A config of another type has no categories to drop.
+    const numeric = await addScoreConfig(index, { name: "kind", dataType: "numeric" }, 3);
+    assert.equal("stranded" in numeric, false);
+  });
+
   it("a store without scores answers 501", async () => {
     const index = new MemoryIndexStore() as unknown as Record<string, unknown>;
     const bare = Object.assign(Object.create(Object.getPrototypeOf(index)), index, { putScore: undefined, listScores: undefined });

@@ -5,7 +5,8 @@
 //   GET  /api/scores?target=&targetId=&sessionId=&name=&source=&since=&until=&limit=
 //   POST /api/scores          one score (see parseScore); 201 when stored, 200 when the same id already held it
 //   GET  /api/score-configs
-//   POST /api/score-configs   one config; 201 created, 200 updated or unchanged; 409 when another id has the name
+//   POST /api/score-configs   one config; 201 created, 200 updated or unchanged; 409 when another id has the name;
+//                             `stranded` counts stored scores left in categories it dropped
 import type { IndexStore, Score } from "../core/types.ts";
 import { DEFAULT_PROJECT, sdkEventId } from "../server/project.ts";
 import { addScore, addScoreConfig, listScoreConfigs, listScores, ScoreError, scoreFilter } from "./scores.ts";
@@ -104,6 +105,7 @@ export async function getScoreConfigs(ctx: ScoresApiCtx): Promise<ApiReply> {
 export async function postScoreConfig(ctx: ScoresApiCtx, body: unknown): Promise<ApiReply> {
   // Configs are shared by every project: a scoped key may read them, not change them.
   if (ctx.project !== undefined) throw new ScoreError(403, "a project-scoped key cannot change score configs");
-  const { config, created } = await addScoreConfig(ctx.index, body, (ctx.now ?? Date.now)());
-  return { status: created ? 201 : 200, body: config };
+  const { config, created, stranded } = await addScoreConfig(ctx.index, body, (ctx.now ?? Date.now)());
+  // Stored scores left in categories the config dropped: the count in each, only when there are some.
+  return { status: created ? 201 : 200, body: stranded ? { ...config, stranded } : config };
 }

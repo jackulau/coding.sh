@@ -200,13 +200,13 @@ function sameRealPath(a: string | undefined, b: string | undefined): boolean {
 function appliesNodeAt(inv: CompiledInvariant, now: number): Node | undefined {
   if (!inv.appliesQuery) return undefined;
   if (!inv.appliesHasRelativeTime || inv.def.applies === undefined) return inv.appliesQuery.root;
-  return parseWhere(inv.def.applies, { now }).root;
+  return parseWhere(inv.def.applies, { now, refs: false }).root;
 }
 
 function expectNodeAt(inv: CompiledInvariant, now: number): Node | undefined {
   if (!inv.expectQuery) return undefined;
   if (!inv.expectHasRelativeTime || inv.def.expect === undefined) return inv.expectQuery.root;
-  return parseWhere(inv.def.expect, { now }).root;
+  return parseWhere(inv.def.expect, { now, refs: false }).root;
 }
 
 function firstEventText(events: readonly AgentEvent[], kind: "user.message" | "assistant.message", reverse = false): string {

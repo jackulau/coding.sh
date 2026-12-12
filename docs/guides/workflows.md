@@ -28,6 +28,9 @@ coding.sh workflows stats <run>
 | `show` | The run tree with time, cost and status per node. `--gantt` prints the timeline. |
 | `stats` | Wall time, the critical path, how many agents ran at once, idle time at barriers, failures, cache hits on a resumed run, and cost per phase. |
 
+When runs fail to import, `list` prints the first 3 errors and how many more failed, `--json`
+returns every one as `errors`, and `workflows import` prints them all.
+
 `<run>` is a run id as `list` prints it, or a unique prefix of 4 or more characters, `wf_` or
 `wfr_` included. `show`, `stats`, `score` and `replay` take either. A prefix that several runs
 share fails and lists them.
@@ -101,6 +104,9 @@ coding.sh workflows run coding-sh-review --variant base=wf/review.js --variant c
 Attempts alternate between variants, so a slow afternoon hits both alike. It estimates the cost from
 past runs of the workflow and asks before it spends more than the confirm threshold ($1, set with
 `CODING_SH_CONFIRM_ABOVE_USD`). With no past runs to estimate from, it asks too.
+
+Without a terminal, such as an agent's shell, it starts no run and prints the command to run once you
+approve: the one you typed, flags included, with `--yes` added. `workflows replay` does the same.
 
 | Flag | Default | What it does |
 |---|---|---|

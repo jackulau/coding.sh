@@ -11,11 +11,12 @@ import { missingScoreLines, scoreRefs } from "../../query/missing-scores.ts";
 import { viewCliError } from "./views.ts";
 import type { Session } from "../../schema/index.ts";
 import { parseSinceWhen, positiveInt, UsageError } from "../args.ts";
-import { agentScope, agentsFlag, autoIngest, rejectAgentTypos, fieldsFlag, pendingField, pickFields, queryCliError, readIngest, num, oneLine, SESSION_FIELDS, sessionJson, str, timeWindow, whereFlag, windowJson, windowNote, withContext, type IngestBacklog } from "../common.ts";
+import { agentScope, agentsFlag, autoIngest, rejectAgentTypos, fieldsFlag, pendingField, pickFields, queryCliError, readIngest, num, resolveWhere, oneLine, SESSION_FIELDS, sessionJson, str, timeWindow, whereFlag, windowJson, windowNote, withContext, type IngestBacklog } from "../common.ts";
 import { printedRefs } from "../../core/session-ref.ts";
 import { ago, clean, duration, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { noSessionsNext } from "../first-session.ts";
+import { cliCommand } from "../next-steps.ts";
 
 /** `--facets` alone counts these (tool only where the store indexes events). */
 const DEFAULT_FACETS = ["agent", "model", "repo", "flag", "skill", "tool"];
@@ -63,6 +64,24 @@ function nameNodeAnyCase(name: string): Node {
   return { t: "or", items: [cmp("repo", [name]), cmp("dir", ["", "\\" + name]), cmp("dir", ["", `/${name}`])] };
 }
 
+/**
+ * The improve step a flagged list ends with: improve over the list's --since, --agent and --repo,
+ * as typed, so it reads the window, agents and repo the list read. --where, --flag, --view and
+ * --project have no improve flag and stay out. A `~` repo goes as the path sessions read it as:
+ * improve has no `~`, and the printed `~` is quoted, so no shell expands it.
+ */
+function improveStep(c: Pick<CommandContext, "flags" | "cwd" | "env">, agents: readonly string[], repo: string | undefined): string {
+  const args = ["improve"];
+  const since = str(c.flags.since);
+  if (since !== undefined) args.push("--since", since);
+  if (agents.length) args.push("--agent", agents.join(","));
+  if (repo !== undefined) {
+    const t = repo.trim();
+    args.push("--repo", t === "~" || t.startsWith("~/") ? (parsePlace(repo, c.cwd, userHome(c.env)).path ?? repo) : repo);
+  }
+  return cliCommand(c.env, args);
+}
+
 /** "1 of these 5 sessions is flagged", "2 of these 5 sessions are flagged", "This session is flagged". */
 /**
  * The query asks for trial or run sessions (`is:trial`, `is:run`, `run:<id>`), so the list keeps them.
@@ -93,7 +112,8 @@ export async function run(c: CommandContext): Promise<number> {
   const agents = agentsFlag(c);
   return withContext(c, async (ctx) => {
     // --view: the saved query, AND --where when both are given (each side keeps its OR and negations).
-    const where = viewName === undefined ? typed : (await viewQuery(ctx.index, viewName, typed).catch((e) => Promise.reject(viewCliError(e)))).query;
+    const asked = await resolveWhere(ctx, typed, str(c.flags.where));
+    const where = viewName === undefined ? asked : await resolveWhere(ctx, (await viewQuery(ctx.index, viewName, asked).catch((e) => Promise.reject(viewCliError(e)))).query);
     const window = timeWindow({ since: sinceWhen }, where);
     // Several agents: an `agent:a,b` clause on the query (facets, --where), or one listing per agent.
     const scope = agentScope(agents, where);
@@ -201,7 +221,7 @@ export async function run(c: CommandContext): Promise<number> {
     if (byFlag.size) {
       const flagged = sessions.filter((s) => failureFlags(s.flags).length).length;
       const top = [...byFlag].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([f, n]) => `${f} ${n}`).join(", ");
-      out.next(`${flaggedText(flagged, sessions.length)} (${top}). See what to fix first and the line that fixes it`, "coding.sh improve");
+      out.next(`${flaggedText(flagged, sessions.length)} (${top}). See what to fix first and the line that fixes it`, improveStep(c, agents, repo));
     }
     childLine();
     return 0;

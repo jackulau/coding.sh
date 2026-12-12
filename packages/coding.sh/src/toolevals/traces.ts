@@ -14,6 +14,7 @@ import type { BlobStore, IndexStore, Session } from "../core/types.ts";
 import { sessionMarkdown } from "../mcp/digest.ts";
 import { findSessions } from "../query/run.ts";
 import { parseWhere } from "../query/where.ts";
+import { resolveWhereRefs } from "../query/refs.ts";
 import type { AgentEvent } from "../schema/index.ts";
 import { parseMcpToolName } from "./classify.ts";
 import { loadTrialTrace } from "./experiment.ts";
@@ -321,7 +322,8 @@ export async function buildTraceWorkspace(o: TraceOpts): Promise<TraceWorkspace>
   }
 
   if (o.sessions !== undefined) {
-    const q = parseWhere(o.sessions, { now: o.now ?? Date.now() });
+    const now = o.now ?? Date.now();
+    const q = await resolveWhereRefs(o.index, parseWhere(o.sessions, { now }), { now });
     // Organic sessions (including user fan-outs) only: trial sessions come in through --from with their checks.
     const { sessions, truncated } = await findSessions(o.index, q, { filter: { excludeTrials: true } });
     if (truncated) notes.push("the session scan stopped at its cap; narrow the filter");

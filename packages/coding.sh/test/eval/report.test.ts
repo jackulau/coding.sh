@@ -22,6 +22,8 @@ describe("suiteReport", () => {
     assert.deepEqual(r.failing, ["b", "c"]);
     assert.equal(r.ok, true, "a capability suite never fails on its score");
     assert.equal(r.saturated, false);
+    assert.equal(r.trialsPerTask, 3);
+    assert.match(renderSuiteReport(r, { color: false }), /flaky: b\. These pass some trials and fail others; pass\^3 counts them as failures\./);
   });
 
   it("leaves pass@k and pass^k out with one trial per task, and says why", () => {
@@ -31,6 +33,35 @@ describe("suiteReport", () => {
     assert.equal(r.passHatK, undefined);
     assert.ok(r.notes.some((n) => /one trial per task/.test(n)));
     assert.ok(r.notes.some((n) => /2 tasks: a suite this small/.test(n)));
+  });
+
+  // Seen: --trials 3, where rate limits left task-0 one graded trial. The report said "1 trial
+  // each", asked for the --trials 3 already passed, and said pass^1 counts flaky tasks as failures.
+  it("counts the trials the user ran, and names the task errors left one graded trial", () => {
+    const tasks = [task("task-0", [P, U, U]), task("task-1", [P, P, F]), task("task-2", [P, P, F]), ...[3, 4, 5].map((i) => task(`task-${i}`, [P, P, P]))];
+    const r = suiteReport("s", "capability", tasks);
+    assert.equal(r.k, 1, "k stays the fewest graded trials");
+    assert.equal(r.trialsPerTask, 3);
+    assert.equal(r.passAtK, undefined);
+    assert.equal(r.passHatK, undefined);
+    assert.ok(r.notes.some((n) => /^pass@k and pass\^k are left out: task-0 has one graded trial; its other trials had an unknown outcome \(infrastructure or grader errors\)$/.test(n)), r.notes.join("\n"));
+    assert.ok(!r.notes.some((n) => /one trial per task/.test(n)));
+    const text = renderSuiteReport(r, { color: false });
+    assert.match(text, /capability suite · 6 tasks · 3 trials each/);
+    assert.match(text, /flaky: task-1, task-2\. These pass some trials and fail others\.$/m);
+    assert.doesNotMatch(text, /--trials 3/);
+    assert.doesNotMatch(text, /pass\^1 counts/);
+    const md = renderSuitesMarkdown([{ suite: "s", report: r }]);
+    assert.match(md, /^- Pass@k and pass\^k are left out: task-0 has one graded trial;/m);
+    assert.doesNotMatch(md, /--trials 3/);
+
+    // A cancelled run that left a task one trial says so, and the header gives the range.
+    const cut = suiteReport("s", "capability", [task("a", [P, U]), task("b", [F]), task("c", [P, P, F])]);
+    assert.equal(cut.trialsPerTask, 3);
+    assert.ok(cut.notes.includes("pass@k and pass^k are left out: a has one graded trial; its other trials had an unknown outcome (infrastructure or grader errors); b ran one trial"), cut.notes.join("\n"));
+    assert.match(renderSuiteReport(cut, { color: false }), /3 tasks · 1-3 trials each/);
+    assert.equal(suiteReport("s", "capability", [task("a", [U])]).trialsPerTask, 1);
+    assert.equal("trialsPerTask" in suiteReport("s", "capability", [task("a", [])]), false, "absent when no task ran a trial");
   });
 
   it("fails a regression suite when a task fails most of its trials, not when it is only flaky", () => {

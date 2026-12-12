@@ -4,8 +4,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { after, before, describe, test } from "node:test";
-import { extraText } from "../../src/cli/commands/cache.ts";
+import { extraText, run } from "../../src/cli/commands/cache.ts";
 import { AVOIDABLE, breakTotals, cacheHealth, cacheScore, CACHE_CAUSE_FIX, sessionBreaks, volatileLine } from "../../src/cli/cache-health.ts";
+import { cliCommand } from "../../src/cli/next-steps.ts";
+import { Output } from "../../src/cli/output.ts";
 import { openContext } from "../../src/core/context.ts";
 import { buildSession } from "../../src/core/sessions.ts";
 import { lineDiff } from "../../src/proxy/calls.ts";
@@ -277,6 +279,31 @@ describe("cache doctor (CLI)", () => {
     const none = cli(["cache", "doctor", "--agent", "cursor"]);
     assert.equal(none.status, 0);
     assert.match(none.stderr, /No sessions in the last 30d that match/);
+  });
+
+  /** The command printed under "Widen the window:" (Output.next). */
+  const widen = (stderr: string) => /\n {2}Widen the window:\n {4}(.+)\n/.exec(stderr)?.[1];
+
+  test("with no session, the step widens the window given and keeps --agent, --where and --limit", () => {
+    // The default window is 30d: the step looks 90 days back.
+    const none = cli(["cache", "doctor", "--agent", "cursor"]);
+    assert.equal(none.status, 0, none.stderr);
+    assert.equal(widen(none.stderr), cliCommand(process.env, ["cache", "doctor", "--agent", "cursor", "--since", "90d"]));
+    // Twice as far back as 180d, not the narrower 90d, with the filters kept.
+    const old = cli(["cache", "doctor", "--agent", "cursor", "--since", "180d", "--where", "model:opus", "--limit", "5"]);
+    assert.equal(old.status, 0, old.stderr);
+    assert.match(old.stderr, /No sessions in the last 180d that match/);
+    assert.equal(widen(old.stderr), cliCommand(process.env, ["cache", "doctor", "--agent", "cursor", "--where", "model:opus", "--limit", "5", "--since", "360d"]));
+  });
+
+  test("run in-process with no command line, the step is the command built from its flags", async () => {
+    const runEnv = { ...process.env, CODING_SH_NO_UPDATE_CHECK: "1", CODING_SH_NO_AUTO_INGEST: "1" };
+    let err = "";
+    const out = new Output({ env: runEnv, noColor: true, stdout: { write: () => true }, stderr: { write: (s: string) => ((err += s), true) } });
+    const flags = { agent: ["cursor"], since: "180d", where: "model:opus", limit: 5 };
+    const code = await run({ action: "doctor", flags, positionals: [], rest: [], out, env: runEnv, cwd: process.cwd(), debug: false, signal: new AbortController().signal });
+    assert.equal(code, 0, err);
+    assert.equal(widen(err), cliCommand(runEnv, ["cache", "doctor", "--agent", "cursor", "--where", "model:opus", "--limit", "5", "--since", "360d"]));
   });
 
   const GRADED = ["sessions", "hitRate", "promptTokens", "breaks", "lostTokens", "extraUsd", "avoidableTokens", "avoidableShare", "score", "grade"];

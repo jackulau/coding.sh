@@ -458,11 +458,11 @@ export async function findWorkItem(
       throw e;
     }),
   );
-  if (found && "ambiguous" in found) throw ambiguousItemError(ref, found, w);
+  if (found && "ambiguous" in found) throw ambiguousItemError(ref, found, w, ctx.env);
   if (!found) {
     // A reference too short to look up says so, as `show` does.
     const short = ref.length < MIN_ID_PREFIX && ref !== "latest" && ref !== "last" ? ` (an id prefix needs at least ${MIN_ID_PREFIX} characters)` : "";
-    throw new CliError(`Can't find work item ${JSON.stringify(ref)} since ${w.sinceText}${short}`, { reason: "not_found", next: ["List work items, hidden ones too:", `coding.sh work --all --since ${w.sinceText}`] });
+    throw new CliError(`Can't find work item ${JSON.stringify(ref)} since ${w.sinceText}${short}`, { reason: "not_found", next: ["List work items, hidden ones too:", listAllStep(w, ctx.env)] });
   }
   return found;
 }
@@ -472,13 +472,20 @@ async function findItem(c: CommandContext, ctx: Context, ref: string, overlay: W
   return findWorkItem(ctx, ref, windowOf(c, now), overlay, now);
 }
 
+/**
+ * The step that lists every item in the window an id was looked up in, `--since` quoted for the
+ * user's shell (cliCommand). `--since` is always given: `handoff --work` looks back further than
+ * `work` does by default.
+ */
+const listAllStep = (w: Window, env: NodeJS.ProcessEnv): string => cliCommand(env, ["work", "--all", "--since", w.sinceText]);
+
 /** A prefix several items' ids share, worded as the CLI words an ambiguous session id prefix (resolveSession), newest first. */
-function ambiguousItemError(ref: string, { ambiguous: shown, more }: { ambiguous: WorkItem[]; more: boolean }, w: Window): CliError {
+function ambiguousItemError(ref: string, { ambiguous: shown, more }: { ambiguous: WorkItem[]; more: boolean }, w: Window, env: NodeJS.ProcessEnv): CliError {
   const lines = shown.map((i) => `  ${i.id}  ${i.agent}  ${ago(i.startedAt)}  ${oneLine(i.title ?? "", 50)}`.trimEnd());
   if (more) lines.push(`  …and more`);
   return new CliError(`Work item id prefix ${JSON.stringify(ref)} is ambiguous. It matches:\n${lines.join("\n")}`, {
     reason: "ambiguous",
-    next: ["Pass one of these ids, more of the id, or list work items:", `coding.sh work --all --since ${w.sinceText}`],
+    next: ["Pass one of these ids, more of the id, or list work items:", listAllStep(w, env)],
     data: { candidates: shown.map((i) => ({ id: i.id, agent: i.agent, startedAt: isoMs(i.startedAt) ?? null, title: i.title ?? null })), more },
   });
 }
@@ -752,7 +759,7 @@ async function snooze(c: CommandContext): Promise<number> {
   const { out } = c;
   const ref = idArg(c);
   const raw = c.positionals[1];
-  if (!raw) throw new UsageError(`Missing argument <DURATION>. Usage: ${out.command("coding.sh work snooze <id> <duration>")}`, { reason: "missing_argument", suggestion: `coding.sh work snooze ${ref} 2h` });
+  if (!raw) throw new UsageError(`Missing argument <DURATION>. Usage: ${out.command("coding.sh work snooze <id> <duration>")}`, { reason: "missing_argument", suggestion: cliCommand(c.env, ["work", "snooze", ref, "2h"]) });
   const ms = parseAge(raw, "<DURATION>");
   windowOf(c);
   return withContext(c, async (ctx) => {

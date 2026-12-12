@@ -87,7 +87,7 @@ describe("judge_agreement and review_queues", () => {
     const r = await call("judge_agreement", { name: "kind" });
     assert.deepEqual([r.judged, r.n, r.people, r.verdict], [24, 0, 0, "too-few"]);
     assert.match(r.next[0], /score config kind --type categorical --categories .?bug,feature,abstained.?$/);
-    assert.match(r.next[1], /review create kind-check --where .?has:score\.kind@judge.? --config kind --sample 30 --stratify kind$/);
+    assert.match(r.next[1], /review create kind-check --where (['\"]?)has:score\.kind@judge -has:score\.kind@human\1 --config kind --sample 30 --stratify kind$/);
     assert.deepEqual(r, await cli());
   });
 
@@ -130,9 +130,31 @@ describe("judge_agreement and review_queues", () => {
     assert.ok(Math.abs(r.kappa - (22 / 24 - 304 / 576) / (1 - 304 / 576)) < 0.001, `kappa ${r.kappa}`);
     const bug = r.categories.find((c: { category: string }) => c.category === "bug");
     assert.ok(bug, JSON.stringify(r.categories));
+    // Trusted: the CLI's next steps, from counting each category to a dataset of the largest.
+    assert.equal(r.verdict, "trusted");
+    assert.match(r.next[0], /sessions --facets .?score\.kind@judge.?$/);
+    assert.match(r.next[1], /sessions --where .?score\.kind@judge:bug.?$/);
+    assert.match(r.next[2], /dataset add kind-bug --where .?score\.kind@judge:bug.? --sample 50 --dry-run$/);
     assert.deepEqual(r, await cli());
     // In a scope: only the sessions the query matches. b01 and b02 are the two the judge got wrong.
     assert.deepEqual(await call("judge_agreement", { name: "kind", where: "id:b0*" }), await cli({ where: "id:b0*" }));
+  });
+
+  test("labels outside the score config: offConfig and a reason, as the CLI prints them, and the output still validates", async () => {
+    const config = async (categories: string) => {
+      const r = await runCmd(score, sb, { action: "config", positionals: ["kind"], flags: { type: "categorical", categories: [categories] } });
+      assert.equal(r.error, undefined, String(r.error));
+    };
+    await config("bug,abstained");
+    try {
+      const r = await call("judge_agreement", { name: "kind" });
+      assert.deepEqual(r.offConfig, [{ value: "feature", human: 8, judge: 10 }]);
+      assert.equal(r.reasons.at(-1), "10 compared sessions have labels outside the categories of the score config kind: feature (8 from people, 10 from the judge); relabel them, or add the category back to the config");
+      assert.deepEqual(r, await cli());
+    } finally {
+      await config("bug,feature,abstained");
+    }
+    assert.equal((await call("judge_agreement", { name: "kind" })).offConfig, undefined);
   });
 
   test("errors the model can act on: no such label, no turn labels, an empty scope, a bad where", async () => {
@@ -174,6 +196,51 @@ describe("judge_agreement and review_queues", () => {
       assert.equal(r.categories.length, 20, "every category's precision and recall is kept");
     } finally {
       big.cleanup();
+    }
+  });
+
+  test("a number field: kind number, the differences and the share within tolerance, as the CLI prints them", async () => {
+    // 24 sessions; the judge gives 1 + (i % 5), the person the same on the first 12 and one more on the rest.
+    const nums = sandbox({ CODING_SH_USER: "ana" });
+    try {
+      const ids = Array.from({ length: 24 }, (_, i) => `n${String(i + 1).padStart(2, "0")}`);
+      await nums.seed(ids.map((id, i) => mkSession(id, T0 + i * 60_000)));
+      const ctx = await openContext({ env: nums.env, cwd: nums.root });
+      try {
+        for (const [i, id] of ids.entries()) {
+          await addScore(ctx.index, { target: "session", targetId: id, name: "files", value: 1 + (i % 5) }, { source: "judge", by: "judge:fake", now: T0 });
+          await addScore(ctx.index, { target: "session", targetId: id, name: "files", value: 1 + (i % 5) + (i < 12 ? 0 : 1) }, { source: "human", by: "ana", now: T0 });
+        }
+      } finally {
+        await ctx.close();
+      }
+      const numsCli = async (flags: Record<string, string | number> = {}) => {
+        const r = await runCmd(judgeCmd, nums, { action: "agreement", positionals: ["files"], flags, json: true });
+        assert.equal(r.error, undefined, String(r.error));
+        return r.json;
+      };
+
+      // No score config and no tolerance: the differences, no verdict, the sessions 1 apart (the same
+      // numbers are not listed), and a step to read the first of them.
+      const r = await call("judge_agreement", { name: "files" }, nums);
+      assert.deepEqual([r.kind, r.judged, r.n, r.meanAbsDiff, r.meanDiff, r.verdict, r.kappa], ["number", 24, 24, 0.5, -0.5, undefined, undefined]);
+      assert.deepEqual(r.furthest.map((x: { targetId: string; diff: number }) => [x.targetId, x.diff]), ids.slice(12).map((id) => [id, -1]));
+      assert.match(r.next[0], / show n13$/);
+      assert.deepEqual(r, await numsCli());
+
+      // A tolerance gives the verdict; half the sessions are 1 apart, so 0.5 is not close and 1 is.
+      const wide = await call("judge_agreement", { name: "files", tolerance: 1 }, nums);
+      assert.deepEqual([wide.verdict, wide.tolerance, wide.within, wide.next, wide.furthest], ["close", 1, 1, undefined, undefined]);
+      assert.deepEqual(wide, await numsCli({ tolerance: 1 }));
+      const narrow = await call("judge_agreement", { name: "files", tolerance: 0.5 }, nums);
+      assert.deepEqual([narrow.verdict, narrow.within], ["not-close", 0.5]);
+      assert.deepEqual(narrow, await numsCli({ tolerance: 0.5 }));
+
+      // The label-only inputs are refused on a number field, and tolerance on a label.
+      await assert.rejects(call("judge_agreement", { name: "files", threshold: 0.8 }, nums), (e) => e instanceof ToolError && /holds numbers/.test(e.message) && e.error?.reason === "invalid_argument");
+      await assert.rejects(call("judge_agreement", { name: "kind", tolerance: 1 }), (e) => e instanceof ToolError && /holds labels/.test(e.message) && e.error?.reason === "invalid_argument");
+    } finally {
+      nums.cleanup();
     }
   });
 

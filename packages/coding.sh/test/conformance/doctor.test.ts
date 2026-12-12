@@ -50,19 +50,33 @@ describe("doctor --conformance", () => {
     // The report is on stdout, ending with the verdict; the next step is on stderr.
     assert.match(r.stdout, /^✗ OpenCode\s.*empty-backfill 1 \(F3\)/m);
     assert.match(r.stdout, /\n0\/1 agents conform\n$/);
-    assert.match(r.stderr, /See every violation:\n {4}.*doctor --conformance --json --agent opencode\n/);
+    // The step keeps the agent and the window: without --since it would list the last 7 days only.
+    assert.match(r.stderr, /See every violation:\n {4}.*doctor --conformance --json --agent opencode --since 3650d\n/);
     assert.equal(r.storeCreated, false);
     const j = doctor(["--conformance", "--agent", "opencode", "--since", "3650d", "--json"], { OPENCODE_DB: db });
     assert.equal(j.status, 1);
     assert.equal((JSON.parse(j.stdout) as { ok: boolean }).ok, false);
+    const capped = doctor(["--conformance", "--agent", "opencode", "--since", "3650d", "--max-events", "1000"], { OPENCODE_DB: db });
+    assert.equal(capped.status, 1, capped.stderr);
+    assert.match(capped.stderr, /See every violation:\n {4}.*doctor --conformance --json --agent opencode --since 3650d --max-events 1000\n/);
   });
 
   it("no transcripts since the cut is not a failure", () => {
     const r = doctor(["--conformance"]);
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /^ {2}Conformance +no agent transcripts since 7d\nok\n$/);
-    assert.match(r.stderr, /Look further back:\n {4}.*doctor --conformance --since 30d\n/);
+    // Further back than the default 7 days: 90 days.
+    assert.match(r.stderr, /Look further back:\n {4}.*doctor --conformance --since 90d\n/);
     assert.equal(r.storeCreated, false);
+  });
+
+  it("Look further back keeps --agent and widens --since past the window given", () => {
+    const config = mkdtempSync(join(tmpdir(), "csh-conf-empty-"));
+    roots.push(config);
+    const r = doctor(["--conformance", "--agent", "claude-code", "--since", "90d"], { CLAUDE_CONFIG_DIR: config });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^ {2}Conformance +no agent transcripts since 90d\nok\n$/m);
+    assert.match(r.stderr, /Look further back:\n {4}.*doctor --conformance --agent claude-code --since 180d\n/);
   });
 
   it("usage errors exit 2", () => {

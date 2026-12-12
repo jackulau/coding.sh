@@ -200,6 +200,10 @@ coding.sh export sessions --where 'has:score.task-type -score.task-type:question
 Scores on the session and on its events count. A label `judge label --grain turn` puts on a turn
 counts for the turn's session. Scores on dataset cases and eval runs do not count.
 
+With `--grain turn`, `judge label`, `judge extract`, `judge discover`, `review create` and `dataset
+add` check a `score.<name>` term against each turn's own labels, and the other terms pick the
+sessions. There a `score.<name>` term in an `OR` or `-` group with another key exits 2.
+
 Every source counts unless `@<source>` names one. When several scores share a name, such as a
 judge's and a person's, or one per turn, the session matches when any of them does. So one session
 can match both `score.helpful:true` and `score.helpful:false`. Name the source to pick one:
@@ -243,6 +247,8 @@ not read labels.
 | `is` | session | Is `root` (top level), `child` (a subagent), `flagged` (a failure flag: no colon, and not `compaction`, `step-retried` or `resumed`), `run` (has a `CODING_SH_RUN_ID`, fan-out or trial), `trial` (from an eval, compare, exp or bench trial), `ended` or `violating` (has a violated invariant on the session or its run) | `is:root` |
 | `sort` | query | Order by `started` or any number key above; `-` for descending | `sort:-cost` |
 | `limit` | query | Maximum rows | `limit:50` |
+| `view` | query | A [saved view](#saved-views)'s query, joined with the other terms | `view:red-tests` |
+| `sql` | query | The sessions a [saved SQL query](#sqlname-in-a-query) returns in its `session_id` column | `sql:slow-tool-loops` |
 
 `sessions` and `export` leave out subagent sessions unless you pass `--subagents`. A query with
 `id:`, `parent:`, `is:root` or `is:child` decides that itself, so `--where is:child` lists
@@ -290,8 +296,11 @@ $ coding.sh sessions --where 'agent:codex modle:x'
 | `bad_operator` | `=`, `==` or `!=` where `:` goes. Write `key:value`, or `-key:value` for not equal. |
 | `unterminated_quote`, `unbalanced_parens` | A quote or parenthesis is not closed. |
 | `dangling_or`, `dangling_not`, `empty_group` | `OR`, `-` or `( )` has nothing to work on. |
-| `bad_directive` | `sort:` or `limit:` is inside a group, an `OR` or a `-`. |
+| `bad_directive` | `sort:` or `limit:`, or a view that holds one, is inside a group, an `OR` or a `-`. |
 | `too_long` | The query is over 2,000 characters. |
+| `unknown_view` | `view:<name>` names no saved view. The message lists the views there are. |
+| `ref_cycle`, `ref_too_deep` | Views that use views form a loop, or nest more than 8 deep. The message names the chain. |
+| `ref_not_allowed` | A stored query, such as a budget, alert, monitor or invariant, uses `view:` or `sql:`. Write the clauses there instead. |
 
 With `--json` the error carries `reason`, `next` and `data.offset` (0-based). The viewer API
 answers 400 with `reason`, `offset` and `next`, and the viewer shows the error under its filter bar.
@@ -304,8 +313,9 @@ candidate event, so pair them with an indexed key (`kind:tool.end timeout`) on a
 `file` and `file.read` find events through the `kind` and `tool` indexes, then work out each path.
 
 The Postgres and ClickHouse store plugins run every session and event key, `has:`, `is:`, bare words,
-`sort:`, `limit:` and `--facets` in their own database. They keep no scores, so `invariant:`,
-`is:violating` and `score.<name>` fail there with reason `unsupported_store`.
+`sort:`, `limit:` and `--facets` in their own database. They keep no scores, saved views or saved
+queries, so `invariant:`, `is:violating`, `score.<name>`, `view:` and `sql:` fail there with reason
+`unsupported_store`.
 
 A plugin older than coding.sh fails on a key it does not know, with reason `unsupported_store`.
 Event rows (`GET /api/events`) need the SQLite store.
@@ -338,13 +348,40 @@ coding.sh views rm codex-flagged
   `agent:codex OR agent:gemini` with `--where -flag:compaction` is
   `(agent:codex OR agent:gemini) -flag:compaction`.
 - A `sort:` or `limit:` in `--where` wins over the view's.
-- An unknown name exits 1 and names the views that exist.
+- An unknown name in `--view` exits 1 and names the views that exist.
 - The MCP tool `sessions_list` takes `view`, and the viewer reads and writes views at
   [`/api/views`](api.md#get-apiviews-post-apiviews-delete-apiviewsname): Save view on the session
   list saves its filter, and Views lists, applies and deletes them.
 - Views live in the index: SQLite or the memory store. The Postgres and ClickHouse store plugins
   have none, and the commands exit 1 with `saved views need the local index (this store has no
   views)`.
+
+### `view:<name>` in a query
+
+`view:<name>` stands for a saved view's query inside any `--where`, joined with the other terms.
+It works wherever `--where` does: every command that takes it, the MCP tools' `where` and the
+viewer's `?where=`.
+
+```sh
+coding.sh views save red-tests --where 'tests.failed>0'
+coding.sh stats --where 'view:red-tests agent:codex'
+coding.sh judge label failure-mode --where 'view:red-tests since:7d' --categories setup,logic,flaky
+coding.sh sessions --where '-view:red-tests since:7d'
+```
+
+- At the top level, the view's terms join the others as `--view` joins them, so its `since:` sets
+  the window. Its `sort:` and `limit:` apply unless the query has its own.
+- Inside parentheses, an `OR` or a `-`, the view is one group. It can't hold `sort:` or `limit:`
+  there (reason `bad_directive`).
+- A view's query may use other views, up to 8 deep. A loop is refused with its chain, such as
+  `view:a -> view:b -> view:a`.
+- A view is read when the query runs, so a change to it applies the next time.
+- An unknown name exits 2, points at it, and lists the views there are (reason `unknown_view`).
+- Budgets, alerts, monitors and invariants keep their query, and refuse `view:` with reason
+  `ref_not_allowed`. Write the view's query there instead.
+
+[`sql:<name>`](#sqlname-in-a-query) does the same for a saved SQL query: it matches the sessions
+the query returns.
 
 ## Flags and derails
 
@@ -536,8 +573,9 @@ the SQLite index:
 with a Postgres or ClickHouse store, use `coding.sh export` or the database's own client.
 
 Besides the [tables](#tables), every query can read the [derived views](#derived-views):
-`session_state`, `turns`, `steps`, `llm_calls`, `tool_calls`, `file_changes`, `tests` and
-`subagents`. They are built from `sessions` and `events`. A query over the whole store reads
+`session_state`, `turns`, `steps`, `llm_calls`, `tool_calls`, `file_changes`, `tests`,
+`subagents` and `exp_runs`. They are built from `sessions` and `events`, except `exp_runs`, which
+is built from `experiments` and `datasets`. A query over the whole store reads
 `llm_calls`, `tool_calls`, `steps` and `turns` from [stored rows](#stored-rows).
 
 The MCP server's `sql` tool runs the same query for an agent. Its `query-agent-sessions` skill
@@ -573,6 +611,50 @@ coding.sh sql --rm session-tools
   as `5` binds as a number, anything else as text.
 - An unknown name exits 1 and lists the saved queries. They live in the index, in the
   `saved_queries` table.
+
+### `sql:<name>` in a query
+
+`sql:<name>` matches the sessions a saved query returns in its `session_id` column. Use it for a
+filter the `--where` keys can't express, such as a join across the derived views. It works
+wherever `--where` does: every command that takes it, the MCP tools' `where` and the viewer's
+`?where=`.
+
+```sh
+coding.sh sql --save slow-tool-loops "select session_id from tool_calls where duration_ms > 30000 group by session_id, tool having count(*) >= 5"
+coding.sh judge label failure-mode --where 'sql:slow-tool-loops since:7d' --categories setup,logic,flaky
+coding.sh sessions --where '-sql:slow-tool-loops agent:codex'
+```
+
+- The query runs each time the `--where` does, with the read-only checks of `sql` and its
+  10-second timeout.
+- An id that comes back twice counts once. A NULL is skipped, and an id with no session matches
+  nothing.
+- It is one clause, so `-`, `OR` and parentheses work around it as around any key.
+- A [view](#viewname-in-a-query) may hold `sql:<name>`.
+- It needs the SQLite store. The memory store and the Postgres and ClickHouse plugins refuse it
+  with reason `unsupported_store`.
+- Budgets, alerts, monitors and invariants keep their query, and refuse `sql:` with reason
+  `ref_not_allowed`.
+
+A query that returns `prompt_event_id` beside `session_id` picks turns too. With `--grain turn`,
+`judge label`, `judge extract`, `judge discover`, `review create` and `dataset add` keep only its
+turns when `sql:<name>` stands alone or in the top-level AND, parentheses around AND terms
+included; under `-` or `OR` it filters sessions.
+
+```sh
+coding.sh sql --save failing-turns "select session_id, prompt_event_id from turns where tool_errors > 0"
+coding.sh judge label failure-mode --grain turn --where 'sql:failing-turns' --categories setup,logic,flaky
+```
+
+A saved query that can't give session ids exits 2 and points at `sql:<name>`:
+
+| Reason | Means |
+|---|---|
+| `unknown_query` | No saved query has the name. The message lists them; `coding.sh sql --saved` shows them too. |
+| `query_params` | The query has `:name` placeholders, and a `--where` can't give them values. Save a copy with the values written in. |
+| `no_session_id` | The query returns no `session_id` column. The message names its columns. Add `AS session_id` to the column of ids. |
+| `too_many_rows` | The query returns more than 50,000 rows. Narrow it with `WHERE`, or put the rest of the filter in `--where`. |
+| `timeout`, `sql_error`, `read_only` | The query ran past 10 seconds, SQLite failed on it, or it is not one read-only `SELECT`. |
 
 ## `coding.sh export`
 
@@ -860,10 +942,10 @@ coding.sh sql --schema
 
 ## Derived views
 
-Every `coding.sh sql` query can also read eight views built from `sessions` and `events`. Each is
-a temporary view on the query's own connection, and they are read-only like the tables. Four of
-them keep [stored rows](#stored-rows) in the index. `coding.sh sql --schema` lists them with
-their columns.
+Every `coding.sh sql` query can also read nine views: eight built from `sessions` and `events`,
+and [`exp_runs`](#exp_runs), built from `experiments` and `datasets`. Each is a temporary view on
+the query's own connection, and they are read-only like the tables. Four of them keep
+[stored rows](#stored-rows) in the index. `coding.sh sql --schema` lists them with their columns.
 
 They join in a chain, from a session down to what one tool call did:
 
@@ -882,6 +964,9 @@ sessions <- turns <- steps <- llm_calls, tool_calls <- file_changes, tests
 - `subagents.child_session_id` is the subagent's own session, when it has one.
 - `event_id`, `start_event_id`, `end_event_id`, `prompt_event_id` and `llm_event_id` are
   `events.id`.
+- `exp_runs.experiment_id` is `experiments.id`, and `(dataset_id, dataset_version)` is
+  `(datasets.id, datasets.version)`. Its `source_session_id` joins the session views on
+  `session_id`, and its `source_event_id` is `events.id`.
 
 | View | One row per | Keys |
 |---|---|---|
@@ -893,6 +978,7 @@ sessions <- turns <- steps <- llm_calls, tool_calls <- file_changes, tests
 | `file_changes` | `file.change` event: one file one edit touched | `event_id` |
 | `tests` | `test.result` event: one test run a tool call made | `event_id` |
 | `subagents` | Subagent a session launched: its `subagent.start` and `subagent.end` paired on the subagent id | `session_id`, `subagent_id` |
+| `exp_runs` | Experiment run: one trial of one case | `experiment_id`, `case_id`, `trial` |
 
 ### How rows are counted
 
@@ -1167,6 +1253,49 @@ One row per subagent a session launched: its subagent.start and subagent.end pai
 | `start_event_id` | TEXT | The subagent.start event |
 | `end_event_id` | TEXT | The subagent.end event |
 
+### `exp_runs`
+
+One row per experiment run: one trial of one case, read from experiments.doc. Keys: `experiment_id`, `case_id`, `trial`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `experiment_id` | TEXT | The experiment (experiments.id) |
+| `experiment_name` | TEXT | Its name, such as baseline or candidate (experiments.name) |
+| `dataset_id` | TEXT | Dataset the experiment ran (datasets.id) |
+| `dataset_version` | TEXT | The dataset version it ran (datasets.version) |
+| `case_id` | TEXT | The case, unique within a dataset version |
+| `kind` | TEXT | The case's kind (bad, guard or control) when the run was recorded; NULL for an ordinary case |
+| `trial` | INTEGER | Trial number, from 0 |
+| `pass` | INTEGER | 1 when the task succeeded and every grader passed, else 0; NULL when the run was not graded (pass rates leave it out) |
+| `error` | TEXT | Error text when the task failed to run, such as a crash or a timeout; a grader's error is in grades |
+| `infra` | TEXT | The infrastructure error the last attempt hit, such as rate-limit or network; NULL when there was none |
+| `latency_ms` | REAL | How long the task took, in milliseconds |
+| `cost_usd` | REAL | What the task reported it cost; NULL when it reported nothing |
+| `attempts` | INTEGER | Attempts the task took, counting retries after infrastructure errors |
+| `started_at` | INTEGER | Time the run started |
+| `reused_from` | TEXT | The earlier experiment exp run --reuse copied the run from; NULL for a run that ran |
+| `labels` | TEXT | The case's labels when the run was recorded, as JSON: name@source to value |
+| `grades` | TEXT | Each grader's outcome, as a JSON array |
+| `source_session_id` | TEXT | Session the case came from (sessions.id); NULL when the case has none, or its dataset version is gone |
+| `source_event_id` | TEXT | The prompt event the case was harvested from (events.id); NULL as for source_session_id |
+
+- `pass` is NULL for a run that was not graded: its last attempt hit an infrastructure error, a
+  grader errored and no other grader failed it, or a replay could not run. `avg(pass)` and
+  `count(pass)` leave those runs out.
+- The source columns come from the case with the run's `case_id` in the dataset version the
+  experiment ran, so each run links to its own version's source.
+- The source columns are NULL for a case with no source session, such as one written by hand, and
+  when that dataset version is not in the index.
+- Read a label with `json_extract(labels, '$."failure@human"')`, and each grade with
+  `json_each(grades)`.
+- Each query reads each experiment's runs from its JSON once, and the cases of the dataset
+  versions experiments use once.
+- A filter on `experiment_id` reads that experiment alone. A join with `sessions` or a session view
+  reads the runs once and looks them up by source.
+- With 18,000 runs in two experiments and 6,000 sessions, `coding.sh sql` counted every run in
+  0.1 s, returned one experiment's runs in 0.3 s, and joined failed runs to their sessions' failed
+  tool calls in 0.3 s.
+
 ### Worked queries
 
 Each query reads the whole store. Pass it to `coding.sh sql` in quotes, with more time on a large
@@ -1224,4 +1353,16 @@ WHERE EXISTS (SELECT 1 FROM json_each(s.flags) WHERE instr(value, ':') = 0)
 GROUP BY f.path
 ORDER BY sessions DESC, changes DESC
 LIMIT 20
+```
+
+Pass rate by the failure category people gave each case, for the experiments named baseline and
+candidate. A run that was not graded has `pass` NULL, so `avg` and `count` leave it out.
+
+```sql
+SELECT json_extract(labels, '$."failure@human"') AS failure, experiment_name,
+  count(pass) AS graded, round(avg(pass), 3) AS pass_rate
+FROM exp_runs
+WHERE experiment_name IN ('baseline', 'candidate')
+GROUP BY failure, experiment_name
+ORDER BY failure, experiment_name
 ```

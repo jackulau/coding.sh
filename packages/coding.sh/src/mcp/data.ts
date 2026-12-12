@@ -1173,16 +1173,15 @@ export async function usage(index: IndexStore, q: ScanQuery, groupBy: UsageGroup
   if (total.duplicateFetches) notes.push(`${total.duplicateFetches} read-only ${total.duplicateFetches === 1 ? "call was" : "calls were"} repeated with the same result while the earlier result was still in context (duplicateFetches, ~${total.duplicateFetchTokens} tokens re-sent).`);
   if (withBaseline) notes.push(CACHE_BASELINE_NOTE);
   if (unpricedModels.size) notes.push(`No price for: ${[...unpricedModels].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([m, n]) => `${m} (${n})`).join(", ")}. Add [prices."<model>"] to config.toml to price them.`);
-  return {
-    window: windowOf(q, total.sessions, truncated),
-    groupBy,
-    total: totalRow,
-    groups: rows.slice(0, limit),
+  const doc: Obj = { window: windowOf(q, total.sessions, truncated), groupBy, total: totalRow, groups: rows.slice(0, limit) };
+  // The rows past the limit, only when it left some out.
+  if (rows.length > limit) doc.moreGroups = rows.length - limit;
+  return Object.assign(doc, {
     topSessions: top,
     topSessionsRankedBy: anyCost ? "costUsd" : "outputTokens",
     ...(unpricedModels.size ? { unpricedModels: Object.fromEntries(unpricedModels) } : {}),
     ...(notes.length ? { notes } : {}),
-  };
+  });
 }
 
 // ------------------------------------------------------------ subagents

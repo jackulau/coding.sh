@@ -9,7 +9,7 @@
 //   coding.sh invariants prune [--file PATH] [--json]
 import { resolve } from "node:path";
 import { parseSince, UsageError } from "../args.ts";
-import { resolveSession, str, whereFlag, withContext } from "../common.ts";
+import { resolveSession, resolveWhere, str, whereFlag, withContext } from "../common.ts";
 import { CliError, plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { scopesRuns } from "./sessions.ts";
@@ -66,7 +66,7 @@ function loadActiveSet(c: CommandContext, repoRoot?: string | null): CompiledInv
 
 async function check(c: CommandContext): Promise<number> {
   const file = resolveFileFlag(c);
-  const where = whereFlag(c);
+  const typedWhere = whereFlag(c);
   const runId = str(c.flags.run);
   const sinceRaw = str(c.flags.since);
   let since: number | undefined;
@@ -83,6 +83,7 @@ async function check(c: CommandContext): Promise<number> {
   const baseSet = loadActiveSet(c, cwdRepo);
 
   return withContext(c, async (ctx) => {
+    const where = await resolveWhere(ctx, typedWhere, str(c.flags.where));
     const runOpts: RunInvariantsOptions = {
       signal: c.signal,
     };

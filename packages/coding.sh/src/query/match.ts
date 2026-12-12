@@ -9,7 +9,7 @@ import type { Score } from "../core/types.ts";
 import type { AgentEvent, Session } from "../schema/index.ts";
 import { isTrialSession, type TrialSets } from "../core/trials.ts";
 import { searchableText, searchTerms, termMatches } from "../store/common.ts";
-import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, pathPattern, QueryUnsupported, scoreBool, type Cmp, type KeyDef, type Leaf, type Node, type Query, type ScoreRef, type Value } from "./where.ts";
+import { assertTextHasTerms, globParts, HAS, IS, KEYS, levelOf, pathPattern, QueryUnsupported, scoreBool, unresolvedRef, type Cmp, type Ids, type KeyDef, type Leaf, type Node, type Query, type ScoreRef, type Value } from "./where.ts";
 
 /** Scores applicable to a session, read only when a query names `invariant:` or `is:violating`. */
 export type ScoresOf = (s: Session) => readonly Score[];
@@ -160,8 +160,19 @@ function numberMatches(c: Cmp, v: Value, x: unknown): boolean {
   }
 }
 
+/** Each ids clause's ids as a set, built on its first use. */
+const ID_SETS = new WeakMap<Ids, Set<string>>();
+
+function idSet(n: Ids): Set<string> {
+  let set = ID_SETS.get(n);
+  if (!set) ID_SETS.set(n, (set = new Set(n.ids)));
+  return set;
+}
+
 /** One clause on one row (a session for session keys, an event for event keys). */
 export function leafMatches(n: Leaf, row: Session | AgentEvent, ctx?: MatchContext | ScoresOf): boolean {
+  if (n.t === "ref") throw unresolvedRef(n);
+  if (n.t === "ids") return idSet(n).has((row as Session).id);
   const resolved = resolveCtx(ctx);
   if (n.t === "is" && n.name === "trial") return isTrialSession(row as Session, resolved?.trial);
   if (n.t === "is" && n.name === "violating") {
@@ -225,6 +236,8 @@ export function matchesEvent(n: Node | undefined, e: AgentEvent, s: Session | un
     case "cmp":
       if (KEYS.get(n.key)!.level === "event") return leafMatches(n, e, ctx);
       return s !== undefined && leafMatches(n, s, ctx);
+    case "ref":
+      throw unresolvedRef(n);
     default:
       return s !== undefined && leafMatches(n, s, ctx);
   }
@@ -246,7 +259,10 @@ export function matchesSession(n: Node | undefined, s: Session, events: () => Ag
       return KEYS.get(n.key)!.level === "event" ? anyEvent(n) : leafMatches(n, s, ctx);
     case "has":
     case "is":
+    case "ids":
       return leafMatches(n, s, ctx);
+    case "ref":
+      throw unresolvedRef(n);
     case "not":
       return !matchesSession(n.item, s, events, ctx);
     case "or":

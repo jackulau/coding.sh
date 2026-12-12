@@ -16,6 +16,7 @@ import { catalogHash } from "../../refine/taxonomy.ts";
 import { parseSince, positiveInt, suggest, UsageError } from "../args.ts";
 import { list, resolveSession, str, withContext } from "../common.ts";
 import { trialTimeout } from "../jobs.ts";
+import { cliCommand, rerunWith, widerSince } from "../next-steps.ts";
 import { plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { gitRoot, providerDefaultModel } from "./exp-ab.ts";
@@ -53,8 +54,32 @@ function printSignals(c: CommandContext, doc: SignalsDoc): void {
   if (ranked.some((s) => s.status === "quiet")) out.note("Quiet means no new occurrence in the last 20 analyzed sessions; it is not evidence a fix worked. Run coding.sh refine test.");
 }
 
+/**
+ * This command from its flags: what the printed steps rerun when it runs in-process, with no
+ * command line (c.argv). From main() the steps rerun the command line as given.
+ */
+function diagnoseArgs(c: CommandContext): string[] {
+  const args = ["refine", "diagnose"];
+  for (const flag of ["since", "repo", "provider", "model"]) {
+    const v = str(c.flags[flag]);
+    if (v !== undefined) args.push(`--${flag}`, v);
+  }
+  for (const flag of ["agent", "session"]) for (const v of list(c.flags[flag])) args.push(`--${flag}`, v);
+  for (const flag of ["max-sessions", "budget-tokens", "concurrency", "trial-timeout"]) {
+    const v = c.flags[flag];
+    if (typeof v === "number" || typeof v === "string") args.push(`--${flag}`, String(v));
+  }
+  if (c.flags.split === false || c.flags["no-split"] === true) args.push("--no-split");
+  for (const flag of ["include-runs", "dry-run"]) if (c.flags[flag] === true) args.push(`--${flag}`);
+  return args;
+}
+
 export async function refineDiagnose(c: CommandContext): Promise<number> {
   const { out } = c;
+  // The steps rerun this command as typed: the next run then selects the same sessions, with the same provider and model.
+  const fallback = diagnoseArgs(c);
+  const typed = c.argv ?? fallback;
+  const noDry = typed.filter((t) => t !== "--dry-run" && !t.startsWith("--dry-run="));
   const root = gitRoot(c.cwd) ?? c.cwd;
   const dir = refineDir(c.env, root);
   const since = parseSince(str(c.flags.since) ?? "7d");
@@ -66,7 +91,8 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
   const tokenBudget = positiveInt(c.flags["budget-tokens"], "budget-tokens");
   const concurrency = positiveInt(c.flags.concurrency, "concurrency");
   const timeoutMs = trialTimeout(c);
-  const kind = diagnoseProvider({ ...(str(c.flags.provider) ? { provider: str(c.flags.provider)! } : {}), dryRun: c.flags["dry-run"] === true }, c.env);
+  const providerFlags = str(c.flags.provider) ? { provider: str(c.flags.provider)! } : {};
+  const kind = diagnoseProvider({ ...providerFlags, dryRun: c.flags["dry-run"] === true }, c.env);
   let provider: ChatProvider | undefined;
   if (kind) {
     // gemini: providerFromSpec picks Google's current model.
@@ -94,24 +120,37 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
       ...(c.flags.split === false || c.flags["no-split"] === true ? { split: false } : {}),
       ...(c.signal ? { signal: c.signal } : {}),
     });
+    // When --max-sessions left matching sessions out: how many, and the rerun that covers them all.
+    // The count is of the sessions selected, diagnosed or left over the token budget.
+    const cut = (): void => {
+      if (!r.matched) return;
+      out.note(`${r.plan.sessions.length} of ${plural(r.matched, "session")} (newest first, --max-sessions ${maxSessions})`);
+      out.next(`Diagnose all ${r.matched}`, rerunWith(c, fallback, "max-sessions", String(r.matched)));
+    };
     if (!provider) {
       if (out.json) {
-        out.data({ plan: true, file: signalsFile(dir), sessions: r.plan.sessions, estimatedInputTokens: r.plan.tokens, uncached: r.plan.uncached, calls: 0 });
+        const doc: Record<string, unknown> = { plan: true, file: signalsFile(dir), sessions: r.plan.sessions, estimatedInputTokens: r.plan.tokens, uncached: r.plan.uncached, calls: 0 };
+        if (r.matched) doc.matched = r.matched;
+        out.data(doc);
         return 0;
       }
       if (!r.plan.sessions.length) {
         out.note(`No session to diagnose since ${day(since)}${repo ? ` under ${repo}` : ""}`);
-        out.next("Look further back, or in every repo", "coding.sh refine diagnose --since 30d --repo all");
+        out.next("Look further back", rerunWith(c, fallback, "since", widerSince(since)));
+        if (repo) out.next("Or look in every repo", rerunWith(c, fallback, "repo", "all"));
         return 0;
       }
       out.table(["SESSION", "AGENT", "STARTED", "TOKENS"], r.plan.sessions.map((s) => [s.id, s.agent, day(s.startedAt), tokens(s.tokens)]));
       out.note(`Plan, $0: ${plural(r.plan.sessions.length, "session")}, about ${tokens(r.plan.tokens)} input tokens in ${plural(r.plan.uncached, "call")}, plus a call per new Signal`);
-      out.next("Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or use a logged-in CLI, to run it", "coding.sh refine diagnose --provider claude-code");
+      cut();
+      // After --dry-run with a key set or a --provider given, the run is the same command without --dry-run.
+      if (c.flags["dry-run"] === true && diagnoseProvider({ ...providerFlags, dryRun: false }, c.env)) out.next("Run it", cliCommand(c.env, noDry));
+      else out.next("Set ANTHROPIC_API_KEY or OPENAI_API_KEY, or use a logged-in CLI, to run it", rerunWith({ argv: noDry, env: c.env }, fallback, "provider", "claude-code"));
       return 0;
     }
     const insufficient = r.results.filter((x) => x.status === "insufficient-evidence").length;
     if (out.json) {
-      out.data({
+      const doc: Record<string, unknown> = {
         file: signalsFile(dir),
         model: provider.model,
         analyzed: r.results.length,
@@ -122,7 +161,9 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
         changed: r.changed,
         hints: r.hints,
         signals: r.doc.signals,
-      });
+      };
+      if (r.matched) doc.matched = r.matched;
+      out.data(doc);
       return 0;
     }
     if (!r.doc.signals.length) out.note(`No Signal yet (${plural(r.results.length, "session")} diagnosed)`);
@@ -135,7 +176,8 @@ export async function refineDiagnose(c: CommandContext): Promise<number> {
       ...(insufficient ? [`${insufficient} with insufficient evidence`] : []),
     ];
     out.note(parts.join("; "));
-    if (r.pending.length) out.next(`${plural(r.pending.length, "session")} left over the token budget; run again to continue`, "coding.sh refine diagnose");
+    cut();
+    if (r.pending.length) out.next(`${plural(r.pending.length, "session")} left over the token budget; run again to continue`, cliCommand(c.env, typed));
     else if (r.doc.signals.length) out.next("See one Signal with its evidence", `coding.sh refine signals show ${[...r.doc.signals].sort((a, b) => b.severity.score - a.severity.score)[0]!.id}`);
     return 0;
   });

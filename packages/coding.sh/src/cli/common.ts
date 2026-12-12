@@ -8,7 +8,8 @@ import type { IngestError } from "../core/ingest.ts";
 import { AmbiguousRef, findSessionRef, MIN_ID_PREFIX } from "../core/session-ref.ts";
 import type { EvalTask, IndexStore, Session } from "../core/types.ts";
 import type { GateOpts } from "../stats/tests.ts";
-import { andQuery, parseWhere, QueryError, QueryUnsupported, timeBounds, type Node, type Query } from "../query/where.ts";
+import { andQuery, hasRefs, parseWhere, QueryError, QueryUnsupported, timeBounds, type Node, type ParseOptions, type Query } from "../query/where.ts";
+import { resolveWhereRefs } from "../query/refs.ts";
 import { utcOffset, wallText, type When } from "../query/time.ts";
 import { ingestCli } from "../mcp/launch.ts";
 import { StoreOwnerError, StoreVersionError, upgradeStoreCommand } from "../core/store-guard.ts";
@@ -495,12 +496,30 @@ export { shellQuote } from "./args.ts";
 
 export { latestSession, MIN_ID_PREFIX, shortSessionId, wholeRef } from "../core/session-ref.ts";
 
-/** `--where <query>`, parsed; undefined without the flag. A bad query is a usage error (exit 2) naming where it broke. */
-export function whereFlag(c: CommandContext): Query | undefined {
+/**
+ * `--where <query>`, parsed; undefined without the flag. A bad query is a usage error (exit 2) naming where it broke.
+ * A view:<name> or sql:<name> in it stays a ref: resolveWhere loads it once the store is open.
+ */
+export function whereFlag(c: CommandContext, opts: ParseOptions = {}): Query | undefined {
   const raw = str(c.flags.where);
   if (raw === undefined) return undefined;
   try {
-    return parseWhere(raw);
+    return parseWhere(raw, opts);
+  } catch (e) {
+    throw queryCliError(e, raw);
+  }
+}
+
+/**
+ * `q` with each `view:<name>` replaced by the saved view's query, and each `sql:<name>` by the ids
+ * its saved SQL query returns (src/query/refs.ts). Call it once the store is open, before the
+ * window or the subagent scope is read from the query. A query with neither comes back as it is,
+ * with no store read. A missing view or query, or a loop, is a usage error (exit 2) pointing into `raw`.
+ */
+export async function resolveWhere(ctx: Pick<Context, "index">, q: Query | undefined, raw?: string): Promise<Query | undefined> {
+  if (!q || !hasRefs(q.root)) return q;
+  try {
+    return await resolveWhereRefs(ctx.index, q);
   } catch (e) {
     throw queryCliError(e, raw);
   }

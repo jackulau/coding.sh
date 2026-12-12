@@ -73,10 +73,10 @@ Every command accepts these.
 | [`prompt`](#codingsh-prompt) | Evaluate | Store, version, label, render, diff and measure local prompt templates |
 | [`exp`](#codingsh-exp) | Evaluate | Run a task over a dataset, compare experiments and sweep configs |
 | [`score`](#codingsh-score) | Evaluate | Add and list typed scores on sessions, events, cases and runs |
-| [`review`](#codingsh-review) | Evaluate | Queues of sessions to score by hand, one at a time, with one or more score configs |
+| [`review`](#codingsh-review) | Evaluate | Queues of sessions or turns to score by hand, one at a time, with one or more score configs |
 | [`monitor`](#codingsh-monitor) | Evaluate | Score new sessions automatically with an LLM judge rubric, a command or an HTTP evaluator |
 | [`invariants`](#codingsh-invariants) | Evaluate | Check, test, list, validate and prune compiled runtime invariants from invariants.toml |
-| [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, find and apply labels on sessions with a model and check them against yours, or check an LLM judge or a test verifier against human labels |
+| [`judge`](#codingsh-judge) | Evaluate | Grade one output or the slop in captured diffs, find and apply labels or fill a typed field on sessions with a model and check labels against yours, or check an LLM judge or a test verifier against human labels |
 | [`toolevals`](#codingsh-toolevals) | Evaluate | Measure how well agents use a CLI, MCP server or API |
 | [`workflows`](#codingsh-workflows) | Evaluate | Capture, measure and A/B-test multi-agent workflow runs |
 | [`bench`](#codingsh-bench) | Evaluate | Dynamic benchmarks: fresh cases every run, same set for every contender |
@@ -341,7 +341,7 @@ coding.sh collector [action] [options]
 ```sh
 coding.sh collector
 coding.sh otel --port 0
-coding.sh collector import --clickhouse http://127.0.0.1:8123/?database=otel
+coding.sh collector import --clickhouse 'http://127.0.0.1:8123/?database=otel'
 ```
 
 - Prints the OTEL_\* environment to stdout; status goes to stderr.
@@ -367,9 +367,9 @@ coding.sh collector import [options]
 | `--dry-run` |  | Show the exact changes without writing anything. |
 
 ```sh
-coding.sh collector import --clickhouse http://127.0.0.1:8123/?database=otel
+coding.sh collector import --clickhouse 'http://127.0.0.1:8123/?database=otel'
 coding.sh collector import --clickhouse https://ch.example.com:8443/ --table otel.otel_traces --since 30d --dry-run
-coding.sh collector import --clickhouse http://127.0.0.1:8123/?database=otel --from-start
+coding.sh collector import --clickhouse 'http://127.0.0.1:8123/?database=otel' --from-start
 ```
 
 ## `coding.sh proxy`
@@ -577,7 +577,7 @@ coding.sh sessions --agent codex --since 7d
 ```
 
 - --where: key:value clauses, AND by default; OR between clauses; ( ) to group; - to negate; a,b for either value; \* as a wildcard in text; &gt; &gt;= &lt; &lt;= and a..b on numbers. Bare words search prompts, replies, tool calls and errors (every word in one event).
-- Session keys: agent, model, provider, repo, launch, prompt, prompt.version, branch, dir, title, id, run, parent, flag, skill, hook, hook.tokens, weights.edits, weights.changed, weights.checkpoint, since, until, duration, turns, tools, tool.errors, llm.errors, files, events, tests.passed, tests.failed, risk, risk.reason, proof.lang, proof.escapes, proof.oscillating, unverified.edits, invariant, score.&lt;name&gt;, tokens, tokens.in, tokens.out, cost, cache.breaks, cache.lost, cache.cost, unapproved, has, is. Event keys (the session has a matching event; event keys in one group match the same event): kind, tool, ok, mcp, error, event.duration, user, env, release, file, file.read (user, env and release read the session's start event and match on their own). Also sort:-cost and limit:N. Full list with examples: https://coding.sh/docs/query.
+- Session keys: agent, model, provider, repo, launch, prompt, prompt.version, branch, dir, title, id, run, parent, flag, skill, hook, hook.tokens, weights.edits, weights.changed, weights.checkpoint, since, until, duration, turns, tools, tool.errors, llm.errors, files, events, tests.passed, tests.failed, risk, risk.reason, proof.lang, proof.escapes, proof.oscillating, unverified.edits, invariant, score.&lt;name&gt;, tokens, tokens.in, tokens.out, cost, cache.breaks, cache.lost, cache.cost, unapproved, has, is. Event keys (the session has a matching event; event keys in one group match the same event): kind, tool, ok, mcp, error, event.duration, user, env, release, file, file.read (user, env and release read the session's start event and match on their own). Also sort:-cost, limit:N, view:&lt;name&gt; (a saved view) and sql:&lt;name&gt; (the sessions in a saved SQL query's session_id column). Full list with examples: https://coding.sh/docs/query.
 - --facets counts each key over the query without that key's own clauses, so every value of a picked key still shows. --limit sets the values per key (default 10).
 - --facets score.&lt;NAME&gt; counts sessions per value of that score, on the session or on one of its turns, over the query without its own score.&lt;NAME&gt; clauses (the same @&lt;SOURCE&gt;, or none). A session with several values counts once in each; numeric scores count per value. Postgres and ClickHouse stores keep no scores and refuse it.
 - With --json each session is a digest: no stats.phases, no turn times in stats.turnsByModel, and each derail without the event it started at (eventId, index). show &lt;id&gt; --json has them all; --fields stats.phases, stats.turnsByModel or stats.derails prints them here.
@@ -769,6 +769,7 @@ coding.sh show <SESSION> [options]
 | `-n, --limit <N>` |  | List the first N events (default 200; a longer session shows as phases) |
 | `--all` |  | List every event, with phase and day lines and derail markers. |
 | `-f, --follow` |  | Keep printing new events as a running session goes on (Ctrl-C to stop) |
+| `--turn <N>` |  | Show only turn N (the turn number review next and the turns view print) |
 | `--fields <PATHS>` |  | With --json: print only these fields, as a comma list of dotted paths (session.id,session.stats.usage,phases). A path through a list picks from each item. Repeatable. |
 | `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
@@ -776,11 +777,14 @@ coding.sh show <SESSION> [options]
 coding.sh show latest
 coding.sh show 9f1c2e
 coding.sh show 9f1c2e --all
+coding.sh show 9f1c2e --turn 3
 coding.sh show latest --follow
 coding.sh show 'latest#-1'
 ```
 
 - A session with more than 200 events shows one line per phase: the start, each resume, compaction and long idle gap, with where it derailed.
+- --turn N lists the events of turn N, from its prompt to the next one, under the session's header. --json adds turn and turnEventCount, and events holds the turn's events. --turn needs the SQLite store.
+- The session's scores print under Scores, and with --turn the scores on the turn's prompt under Scores on this turn: one line each with the name, the value, the source and who scored it, when, and the reason a judge or monitor gave (cut at 300 characters). Each block lists 10 and names the score list command for the rest. --json adds scores and turnScores when there are any.
 - With --json a session with more than 200 events prints events: [] next to eventCount and phases; --limit N or --all lists the events. An event leaves out sessionId, agent and cwd when they equal the session's. subagents lists the first 50 subagent sessions and subagentCount is how many there are; when more are left, subagentsRest is the command that pages them all (tree --json).
 - A model call logged by coding.sh proxy shows its system prompt, tools, settings, cache use, usage and cost (--all: the whole system prompt).
 
@@ -1258,7 +1262,7 @@ coding.sh usage --by mcp
 coding.sh usage --by subagent --json
 ```
 
-- Totals cover every session in the window. A scan that stops at 100,000 sessions says so under the table (Stopped after 100,000 sessions) and sets window.truncated in --json; cache doctor does the same.
+- Totals cover every session in the window. --limit cuts only the rows: when it leaves some out, a line under the table says how many (20 of 28 days (--limit 20)), a step prints the rerun that shows them all, and --json has moreGroups. A scan that stops at 100,000 sessions says so under the table (Stopped after 100,000 sessions) and sets window.truncated in --json; cache doctor does the same.
 - --by mcp, skill and subagent attribute cost to what sessions used, and every row in --json has basis: "attributed". mcp: one row per MCP server, with calls, failed calls, the bytes the results returned and their tokens (the stored count, else bytes / 4, marked ~), priced at the input rate of the session's model. skill: the whole sessions tagged skill:&lt;name&gt;; a session with two skills counts in both rows, so the rows do not add up to the total (rowsOverlap in --json). subagent: child sessions by subagent type (unnamed when there is none), with count, tokens, cost and median duration; their parents' own cost is left out. A T3 Code thread that switched agents is not a subagent: its cost stays with the parent's.
 - --cache adds a line that splits the estimate into cache reads, cache writes, uncached input and output, each with its share. Reported and billed costs have no split; the line names them apart. --json has the split in each row and the total (estimatedCostByTokenType in USD, estimatedCostShareByTokenType, estimatedCostUnsplitUsd), except with --by mcp, skill or subagent.
 
@@ -1397,7 +1401,7 @@ coding.sh sql --run failing-tools --param min=5
 
 - Read-only: the index is opened read-only with query_only on, and only one SELECT or WITH statement is accepted. INSERT, UPDATE, DELETE, ATTACH, PRAGMA statements and a second statement exit 2.
 - Saved queries live in the index, in the saved_queries table. --save refuses a query the read-only check refuses (exit 2), and --run checks it again. A placeholder is :NAME; each needs a --param, and a --param the query has no placeholder for exits 2. SQLite binds the values: a plain decimal number as a number, anything else as text. An unknown name exits 1 and lists the saved names.
-- Derived views, built from sessions and events for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents. session_state has one row per session; the rest join on (session_id, turn), and a step is one model call and the tool calls it asked for. coding.sh sql --schema lists their columns and keys.
+- Derived views, built for each query: session_state, turns, steps, llm_calls, tool_calls, file_changes, tests and subagents from sessions and events, and exp_runs from experiments and datasets. session_state has one row per session; the next seven join on (session_id, turn), and a step is one model call and the tool calls it asked for. exp_runs has one row per experiment run, with the session its case came from in source_session_id. coding.sh sql --schema lists their columns and keys.
 - Postgres and ClickHouse stores are not supported here: use coding.sh export, or the database's own client.
 - Tables, views and worked queries: docs/reference/query.md. Events keep their payload as JSON text: json_extract(payload, '$.command').
 
@@ -1983,7 +1987,7 @@ coding.sh dataset add <NAME> [options]
 |---|---|---|
 | `--case <JSON|FILE>` |  | Case as JSON or a JSON file: {"input":…,"expected":…} (repeatable) |
 | `--session <ID>` |  | Case from a captured session (repeatable) Takes a comma list too (a,b). |
-| `--where <QUERY>` |  | A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions and sessions already in the dataset are skipped; at most 1000 new sessions per add. |
+| `--where <QUERY>` |  | A case from every top-level session matching a query, e.g. 'score.failure@judge:tool-error' (subagents only when the query names them). Empty sessions are skipped; sessions already in the dataset are not added again, but their cases take the sessions' current labels; at most 1000 new sessions per add. |
 | `--sample <N>` |  | With --where: add a seeded random N of the matching sessions (or turns) instead of all. |
 | `--seed <N>` | `0` | With --sample: sample seed. |
 | `--grain <GRAIN>` | `session` | With --where: a case per session, or per turn (its prompt and last reply). With turn, the query's score.&lt;name&gt; terms are checked against each turn's own labels; needs the SQLite store. One of: `session`, `turn`. |
@@ -2046,7 +2050,7 @@ coding.sh dataset mine <NAME> [options]
 | `-r, --repo <DIR|NAME>` |  | Only sessions in this repo or under this directory. |
 | `-n, --limit <N>` |  | Maximum cases to keep. |
 | `--min-turns <N>` |  | Only sessions with at least this many turns. |
-| `--min-score <NAME=VAL>` |  | Only sessions whose numeric or boolean score meets this minimum, e.g. quality=0.8 or quality&gt;=0.8 (repeatable) |
+| `--min-score <NAME=VAL>` |  | Only sessions whose numeric or boolean score meets this minimum, e.g. quality=0.8 or 'quality&gt;=0.8' (repeatable; quote a &gt;= filter, or the shell reads &gt; as a redirect) |
 | `--exclude-flagged` |  | Exclude sessions with a failure flag (notes compaction, step-retried and resumed, and colon tags are kept) |
 | `--dedupe-near <0..1>` |  | Drop near-duplicate inputs at or above this similarity threshold, e.g. 0.8 (in addition to exact dedup) |
 | `--dedupe-method <METHOD>` | `jaccard` | Near-duplicate similarity algorithm: 5-shingle jaccard, 64-bit simhash, or 64-perm minhash. One of: `jaccard`, `simhash`, `minhash`. |
@@ -2061,7 +2065,7 @@ coding.sh dataset mine <NAME> [options]
 
 ```sh
 coding.sh dataset mine clean --where 'agent:claude-code' --min-turns 2 --exclude-flagged --dedupe-near 0.8
-coding.sh dataset mine high-score --min-score quality>=0.8 --limit 50 --dry-run
+coding.sh dataset mine high-score --min-score 'quality>=0.8' --limit 50 --dry-run
 coding.sh dataset mine proof-bench --proof-steps --proof-lang lean,rocq
 coding.sh dataset mine stuck-proofs --proof-steps --proof-outcome stuck --dry-run
 ```
@@ -2358,9 +2362,10 @@ coding.sh exp ab [spec] [options]
 | `--b <FILE|DIR|git:REV|BUNDLE|none>` |  | Candidate harness; a file replaces the harness file at its repo path, else the one with its name (default: your uncommitted edits, else your last harness commit) |
 | `--behavior <ID[,ID]>` |  | Decision points to test: unverified-claim, done-while-failing, unchanged-retry (default: all) Repeatable. Takes a comma list too (a,b). |
 | `--anchor <FILE>` |  | Module exporting your own anchor(s) (see the evals guide) Repeatable. |
-| `--since <DURATION|DATE>` | `14d` | Sessions started since. |
+| `--label <NAME[@SOURCE]:CATEGORY>` |  | Test on the turns labelled this way instead (score.&lt;NAME&gt;[@&lt;SOURCE&gt;]:&lt;CATEGORY&gt; in --where), whatever their age: a decision point before each turn's first action, judged on avoiding that category. Not with --anchor or --behavior. |
+| `--since <DURATION|DATE>` | `14d` | Sessions started since (with --label: only when given) |
 | `--agent <AGENT>` |  | Only sessions of this agent (repeatable, or a comma list) |
-| `--repo <DIR|all>` |  | Only sessions under this directory (default: this git repo) |
+| `--repo <DIR|all>` |  | Only sessions under this directory (default: this git repo; with --label, every repo) |
 | `-n, --limit <N>` | `40` | Maximum decision points. |
 | `--provider <NAME>` |  | Who answers the next turn and judges it: an API (gemini reads GEMINI_API_KEY), or claude-code / codex to run `claude -p` / `codex exec` on your subscription (default: anthropic; with no API key set, a logged-in Claude Code, else Codex) One of: `anthropic`, `openai`, `openai-compatible`, `gemini`, `claude-code`, `codex`. |
 | `--model <MODEL>` |  | Model for the next turn (default: the one the decision points were recorded with, else claude-sonnet-5-5 or gpt-6-sol) |
@@ -2387,6 +2392,7 @@ coding.sh exp ab [spec] [options]
 coding.sh exp ab
 coding.sh exp ab --b ./drafts/AGENTS.md --behavior unverified-claim
 coding.sh exp ab --a git:main --b . --since 30d --dry-run
+coding.sh exp ab --label outcome:stuck --dry-run
 coding.sh exp ab --provider claude-code
 coding.sh exp ab --watch
 ```
@@ -2774,11 +2780,14 @@ coding.sh score <action>
 | [`list`](#codingsh-score-list) | List scores, newest first |
 | [`config`](#codingsh-score-config) | Fix a score name's type and allowed values (prints the config id) |
 | [`configs`](#codingsh-score-configs) | List score configs |
+| [`recode`](#codingsh-score-recode) | Move a categorical score's labels from one category to another in place, after you merge or rename categories |
 
 - Labels are human scores: a pass or fail label is a boolean score, and judge calibrate reads human boolean scores as labels.
 - A value outside its config's range or categories is refused (exit 2). The viewer and serve take the same scores at /api/scores.
 - A stored score keeps its type: a value that reads as another type is refused (exit 2) unless --type is given or the name has a config.
 - An event must be in the store to be scored. Its session is its own: --session with another session is refused (exit 2).
+- recode changes only the value: each label keeps its id, who gave it, its comment and its time. A NEW outside the config's categories is refused (exit 2). An OLD no label is in is reported, not refused.
+- recode leaves judge labels alone unless --source names judge: the judge chose among the old categories. It says how many it left, and how to label those sessions again with judge label.
 
 ### `coding.sh score add`
 
@@ -2868,9 +2877,32 @@ List score configs.
 coding.sh score configs
 ```
 
+### `coding.sh score recode`
+
+Move a categorical score's labels from one category to another in place, after you merge or rename categories.
+
+```text
+coding.sh score recode <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | Score name. |
+
+| Option | Default | Description |
+|---|---|---|
+| `--map <OLD=NEW>` |  | Move the labels in OLD to NEW, which must be one of the config's categories (repeatable, or a comma list: question=feature,docs=feature) |
+| `--source <SOURCE>` | `human` | Only move labels from these sources (repeatable, or a comma list: human,judge) One of: `human`, `judge`, `code`, `api`, `monitor`. |
+| `--dry-run` |  | Show the exact changes without writing anything. |
+
+```sh
+coding.sh score recode task-type --map question=feature --dry-run
+coding.sh score recode failure --map flaky=infra,timeout=infra
+```
+
 ## `coding.sh review`
 
-Queues of sessions to score by hand, one at a time, with one or more score configs.
+Queues of sessions or turns to score by hand, one at a time, with one or more score configs.
 
 ```text
 coding.sh review <action>
@@ -2878,10 +2910,10 @@ coding.sh review <action>
 
 | Action | What it does |
 |---|---|
-| [`create`](#codingsh-review-create) | Make a queue of the sessions a query matches |
+| [`create`](#codingsh-review-create) | Make a queue of the sessions a query matches, or of their turns |
 | [`list`](#codingsh-review-list) | List the queues with their done, skipped and total counts |
 | [`status`](#codingsh-review-status) | A queue's counts: done, skipped and total |
-| [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags, and the command that scores it |
+| [`next`](#codingsh-review-next) | The next pending item: its session, title, agent and flags (a turn's number and prompt too), your earlier notes on it, and the command that scores it |
 | [`done`](#codingsh-review-done) | Score an item with the queue's config(s) and mark it done (doing it again replaces the score) |
 | [`skip`](#codingsh-review-skip) | Skip an item; it is counted as skipped and never comes up again |
 
@@ -2892,12 +2924,13 @@ coding.sh review done codex-flagged 1 true
 ```
 
 - The items are the sessions the query matched when the queue was made, as sessions --where lists them: root sessions unless the query names subagents, empty sessions left out, at most 5000.
-- done writes a human score with the queue's config name on the item's session, as score add does: a value the config does not allow is refused (exit 2), and judge calibrate reads the boolean ones as labels.
+- With --grain turn the items are those sessions' turns that open with a prompt (the turns view of the SQLite index). A score.&lt;name&gt; term of --where is checked against each turn's own labels, as dataset add --grain turn does.
+- done writes a human score with the queue's config name on the item's session, or on a turn's prompt event, as score add does: a value the config does not allow is refused (exit 2), and judge calibrate reads the boolean ones as labels.
 - Queues live in the local index (SQLite or memory); a store plugin without them (postgres, clickhouse) exits 1. The viewer and serve take the same queues at /api/review.
 
 ### `coding.sh review create`
 
-Make a queue of the sessions a query matches.
+Make a queue of the sessions a query matches, or of their turns.
 
 ```text
 coding.sh review create <QUEUE> [options]
@@ -2911,13 +2944,15 @@ coding.sh review create <QUEUE> [options]
 |---|---|---|
 | `--where <QUERY>` |  | The sessions to review, in the --where language (keys: coding.sh sessions --help). A query that does not parse is refused (exit 2) |
 | `--config <NAMES>` |  | Score config(s) every item is scored with (repeatable or comma list, e.g. correct,stars; coding.sh score configs); each must exist. |
-| `--sample <N>` |  | Pick N of the matching sessions at random (default: all of them) |
-| `--stratify <LABEL>` |  | With --sample: split the N evenly across the categories of this judge label (judge label), so rare ones get sessions too; sessions without it, or that the judge abstained on, are left out. |
+| `--grain <GRAIN>` | `session` | Review whole sessions, or each turn that opens with a prompt. A turn's score goes on its prompt event, where judge label --grain turn puts its label; needs the SQLite store. One of: `session`, `turn`. |
+| `--sample <N>` |  | Pick N of the matching sessions (or turns) at random (default: all of them) |
+| `--stratify <LABEL>` |  | With --sample: split the N evenly across the categories of this judge label (judge label), so rare ones get items too; items without it, or that the judge abstained on, are left out. |
 | `--assign <NAME>` |  | Every item is for this person or serve read key name: on serve, only the key with that name sees it, while the CLI sees every item. |
 
 ```sh
 coding.sh review create codex-flagged --where 'is:flagged agent:codex' --config correct --sample 20
-coding.sh review create task-type-check --where 'has:score.task-type@judge' --config task-type --sample 30 --stratify task-type
+coding.sh review create task-type-check --where 'has:score.task-type@judge -has:score.task-type@human' --config task-type --sample 30 --stratify task-type
+coding.sh review create intent-check --grain turn --where 'has:score.intent@judge -has:score.intent@human' --config intent --sample 30 --stratify intent
 coding.sh review create audit --where 'since:7d' --config correct,stars --assign alice
 ```
 
@@ -2952,7 +2987,7 @@ coding.sh review status codex-flagged --json
 
 ### `coding.sh review next`
 
-The next pending item: its session, title, agent and flags, and the command that scores it.
+The next pending item: its session, title, agent and flags (a turn's number and prompt too), your earlier notes on it, and the command that scores it.
 
 ```text
 coding.sh review next <QUEUE>
@@ -2977,7 +3012,7 @@ coding.sh review done <QUEUE> <ITEM> <VALUE>... [options]
 | Argument | Required | Description |
 |---|---|---|
 | `queue` | yes | The queue's name. |
-| `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. |
+| `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. In a queue of turns: the number, or the prompt's event id. |
 | `value` | yes | The score value for a single-config queue, or &lt;config&gt;=&lt;value&gt; pairs for a multi-config queue. Takes the rest of the arguments. |
 
 | Option | Default | Description |
@@ -3000,7 +3035,7 @@ coding.sh review skip <QUEUE> <ITEM>
 | Argument | Required | Description |
 |---|---|---|
 | `queue` | yes | The queue's name. |
-| `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. |
+| `item` | yes | The item's number (review next), or its session: its id or the reference review next prints. In a queue of turns: the number, or the prompt's event id. |
 
 ```sh
 coding.sh review skip codex-flagged 2
@@ -3229,7 +3264,7 @@ coding.sh invariants prune --json
 
 ## `coding.sh judge`
 
-Grade one output or the slop in captured diffs, find and apply labels on sessions with a model and check them against yours, or check an LLM judge or a test verifier against human labels.
+Grade one output or the slop in captured diffs, find and apply labels or fill a typed field on sessions with a model and check labels against yours, or check an LLM judge or a test verifier against human labels.
 
 ```text
 coding.sh judge <action>
@@ -3242,15 +3277,21 @@ coding.sh judge <action>
 | [`calibrate`](#codingsh-judge-calibrate) | Measure judge-human agreement (Cohen's kappa) on a held-out split, or a verifier's precision |
 | [`sample`](#codingsh-judge-sample) | Plan which cases to label next: a seeded random sample stratified by judge verdict and confidence |
 | [`label`](#codingsh-judge-label) | Label each session a query matches, or each of its turns, with one of your categories, picked by a model and stored as a categorical score |
-| [`agreement`](#codingsh-judge-agreement) | Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted) |
-| [`discover`](#codingsh-judge-discover) | Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns, then groups the notes into categories with definitions, counts and examples |
+| [`extract`](#codingsh-judge-extract) | Fill one typed field (text, number or yes/no) on each session a query matches, or each of its turns, with a model, stored as a judge score that --where, stats --by and sql can read |
+| [`agreement`](#codingsh-judge-agreement) | Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted). On a number field (judge extract --type number): the mean absolute difference with a CI, the mean signed difference, and the share within --tolerance (exit 0 only when close) |
+| [`discover`](#codingsh-judge-discover) | Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns (or --notes takes the notes people wrote while reviewing), then groups the notes into categories with definitions, counts and examples |
 
 - judge grade appends each model call's tokens and price to $CODING_SH_GRADER_USAGE when it is set. coding.sh compare sets it for every verifier, so judge spend counts toward --max-cost.
 - judge label sends each item's redacted text (prompts, replies, failed tool output, how it ended) to the model. The answer is stored as a categorical score on the session, or on the turn's opening user.message event.
 - judge label caches verdicts by label name, categories and their definitions, prompt, model and input text, so a rerun on unchanged text costs nothing. It exits 1 when --max-usd stopped the run.
 - judge label --escalate-to asks both models for a confidence (unless --escalate-below is 0), and --max-usd caps both passes together. Each model's labels get a judge version of their own, so the stored score says which model gave it; the dry run assumes a quarter of the uncached first labels go on.
+- judge label stores each run's labels with the run's start time. When the judge's labels in scope come from more than one run of different versions, judge agreement warns, lists each version with its count, and counts only the newest run's labels, the ones with the most recent time; a cascade's two versions count as one run. judge label says how many items in scope (the --where matches, before --sample) still have a label from another version, and prints the command that labels them again.
+- judge label --examples picks from the labels people gave under the same name at the run's grain, anywhere in the store, read as judge agreement reads them, and keeps those in the run's categories. The examples go in every call, so --dry-run and --max-usd count them, and they are part of the judge version. An item shown as an example is not labelled in that run.
 - judge agreement reads the labels people gave under the same name (score add, or review done on a queue scored with that name). With several people on one item it takes each one's latest label, then the most common value; a tie, or an item every person marked abstained, is left out, and so is an item the judge abstained on. When the sample is stratified by the judge's label (review create --stratify), each item counts for the judge's sessions in its category.
-- judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.
+- judge extract sends the same redacted text as judge label and stores each answer as a judge score on the session or the turn's opening prompt event. An answer the model abstains on, a number outside --min and --max, or a reply that can't be read stores no score and removes that item's earlier answer. A score config of another type, a config whose bounds the field's --min or --max passes, or judge scores of another type already stored under the name (such as judge label's) exit 2. Answers are cached by field name, type, prompt, bounds, model and input text; the value and the comment are redacted before they are stored. It exits 1 when --max-usd stopped the run.
+- judge discover sends the same redacted text as judge label, one note call per sampled item, then one call with the notes. It stores nothing: it prints the categories with counts, examples and the judge label command that applies them, whose --max-usd is twice the estimated cost of labelling every match. When a score config of the name allows other categories, it prints two ways instead: label with the config's categories, or add the found ones to the config, label with them, and recode people's labels. Its calls are cached the same way, and it exits 1 when --max-usd stopped the run.
+- judge discover leaves out a way that would take the score config past 100 categories and says how many it would need. A score config of the name that is not categorical exits 2 before any model call, with --dry-run too.
+- judge discover --notes reads the notes people wrote while reviewing (review done on a queue scored with that name, or score add): a text score's value, and any human score's comment, on the sessions (or with --grain turn, the turns' opening prompt events) the query matches. Each note is redacted and cut to 300 characters, and only the grouping call is made. It exits 1 when the matched items have no notes.
 
 ### `coding.sh judge grade`
 
@@ -3387,9 +3428,9 @@ coding.sh judge label <NAME> [options]
 | `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
 | `--categories <A,B,...>` |  | The categories, at least two (this or --categories-file is required); an answer off the list is stored as abstained. Repeatable. Takes a comma list too (a,b). |
 | `--categories-file <FILE>` |  | The categories with a one-line definition each, which the model reads too: the --json output of judge discover, or a JSON list of names or of {"name","definition"}. |
-| `--grain <GRAIN>` | `session` | Label whole sessions, or each turn (the score targets the turn's opening prompt event) One of: `session`, `turn`. |
+| `--grain <GRAIN>` | `session` | Label whole sessions, or each turn (the score targets the turn's opening prompt event); with turn, a score.&lt;name&gt; term of --where is checked against each turn's own labels. One of: `session`, `turn`. |
 | `--sample <N>` |  | Label a seeded random N of the items instead of all. |
-| `--seed <N>` | `0` | With --sample: sample seed. |
+| `--seed <N>` | `0` | With --sample or --examples: the seed that picks them. |
 | `--prompt <TEXT>` |  | What to decide, e.g. 'What kind of task did the user ask for?'. |
 | `--max-usd <USD>` |  | The most the model calls may cost (required unless --dry-run); the run stops before a call that would pass it. |
 | `--dry-run` |  | Print the item count and the estimated cost, and call no model. |
@@ -3398,6 +3439,7 @@ coding.sh judge label <NAME> [options]
 | `--escalate-to <MODEL>` |  | A stronger model on the same provider: each label the first model is unsure of goes on to it, and its label is the one stored. |
 | `--escalate-below <CONF>` | `0.8` | With --escalate-to: a label is unsure when the model abstained or gave a confidence under this (0 to 1); 0 sends on abstained labels alone. |
 | `--agreement-sample <N>` |  | With --escalate-to: the stronger model also labels a seeded N of the items whatever the confidence, and the report says how often the two agree. |
+| `--examples <N>` |  | Show the model N items people already labelled under the name (at most 20), with their labels and comments, picked evenly across the categories; those items are left out of the run. |
 | `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
 
 ```sh
@@ -3405,12 +3447,49 @@ coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refa
 coding.sh judge label task-type --where 'since:7d' --categories bug,feature,refactor,question --max-usd 2
 coding.sh judge label outcome --where 'agent:codex' --grain turn --categories done,partial,stuck --prompt "Did the agent finish what the prompt asked?" --sample 200 --max-usd 1
 coding.sh judge label failure --where 'since:7d' --categories-file categories.json --max-usd 2
+coding.sh judge label failure --where 'since:7d' --categories-file categories.json --examples 6 --max-usd 2
 coding.sh judge label task-type --where 'since:7d' --categories bug,feature,question --model claude-haiku-5-5 --escalate-to claude-opus-5-5 --agreement-sample 50 --max-usd 5
+```
+
+### `coding.sh judge extract`
+
+Fill one typed field (text, number or yes/no) on each session a query matches, or each of its turns, with a model, stored as a judge score that --where, stats --by and sql can read.
+
+```text
+coding.sh judge extract <NAME> [options]
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes | The score name the answers are stored under, e.g. ran-tests. |
+
+| Option | Default | Description |
+|---|---|---|
+| `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
+| `--type <TYPE>` |  | What the field holds (required): text is stored as a text score, number as numeric, yes-no as boolean. One of: `text`, `number`, `yes-no`. |
+| `--prompt <TEXT>` |  | The question the field answers (required), e.g. 'Did the agent run the tests?'. |
+| `--min <N>` |  | With --type number: smallest answer kept; a smaller one is abstained (default: the score config's minimum) |
+| `--max <N>` |  | With --type number: largest answer kept; a larger one is abstained (default: the score config's maximum) |
+| `--max-chars <N>` | `500` | With --type text: a longer answer is cut to this many characters (at most 4000) |
+| `--grain <GRAIN>` | `session` | Fill the field on whole sessions, or on each turn (the score targets the turn's opening prompt event); with turn, a score.&lt;name&gt; term of --where is checked against each turn's own labels. One of: `session`, `turn`. |
+| `--sample <N>` |  | Fill it on a seeded random N of the items instead of all. |
+| `--seed <N>` | `0` | With --sample: sample seed. |
+| `--max-usd <USD>` |  | The most the model calls may cost (required unless --dry-run); the run stops before a call that would pass it. |
+| `--dry-run` |  | Print the item count and the estimated cost, and call no model. |
+| `--provider <PROVIDER>` |  | The model provider (default: the first of ANTHROPIC_API_KEY, OPENAI_API_KEY, AI_GATEWAY_API_KEY, GEMINI_API_KEY that is set); mock answers yes, the low end of the range, or the text mock value, offline. One of: `anthropic`, `openai`, `gateway`, `gemini`, `mock`. |
+| `--model <MODEL>` |  | The model (default: the provider's default) |
+| `--fresh` |  | Wait for every pending capture to be ingested (default: answer after 1.5 s) |
+
+```sh
+coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests before it finished?" --dry-run
+coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests before it finished?" --max-usd 2
+coding.sh judge extract files-touched --where 'agent:codex' --type number --min 0 --prompt "How many files did the agent change?" --max-usd 1
+coding.sh judge extract ask --where 'since:7d' --grain turn --type text --max-chars 80 --prompt "What did the user ask for, in a few words?" --sample 200 --max-usd 1
 ```
 
 ### `coding.sh judge agreement`
 
-Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted).
+Check judge label's labels against a person's labels of the same name: Cohen's kappa with a CI, precision and recall per category, the pairs most often confused, and a verdict (exit 0 only when trusted). On a number field (judge extract --type number): the mean absolute difference with a CI, the mean signed difference, and the share within --tolerance (exit 0 only when close).
 
 ```text
 coding.sh judge agreement <NAME> [options]
@@ -3418,7 +3497,7 @@ coding.sh judge agreement <NAME> [options]
 
 | Argument | Required | Description |
 |---|---|---|
-| `name` | yes | The label's score name, as judge label stored it. |
+| `name` | yes | The label's score name, as judge label or judge extract stored it. |
 
 | Option | Default | Description |
 |---|---|---|
@@ -3426,16 +3505,20 @@ coding.sh judge agreement <NAME> [options]
 | `--grain <GRAIN>` |  | Compare labels on sessions, or on turns (default: the grain the judge's labels have, session when it has both) One of: `session`, `turn`. |
 | `--threshold <KAPPA>` | `0.6` | Minimum kappa. |
 | `--min-n <N>` | `20` | Minimum items with both labels. |
+| `--by <KEY>` |  | Also report each judge version, or each month (UTC) of the judge's label time. One of: `version`, `month`. |
+| `--tolerance <N>` |  | Number fields: the largest difference between the judge's number and people's that counts as close; close when the mean absolute difference's CI stays at or below it (default: 10% of the range of a score config with --min and --max) |
 
 ```sh
 coding.sh judge agreement task-type
 coding.sh judge agreement outcome --grain turn --json
 coding.sh judge agreement task-type --where 'agent:codex' --threshold 0.7
+coding.sh judge agreement task-type --by version
+coding.sh judge agreement files-touched --tolerance 1
 ```
 
 ### `coding.sh judge discover`
 
-Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns, then groups the notes into categories with definitions, counts and examples.
+Propose the categories for judge label: a model writes a note on each of a seeded sample of sessions or turns (or --notes takes the notes people wrote while reviewing), then groups the notes into categories with definitions, counts and examples.
 
 ```text
 coding.sh judge discover <NAME> [options]
@@ -3448,11 +3531,12 @@ coding.sh judge discover <NAME> [options]
 | Option | Default | Description |
 |---|---|---|
 | `--where <QUERY>` |  | Only sessions matching a query, e.g. 'agent:codex cost&gt;0.5 tool:Bash -flag:compaction' (keys: coding.sh sessions --help) |
-| `--grain <GRAIN>` | `session` | Note whole sessions, or each turn. One of: `session`, `turn`. |
-| `--sample <N>` | `50` | Items to note, a seeded random sample of the matches (at most 200) |
+| `--grain <GRAIN>` | `session` | Note whole sessions, or each turn; with turn, a score.&lt;name&gt; term of --where is checked against each turn's own labels. One of: `session`, `turn`. |
+| `--sample <N>` | `50` | Items to note, a seeded random sample of the matches (at most 200); with --notes, the notes to group (default: all, at most 200) |
 | `--seed <N>` | `0` | Sample seed: the same seed picks the same items. |
 | `--max-categories <N>` | `8` | Most categories to propose, besides other (1 to 8) |
 | `--prompt <TEXT>` |  | What the notes answer, e.g. 'Why did the agent stop before the task was done?' (default: what went wrong, if anything) |
+| `--notes <SCORE>` |  | Group the notes people wrote while reviewing instead of writing notes with a model: the human text scores named &lt;SCORE&gt;, and the comments on human scores named &lt;SCORE&gt;, on the matched items. Makes one model call. |
 | `--max-usd <USD>` |  | The most the model calls may cost (required unless --dry-run); the grouping call's estimate is held back while the notes are written. |
 | `--dry-run` |  | Print the item count and the estimated cost, and call no model. |
 | `--provider <PROVIDER>` |  | The model provider (default: the first of ANTHROPIC_API_KEY, OPENAI_API_KEY, AI_GATEWAY_API_KEY, GEMINI_API_KEY that is set); mock notes how each item ended, offline. One of: `anthropic`, `openai`, `gateway`, `gemini`, `mock`. |
@@ -3464,6 +3548,7 @@ coding.sh judge discover failure --where 'since:7d' --dry-run
 coding.sh judge discover failure --where 'since:7d' --max-usd 1
 coding.sh judge discover stuck --where 'agent:codex' --grain turn --prompt "Why did the agent stop before the task was done?" --sample 100 --max-usd 1
 coding.sh judge discover failure --where 'since:7d' --max-usd 1 --json > categories.json
+coding.sh judge discover failure --where 'since:7d' --notes note --max-usd 1
 ```
 
 ## `coding.sh toolevals`

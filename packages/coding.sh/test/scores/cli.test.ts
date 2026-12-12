@@ -1,6 +1,7 @@
 // coding.sh score add|list|config|configs, and the score_list / score_add MCP tools.
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
+import { cliCommand } from "../../src/cli/next-steps.ts";
 import { openContext } from "../../src/core/context.ts";
 import type { Score } from "../../src/core/types.ts";
 import { readValue } from "../../src/scores/cli.ts";
@@ -9,7 +10,8 @@ import { ToolError } from "../../src/mcp/protocol.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { join } from "node:path";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
-import { cli, ok, seed, session, T0 } from "../query/_seed.ts";
+import { shellWords } from "../cli/_cmd.ts";
+import { cli, event, ok, seed, session, T0 } from "../query/_seed.ts";
 
 let env: TmpEnv;
 
@@ -138,6 +140,29 @@ describe("coding.sh score", () => {
     assert.match(ok(["export", "labels"]).stdout, /"sessionId":"sess-bbbb2222","criterion":"outcome","value":"pass"/);
   });
 
+  test("list: a list cut by --limit says how many scores are stored and prints the rerun that shows them all", () => {
+    const n = (json(["score", "list"]).items as Score[]).length;
+    assert.ok(n >= 5);
+    assert.equal(json(["score", "list"]).total, undefined, "under the default limit nothing is cut");
+    const two = json(["score", "list", "-n", "2"]);
+    assert.deepEqual([two.items.length, two.total], [2, n]);
+    const cut = ok(["score", "list", "-n", "2"]);
+    assert.match(cut.stderr, new RegExp(`\\b2 of ${n} scores\\b`));
+    // A typed -n is replaced, not kept beside the new --limit.
+    assert.ok(cut.stderr.includes(cliCommand(process.env, ["score", "list", "--limit", String(n)])), cut.stderr);
+    assert.match(cut.stderr, new RegExp(`See all ${n}`));
+    // Exactly --limit stored is not cut.
+    const exact = ok(["score", "list", "--limit", String(n)]);
+    assert.match(exact.stderr, new RegExp(`\\b${n} scores\\b`));
+    assert.doesNotMatch(exact.stderr, / of \d+ scores|See all/);
+    assert.equal(json(["score", "list", "--limit", String(n)]).total, undefined);
+    // A filter keeps its own count: one score is one score, with no step.
+    assert.equal(json(["score", "list", "--name", "helpfulness"]).items.length, 1);
+    const one = ok(["score", "list", "--name", "helpfulness"]);
+    assert.match(one.stderr, /\b1 score\b/);
+    assert.doesNotMatch(one.stderr, / of \d+ score|See all/);
+  });
+
   test("add: --id again on another target or name replaces the score it held, and says which", () => {
     ok(["score", "add", "sess-aaaa1111", "helpfulness", "2", "--id", "pick-1"]);
     const moved = ok(["score", "add", "sess-bbbb2222", "tone", "neutral", "--id", "pick-1"]);
@@ -153,6 +178,91 @@ describe("coding.sh score", () => {
     const again = ok(["score", "add", "sess-aaaa1111", "helpfulness", "1", "--id", "pick-1"]);
     assert.match(again.stderr, /Updated helpfulness = 1/);
     assert.doesNotMatch(again.stderr, /replaced/);
+  });
+
+  test("config: dropping categories that labels use says how many and how to find them; --json has stranded only then", () => {
+    const set = (categories: string, ...flags: string[]) => ok(["score", "config", "failure-mode", "--type", "categorical", "--categories", categories, ...flags]);
+    assert.doesNotMatch(set("flaky,timeout,other").stderr, /no longer has/);
+    ok(["score", "add", "sess-aaaa1111", "failure-mode", "flaky"]);
+    ok(["score", "add", "sess-bbbb2222", "failure-mode", "flaky", "--source", "judge"]);
+    ok(["score", "add", "event:evt-1", "failure-mode", "timeout"]);
+    // Unchanged or widened: nothing new, and no stranded field.
+    const same = JSON.parse(set("flaky,timeout,other", "--json").stdout);
+    assert.deepEqual(Object.keys(same), ["config", "created"]);
+    const wider = set("flaky,timeout,other,docs");
+    assert.doesNotMatch(wider.stderr, /no longer has|relabel/i);
+
+    const dropped = set("other,docs");
+    assert.equal(dropped.stdout, "failure-mode\n");
+    assert.match(dropped.stderr, /Saved config failure-mode \(categorical: other, docs\)/);
+    assert.match(dropped.stderr, /3 labels named failure-mode are in categories this config no longer has: flaky \(2: 1 from people, 1 from the judge\), timeout \(1 from people\)\. Relabel them in the config's categories, or add the categories back\./);
+    const where = "score.failure-mode:flaky OR score.failure-mode:timeout";
+    const step = new RegExp(`(coding\\.sh|codingsh) review create failure-mode-relabel --where ['"]${where.replace(/\./g, "\\.")}['"] --config failure-mode`);
+    assert.match(dropped.stderr, step);
+    // The step runs as printed: a queue of the sessions the labels are on, then the next name is free.
+    assert.equal(JSON.parse(ok(["review", "create", "failure-mode-relabel", "--where", where, "--config", "failure-mode", "--json"]).stdout).total, 2);
+    set("flaky,timeout,other,docs");
+    const doc = JSON.parse(set("flaky,docs", "--json").stdout);
+    assert.deepEqual(Object.keys(doc), ["config", "created", "stranded"]);
+    assert.deepEqual(doc.stranded, [{ category: "timeout", count: 1, sources: { human: 1 } }]);
+    set("flaky,timeout,docs");
+    const one = set("flaky,docs");
+    assert.match(one.stderr, /1 label named failure-mode is in a category this config no longer has: timeout \(1 from people\)\. Relabel it in the config's categories, or add the category back\./);
+    assert.match(one.stderr, /review create failure-mode-relabel-2 --where ['"]?score\.failure-mode:timeout['"]? --config failure-mode/);
+  });
+});
+
+describe("score config: dropping categories that turn labels use queues the turns", () => {
+  let turnEnv: TmpEnv;
+  // sh quoting, whatever the platform, so shellWords reads the printed line back.
+  const SH = { SHELL: "/bin/sh", MSYSTEM: undefined, npm_command: undefined };
+  // Two sessions of two turns each: the user.message events e1 and e3 open the turns.
+  const SESSIONS = ["t1", "t2"].map((id, i) => session(id, { agent: "opencode", startedAt: T0 + i * 1000, stats: { events: 4, turns: 2, toolCalls: 0, toolErrors: 0, filesChanged: 0, usage: { inputTokens: 100, outputTokens: 20, costUsd: 0.01 } } }));
+  const EVENTS = ["t1", "t2"].flatMap((id) => [1, 2, 3, 4].map((n) => event(id, n, n % 2 ? { agent: "opencode", payload: { text: `${id} asks ${n}` } } : { agent: "opencode", kind: "assistant.message", payload: { text: "done" } })));
+  /** The printed `coding.sh review create` step, as the words a shell reads. */
+  const step = (stderr: string) => {
+    const lines = stderr.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith("coding.sh review create "));
+    assert.equal(lines.length, 1, stderr);
+    return shellWords(lines[0]!).slice(1);
+  };
+  const set = (categories: string) => ok(["score", "config", "step", "--type", "categorical", "--categories", categories], SH);
+
+  before(async () => {
+    turnEnv = tmpEnv();
+    await seed(turnEnv.dataHome, { sessions: SESSIONS, events: EVENTS });
+  });
+  after(() => turnEnv.restore());
+
+  test("the review step adds --grain turn, runs as printed, and review done replaces each label", () => {
+    set("ask,fix,other");
+    for (const id of ["t1-e1", "t2-e1"]) ok(["score", "add", `event:${id}`, "step", "ask"]);
+    const dropped = set("fix,other");
+    assert.match(dropped.stderr, /2 labels named step are in categories this config no longer has: ask \(2 from people\)/);
+    assert.match(dropped.stderr, /review the turns they are on and relabel them/);
+    const args = step(dropped.stderr);
+    assert.deepEqual(args, ["review", "create", "step-relabel", "--where", "score.step:ask", "--config", "step", "--grain", "turn"]);
+    // The step runs as printed: a queue of the two turns, each on its prompt event.
+    assert.equal(JSON.parse(ok([...args, "--json"]).stdout).total, 2);
+    const seen: string[] = [];
+    for (;;) {
+      const it = JSON.parse(ok(["review", "next", "step-relabel", "--json"]).stdout).next;
+      if (!it) break;
+      assert.equal(it.target, "event");
+      seen.push(it.targetId);
+      ok(["review", "done", "step-relabel", String(it.item), "fix"]);
+    }
+    assert.deepEqual(seen.sort(), ["t1-e1", "t2-e1"]);
+    // Each person's label on a turn is replaced, not added beside: no ask is left.
+    const labels = (json(["score", "list", "--name", "step"]).items as Score[]).map((s) => [s.target, s.targetId, s.value, s.source]).sort();
+    assert.deepEqual(labels, [["event", "t1-e1", "fix", "human"], ["event", "t2-e1", "fix", "human"]]);
+
+    // A label on a session beside one on a turn: the queue of sessions, which holds both.
+    set("ask,fix,other");
+    ok(["score", "add", "event:t1-e3", "step", "ask"]);
+    ok(["score", "add", "session:t2", "step", "ask"]);
+    const mixed = set("fix,other");
+    assert.match(mixed.stderr, /review the sessions they are on and relabel them/);
+    assert.deepEqual(step(mixed.stderr), ["review", "create", "step-relabel-2", "--where", "score.step:ask", "--config", "step"]);
   });
 });
 

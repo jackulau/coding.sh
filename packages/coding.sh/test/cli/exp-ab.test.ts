@@ -15,6 +15,7 @@ import { defaultModel } from "../../src/cli/commands/exp-ab.ts";
 import { cliCommand, nextStepBin } from "../../src/cli/next-steps.ts";
 import { DEFAULT_MODELS } from "../../src/core/pricing.ts";
 import type { Case } from "../../src/datasets/types.ts";
+import { addScore } from "../../src/scores/scores.ts";
 import { nodeBin, pathOf } from "../_bin.ts";
 import { claimSession, putSession } from "../helpers-decision.ts";
 import { CLI } from "../_cli.ts";
@@ -131,6 +132,23 @@ function cli(e: Env, args: string[]): Promise<{ status: number | null; stdout: s
   });
 }
 
+/** A --max-cost of 0.7 times the estimate `exp ab --dry-run` gives for `args`. */
+async function capUnder(e: Env, args: string[]): Promise<string> {
+  const dry = await cli(e, [...args, "--dry-run", "--json"]);
+  assert.equal(dry.status, 0, dry.stderr);
+  const usd = (JSON.parse(dry.stdout) as { estimate: { usd: number } }).estimate.usd;
+  assert.ok(usd > 0, dry.stdout);
+  return String(Number((usd * 0.7).toPrecision(3)));
+}
+
+/** The arguments of a printed step: it names the CLI as this env's shell runs it, and no argument needs quotes. */
+function printedArgs(env: NodeJS.ProcessEnv, step: string): string[] {
+  const bin = `${nextStepBin(env)} `;
+  assert.ok(step.startsWith(bin), step);
+  assert.doesNotMatch(step, /["'`]/, step);
+  return step.slice(bin.length).split(" ");
+}
+
 const withoutIds = (cmp: Record<string, unknown>) => ({ ...cmp, a: { ...(cmp.a as object), id: "" }, b: { ...(cmp.b as object), id: "" }, timing: undefined });
 /** A pattern that matches `s` as written. */
 const lit = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -220,7 +238,28 @@ describe("cli exp ab", () => {
     assert.equal(none.status, 2, none.stderr);
     assert.equal((JSON.parse(none.stderr.trim()) as { reason: string }).reason, "no_cases");
     const noneText = await cli(empty, ["exp", "ab"]);
-    assert.match(noneText.stderr, /(?:coding\.sh|codingsh) exp ab --since 30d --repo all/);
+    assert.match(noneText.stderr, /(?:coding\.sh|codingsh) exp ab --since 90d --repo all/);
+  });
+
+  it("no decision points: the printed rerun is your command, twice as far back and in every repo", async () => {
+    const e = await setup("widen", 0);
+    mkdirSync(join(e.repo, "drafts"));
+    writeFileSync(join(e.repo, "drafts", "CLAUDE.md"), `${MARKER}\n`);
+    const none = await cli(e, ["exp", "ab", "--b", "drafts/CLAUDE.md", "--since", "90d", "--agent", "claude-code", "--json"]);
+    assert.equal(none.status, 2, none.stderr);
+    const err = JSON.parse(none.stderr.trim()) as { reason: string; next: string[] };
+    assert.equal(err.reason, "no_cases");
+    assert.equal(err.next[0], "Look further back, or in every repo:");
+    // --b and --agent stay; --since 90d becomes 180d, not a narrower window.
+    const args = printedArgs(e.env, err.next[1]!);
+    assert.deepEqual(args, ["exp", "ab", "--b", "drafts/CLAUDE.md", "--agent", "claude-code", "--json", "--since", "180d", "--repo", "all"]);
+
+    // It runs as printed, in every repo, and its own step widens again with --repo all given once.
+    const again = await cli(e, args);
+    assert.equal(again.status, 2, again.stderr);
+    const next = JSON.parse(again.stderr.trim()) as { reason: string; next: string[] };
+    assert.equal(next.reason, "no_cases");
+    assert.deepEqual(printedArgs(e.env, next.next[1]!), ["exp", "ab", "--b", "drafts/CLAUDE.md", "--agent", "claude-code", "--json", "--repo", "all", "--since", "360d"]);
   });
 
   it("exp run wants a control arm for a continuation task; --no-control runs it alone and compare says so", async () => {
@@ -286,6 +325,28 @@ describe("cli exp ab", () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /Estimated cost .* is over --max-cost/);
     assert.equal(hits.length, before);
+  });
+
+  it("over --max-cost, prints your command again with the --limit the cap pays for, and it runs as printed", async () => {
+    const e = await setup("cap-rerun");
+    writeFileSync(join(e.repo, "CLAUDE.md"), `${MARKER}\n`);
+    const cap = await capUnder(e, ["exp", "ab"]);
+    const before = hits.length;
+    const over = await cli(e, ["exp", "ab", "--json", "--trials", "1", "--max-cost", cap]);
+    assert.equal(over.status, 1, over.stderr);
+    assert.equal(hits.length, before);
+    const err = JSON.parse(over.stderr) as { reason: string; next: string[] };
+    assert.equal(err.reason, "over_budget");
+    assert.equal(err.next[0], "Run fewer cases (or raise --max-cost):");
+    // 0.7 of the estimate for 3 like cases pays for 2 of them.
+    const args = printedArgs(e.env, err.next[1]!);
+    assert.deepEqual(args, ["exp", "ab", "--json", "--trials", "1", "--max-cost", cap, "--limit", "2"]);
+    assert.equal(err.next[1], cliCommand(e.env, args));
+
+    const rerun = await cli(e, args);
+    assert.equal(rerun.status, 0, rerun.stderr);
+    assert.equal((JSON.parse(rerun.stdout) as { dataset: { cases: number } }).dataset.cases, 2);
+    assert.equal(hits.slice(before).filter((h) => !h.judge).length, 4, "2 cases x 2 arms");
   });
 
   it("stops before any trial when the model API key is missing, prints the line that sets it, and points at improve check", async () => {
@@ -539,6 +600,93 @@ describe("cli exp ab on a committed edit", () => {
     const run = await cli(e, ["exp", "ab", "--json"]);
     assert.equal(run.status, 0, run.stderr);
     assert.equal((JSON.parse(run.stdout) as { fixed: string[] }).fixed.length, 3, "B is the committed edit");
+  });
+});
+
+describe("cli exp ab --label", () => {
+  /** Sessions 40 days old, past the 14-day window, with turn labels and a whole-session label. */
+  async function labelled(name: string): Promise<Env> {
+    const e = await setup(name, 0);
+    writeFileSync(join(e.repo, "CLAUDE.md"), `${MARKER}\n`);
+    const { openContext } = await import("../../src/core/context.ts");
+    const ctx = await openContext({ env: e.env, cwd: e.repo });
+    try {
+      const old = Date.now() - 40 * 86400_000;
+      for (let i = 0; i < 3; i++) await putSession(ctx.index, claimSession(`old-${name}-${i}`, { cwd: e.repo, startedAt: old + i * 3600_000 }, `src/mod${i}.js`));
+      const label = (target: "event" | "session", targetId: string, label: string, value: string) =>
+        addScore(ctx.index, { target, targetId, name: label, dataType: "categorical", value }, { by: "ana", source: "human", now: Date.now() });
+      // claimSession's prompt is event 1; the turn's first action, the cut, is event 2.
+      await label("event", `old-${name}-0-1`, "outcome", "stuck");
+      await label("event", `old-${name}-1-1`, "outcome", "stuck");
+      await label("event", `old-${name}-2-1`, "outcome", "fine");
+      await label("session", `old-${name}-2`, "verdict", "bad");
+    } finally {
+      await ctx.close();
+    }
+    return e;
+  }
+
+  it("cuts before the turns labelled the category, older than the 14-day window, and only those", async () => {
+    const e = await labelled("label");
+    const out = await cli(e, ["exp", "ab", "--label", "outcome:stuck", "--dry-run"]);
+    assert.equal(out.status, 0, out.stderr);
+    assert.match(out.stdout, /^2 decision points from 2 sessions labelled outcome:stuck$/m);
+    assert.match(out.stdout, /^ {2}label-outcome-stuck: 2 cases from 2 sessions$/m);
+
+    const json = await cli(e, ["exp", "ab", "--label", "outcome@human:stuck", "--dry-run", "--json"]);
+    assert.equal(json.status, 0, json.stderr);
+    const data = JSON.parse(json.stdout) as { dataset: { cases: number }; label: unknown };
+    assert.equal(data.dataset.cases, 2);
+    assert.deepEqual(data.label, { clause: "outcome@human:stuck", turns: 2, sessions: 2 });
+
+    // --since still narrows when given.
+    const recent = await cli(e, ["exp", "ab", "--label", "outcome:stuck", "--since", "14d", "--dry-run", "--json"]);
+    assert.equal(recent.status, 2, recent.stderr);
+    assert.equal((JSON.parse(recent.stderr.trim()) as { reason: string }).reason, "no_cases");
+  });
+
+  it("exits 2 on a label that is only on whole sessions, and prints the step that labels their turns", async () => {
+    const e = await labelled("label-session");
+    const out = await cli(e, ["exp", "ab", "--label", "verdict:bad", "--dry-run"]);
+    assert.equal(out.status, 2, out.stderr);
+    assert.match(out.stderr, /verdict:bad is on 1 whole session and on no turn/);
+    // The verdict labels say only "bad": the judge needs a second category.
+    const step = cliCommand(e.env, ["judge", "label", "verdict", "--grain", "turn", "--where", "id:old-label-session-2", "--categories", "bad,other", "--dry-run"]);
+    assert.match(out.stderr, new RegExp(`^ {4}${lit(step)}$`, "m"));
+
+    const none = await cli(e, ["exp", "ab", "--label", "outcome:lost", "--dry-run", "--json"]);
+    assert.equal(none.status, 2, none.stderr);
+    assert.equal((JSON.parse(none.stderr.trim()) as { reason: string }).reason, "no_cases");
+    const noneText = await cli(e, ["exp", "ab", "--label", "outcome:lost", "--dry-run"]);
+    assert.match(noneText.stderr, /No turn is labelled outcome:lost \(the outcome labels say fine, stuck\)/);
+  });
+
+  it("over --max-cost, the printed rerun keeps --label, so it tests the same turns", async () => {
+    const e = await labelled("label-cap");
+    const cap = await capUnder(e, ["exp", "ab", "--label", "outcome:stuck"]);
+    const over = await cli(e, ["exp", "ab", "--label", "outcome:stuck", "-n", "40", "--max-cost", cap, "--json"]);
+    assert.equal(over.status, 1, over.stderr);
+    const err = JSON.parse(over.stderr) as { reason: string; next: string[] };
+    assert.equal(err.reason, "over_budget");
+    // 0.7 of the estimate for the 2 labelled turns pays for 1; the -n 40 given is dropped.
+    const args = printedArgs(e.env, err.next[1]!);
+    assert.deepEqual(args, ["exp", "ab", "--label", "outcome:stuck", "--max-cost", cap, "--json", "--limit", "1"]);
+
+    const rerun = await cli(e, args);
+    assert.equal(rerun.status, 0, rerun.stderr);
+    const data = JSON.parse(rerun.stdout) as { dataset: { cases: number }; label: { clause: string } };
+    assert.equal(data.dataset.cases, 1);
+    assert.equal(data.label.clause, "outcome:stuck");
+  });
+
+  it("refuses --label with --anchor, and a label with no category", async () => {
+    const e = await setup("label-usage", 0);
+    const both = await cli(e, ["exp", "ab", "--label", "outcome:stuck", "--anchor", "anchor.mjs", "--dry-run"]);
+    assert.equal(both.status, 2, both.stderr);
+    assert.match(both.stderr, /--label and --anchor don't go together/);
+    const bare = await cli(e, ["exp", "ab", "--label", "outcome", "--dry-run"]);
+    assert.equal(bare.status, 2, bare.stderr);
+    assert.match(bare.stderr, /--label outcome: name the category: outcome:<category>/);
   });
 });
 

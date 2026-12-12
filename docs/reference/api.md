@@ -2005,6 +2005,10 @@ username (falling back to `"local"`). A value outside its config's `min`/`max` o
 - The viewer's Comment button stores a `text` score named `comment` on the session or the step's
   event, with an id starting `comment-`. `coding.sh show` prints these under their step, and
   `show --json` lists them as `comments`.
+- `show --json` lists the session's other scores as `scores` and those on the `--turn` prompt as
+  `turnScores`, each with `name`, `value`, `source`, `by`, `ts` and any `comment`. Both are absent
+  when empty.
+- `coding.sh judge label` and `coding.sh judge extract` store their scores with source `judge`, `by` `judge`, the model's redacted reason as `comment`, and `label:<name>@<hash>` or `extract:<name>@<hash>` as `judgeVersion`. See [Evals](../guides/evals.md#extracting-a-field-with-a-model).
 - Monitors (`coding.sh monitor`) store their scores with source `monitor`, `by` `monitor`, the monitor's name as `name`, the rationale as `comment`, and a hash of the rubric or command as `judgeVersion`. See [Concepts](../concepts.md#monitor).
 - Invariants (`coding.sh invariants`) store boolean scores (`id` `inv_...`) with source `monitor`, `by` `invariant`, target `session` or `run`, and a redacted `comment` while failing. See [Concepts](../concepts.md#invariant).
 - The MCP tool `score_add_batch` takes `{"scores": [...]}`: 1 to 100 bodies in the `score_add` shape, each checked as here.
@@ -2062,6 +2066,9 @@ A config fixes one score name's type and allowed values. `GET` lists them sorted
 
 - One config per name: another id with the same name is a 409.
 - Posting a config again replaces it (201 when new, 200 otherwise).
+- When a new `categorical` config drops categories that stored scores of its name still use, the
+  reply adds `stranded`: `[{"category":"flaky","count":12,"sources":{"human":10,"judge":2}}]`, most
+  first. It is absent otherwise, and the stored config has no such field.
 - Configs are shared by every project, so a project-scoped key can read them but gets 403 on a POST.
 
 ```sh
@@ -2104,7 +2111,7 @@ curl -sS -X POST "$CSH/api/views" \
 
 ### `GET /api/review`, `GET /api/review/{queue}`, `GET /api/review/{queue}/next`, `POST /api/review/{queue}/{item}`
 
-Review queues: the sessions a query matched, scored by hand one at a time with one score config.
+Review queues: the sessions a query matched, or their turns, scored by hand one at a time with one score config.
 `coding.sh review create` makes a queue; these routes read it and work through it
 ([evals guide](../guides/evals.md#review-queues)). The viewer's Review page (`#/review`) is built on
 them.
@@ -2117,13 +2124,20 @@ them.
   `{queue, item, target, targetId, sessionId, assignee, title, agent, flags, config, configs?, values, command, pending}`.
 - In an item, `values` describes what the config takes and `command` is the `coding.sh review done`
   line that scores it.
+- In a queue of turns (`review create --grain turn`), `target` is `event` and `targetId` is the
+  turn's prompt event.
+- A turn's item adds `prompt`, the prompt's text cut to 500 characters, and `eventOffset`, the
+  prompt's place among the session's events from 0. On `coding.sh ui` it also adds `turn`, the
+  turn's number.
 - `POST /api/review/{queue}/{item}` takes `{"value": …, "comment": "…"}` (single-config) or
   `{"scores": {"<config>": …}, "comment": "…"}` (multi-config or single). All values are checked
   through `POST /api/scores` before writing, then the item is marked done (`scoreId`, plus `scoreIds`
   for multi-config queues).
 - A value that does not fit its config is a 400. `{"skip": true}` skips the item instead.
 - Both answer `{item, score, scores?, next}`, where `next` is the next pending item or `null`
-  (`scores` is set for multi-config completions; a skip has no `score`). `{item}` is the item's number or its session id.
+  (`scores` is set for multi-config completions; a skip has no `score`).
+- `{item}` is the item's number or its session id. In a queue of turns it is the item's number or
+  its prompt event id.
 - On `coding.sh serve` with auth, the caller is the basic-auth user or read key (`name` or
   `reader:<hash>`): it is the score's `by`, `next` returns only items assigned to it or no one, and
   others answer 403.
@@ -2248,6 +2262,7 @@ These fields are present only when they apply:
 | `seqNote` | Only one side ran `--seq`, or their K or feedback differ |
 | `a.weights`, `b.weights` | The side ran with `exp run --weights`: `sha256`, and `sessions` when a session recorded that file as a checkpoint |
 | `weightsWarning` | Both sides ran the same weights, or only one side records which it ran |
+| `labelsChanged` | The number of cases in `labels` whose label differs between A and B. `labels` splits those by B's label |
 
 A missing or malformed id gets 400 `{"error":"a and b must be experiment ids","status":400}`; an
 unknown one gets 404 `{"error":"experiment not found","status":404}`.

@@ -127,7 +127,7 @@ export async function readMeasure(index: IndexStore, def: AlertDef, now = Date.n
   const m = parseMeasure(def.measure);
   if (!m) throw new Error(`unknown measure ${JSON.stringify(def.measure)}`);
   const since = now - ALERT_WINDOWS[def.window];
-  const where = def.where ? parseWhere(def.where) : undefined;
+  const where = def.where ? parseWhere(def.where, { refs: false }) : undefined;
   const query: Parameters<typeof loadMetricRows>[1] = { since, until: now };
   if (!scopesSubagents(where?.root) && !scopesRun(where?.root)) query.filter = { parentSessionId: null };
   if (where) query.where = where;

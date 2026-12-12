@@ -83,7 +83,7 @@ export function betaCdf(x: number, a: number, b: number): number {
 }
 
 /** Gamma(shape, 1) draw (Marsaglia–Tsang; shape < 1 via the U^(1/a) boost). */
-function gamma(shape: number, rand: () => number): number {
+export function gamma(shape: number, rand: () => number): number {
   if (shape < 1) return gamma(shape + 1, rand) * rand() ** (1 / shape);
   const d = shape - 1 / 3;
   const c = 1 / Math.sqrt(9 * d);

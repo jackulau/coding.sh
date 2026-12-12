@@ -8,7 +8,7 @@ import { after, describe, it } from "node:test";
 import { buildSession } from "../../src/core/sessions.ts";
 import type { AgentEvent } from "../../src/core/types.ts";
 import type { ChatProvider, ChatRequest } from "../../src/judge/providers.ts";
-import { diagnoseRun, signalsFile, verifyDiagnosis, type DiagnoseRunOptions } from "../../src/refine/diagnose.ts";
+import { diagnoseRun, readCursor, signalsFile, verifyDiagnosis, type DiagnoseRunOptions } from "../../src/refine/diagnose.ts";
 import { DIAGNOSE_SYSTEM, FULL_SESSION_EVENTS, renderSession } from "../../src/refine/diagnose-prompt.ts";
 import { checkSessions, signalFindings, type Signal } from "../../src/refine/signals.ts";
 import { MemoryIndexStore } from "../../src/store/memory.ts";
@@ -325,6 +325,53 @@ describe("refine diagnose", () => {
     assert.ok(done2.every((s) => !done1.has(s)), "no session is diagnosed twice");
     assert.equal(r2.pending.length, 0);
     assert.equal(r2.doc.signals[0]!.occurrences.length, 4);
+  });
+
+  it("sessions left over the budget go ahead of newer ones, so the cut to maxSessions keeps them", async () => {
+    const index = await store(["a", "b", "c", "d"].map((id, i) => ({ id, day: i, steps: editMiss(id) })));
+    const dir = freshDir();
+    const per = (await run(index, dir, undefined)).plan.sessions[0]!.tokens;
+    const opts = { maxSessions: 4, tokenBudget: per * 2 + 10 };
+    const r1 = await run(index, dir, scripted(), opts);
+    assert.deepEqual([...r1.pending].sort(), ["a", "b"]);
+    for (const [id, day] of [["e", 4], ["f", 5]] as const) {
+      const evs = sessionEvents(id, { cwd: "/work/demo", startedAt: T0 + day * DAY }, editMiss(id));
+      await index.putEvents(evs);
+      await index.upsertSession(buildSession(evs));
+    }
+    const p2 = scripted();
+    const r2 = await run(index, dir, p2, opts);
+    assert.deepEqual(p2.calls.filter(isStage1).map((c) => sessionOf(c.user)).sort(), ["a", "b"]);
+    assert.deepEqual([...r2.pending].sort(), ["e", "f"]);
+    assert.deepEqual(readCursor(dir).sort(), ["e", "f"]);
+  });
+
+  it("counts the matching sessions when maxSessions leaves some out, and only then", async () => {
+    const index = await store(["a", "b", "c"].map((id, i) => ({ id, day: i, steps: editMiss(id) })));
+    const plan = await run(index, freshDir(), undefined, { maxSessions: 2 });
+    assert.deepEqual(plan.plan.sessions.map((s) => s.id), ["c", "b"], "the newest two");
+    assert.equal(plan.matched, 3);
+    const ran = await run(index, freshDir(), scripted(), { maxSessions: 2 });
+    assert.equal(ran.results.length, 2);
+    assert.equal(ran.matched, 3);
+    const all = await run(index, freshDir(), undefined, { maxSessions: 5 });
+    assert.equal(all.plan.sessions.length, 3);
+    assert.equal("matched" in all, false);
+    // Named sessions are never cut, so nothing is left out.
+    const named = await run(index, freshDir(), undefined, { maxSessions: 1, filter: { since: 0, sessionIds: ["a", "b"] } });
+    assert.deepEqual(named.plan.sessions.map((s) => s.id), ["a", "b"]);
+    assert.equal("matched" in named, false);
+  });
+
+  it("a run that does not look at the leftovers keeps them in the cursor", async () => {
+    const index = await store(["a", "b", "c", "d"].map((id, i) => ({ id, day: i, steps: editMiss(id) })));
+    const dir = freshDir();
+    const per = (await run(index, dir, undefined)).plan.sessions[0]!.tokens;
+    await run(index, dir, scripted(), { maxSessions: 4, tokenBudget: per * 2 + 10 });
+    assert.deepEqual(readCursor(dir).sort(), ["a", "b"]);
+    const named = await run(index, dir, scripted(), { filter: { since: 0, sessionIds: ["d"] } });
+    assert.deepEqual(named.pending, []);
+    assert.deepEqual(readCursor(dir).sort(), ["a", "b"]);
   });
 });
 

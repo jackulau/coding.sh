@@ -308,17 +308,41 @@ interface Endpoint {
 
 const RETRY_DELAYS_MS = [250, 1000, 4000];
 
+const ENCODE_HINT = "percent-encode a / ? # @ % or : in the user name or password (%2F for /), or set CLICKHOUSE_USER and CLICKHOUSE_PASSWORD";
+
+/**
+ * A URL that did not parse, as typed but with everything between the scheme and
+ * the last @ (the user name and password) and any password= value shown as ***.
+ * A password with / ? or # is what makes such a URL fail to parse.
+ */
+function shownUrl(raw: string): string {
+  let s = raw;
+  const at = s.lastIndexOf("@");
+  if (at >= 0) {
+    const start = /^[a-z][a-z0-9+.-]*:\/\//i.exec(s)?.[0].length ?? 0;
+    s = `${s.slice(0, start)}***${s.slice(at)}`;
+  }
+  return s.replace(/([?&]password=)[^&#]*/gi, (_match, key: string) => `${key}***`);
+}
+
 function endpoint(t: ClickHouseTarget): Endpoint {
   let url: URL;
   try {
     url = new URL(t.url);
   } catch {
-    throw new ClickHouseError(`not a URL: ${t.url}`, 0);
+    throw new ClickHouseError(`not a URL: ${shownUrl(t.url)}${t.url.includes("@") ? `; ${ENCODE_HINT}` : ""}`, 0);
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new ClickHouseError(`ClickHouse's HTTP interface needs an http:// or https:// URL, not ${url.protocol}`, 0);
   const env = t.env ?? process.env;
-  const user = decodeURIComponent(url.username) || env.CLICKHOUSE_USER || "";
-  const password = decodeURIComponent(url.password) || env.CLICKHOUSE_PASSWORD || "";
+  let user: string;
+  let password: string;
+  try {
+    user = decodeURIComponent(url.username) || env.CLICKHOUSE_USER || "";
+    password = decodeURIComponent(url.password) || env.CLICKHOUSE_PASSWORD || "";
+  } catch {
+    // A % that is not percent-encoding (a password like 50%off). The message names no part of the URL.
+    throw new ClickHouseError(`the user name or password in the URL is not valid percent-encoding: ${ENCODE_HINT}`, 0);
+  }
   let table = t.table || "otel_traces";
   let database = url.searchParams.get("database") || "";
   const dot = table.indexOf(".");

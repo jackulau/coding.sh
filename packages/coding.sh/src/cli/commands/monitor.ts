@@ -14,6 +14,7 @@ import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseSince, UsageError } from "../args.ts";
 import { num, str, withContext } from "../common.ts";
+import { cliCommand } from "../next-steps.ts";
 import { ago, CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { SIGNING_NOTES } from "../../alerts/notify.ts";
@@ -57,7 +58,7 @@ async function add(c: CommandContext): Promise<number> {
   const where = str(c.flags.where);
   if (where !== undefined) {
     try {
-      parseWhere(where);
+      parseWhere(where, { refs: false });
     } catch (e) {
       throw new UsageError(`--where: ${(e as Error).message}`, { reason: "bad_query" });
     }
@@ -93,7 +94,9 @@ async function add(c: CommandContext): Promise<number> {
     return { doc, result: prev >= 0 };
   });
   if (replaced === undefined) {
-    throw new CliError(`monitor ${name} exists`, { reason: "conflict", askUser: true, next: ["Replace it (its cursor starts again; its scores stay):", `coding.sh monitor add ${name} ... --force`] });
+    // Every flag passed the checks above, so the command as given plus --force replaces it.
+    const replace = cliCommand(c.env, [...(c.argv ?? monitorAddArgs(c, name)), "--force"]);
+    throw new CliError(`monitor ${name} exists`, { reason: "conflict", askUser: true, next: ["Replace it (its cursor starts again; its scores stay):", replace] });
   }
   const noProvider = def.kind === "judge" && !judgeProviderKind(def, c.env);
   if (c.out.json) {
@@ -115,6 +118,19 @@ async function add(c: CommandContext): Promise<number> {
   c.out.note("It scores sessions that end from now on, after each coding.sh ingest, in the viewer and in serve (sessions from the past day on its first run).");
   c.out.next("Score the past week now", `coding.sh monitor run ${name} --since 7d`);
   return 0;
+}
+
+/** The flags of monitor add that take a value, as its help lists them. Its one boolean, --force, is unset when a name is in use. */
+const ADD_VALUE_FLAGS = ["judge", "run", "http", "where", "sample", "max-usd-day", "provider", "model"];
+
+/** monitor add as given, for a printed step when it runs in-process with no command line: the name, then each value flag set. */
+function monitorAddArgs(c: CommandContext, name: string): string[] {
+  const args = ["monitor", "add", name];
+  for (const f of ADD_VALUE_FLAGS) {
+    const v = c.flags[f];
+    if (v !== undefined) args.push(`--${f}`, String(v));
+  }
+  return args;
 }
 
 /** --http: an http or https URL, with no user name or password in it (the secret signs the request instead). */

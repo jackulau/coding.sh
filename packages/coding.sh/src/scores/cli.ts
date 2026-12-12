@@ -1,18 +1,22 @@
-// coding.sh score add|list|config|configs: typed scores from the command line.
+// coding.sh score add|list|config|configs|recode: typed scores from the command line.
 //
 //   coding.sh score add latest helpfulness 4 --comment "fixed it first try"
 //   coding.sh score add event:evt_123 correct false --source code
 //   coding.sh score list --name helpfulness --json
 //   coding.sh score config helpfulness --type numeric --min 0 --max 5
+//   coding.sh score recode task-type --map question=feature --dry-run
 import { parseSince, positiveInt, UsageError } from "../cli/args.ts";
 import { autoIngest, list, num, readIngest, resolveSession, str, withContext } from "../cli/common.ts";
+import { cliCommand, rerunWith } from "../cli/next-steps.ts";
 import { ago, CliError, plural } from "../cli/output.ts";
 import type { CommandContext } from "../cli/types.ts";
 import type { Context } from "../core/context.ts";
 import { shortener } from "../core/session-ref.ts";
 import { FileEvalStore } from "../datasets/store.ts";
-import type { Score, ScoreConfig, ScoreDataType, ScoreFilter, ScoreTarget } from "../core/types.ts";
-import { addScore, addScoreConfig, listScoreConfigs, listScores, SCORE_DATA_TYPES, SCORE_TARGETS, ScoreError, whoami } from "./scores.ts";
+import { scoreClauseText } from "../query/where.ts";
+import type { Score, ScoreConfig, ScoreDataType, ScoreFilter, ScoreSource, ScoreTarget } from "../core/types.ts";
+import { ABSTAINED } from "../judge/label.ts";
+import { addScore, addScoreConfig, listScoreConfigs, listScores, MAX_CATEGORIES, recodeScores, SCORE_DATA_TYPES, SCORE_TARGETS, ScoreError, whoami, type RecodePair, type StrandedCategory } from "./scores.ts";
 
 /** ScoreError → the CLI's errors: bad input exits 2, the rest 1. */
 export function cliError(e: unknown): unknown {
@@ -128,7 +132,9 @@ async function add(c: CommandContext, ctx: Context): Promise<number> {
 }
 
 async function listCmd(c: CommandContext, ctx: Context): Promise<number> {
-  const f: ScoreFilter = { limit: positiveInt(c.flags.limit, "limit") ?? 50 };
+  const limit = positiveInt(c.flags.limit, "limit") ?? 50;
+  // One more than --limit says whether the list is cut; only then are the rest counted.
+  const f: ScoreFilter = { limit: limit + 1 };
   const rawTarget = str(c.flags.target);
   if (rawTarget !== undefined) Object.assign(f, await resolveTarget(ctx, rawTarget));
   const name = str(c.flags.name);
@@ -139,9 +145,15 @@ async function listCmd(c: CommandContext, ctx: Context): Promise<number> {
   if (session !== undefined) f.sessionId = (await resolveSession(ctx, session)).id;
   const since = str(c.flags.since);
   if (since !== undefined) f.since = parseSince(since);
-  const items = await listScores(ctx.index, f).catch((e) => Promise.reject(cliError(e)));
+  const found = await listScores(ctx.index, f).catch((e) => Promise.reject(cliError(e)));
+  const cut = found.length > limit;
+  const items = found.slice(0, limit);
+  // An undefined limit lists every score that matches the filters.
+  const total = cut ? (await listScores(ctx.index, { ...f, limit: undefined })).length : items.length;
   if (c.out.json) {
-    c.out.data({ items });
+    const doc: Record<string, unknown> = { items };
+    if (cut) doc.total = total;
+    c.out.data(doc);
     return 0;
   }
   if (!items.length) {
@@ -155,7 +167,8 @@ async function listCmd(c: CommandContext, ctx: Context): Promise<number> {
     ["WHEN", "TARGET", "NAME", "VALUE", "SOURCE", "BY"],
     items.map((s) => [ago(s.ts), `${s.target}:${s.targetId}`, s.name, shown(s), s.source, s.by]),
   );
-  c.out.note(plural(items.length, "score"));
+  c.out.note(cut ? `${items.length} of ${plural(total, "score")}` : plural(items.length, "score"));
+  if (cut) c.out.next(`See all ${total}`, rerunWith(c, ["score", "list"], "limit", String(total), { short: "n" }));
   return 0;
 }
 
@@ -177,12 +190,123 @@ async function config(c: CommandContext, ctx: Context): Promise<number> {
   if (description !== undefined) body.description = description;
   const r = await addScoreConfig(ctx.index, body, Date.now()).catch((e) => Promise.reject(cliError(e)));
   if (c.out.json) {
-    c.out.data({ config: r.config, created: r.created });
+    c.out.data(r.stranded ? { config: r.config, created: r.created, stranded: r.stranded } : { config: r.config, created: r.created });
     return 0;
   }
   c.out.print(r.config.id);
   c.out.ok(`${r.created ? "Created" : "Saved"} config ${r.config.name} (${describe(r.config)})`);
+  if (r.stranded) await strandedNote(c, ctx, r.config, r.stranded, r.added ?? []);
   return 0;
+}
+
+/** The score config command that makes `config` categorical with `categories`, keeping its id and description. */
+export function categoriesCommand(env: NodeJS.ProcessEnv, config: ScoreConfig, categories: readonly string[]): string {
+  const args = ["score", "config", config.name, "--type", "categorical", "--categories", categories.join(",")];
+  if (config.description !== undefined) args.push("--description", config.description);
+  if (config.id !== config.name) args.push("--id", config.id);
+  return cliCommand(env, args);
+}
+
+/** A judge label run under a categorical score config, from labelCategories. */
+export interface LabelCategories {
+  /** Its --categories: the ones asked for, without abstained. */
+  categories: string[];
+  /** The score config command to run first when the config lacks one of them or abstained. It keeps every category the config has. */
+  first?: string;
+  /** How many categories the config would need, when that is more than MAX_CATEGORIES. No score config command can add them, so the label run can't run; `first` is absent. */
+  over?: number;
+}
+
+/**
+ * The categories a judge label run can take under the categorical score config `config`: `categories`
+ * (by default the config's own) without abstained, which judge label stores for an answer off the
+ * list and so refuses as a category. The config must allow each of them and abstained, at most
+ * MAX_CATEGORIES in all; `first` adds what it lacks, and `over` says it can't. Fewer than two
+ * categories is the caller's to check: judge label needs two.
+ */
+export function labelCategories(env: NodeJS.ProcessEnv, config: ScoreConfig, categories: readonly string[] = config.categories ?? []): LabelCategories {
+  const have = config.categories ?? [];
+  const out: LabelCategories = { categories: [...new Set(categories)].filter((x) => x !== ABSTAINED) };
+  const add = [...out.categories, ABSTAINED].filter((x) => !have.includes(x));
+  if (have.length + add.length > MAX_CATEGORIES) out.over = have.length + add.length;
+  else if (add.length) out.first = categoriesCommand(env, config, [...have, ...add]);
+  return out;
+}
+
+/**
+ * Labels left in categories the new config dropped: how many in each, and the next step. When the
+ * config adds at most one category besides abstained, the change reads as a merge or a rename, so it
+ * names the score recode that moves the people's labels (to the one new category, else to a
+ * <CATEGORY> to pick from the config's, abstained left out). A review queue of the sessions they are
+ * on follows, or of the turns when every one is on a turn's prompt event (onTurnPrompts), except for
+ * a plain rename: one dropped category with labels and one new category.
+ */
+async function strandedNote(c: CommandContext, ctx: Context, config: ScoreConfig, stranded: readonly StrandedCategory[], added: readonly string[]): Promise<void> {
+  const name = config.name;
+  const total = stranded.reduce((n, x) => n + x.count, 0);
+  const from = (x: StrandedCategory) => {
+    const sources = (Object.entries(x.sources) as [ScoreSource, number][]).map(([source, n]) => `${n} from ${SOURCE_WORDS[source]}`);
+    return sources.length === 1 ? sources[0] : `${x.count}: ${sources.join(", ")}`;
+  };
+  const one = total === 1;
+  c.out.warn(
+    `${plural(total, "label")} named ${name} ${one ? "is in a category" : "are in categories"} this config no longer has: ${stranded.map((x) => `${x.category} (${from(x)})`).join(", ")}. ` +
+      `Relabel ${one ? "it" : "them"} in the config's categories, or add ${stranded.length === 1 ? "the category" : "the categories"} back.`,
+  );
+  const people = stranded.reduce((n, x) => n + (x.sources.human ?? 0), 0);
+  // No person's label belongs in abstained, the value judge label stores for an answer off the list: it is no target.
+  const targets = labelCategories(ctx.env, config).categories;
+  const fresh = added.filter((x) => x !== ABSTAINED);
+  const rename = stranded.length === 1 && fresh.length === 1;
+  const recode = people > 0 && fresh.length <= 1 && targets.length > 0;
+  if (recode) {
+    const to = fresh[0] ?? "<CATEGORY>";
+    const them = `the ${plural(people, "label")} from people`;
+    const step = rename
+      ? `Renamed ${stranded[0]!.category} to ${to}? Move ${them} there in place`
+      : fresh.length
+        ? `Merged them into ${to}? Move ${them} there in place`
+        : `Merged into another category? Move ${them} there in place, with one of ${targets.join(", ")} for ${to}`;
+    c.out.next(step, cliCommand(ctx.env, ["score", "recode", name, "--map", stranded.map((x) => `${x.category}=${to}`).join(",")]));
+  }
+  if (rename && people) return;
+  const where = stranded.map((x) => scoreClauseText(name, x.category)).join(" OR ");
+  const args = ["review", "create", await relabelQueue(ctx, name), "--where", where, "--config", name];
+  const turns = await onTurnPrompts(ctx, name, stranded);
+  if (turns) args.push("--grain", "turn");
+  c.out.next(`${recode ? "Or review" : "Review"} the ${turns ? "turns" : "sessions"} they are on and relabel them`, cliCommand(ctx.env, args));
+}
+
+/**
+ * Whether every label in the stranded categories is on the prompt event that opens a turn
+ * (turnPrompts), so a queue of turns holds each of them. A label on a session or on another event,
+ * a store without a turns view, or an error is false: the queue of sessions.
+ */
+async function onTurnPrompts(ctx: Context, name: string, stranded: readonly StrandedCategory[]): Promise<boolean> {
+  const labels = (await listScores(ctx.index, { name }).catch(() => [])).filter((s) => stranded.some((x) => x.category === s.value));
+  if (!labels.length || labels.some((s) => s.target !== "event" || s.sessionId === undefined)) return false;
+  const prompts = await (async () => {
+    const sessions = await Promise.all([...new Set(labels.map((s) => s.sessionId!))].map((id) => ctx.index.getSession(id)));
+    const { turnPrompts } = await import("../cli/commands/judge-label.ts");
+    return turnPrompts(ctx, sessions.filter((s) => s !== undefined), "score config");
+  })().catch(() => undefined);
+  if (!prompts) return false;
+  const ids = new Set([...prompts.values()].flat().map((t) => t.promptId));
+  return labels.every((s) => ids.has(s.targetId));
+}
+
+const SOURCE_WORDS: Record<ScoreSource, string> = { human: "people", judge: "the judge", code: "code", api: "the API", monitor: "monitors" };
+
+/** The sources in words: people, people or the judge, people, the judge or code. */
+const whose = (sources: readonly ScoreSource[]) => sources.map((s) => SOURCE_WORDS[s]).join(", ").replace(/, (?=[^,]*$)/, " or ");
+
+/** A review queue name no queue has yet, in the names `review create` takes: <name>-relabel, then <name>-relabel-2 and on. */
+async function relabelQueue(ctx: Context, name: string): Promise<string> {
+  const base = `${name.replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 54) || "label"}-relabel`;
+  const taken = new Set((await ctx.index.listReviewQueues?.())?.map((q) => q.name) ?? []);
+  let queue = base;
+  for (let i = 2; taken.has(queue); i++) queue = `${base}-${i}`;
+  return queue.length <= 64 ? queue : base;
 }
 
 function describe(x: ScoreConfig): string {
@@ -206,6 +330,117 @@ async function configs(c: CommandContext, ctx: Context): Promise<number> {
   return 0;
 }
 
+/** `--map` pairs: OLD=NEW, split at the first =, both sides trimmed as score config trims its categories. */
+function mapPairs(v: CommandContext["flags"][string]): RecodePair[] {
+  return list(v).map((x) => {
+    const eq = x.indexOf("=");
+    const from = x.slice(0, Math.max(eq, 0)).trim();
+    const to = x.slice(eq + 1).trim();
+    if (eq < 0 || !from || !to) throw new UsageError(`--map takes OLD=NEW, the category the labels are in and the one to move them to, got ${JSON.stringify(x)}`, { reason: "bad_arg", suggestion: "--map question=feature" });
+    return { from, to };
+  });
+}
+
+async function recode(c: CommandContext, ctx: Context): Promise<number> {
+  const [name] = c.positionals;
+  if (!name) throw new UsageError("score recode needs <name>, e.g. coding.sh score recode task-type --map question=feature", { reason: "missing_arg" });
+  const map = mapPairs(c.flags.map);
+  if (!map.length) throw new UsageError("score recode needs --map OLD=NEW, e.g. --map question=feature", { reason: "missing_flag" });
+  const sources = [...new Set(list(c.flags.source))] as ScoreSource[];
+  if (!sources.length) sources.push("human");
+  const dryRun = c.flags["dry-run"] === true;
+  const r = await recodeScores(ctx.index, { name, map, sources, dryRun }).catch((e) => Promise.reject(cliError(e)));
+  const total = r.moved.reduce((n, x) => n + x.count, 0);
+  if (c.out.json) {
+    const doc: Record<string, unknown> = { outcome: dryRun ? "planned" : "recoded", name, sources, moved: r.moved };
+    if (r.left.length) doc.left = r.left;
+    c.out.data(doc);
+    return 0;
+  }
+  for (const x of r.moved) {
+    if (x.count) c.out.ok(`${dryRun ? "Would move" : "Moved"} ${plural(x.count, "label")} named ${name} from ${x.from} to ${x.to}`);
+    else if (!r.left.some((l) => l.category === x.from)) c.out.note(`No label named ${name} is in ${x.from}: nothing to move`);
+    else c.out.note(`No label from ${whose(sources)} named ${name} is in ${x.from}`);
+  }
+  if (r.left.length) leftNote(c, name, sources, r.left);
+  if (dryRun && total) {
+    c.out.note("Dry run: nothing changed.");
+    const args = ["score", "recode", name, "--map", r.moved.filter((x) => x.count).map((x) => `${x.from}=${x.to}`).join(",")];
+    if (c.flags.source !== undefined) args.push("--source", sources.join(","));
+    c.out.next("Move them", cliCommand(ctx.env, args));
+  }
+  await judgeAgain(c, ctx, name, r.left, map);
+  return 0;
+}
+
+/** Labels in a recoded category from sources the recode left alone: how many, and from whom. */
+function leftNote(c: CommandContext, name: string, sources: readonly ScoreSource[], left: readonly StrandedCategory[]): void {
+  const total = left.reduce((n, x) => n + x.count, 0);
+  const from = (x: StrandedCategory) => (Object.entries(x.sources) as [ScoreSource, number][]).map(([source, n]) => `${n} from ${SOURCE_WORDS[source]}`).join(", ");
+  c.out.warn(
+    `Left ${plural(total, "label")} named ${name} where ${total === 1 ? "it is" : "they are"}: ${left.map((x) => `${x.category} (${from(x)})`).join(", ")}. ` +
+      `Only labels from ${whose(sources)} move unless --source names others.`,
+  );
+}
+
+/**
+ * A judge label the recode left came from a judge version that chose among the old categories, so it
+ * is not moved by default. The step labels those sessions (or turns) again with the config's
+ * categories, abstained left out, as a dry run that prints the count and the cost. A config without
+ * abstained gets the score config step that adds it first, as judge label needs it; when that would
+ * pass MAX_CATEGORIES, or fewer than two categories are left, a note says why there is no step.
+ * With no config, the categories are the label values left after the recode (recodedCategories).
+ */
+async function judgeAgain(c: CommandContext, ctx: Context, name: string, left: readonly StrandedCategory[], map: readonly RecodePair[]): Promise<void> {
+  const judged = left.filter((x) => x.sources.judge);
+  if (!judged.length) return;
+  const config = (await listScoreConfigs(ctx.index).catch(() => [])).find((x) => x.name === name);
+  const onTurns = (await listScores(ctx.index, { name, source: "judge" }).catch(() => [])).filter((s) => judged.some((x) => x.category === s.value));
+  const args = ["judge", "label", name, "--where", judged.map((x) => scoreClauseText(name, x.category, "judge")).join(" OR ")];
+  if (onTurns.length && onTurns.every((s) => s.target === "event")) args.push("--grain", "turn");
+  const step = "The judge chose among the old categories: label those again with the new ones";
+  if (!config?.categories) {
+    const categories = await recodedCategories(ctx, name, map);
+    if (categories.length < 2) {
+      c.out.note(`The judge chose among the old categories. Labelling those again needs at least two categories besides ${ABSTAINED}; after the recode the labels have ${categories.length ? `only ${categories[0]}` : "none"}.`);
+      return;
+    }
+    // judge label takes one category fewer than a config allows: the config it adds needs abstained too.
+    if (categories.length > MAX_CATEGORIES - 1) {
+      c.out.note(`The judge chose among the old categories. Labelling those again takes at most ${MAX_CATEGORIES - 1} categories besides ${ABSTAINED}; after the recode the labels have ${categories.length}.`);
+      return;
+    }
+    c.out.next(step, cliCommand(ctx.env, [...args, "--categories", categories.join(","), "--dry-run"]));
+    return;
+  }
+  const run = labelCategories(ctx.env, config);
+  if (run.over !== undefined) {
+    c.out.note(`The judge chose among the old categories. Labelling those again needs ${ABSTAINED} in the config too, ${run.over} categories, and a config allows ${MAX_CATEGORIES}.`);
+    return;
+  }
+  if (run.categories.length < 2) {
+    c.out.note(`The judge chose among the old categories. Labelling those again needs at least two categories besides ${ABSTAINED}; the config has ${run.categories.length}.`);
+    return;
+  }
+  args.push("--categories", run.categories.join(","), "--dry-run");
+  if (run.first) {
+    c.out.next(`${step}. First add ${ABSTAINED}, the value an answer off the list gets, to the config`, run.first);
+    c.out.next("Then label them again", cliCommand(ctx.env, args));
+  } else c.out.next(step, cliCommand(ctx.env, args));
+}
+
+/**
+ * The categories of a score with no config once the recode is done: its categorical label values
+ * from every source, each through the map (OLD to NEW), abstained left out, once each and sorted.
+ * The judge's labels the recode left count under their new category, as labelling them again puts
+ * them there.
+ */
+async function recodedCategories(ctx: Context, name: string, map: readonly RecodePair[]): Promise<string[]> {
+  const to = new Map(map.map((p) => [p.from, p.to]));
+  const values = (await listScores(ctx.index, { name }).catch(() => [])).flatMap((s) => (s.dataType === "categorical" && typeof s.value === "string" ? [to.get(s.value) ?? s.value] : []));
+  return [...new Set(values)].filter((x) => x !== ABSTAINED).sort();
+}
+
 export async function run(c: CommandContext): Promise<number> {
   return withContext(c, async (ctx) => {
     switch (c.action) {
@@ -219,6 +454,8 @@ export async function run(c: CommandContext): Promise<number> {
         return config(c, ctx);
       case "configs":
         return configs(c, ctx);
+      case "recode":
+        return recode(c, ctx);
       default:
         throw new UsageError(`Unknown score command ${c.action}`);
     }

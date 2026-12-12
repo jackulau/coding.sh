@@ -1,6 +1,6 @@
 // How commands name the CLI in the commands they print, so the user's shell can run them as
 // printed.
-import { shellQuote } from "./args.ts";
+import { parseAge, shellQuote } from "./args.ts";
 import type { CommandContext } from "./types.ts";
 
 /**
@@ -83,6 +83,38 @@ export function rerunWithYes(c: Pick<CommandContext, "argv" | "env">, fallback: 
 }
 
 /**
+ * `argv` with every `--flag <v>` and `--flag=<v>` (and `-short <v>`, `-short=<v>`) dropped and
+ * `--flag value` added, so it keeps every other flag. For a flag that takes a value. Arguments
+ * after `--` stay as they are, after the new flag.
+ */
+export function replaceFlag(argv: readonly string[], flag: string, value: string, short?: string): string[] {
+  const end = argv.includes("--") ? argv.indexOf("--") : argv.length;
+  const names = short ? [`--${flag}`, `-${short}`] : [`--${flag}`];
+  const kept: string[] = [];
+  for (let i = 0; i < end; i++) {
+    const t = argv[i]!;
+    if (names.includes(t)) i++;
+    else if (!names.some((n) => t.startsWith(`${n}=`))) kept.push(t);
+  }
+  return [...kept, `--${flag}`, value, ...argv.slice(end)];
+}
+
+/**
+ * The rerun a step names when one flag needs another value: the command line as the user gave
+ * it, with the flag set to `value` (replaceFlag), so it keeps every other flag. Run in-process
+ * with no command line, `fallback` stands in for it.
+ */
+export function rerunWith(
+  c: Pick<CommandContext, "argv" | "env">,
+  fallback: readonly string[],
+  flag: string,
+  value: string,
+  o: { short?: string; platform?: NodeJS.Platform } = {},
+): string {
+  return cliCommand(c.env, replaceFlag(c.argv ?? fallback, flag, value, o.short), o.platform);
+}
+
+/**
  * A printed line that sets an environment variable in the user's shell: `export NAME=value`,
  * which `eval "$(…)"` runs, in sh. PowerShell and cmd (windowsShell) get PowerShell's
  * `$env:NAME = 'value'`, which `… | Invoke-Expression` runs; no line runs in both, and cmd has
@@ -107,4 +139,18 @@ export function envRef(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Pl
 export function widerSince(since: number, now = Date.now()): string {
   const days = Math.round((now - since) / 86_400_000);
   return `${days < 90 ? 90 : days * 2}d`;
+}
+
+/**
+ * The --since for the `eval init` step: eval init takes a duration only (parseAge), so a date,
+ * today or yesterday becomes the days back to it, rounded up, and the suite reads at least the
+ * window the command (impact, improve) read.
+ */
+export function evalInitSince(sinceRaw: string, since: number, now: number): string {
+  try {
+    parseAge(sinceRaw, "since");
+    return sinceRaw;
+  } catch {
+    return `${Math.ceil((now - since) / 86_400_000)}d`;
+  }
 }

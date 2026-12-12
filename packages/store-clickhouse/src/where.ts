@@ -197,6 +197,17 @@ const noScores = (what: string) =>
 const noScoreFacet = (key: string) =>
   new QueryUnsupported(`this coding.sh-store-clickhouse does not keep scores, so it can't count sessions per ${key}: use the SQLite store`);
 
+/**
+ * A `view:<name>` or `sql:<name>` coding.sh did not resolve, or the ids a `sql:<name>` resolved to:
+ * saved views and saved SQL queries need the local index, so this plugin keeps neither.
+ */
+const noRefs = (ref: string) =>
+  new QueryUnsupported(
+    ref.startsWith("sql:")
+      ? `this coding.sh-store-clickhouse keeps no saved SQL queries, so it can't read ${ref}: use the SQLite store`
+      : `this coding.sh-store-clickhouse keeps no saved views, so it can't read ${ref}: write the view's query instead`,
+  );
+
 /** Throws QueryUnsupported when the query names a key or has:/is: value this plugin has no SQL for. */
 export function assertSupported(n: Node): void {
   switch (n.t) {
@@ -215,6 +226,10 @@ export function assertSupported(n: Node): void {
       if (n.t === "is" && n.name === "violating") throw noScores("is:violating");
       if (!(n.t === "has" ? HAS : IS)[n.name] || !(n.t === "has" ? HAS_SQL : IS_SQL)[n.name]) throw unknown(`${n.t}:${n.name}`);
       return;
+    case "ref":
+      throw noRefs(`${n.kind}:${n.name}`);
+    case "ids":
+      throw noRefs(n.from);
   }
 }
 
@@ -317,6 +332,10 @@ class Compiler {
         return HAS_SQL[n.name]!;
       case "is":
         return this.isSql(n.name);
+      case "ref":
+        throw noRefs(`${n.kind}:${n.name}`);
+      case "ids":
+        throw noRefs(n.from);
       case "not":
         return levelOf(n.item) === "event" ? `NOT (${this.exists(n.item)})` : `NOT (${this.session(n.item, !negated)})`;
       case "or":

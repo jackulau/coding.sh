@@ -17,12 +17,13 @@
 // runs with fixed clocks ("wall time from the runs' own clocks" below).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { which } from "../../src/adapters/_shared/detect.ts";
 import { taskPairs } from "../../src/cli/commands/refine-suite.ts";
+import { nextStepBin } from "../../src/cli/next-steps.ts";
 import type { EvalTask, RunResult } from "../../src/core/types.ts";
 import { armPoint, climbFront, DEFAULT_MIN_GAIN, judgeObjectives } from "../../src/refine/objectives.ts";
 import { posixShell } from "../../src/core/spawn.ts";
@@ -184,6 +185,23 @@ describe("refine --suite: flags", () => {
     }
     assert.equal(cli(["refine", "run", "--suite", "chores", "--objective", "wall"]).stderr.includes("needs confirmation from the user"), true, "a climb runs agents, so it asks first");
   });
+
+  it("stops for approval with the command as given and --yes added, so every flag still applies", (t) => {
+    if (!gitBin) return t.skip("needs git");
+    const run = cli(["refine", "run", "--suite", "chores", "--objective", "wall", "--max-cost", "5", "--rounds", "2", "--margin", "5pp"]);
+    assert.equal(run.status, 2, run.stdout + run.stderr);
+    assert.match(run.stderr, /(?:coding\.sh|codingsh) refine run --suite chores --objective wall --max-cost 5 --rounds 2 --margin 5pp --yes\n/);
+    const json = cli(["refine", "run", "--suite", "chores", "--objective", "wall", "--max-cost", "5", "--rounds", "2", "--json"]);
+    assert.equal(json.status, 2, json.stdout + json.stderr);
+    const doc = JSON.parse(json.stderr) as { reason: string; askUser: boolean; next: string[] };
+    assert.deepEqual([doc.reason, doc.askUser], ["confirmation_required", true]);
+    assert.match(doc.next.join("\n"), /(?:coding\.sh|codingsh) refine run --suite chores --objective wall --max-cost 5 --rounds 2 --json --yes$/m);
+    const cand = draft("approve", TRIMMED);
+    const test = cli(["refine", "test", cand, "--suite", "chores", "--objective", "size", "--max-cost", "2"]);
+    assert.equal(test.status, 2, test.stdout + test.stderr);
+    assert.match(test.stderr, /(?:coding\.sh|codingsh) refine test \S+ --suite chores --objective size --max-cost 2 --yes\n/);
+    assert.ok(test.stderr.includes(` refine test ${cand} --suite`), test.stderr);
+  });
 });
 
 describe("refine run --suite", () => {
@@ -340,5 +358,30 @@ describe("refine --suite: a logged-out agent", () => {
     assert.match(doc.resume ?? "", /--resume/);
     assert.equal(readFileSync(pids, "utf8").trim().split("\n").length, 5, `5 sessions of ${TASKS * 2 * 2}, none retried`);
     assert.equal(rounds(), before, "nothing written to the ledger");
+  });
+
+  it("under npx, with no hook bin: the warning names init as npx runs it", (t) => {
+    if (!gitBin) return t.skip("needs git");
+    writeFileSync(join(root, "dead-npx.mjs"), `process.stderr.write("Invalid API key. Please run /login\\n");\nprocess.exit(1);\n`);
+    const h = join(root, "dead-npx-harness");
+    mkdirSync(join(h, ".claude"), { recursive: true });
+    writeFileSync(join(h, ".claude", "settings.json"), "{}\n");
+    writeFileSync(join(h, "harness.toml"), `name = "dead-npx"\nagent = "wrapper"\nflags = ${JSON.stringify([process.execPath, join(root, "dead-npx.mjs")])}\ninclude = [".claude/**"]\n`);
+    const snap = cli(["harness", "snapshot", "--file", join(h, "harness.toml"), "--json"]);
+    assert.equal(snap.status, 0, snap.stdout + snap.stderr);
+    // Started with npx (npm sets npm_command=exec). A file where the hook bin folder goes: the bin can't be written.
+    const e = { ...env, npm_command: "exec" };
+    const bin = join(env.CODING_SH_HOME!, "bin");
+    const aside = `${bin}.aside`;
+    if (existsSync(bin)) renameSync(bin, aside);
+    writeFileSync(bin, "");
+    try {
+      const r = spawnSync(process.execPath, ["--no-warnings", CLI, "refine", "test", draft("dead-npx-trim", `${TRIMMED}- Keep commits small.\n`), "--suite", "chores", "--harness", "dead-npx", "--objective", "wall", "--concurrency", "1", "--yes"], { env: e, cwd: repo, encoding: "utf8", timeout: 300_000 });
+      assert.equal(r.status, 1, r.stdout + r.stderr);
+      assert.ok(r.stderr.includes(`won't be captured: cost, tokens, turns and LLM time need captured sessions. Run \`${nextStepBin(e)} init\` first.\n`), r.stderr);
+    } finally {
+      rmSync(bin, { force: true });
+      if (existsSync(aside)) renameSync(aside, bin);
+    }
   });
 });

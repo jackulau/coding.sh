@@ -35,7 +35,12 @@ Did your last changes help?
 ```
 
 Each issue has a count, a severity, the newest example and the commands for the next step.
-`coding.sh show <id>` opens the example session.
+`coding.sh show <id>` opens the example session. The last step, `coding.sh eval init --sessions`,
+turns the flagged sessions into an eval and keeps the `--since` and `--repo` you gave `improve`; a
+date in `--since` becomes the days back to it, since `eval init` takes a duration.
+
+`coding.sh sessions` ends with this step when it lists flagged sessions. It passes on your
+`--since`, `--agent` and `--repo`; `--where` and `--flag` have no `improve` equivalent.
 
 `improve` lists three kinds of issue:
 
@@ -107,6 +112,10 @@ coding.sh improve fix 1
 
 In PowerShell or cmd, the commit step is three separate lines: `git add`, `git commit -m` and
 `coding.sh improve check`. Windows PowerShell 5.1 has no `&&`.
+
+The `improve fix` and `improve check` commands that `improve` prints keep the `--since`,
+`--agent`, `--repo` and `--headless` you gave it, so `improve fix N` ranks the same sessions and
+fixes the issue you saw.
 
 `improve fix` appends the line to the repo's instructions file: AGENTS.md or the agent's own file,
 whichever the repo has. With both, it picks the one the issue's agents read. It rewrites an

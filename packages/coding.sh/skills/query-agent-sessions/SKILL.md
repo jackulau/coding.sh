@@ -41,8 +41,8 @@ Try the tool made for the question first. It already pages, ranks and handles th
 
 ## Tables, views and join keys
 
-sessions (one row per session) and events (one row per captured event) are tables. Eight views
-are built from them for each query and are read-only like the tables:
+sessions (one row per session) and events (one row per captured event) are tables. Nine views
+are built for each query and are read-only like the tables:
 
 | View | One row per | Keys |
 |---|---|---|
@@ -54,6 +54,7 @@ are built from them for each query and are read-only like the tables:
 | file_changes | File one edit touched | event_id |
 | tests | Test run a tool call made | event_id |
 | subagents | Subagent a session launched | session_id, subagent_id |
+| exp_runs | Experiment run: one trial of one case | experiment_id, case_id, trial |
 
 - session_state.session_id and turns.session_id are sessions.id.
 - steps, llm_calls, tool_calls, file_changes, tests and subagents join turns on (session_id, turn).
@@ -70,6 +71,8 @@ are built from them for each query and are read-only like the tables:
   source such as judge or api, comment, and session_id. A label on a session has target session;
   one on a turn has target event and target_id the turn's prompt_event_id. The
   analyze-agent-failures skill counts and costs sessions by a label.
+- exp_runs.source_session_id is sessions.id; source_event_id joins turns.prompt_event_id and
+  scores.target_id.
 
 ## Worked queries
 

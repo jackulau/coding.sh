@@ -4,8 +4,7 @@ A trace of an agent run has no single unit: a question may be about a session, t
 tool call, file change or test run. This guide gives five workloads their commands and SQL, and
 says what coding.sh leaves to you.
 
-People who train models, build evals, review quality, build agents and audit changes ask different
-questions of the same traces, so each needs a different unit.
+Each workload asks different questions of the same traces, so each needs a different unit.
 
 ## The units
 
@@ -42,7 +41,8 @@ To run a query like this again, save it with `:session` in place of the id and g
 
 Counting and joining fit SQL: cost per turn, failed calls per tool, test runs after an edit. Reading
 a run in order does not. To see what the agent read, why it took a step and what a tool printed,
-read the session with `coding.sh show`, an evidence folder or a trajectory.
+read the session with `coding.sh show` (`--turn N` for one turn), an evidence folder or a
+trajectory.
 
 The views hold short text: `turns.prompt` keeps the first 100 characters. The whole text is in the
 blob store, and `export` reads it back.
@@ -53,8 +53,7 @@ records live gets a snapshot of the working tree when it ends; `coding.sh run` a
 before the agent starts. [Privacy and redaction](../guides/privacy.md#what-is-stored-and-where) lists what is kept
 and where.
 
-No single tool covers all five workloads out of the box, coding.sh included. Each section below
-ends with what coding.sh does not do for that workload.
+Each section below ends with what coding.sh does not do for that workload.
 
 ## Before you start
 
@@ -167,18 +166,29 @@ session_id                            runner  passed  failed
 11111111-2222-4333-8444-555555555555  vitest  3       1
 ```
 
-Pass the IDs to `dataset add`. `--session` takes a comma list:
+Save the query, then pass it to `dataset add` as
+[`sql:<name>`](../reference/query.md#sqlname-in-a-query), which works in any `--where`. It
+matches the sessions in the query's `session_id` column:
 
 ```sh
-ids=$(coding.sh sql "SELECT t.session_id FROM tests t
-  WHERE t.ts = (SELECT max(x.ts) FROM tests x WHERE x.session_id = t.session_id) AND t.failed > 0" \
-  --csv | tail -n +2 | paste -sd, -)
-coding.sh dataset add red-tests --session "$ids" --split test
+coding.sh sql --save last-test-red "SELECT t.session_id FROM tests t
+  WHERE t.ts = (SELECT max(x.ts) FROM tests x WHERE x.session_id = t.session_id) AND t.failed > 0"
+coding.sh dataset add red-tests --where 'sql:last-test-red' --split test
 ```
 
 ```text title=output
+  Matched 2 sessions; 2 new cases
+  No new case has a label: a session's categorical and boolean scores become its case's labels
 ✓ red-tests: 2 cases
-red-tests@623b92d118b739bb
+red-tests@c388991b14d98ee7
+```
+
+A query that also returns `prompt_event_id` picks turns: with `--grain turn`, a top-level
+`sql:<name>` keeps only the turns it returns.
+
+```sh
+coding.sh sql --save failing-turns "SELECT session_id, prompt_event_id FROM turns WHERE tool_errors > 0"
+coding.sh dataset add failing-turns --grain turn --where 'sql:failing-turns'
 ```
 
 To pick by query keys instead of SQL, `dataset mine` takes the same `--where` and adds quality and
@@ -192,6 +202,19 @@ coding.sh dataset mine clean --where 'tests.failed:0' --exclude-flagged --dry-ru
 Matched 1 session: 1 kept, 0 dropped
   Dry run: nothing written
 ```
+
+A filter you use in several steps can be saved once as a view. `view:<name>` in any `--where`
+stands for its query and joins the other terms, so the dataset, the labels and the stats read the
+same sessions:
+
+```sh
+coding.sh views save red-tests --where 'tests.failed>0'
+coding.sh dataset add red-tests --where 'view:red-tests' --split test
+coding.sh judge label failure-mode --where 'view:red-tests since:7d' --categories setup,logic,flaky
+coding.sh stats --where 'view:red-tests agent:codex'
+```
+
+See [`view:<name>` in a query](../reference/query.md#viewname-in-a-query).
 
 For coding agents, `coding.sh eval candidates` ranks sessions to replay as repo tasks, and
 `coding.sh eval init --sessions` writes the suite. Both need sessions captured in a git repo,

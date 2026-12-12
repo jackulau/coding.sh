@@ -4,7 +4,8 @@ import { resolve } from "node:path";
 import { repoRoot } from "../../core/git.ts";
 import { printedRefs } from "../../core/session-ref.ts";
 import { formatCandidates, rankSessions, rejectSummary, startReadable } from "../../eval/candidates.ts";
-import { DEFAULT_SESSION_LIMIT, DEFAULT_SINCE_MS, recentSessions } from "../../eval/init.ts";
+import { DEFAULT_SESSION_LIMIT, DEFAULT_SINCE_MS, recentPool } from "../../eval/init.ts";
+import { notReadLine } from "../../improve/report.ts";
 import { parseAge, positiveInt } from "../args.ts";
 import { autoIngest, emptyStateNext, str, withContext } from "../common.ts";
 import { cliCommand, widerSince } from "../next-steps.ts";
@@ -20,12 +21,15 @@ export async function evalCandidates(c: CommandContext): Promise<number> {
   return withContext(c, async (ctx) => {
     await autoIngest(ctx);
     const now = Date.now();
-    const pool = await recentSessions({ root, since, ...(repo ? { sessionsRepo: repo === "all" ? "all" : resolve(c.cwd, repo) } : {}) }, ctx.index, now, flags.flagged === true);
-    const ranked = await rankSessions(ctx.index, pool, { now, startReadable: (dir) => startReadable(dir, c.env) });
+    const pool = await recentPool({ root, since, ...(repo ? { sessionsRepo: repo === "all" ? "all" : resolve(c.cwd, repo) } : {}) }, ctx.index, now, flags.flagged === true);
+    const ranked = await rankSessions(ctx.index, pool.sessions, { now, startReadable: (dir) => startReadable(dir, c.env) });
     const eligible = ranked.filter((x) => x.eligible);
     const shown = showAll ? [...eligible.slice(0, limit), ...ranked.filter((x) => !x.eligible)] : eligible.slice(0, limit);
     if (out.json) {
-      out.data({ candidates: shown, considered: ranked.length, eligible: eligible.length, rejected: ranked.length - eligible.length });
+      const doc: { candidates: typeof shown; considered: number; eligible: number; rejected: number; matched?: number } = { candidates: shown, considered: ranked.length, eligible: eligible.length, rejected: ranked.length - eligible.length };
+      // Every session in the window, when there were more than the newest CANDIDATE_POOL ranked.
+      if (pool.matched > pool.sessions.length) doc.matched = pool.matched;
+      out.data(doc);
       return 0;
     }
     if (!ranked.length) {
@@ -45,7 +49,22 @@ export async function evalCandidates(c: CommandContext): Promise<number> {
     out.print(formatCandidates(shown, refs.short, refs.whole));
     const rej = rejectSummary(ranked);
     if (rej && !showAll) out.note(`${ranked.length - eligible.length} session(s) can't become a task: ${rej} (--all lists them)`);
-    if (eligible.length) out.next("Turn the best ones into a suite", `coding.sh eval init --sessions${eligible[0]!.verifierGuess ? "" : " --verifier '<CMD>'"}`);
+    if (pool.matched > pool.sessions.length) out.note(notReadLine(pool.sessions.length, pool.matched - pool.sessions.length));
+    // The step drafts the ranked rows. eval init --sessions drafts only failed or flagged sessions: it picks the
+    // --flagged rows itself (the same pool, ranking and defaults, given the same --since, --repo and --limit),
+    // and every other list is named one session at a time, by the reference its row prints.
+    const picks = eligible.slice(0, limit);
+    if (picks.length) {
+      const draft = ["eval", "init"];
+      if (flags.flagged === true) {
+        draft.push("--sessions");
+        if (str(flags.since)) draft.push("--since", str(flags.since)!);
+        if (repo) draft.push("--repo", repo);
+        if (flags.limit !== undefined) draft.push("--limit", String(limit));
+      } else for (const x of picks) draft.push("--session", refs.whole(x.sessionId));
+      const label = picks.length === 1 ? "Turn this session into a suite" : `Turn these ${picks.length} sessions into a suite`;
+      out.next(label, `${cliCommand(c.env, draft)}${picks[0]!.verifierGuess ? "" : " --verifier '<CMD>'"}`);
+    }
     return 0;
   });
 }

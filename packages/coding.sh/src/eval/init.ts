@@ -33,6 +33,7 @@ import { DEFAULT_TRIALS, SUITE_FILE, SUITES_DIR, type SuiteKind, type SuiteSpec 
 import { draftTaskFromSession, exportTaskDir, guessSetup, NoInstructionError, type DraftedTask } from "./task.ts";
 import { referenceTestEdits } from "./test-edits.ts";
 import { runVerifier, taskWorlds, validateTask } from "./validate.ts";
+import { notReadLine } from "../improve/report.ts";
 import { findSessions } from "../query/run.ts";
 import type { Query } from "../query/where.ts";
 import { parseTriggerSpec, readSkill, siblingSkills, TriggerSpecError } from "./trigger.ts";
@@ -145,10 +146,13 @@ export interface InitResult {
 export class InitError extends Error {
   /** The way out deletes files: the user decides, not an agent. */
   readonly askUser?: true;
-  constructor(message: string, opts: { askUser?: boolean } = {}) {
+  /** No session was picked to draft from: the way out is to look further back or elsewhere. */
+  readonly empty?: true;
+  constructor(message: string, opts: { askUser?: boolean; empty?: boolean } = {}) {
     super(message);
     this.name = "InitError";
     if (opts.askUser) this.askUser = true;
+    if (opts.empty) this.empty = true;
   }
 }
 
@@ -278,17 +282,27 @@ export const isFlagged = (s: Session): boolean => failureFlags(s.flags).length >
  * With `query`, only sessions matching it, read through the store's query path (which answers event keys on SQLite).
  */
 export async function recentSessions(o: Pick<InitOpts, "root" | "since" | "sessionsRepo">, index: IndexStore, now: number, flaggedOnly = true, query?: Query): Promise<Session[]> {
+  return (await recentPool(o, index, now, flaggedOnly, query)).sessions;
+}
+
+/** recentSessions with `matched`: every session in the window, before the cut to CANDIDATE_POOL. */
+export async function recentPool(o: Pick<InitOpts, "root" | "since" | "sessionsRepo">, index: IndexStore, now: number, flaggedOnly = true, query?: Query): Promise<{ sessions: Session[]; matched: number }> {
   const since = now - (o.since ?? DEFAULT_SINCE_MS);
   const where = o.sessionsRepo;
   const filter = { ...(where ? {} : { repoRoot: o.root }), excludeTrials: true, parentSessionId: null, since };
   const all = query ? (await findSessions(index, query, { filter })).sessions : await index.listSessions(filter);
-  return all
-    .filter((s) => (!flaggedOnly || isFlagged(s)) && s.startedAt >= since && (!where || where === "all" || insideDir(where, s.repo?.root) || insideDir(where, s.cwd)))
-    .sort((a, b) => b.startedAt - a.startedAt)
-    .slice(0, CANDIDATE_POOL);
+  const kept = all.filter((s) => (!flaggedOnly || isFlagged(s)) && s.startedAt >= since && (!where || where === "all" || insideDir(where, s.repo?.root) || insideDir(where, s.cwd)));
+  return { sessions: kept.sort((a, b) => b.startedAt - a.startedAt).slice(0, CANDIDATE_POOL), matched: kept.length };
 }
 
-async function pickSessions(o: InitOpts, index: IndexStore, now: number, startReadable?: InitDeps["startReadable"]): Promise<{ sessions: Session[]; notes: string[] }> {
+/**
+ * The not-read note's hint. Not notReadLine's "A shorter --since reads them all": a shorter window
+ * drops the older sessions instead of reaching them.
+ */
+export const NOT_READ_HINT = "--session <id> drafts from one of them.";
+
+/** notRead: how many sessions were ranked and how many older ones in the window were not, when it held more than CANDIDATE_POOL. */
+async function pickSessions(o: InitOpts, index: IndexStore, now: number, startReadable?: InitDeps["startReadable"]): Promise<{ sessions: Session[]; notes: string[]; notRead?: { read: number; older: number } }> {
   if (o.sessionIds?.length) {
     const out: Session[] = [];
     for (const id of o.sessionIds) {
@@ -299,14 +313,18 @@ async function pickSessions(o: InitOpts, index: IndexStore, now: number, startRe
     return { sessions: out, notes: [] };
   }
   // Ranked (eval/candidates.ts): sessions that can't become a task are left out, the rest go best first.
-  const pool = await recentSessions(o, index, now, !o.where, o.where);
+  const pool = await recentPool(o, index, now, !o.where, o.where);
   const rankOpts: RankOpts = { now };
   if (startReadable) rankOpts.startReadable = startReadable;
-  const ranked = await rankSessions(index, pool, rankOpts);
-  const byId = new Map(pool.map((s) => [s.id, s]));
+  const ranked = await rankSessions(index, pool.sessions, rankOpts);
+  const byId = new Map(pool.sessions.map((s) => [s.id, s]));
   const sessions = ranked.filter((c) => c.eligible).slice(0, o.limit ?? DEFAULT_SESSION_LIMIT).map((c) => byId.get(c.sessionId)!);
   const rejected = rejectSummary(ranked);
-  return { sessions, notes: rejected ? [`left out ${ranked.filter((c) => !c.eligible).length} ${o.where ? "matching" : "flagged"} session(s) that can't become a task: ${rejected} (coding.sh eval candidates --all lists them)`] : [] };
+  return {
+    sessions,
+    notes: rejected ? [`left out ${ranked.filter((c) => !c.eligible).length} ${o.where ? "matching" : "flagged"} session(s) that can't become a task: ${rejected} (coding.sh eval candidates --all lists them)`] : [],
+    notRead: pool.matched > pool.sessions.length ? { read: pool.sessions.length, older: pool.matched - pool.sessions.length } : undefined,
+  };
 }
 
 async function fromSessions(o: InitOpts, deps: InitDeps, name: string, _dir: string): Promise<Built> {
@@ -317,9 +335,13 @@ async function fromSessions(o: InitOpts, deps: InitDeps, name: string, _dir: str
     const days = Math.round((o.since ?? DEFAULT_SINCE_MS) / 86_400_000);
     const where = o.sessionsRepo === "all" ? "any repo" : (o.sessionsRepo ?? o.root);
     const why = picked.notes.length ? ` that can become a task (${picked.notes[0]})` : "";
-    throw new InitError(`no ${o.where ? "matching" : "failed or flagged"} sessions${why} in ${where} in the last ${days} days (coding.sh sessions --where is:flagged lists them); name sessions with --session <id>${o.sessionsRepo ? "" : ", or look in another checkout with --repo <DIR|all>"}`);
+    // The older sessions past the pool may hold one that can: say how many were not read. No hint:
+    // a shorter --since drops them instead of reaching them, and the error already names --session.
+    const notRead = picked.notRead ? `. ${notReadLine(picked.notRead.read, picked.notRead.older, "")}` : "";
+    throw new InitError(`no ${o.where ? "matching" : "failed or flagged"} sessions${why} in ${where} in the last ${days} days${o.where ? "" : " (coding.sh eval candidates --flagged lists them)"}; name sessions with --session <id>${o.sessionsRepo ? "" : ", or look in another checkout with --repo <DIR|all>"}${notRead}`, { empty: true });
   }
   const notes: string[] = [...picked.notes];
+  if (picked.notRead) notes.push(notReadLine(picked.notRead.read, picked.notRead.older, NOT_READ_HINT));
   const tasks: NonNullable<Built["tasks"]> = [];
   const used = new Set<string>();
   const agents = new Map<string, number>();

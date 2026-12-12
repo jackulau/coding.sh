@@ -1,7 +1,9 @@
 // The judge_agreement MCP tool: what `coding.sh judge agreement --json` prints, read from the
 // labels judge label stored (source judge) and the ones people gave (source human). It writes
 // nothing and calls no model. The report and its next steps come from
-// src/cli/commands/judge-agreement.ts, so the CLI and the tool give the same fields.
+// src/cli/commands/judge-agreement.ts, so the CLI and the tool give the same fields. On a number
+// field (judge extract --type number) the report has kind "number": the mean absolute and signed
+// differences and the share within the tolerance, in place of kappa.
 import type { ToolCtx } from "../mcp/tools.ts";
 import { ToolError, type ToolDef } from "../mcp/protocol.ts";
 
@@ -16,7 +18,7 @@ export function judgeTools(): ToolDef<ToolCtx>[] {
     {
       name: "judge_agreement",
       title: "Judge agreement",
-      description: "How far the labels judge label stored agree with people's labels of the same name: agreement, kappa with a CI, precision and recall per category, confused pairs, a verdict and next steps. As judge agreement --json.",
+      description: "How far a judge's labels agree with people's of the same name: agreement, kappa with a CI, precision and recall per category, confused pairs, a verdict and next steps. Numbers (kind number): mean absolute and signed difference, share within tolerance. As judge agreement --json.",
       inputSchema: {
         type: "object",
         properties: {
@@ -25,14 +27,15 @@ export function judgeTools(): ToolDef<ToolCtx>[] {
           grain: { type: "string", enum: ["session", "turn"], description: "Default: the judge's." },
           threshold: { type: "number", minimum: -1, maximum: 1, description: "Kappa to trust. Default 0.6." },
           minN: { type: "integer", minimum: 1, description: "Items needed. Default 20." },
+          tolerance: { type: "number", minimum: 0, description: "Numbers: largest difference counted as close. Default 10% of the config's range." },
         },
         required: ["name"],
         additionalProperties: false,
       },
       outputSchema: {
         type: "object",
-        properties: { name: S, judged: I, n: I, agreement: N, kappa: N, verdict: S, next: { type: "array", items: S } },
-        required: ["name", "judged", "n", "verdict"],
+        properties: { kind: S, name: S, judged: I, n: I, agreement: N, kappa: N, verdict: S, next: { type: "array", items: S } },
+        required: ["name", "judged", "n"],
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
       async run(a: Obj, c: ToolCtx) {
@@ -47,12 +50,13 @@ export function judgeTools(): ToolDef<ToolCtx>[] {
         if (a.grain === "session" || a.grain === "turn") req.grain = a.grain;
         if (typeof a.threshold === "number") req.threshold = a.threshold;
         if (typeof a.minN === "number") req.minN = a.minN;
+        if (typeof a.tolerance === "number") req.tolerance = a.tolerance;
         const where = typeof a.where === "string" ? a.where.trim() : "";
         if (where) req.where = where;
         const ctx = await c.store();
         let json: Obj;
         try {
-          json = agreementJson(await agreementResult(ctx.index, ctx.env, req)) as unknown as Obj; // slop-allow chained-as: the report as a plain JSON object
+          json = agreementJson(await agreementResult(ctx, ctx.env, req)) as unknown as Obj; // slop-allow chained-as: the report as a plain JSON object
         } catch (e) {
           // The CLI's unsupported_store and not_found, with the steps it prints, in the text the model reads.
           if (!(e instanceof CliError)) throw queryToolError(e);
@@ -63,7 +67,7 @@ export function judgeTools(): ToolDef<ToolCtx>[] {
         // A label with many categories can be confused in many pairs, each with up to three example
         // ids: an answer over the size limit keeps the most frequent pairs that fit and says how many
         // it left out (moreConfusions), as a page with fewer rows does (limitUsed).
-        const confusions = json.confusions as unknown[];
+        const confusions = (json.confusions as unknown[] | undefined) ?? [];
         const pairs = confusions.length;
         return pairs > 1 ? fitPage(pairs, (n) => (n >= pairs ? json : { ...json, confusions: confusions.slice(0, n), moreConfusions: pairs - n })) : json;
       },

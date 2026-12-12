@@ -98,6 +98,20 @@ describe("postgres --where compiler", () => {
     assert.throws(() => p('"#!"'), (e: unknown) => e instanceof QueryError && e.reason === "bad_value");
   });
 
+  it("refuses a view:<name> coding.sh did not resolve: saved views need the local index", () => {
+    assert.throws(() => compile("agent:codex view:red"), (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store" && /keeps no saved views, so it can't read view:red/.test(e.message));
+    assert.throws(() => compile("-(view:red OR agent:codex)"), (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store");
+  });
+
+  it("refuses sql:<name>, and the ids coding.sh puts in its place: saved SQL queries need the SQLite store", () => {
+    const refused = (e: unknown) => e instanceof QueryUnsupported && e.reason === "unsupported_store" && /keeps no saved SQL queries, so it can't read sql:red/.test(e.message);
+    assert.throws(() => compile("agent:codex sql:red"), refused);
+    assert.throws(() => compile("-(sql:red OR agent:codex)"), refused);
+    const ids: Node = { t: "ids", ids: ["s1"], from: "sql:red", at: 0 };
+    assert.throws(() => compileWhere(ids, () => "$1", "e"), refused);
+    assert.throws(() => compileWhere({ t: "not", item: ids } as Node, () => "$1", "e"), refused);
+  });
+
   it("errors from a bundled copy of coding.sh still read as QueryUnsupported and QueryError", () => {
     assert.ok(Object.assign(new Error("x"), { name: "QueryUnsupported" }) instanceof QueryUnsupported);
     assert.ok(Object.assign(new Error("x"), { name: "QueryError" }) instanceof QueryError);

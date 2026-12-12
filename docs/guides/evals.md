@@ -55,7 +55,10 @@ the value of `-p`, `--prompt`, `--print`, `--message`, `--instruction`, `--task`
 it has a space in it, or else the last argument with a space in it that is not code (`sh -c`), a
 `NAME=value` setting or a path. The rest go best first: a failure flag, the user pushing back, a
 verifier guessable from the commands the session ran, a test edited after a failing run, more than
-one turn and a recent start each add to the score.
+one turn and a recent start each add to the score. Only the newest 200 sessions in the window are
+ranked, as in `eval candidates`. When the window holds more, a note says how many older ones were
+not read, and so does the error when none of the 200 can become a task. `--session <id>` drafts from
+one of them.
 
 `--where '<query>'` takes the sessions a [query](../reference/query.md) matches instead of every
 flagged one, for example `--where 'flag:premature-completion repo:api'`. `--validate` runs
@@ -234,6 +237,8 @@ checklist.
 tasks, best first, with the score's reasons, the guessed verifier and, with `--all`, the sessions
 left out and why. `--since`, `--limit`, `--repo DIR|all` and `--flagged` (only failed or flagged
 sessions) change the pool, and `--json` prints `{candidates, considered, eligible, rejected}`. The
+pool is the newest 200 sessions in the window. When the window holds more, `--json` adds `matched`,
+every session in the window, and the text says how many older sessions were not read. The
 MCP tool `eval_candidates` returns the same list and counts, plus `rejectedBy`: how many sessions
 each reason left out, such as `{"no-git-start": 3, "no-edits": 1}`. Its counts cover every session
 in the pool, including the rejected ones it does not list.
@@ -522,19 +527,24 @@ Would add 4 cases to failures (4 cases)
 - **Which sessions.** Top-level sessions only, unless the query names subagents (`is:child`,
   `parent:`, `id:`). Eval run sessions only when it names a run.
 - **Left out.** Empty sessions, sessions already in the dataset (by `sourceSessionId`) and
-  sessions with no prompt, each counted on the first line. A rerun adds only new sessions.
+  sessions with no prompt, each counted on the first line.
+- **Rerun.** A rerun adds only new sessions. Cases already in from sessions the query matches
+  take those sessions' current labels, as after `score recode`, in a new version; nothing else in
+  them changes. The first line counts them.
 - **Sampling.** `--sample N` adds a seeded random N of the matching sessions; `--seed` (default
   `0`) picks the same ones each time.
 - **Cap.** One add takes at most 1000 sessions. Past that it exits 2 and asks for a narrower
   query or `--sample`.
 - **Privacy.** The prompt, reply, title and labels are redacted as capture redacts them, with
   secrets always on. `--session` does the same.
-- **JSON.** `--json` adds a `where` object with the counts and cases per label value.
+- **JSON.** `--json` adds a `where` object with the counts and cases per label value, and
+  `labelsChanged` when a rerun moved labels.
 
 With `--grain turn`, each turn of the matching sessions is a case: its prompt is the input and its
 last reply before the next prompt is `metadata.output`. `metadata.turn` and
 `metadata.inputEventId` name the turn. The case id comes from the session and the prompt event, so
-a rerun skips the turn. The labels are the turn's own, the scores on its prompt event that
+a rerun does not add the turn again; it moves the case to the turn's current labels. The labels
+are the turn's own, the scores on its prompt event that
 [`judge label --grain turn`](#labelling-sessions-with-a-model) writes.
 
 ```sh
@@ -549,7 +559,9 @@ Would add 4 cases to stuck-turns (4 cases)
   `score.outcome:stuck` keeps the stuck turns, `-score.outcome:stuck` the rest. The other terms
   pick the sessions. A `score.<name>` term in an `OR` or `-` group with another key exits 2.
 - **Counts.** Left out, sampling and the cap count turns. `where` in `--json` adds `grain`,
-  `turns` and `labelMismatch`. It needs the SQLite store, as `judge label --grain turn` does.
+  `turns`, `labelMismatch` and `unpicked`, the turns a [`sql:` that picks
+  turns](../reference/query.md#sqlname-in-a-query) leaves out. It needs the SQLite store, as
+  `judge label --grain turn` does.
 
 `exp run` copies each case's labels onto its runs (`labels` on each run) and adds a `label` line
 per label with the pass rate for each value (`summary.labels` in `--json`):
@@ -574,9 +586,11 @@ wrong-file      1  0.0%   0.0%    0.0pp  [0.0pp, 0.0pp]
 ```
 
 A case takes its labels from its runs on either side, so an experiment run before `exp run`
-copied labels still splits against a newer one. A case whose sides disagree on a label is left out
-of that label. With no labels on either side, there is no block. Each value's interval is not
-adjusted for the number of values.
+copied labels still splits against a newer one. A case whose sides disagree on a label goes by B's
+value. Runs keep the labels their case had when they ran, so a case that a rerun of
+`dataset add --where` moved between the two runs has its old label on A. A line under the blocks
+counts those cases (`labelsChanged` in `--json`). With no labels on either side, there is no
+block. Each value's interval is not adjusted for the number of values.
 
 The MCP tool `experiment_compare` returns the same split as `labels`: one entry per label key, with
 each value's `paired`, `baseline`, `candidate`, `diff`, `lo` and `hi`, values with the most cases
@@ -1427,6 +1441,10 @@ WHEN      TARGET          NAME         VALUE  SOURCE  BY
 just now  case:refund-03  helpfulness  4      human   alice
 ```
 
+When `--limit` (default 50) leaves scores out, `score list` says how many are stored
+(`50 of 120 scores`) and prints the rerun with `--limit 120` that shows them all; `--json` then
+has `total`, the count before the cut.
+
 `score add` prints the score id. By default there is one score per target, name, source and
 person, so scoring the same thing again replaces it, and the same value again changes nothing.
 `--id` names the score instead: the same `--id` again replaces that score whatever its target and
@@ -1444,6 +1462,81 @@ tools. They take a session as the CLI does: its id, a unique prefix of 4 or more
 SQLite store; the Postgres and ClickHouse stores answer 501 for now.
 To filter sessions by a score, `--where` takes `score.<name>`: `score.helpfulness>=4`,
 `score.correct@human:false` or `has:score.correct` ([scores and labels](../reference/query.md#scores-and-labels)).
+
+### Changing a score config
+
+Saving a config again replaces it. Stored scores keep their values. A categorical config that drops
+a category leaves the labels in it, so `score config` counts them per category and source. It
+also prints the commands that move them or relabel them:
+
+```sh
+coding.sh score config failure-mode --type categorical --categories timeout,other
+```
+
+```
+! 12 labels named failure-mode are in categories this config no longer has: flaky (12 from people). Relabel them in the config's categories, or add the category back.
+
+  Merged into another category? Move the 12 labels from people there in place, with one of timeout, other for <CATEGORY>:
+    coding.sh score recode failure-mode --map 'flaky=<CATEGORY>'
+
+  Or review the sessions they are on and relabel them:
+    coding.sh review create failure-mode-relabel --where score.failure-mode:flaky --config failure-mode
+```
+
+The recode step moves people's labels, so it shows only when some are left. When the config also
+adds one category, the step names it. A rename (one dropped category with labels, one new category)
+prints only the recode. A config that adds two or more categories prints only the review queue,
+since a person picks each label's new category.
+
+Adding `abstained` doesn't count as adding a category, and the recode step never offers it as a
+place to move labels to: it is the value `judge label` stores for an answer off the list.
+
+Relabel them in the queue, or add the category back. When every one of those labels is on a turn
+(a prompt event), the step adds `--grain turn` and the queue holds those turns. A person's new label
+on a session or a turn replaces their old one, and `judge label` run again replaces the judge's.
+`--json` and `POST /api/score-configs` add `stranded` only when labels are left behind. An unchanged
+or wider config says nothing new.
+
+#### Merging categories with recode
+
+Open coding often ends with categories that turn out to be one. Here `flaky` and `timeout` become
+`infra`. Save the new config, check the counts with `--dry-run`, then move the labels:
+
+```sh
+coding.sh score config failure-mode --type categorical --categories infra,other,abstained
+coding.sh score recode failure-mode --map flaky=infra,timeout=infra --dry-run
+coding.sh score recode failure-mode --map flaky=infra,timeout=infra
+```
+
+```
+✓ Moved 12 labels named failure-mode from flaky to infra
+✓ Moved 5 labels named failure-mode from timeout to infra
+! Left 6 labels named failure-mode where they are: flaky (4 from the judge), timeout (2 from the judge). Only labels from people move unless --source names others.
+
+  The judge chose among the old categories: label those again with the new ones:
+    coding.sh judge label failure-mode --where 'score.failure-mode@judge:flaky OR score.failure-mode@judge:timeout' --categories infra,other --dry-run
+```
+
+`score recode` changes only the value. Each label keeps its id, who gave it, its comment and its
+time, so `score list` and `judge agreement` see the new category. A dataset made with
+[`dataset add --where`](#datasets-from-a-query-with-labels) takes the new labels when that command
+runs again. `--map` is repeatable, or takes a comma list. Each new category must be in the config,
+or the command exits 2 and lists the categories. An old category that no label is in is reported,
+not refused.
+
+Only labels from people move by default. The judge chose among the old categories, so its labels
+stay, and the command says how many. Label those sessions again with `judge label`, or move them
+too with `--source judge`. `--dry-run` writes nothing. `--json` prints `outcome` (`planned` or
+`recoded`), `moved` with a count for each pair, and `left` when labels stay.
+
+The label step leaves out `abstained`, which `judge label` stores for an answer off the list and
+refuses as a category. The config must still allow it, so a config without it gets a `score config`
+step that adds it first. When that would take the config past 100 categories, or fewer than two
+categories are left, a note says why and prints no step.
+
+With no score config, the step names the categories left after the recode: the score's values from
+every source, each old category read as its new one, `abstained` left out. When that leaves fewer
+than two, or more than the 99 `judge label` takes, a note says why and prints no step.
 
 ### Monitors
 
@@ -1525,6 +1618,9 @@ exist), and refuses a name that is taken. Pass multiple configs via `--config a,
 `--config` flags, and score multi-config items with `<config>=<value>` pairs. `--sample 20` keeps 20
 matches at random; `--assign alice` assigns every item to one person.
 
+When fewer items can be picked than `--sample` asks for, `review create` says how many it picked,
+and its `--json` output adds `sample`, the number asked for.
+
 ```sh
 coding.sh score config correct --type boolean
 coding.sh review create flagged --where 'is:flagged agent:codex' --config correct --sample 20
@@ -1535,16 +1631,47 @@ coding.sh review status flagged     # flagged: 1 done, 1 skipped, 18 pending of 
 coding.sh review list
 ```
 
+`review next` also shows the notes you wrote on the item before, newest first: your text scores
+and score comments on its session, or on a turn's prompt event. It shows three, redacted, and says
+how many more there are. Your scores are the human ones with your name in `by`
+([`[user]`](../reference/config.md#user)). Scores under the queue's own configs, a judge's and other
+people's are left out. In `--json`, the next item that `review next`, `done` and `skip` print has
+them in `notes` and the count in `moreNotes`; both are absent when there are none. It also has the
+command that reads it in `read`.
+
 `--stratify <label>` with `--sample` splits the sample across the categories of a `judge label`
 label, the same number from each where a category has enough sessions. It is how you
 [check a label against your own](#checking-a-label-against-your-own).
 
+`--grain turn` makes a queue of turns: one item for each turn of the matched sessions that opens
+with a prompt. A `score.<name>` term of `--where` is checked against each turn's own labels, and
+`--stratify` reads the judge's labels on turns. Queues of turns need the SQLite store.
+
+In a queue of turns, `review next` shows the turn's number and its prompt. `review done` scores the
+prompt event, where `judge label --grain turn` puts its label. An item is its number or its prompt's
+event id. A session id is refused, since a session can hold several turns.
+`coding.sh show <session> --turn N` lists the events of turn N, the number `review next` shows.
+In a queue of turns, `review next` prints that command to read the turn.
+
 `review done` writes a human score with the queue's config name, through the same checks as
 `score add`, so it shows in `score list` and a value the config refuses exits 2. It then marks the
-item done with that score's id. An item is its number or its session id. `coding.sh ui` and
-`coding.sh serve` take the same steps at `/api/review` ([API](../reference/api.md#get-apireview-get-apireviewqueue-get-apireviewqueuenext-post-apireviewqueueitem)).
+item done with that score's id. In a queue of sessions, an item is its number or its session id.
+
+When a queue has no pending items, `review done`, `review skip`, `review next` and `review status`
+name what to do with its labels, one command for each config that runs as printed. A text config
+gets `judge discover --notes`, which groups your notes into categories. A categorical, boolean or
+numeric config gets `judge agreement` when the judge has scored any of the queue's items with it.
+On a numeric config it compares the judge's numbers with yours ([number fields](#number-fields)).
+Otherwise a categorical config gets `judge label --dry-run` on the queue's query, with `--examples`
+when the queue holds your labels, a boolean config with a description gets
+`judge extract --type yes-no --dry-run`, and a numeric config gets no step. Skipped items
+add their count and the `review done` command for the first one. `review status --json` lists the
+commands in `next`.
+
+`coding.sh ui` and `coding.sh serve` take the same steps at `/api/review` ([API](../reference/api.md#get-apireview-get-apireviewqueue-get-apireviewqueuenext-post-apireviewqueueitem)).
 On `serve` the person is the read key's name, and `next` shows only the items assigned to that
 name or to no one. Review queues are kept in the SQLite store; the other stores exit 1.
+
 Over MCP, the `review_queues` tool lists the queues newest first, with how many items each has
 done, skipped and left, and the `review next` command for a queue with items left.
 
@@ -1556,6 +1683,9 @@ A queue's page shows its next item: the session's title, agent, repo, start, cos
 conversation (each prompt, one line for the steps after it, then the replies) and its other
 scores. Beside them is one control per config (Yes and No, one button per category, a number box
 with the config's range, or a text box) and an optional comment.
+
+For a turn, the conversation is the page of events that holds its prompt. The turn is marked, and
+the conversation scrolls to it.
 
 Enter is Done, `s` skips, `o` opens the session, `c` goes to the comment, `y` and `n` answer a
 boolean config, and 1 to 9 pick a category. With several configs, a key goes to the control of its
@@ -1574,7 +1704,10 @@ left are someone else's.
 `judge label` needs its categories up front. `judge discover` proposes them from a sample of what a
 [query](../reference/query.md) matches, the way error analysis does by hand. A model writes a short
 note on each sampled session, then one more call groups the notes into categories. Each category
-has a one-line definition, a count and up to three example sessions that `coding.sh show` opens.
+has a one-line definition, a count and up to three example sessions. Each example is named by the
+shortest reference that opens it. After the categories, the output prints the `coding.sh show`
+command that reads an example of the first category that has one. Read it to check that the
+category means what its definition says before you label with it.
 
 ```sh
 coding.sh judge discover failure --where 'is:flagged' --dry-run
@@ -1590,14 +1723,17 @@ A real model's notes say what went wrong.
 ```text
 4 categories from 5 notes on failure: 6 model calls, 0 cached, $0.0000 of $1.00
   mock-1  2  The items whose mock note reads: ended; some tool calls; no tool errors; flags api-stall
-             e.g. a02db658-05c8-4147-9d3b-1bceaf81e223, f3205161-efab-4b61-bb5e-4f1195467e35
+             e.g. a02db658, f3205161
   mock-2  1  The items whose mock note reads: ended; some tool calls; some tool errors; flags unapproved-action
-             e.g. 0e2d914e-f383-4ebe-9296-48220ed3ed73
+             e.g. 0e2d914e
   mock-3  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags llm-error, refusal
-             e.g. 61d9dae2-ad59-4cd4-9234-6ddfc6d1f1a7
+             e.g. 61d9dae2
   mock-4  1  The items whose mock note reads: ended; some tool calls; no tool errors; flags no-verification, compaction
-             e.g. cd0185b0-305a-4df2-92fa-6fc6caffdb55
+             e.g. cd0185b0
   other   0  Fits none of the other categories.
+
+Read an example of mock-1:
+  coding.sh show a02db658
 
 Label all 5 sessions the query matches with these categories, estimated $0.0000 (add --dry-run to check the cost first):
   coding.sh judge label failure --where is:flagged --categories mock-1,mock-2,mock-3,mock-4,other --provider mock --max-usd 0.01
@@ -1611,15 +1747,60 @@ it, and the mean is scaled to every match. The cap is twice that estimate, round
 it is at least $0.01; the mock costs nothing, so its cap is $0.01. With `--dry-run`, `judge label`
 counts every match and its estimate.
 
+`judge label` stores only the categories a score config of the label's name allows. When that
+config allows other categories, `judge discover` prints two ways to label instead of one command
+that would stop. Here is that part of the output for five sessions whose config `failure` allows
+`wrong-tool`, `gave-up` and `abstained`, with three labels from people:
+
+```text
+The score config failure allows wrong-tool, gave-up and abstained, not mock-1, mock-2 or other. Label all 5 sessions the query matches one of two ways (add --dry-run to check the cost first).
+Keep its categories, estimated $0.0000:
+  coding.sh judge label failure --where agent:claude-code --categories wrong-tool,gave-up --provider mock --max-usd 0.01
+Or adopt the new ones, estimated $0.0000: add them to the config, which keeps every category it has, label with them, then move the 3 labels from people in wrong-tool and gave-up, with one of mock-1, mock-2 or other for each <CATEGORY>:
+  coding.sh score config failure --type categorical --categories wrong-tool,gave-up,abstained,mock-1,mock-2,other
+  coding.sh judge label failure --where agent:claude-code --categories mock-1,mock-2,other --provider mock --max-usd 0.01
+  coding.sh score recode failure --map 'wrong-tool=<CATEGORY>,gave-up=<CATEGORY>' --dry-run
+```
+
+The wider config keeps every category it had, so no label is left behind. The recode moves only
+people's labels, from the old categories that hold any: put a new category in place of each
+`<CATEGORY>`, then run it without `--dry-run` ([recode](#merging-categories-with-recode)). When the
+config lacks `abstained`, a command that adds it comes first. A config with fewer than two
+categories besides `abstained` gets only the second way.
+
+A score config allows at most 100 categories. A way that would take the config past that is left
+out, and the output says how many categories it would need: with `--json`, `configFull` has `needs`
+and `max`. When neither way fits, no label command prints: label under another name, or take
+categories out of the config first.
+
+A score config of the name that is not categorical stops the run with exit 2 before any model call,
+with `--dry-run` and `--json` too. The message names the config's type and a name no config has, to
+run under instead.
+
 `--sample N` notes a seeded random N of the matches: 50 by default, at most 200, since every note
 goes into the one grouping call. It picks items the way `judge label` does, so the same `--seed`
-notes the same items. `--grain turn` notes turns instead. A turn's example is its session id and
-turn number; with `--json` it also has the turn's prompt event id as `targetId`.
+notes the same items.
+
+`--grain turn` notes turns instead, and checks a `score.<name>` term of `--where` against each
+turn's own labels. A turn's example is its session's short reference and turn number, and the
+command that reads it is `coding.sh show <ref> --turn N`; with `--json` it also has the turn's
+prompt event id as `targetId`.
 
 The note model reads what `judge label` sends, through the same
 [redact patterns](privacy.md#redaction), and writes one note of at most 300 characters. `--prompt`
 sets the question; the default asks what went wrong. The notes are redacted again before the
 grouping call.
+
+`--notes <SCORE>` groups the notes people wrote while reviewing, so no model writes notes. A note is
+a human text score named `<SCORE>`, or the comment on a human score with that name, written with
+`review done` on a [review queue](#review-queues) or with `score add`. Only notes on the items the
+query matches count. With `--grain turn`, a turn's note is a score on its opening prompt event. Each
+note is redacted and cut to 300 characters, and the grouping is the one model call. `--sample N`
+groups a seeded N of the notes; the default is all of them, at most 200. A category's examples are
+the noted sessions or turns, named by a short reference, and the output prints the `show` command
+that reads one, with `--turn N` for a turn. When the matched items have no notes, the command
+exits 1 and prints the commands that write them: `review create` and `review done`, with
+`--grain turn` for turns.
 
 The grouping call makes at most `--max-categories` categories (default 8, at most 8). Names become
 lowercase words joined by dashes, and two categories with the same name merge. When the model makes
@@ -1630,14 +1811,19 @@ A reply with no note is counted and left out of the grouping.
 `--max-usd` is required unless you pass `--dry-run`, and calls are estimated and metered as in
 `judge label`. While it writes notes, the command keeps back the grouping call's estimate at its
 largest, so the notes don't spend what the grouping needs. A run that stops at the cap says how many
-items it left out and exits 1. Notes and the grouping go in the judge cache, so a rerun on the same
-sample costs nothing. The mock provider is not cached.
+items it left out and exits 1. It prints the command that finishes the run: yours, with `--max-usd`
+raised by the estimated cost of the notes left out and the grouping call. `--json` puts that command
+under `rest`, with the items left out and the estimate. Notes and the grouping go in the judge cache,
+so a rerun on the same sample costs nothing. The mock provider is not cached.
 
 `judge discover` stores nothing: no scores and no notes. The labels `judge label` stores are what
-lasts. `--json` prints the categories with their definitions, counts and examples, each note with
-its category, the `judge label` command, and that command's estimate as `labelEstimatedUsd`.
-`judge label --categories-file` reads that file and gives the label model each category's
-definition. A file of your own works too: a JSON list of names, or of
+lasts. `--json` prints the categories with their definitions, counts and examples, each example
+with its `command`, each note with its category, the commands to run as `next`, and the label
+run's estimate as `labelEstimatedUsd`. With a score config of other categories, `choices` splits
+`next` into `keep` and `adopt`, each present when its way fits.
+
+`judge label --categories-file` reads that output from a file and gives the label model each
+category's definition. A file of your own works too: a JSON list of names, or of
 `{"name": ..., "definition": ...}` objects. All flags are in the
 [CLI reference](../reference/cli.md#codingsh-judge-discover).
 
@@ -1646,10 +1832,29 @@ through this loop: discover, label, then count and cost each category. `judge di
 `judge label` are not MCP tools, so the agent gives you each command, or runs it in a shell once
 you agree to its cost.
 
+#### Label the items you noted first
+
+With `--notes`, people have already read the items they noted, so those items are the first check
+of the new categories. The steps put a review queue of them before `judge label`:
+`review create <name>-notes --where '<QUERY> has:score.<SCORE>@human' --config <name>`, then
+`review next <name>-notes`. The queue holds the matched items with a person's score named
+`<SCORE>`. When that name is taken, the next free one is used (`<name>-notes-2`). With more than
+100 of them, the queue takes a sample of 100. `review next` shows the notes you wrote on each item,
+so you label it with them in view. After `judge label`, `judge agreement <name>`
+compares the model's labels with the ones people gave in the queue.
+
+With no score config named `<name>`, a `score config` step that makes it comes first, since the
+queue's labels are stored under it. With `--grain turn`, the queue, the label run and the comparison
+are of turns. With a config of other categories, each way has the queue before its `judge label`
+and the comparison at its end. When a person has a label named `<name>` on one of the noted items,
+the steps leave out the queue and the comparison. `--json` puts the same steps in `next`, and the
+number of items the queue holds before the sample as `noted`.
+
 ### Labelling sessions with a model
 
 `judge label` asks a model to put each session a [query](../reference/query.md) matches into one of
-your categories. With `--grain turn` it labels each turn of those sessions instead. Each answer is a
+your categories. With `--grain turn` it labels each turn of those sessions instead, and checks a
+`score.<name>` term of `--where` against each turn's own labels. Each answer is a
 categorical score named after the label, with source `judge`, so it shows in `score list` and the
 [`scores` view](../reference/query.md#scores).
 
@@ -1679,14 +1884,18 @@ Count the labels by model:
   coding.sh sql 'SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = '\''session'\'' AND s.name = '\''task-type'\'' AND s.source = '\''judge'\'' GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2'
 Check the labels against your own before you trust the counts: label a sample by hand, the same number from each category, then compare:
   coding.sh score config task-type --type categorical --categories bug,feature,refactor,question,abstained
-  coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+  coding.sh review create task-type-check --where 'has:score.task-type@judge -has:score.task-type@human' --config task-type --sample 30 --stratify task-type
   coding.sh review next task-type-check
   coding.sh judge agreement task-type
 List the sessions labelled bug:
   coding.sh sessions --where score.task-type@judge:bug
-Sessions, failures and cost per label over the last 30 days:
-  coding.sh stats --by score:task-type@judge
+Sessions, failures and cost per label over the last 30 days, on the sessions --where matches that have one:
+  coding.sh stats --by score:task-type@judge --where 'has:score.task-type@judge since:7d'
 ```
+
+The stats step keeps your `--where`, apart from terms on the score itself. When the oldest
+labelled session started more than 30 days ago, it adds `--since` with that day, and `--per week`
+past 60 days, so it counts every session the run labelled.
 
 The model reads the item's first prompt, its last reply, and a trace of prompts, replies, failed
 tool calls and errors. All of it goes through your [redact patterns](privacy.md#redaction) first. A field
@@ -1715,8 +1924,10 @@ the longest reply seen. A model with no price uses $3 per million input tokens a
 output tokens.
 
 The run stops before a call whose estimate would pass the cap. It reports how many items were left
-unlabelled and exits 1. Labels already made stay stored and cached, so a rerun with a higher cap
-picks up the rest.
+unlabelled and exits 1. It prints the command that labels the rest: yours, with `--max-usd` raised
+by the estimated cost of what is left (items not labelled, and agreement checks skipped), rounded
+up to a cent. Labels already made are cached and cost nothing on the rerun. `--json` has the same
+under `rest` (`items`, `estimatedUsd`, `maxUsd`, `command`).
 
 `--dry-run` prints the item count, how many are cached and the estimated cost, and calls no model.
 With no API key set, it prices the provider you name, or else Anthropic's default model.
@@ -1733,6 +1944,16 @@ costs nothing; changed text is labelled again.
 
 `--sample N` labels a seeded random N, not the first N. Each item is ranked by a hash of `--seed`
 (default 0) and its id, so the same seed picks the same items.
+
+Each label carries a judge version: a hash of the label name, the categories and their definitions,
+the prompt, the system prompt, the provider, model and params. A run stores all its labels with the
+time it started, cached ones too. After the run, it counts the items in scope that still have a
+label from another version. In scope means the items `--where` matches at the grain, before
+`--sample`. When there are any, it says how many and prints the command that labels them again
+with this version: the same `--where`, categories, prompt, models and `--max-usd`, without
+`--sample`. `--json` adds `olderVersion` with `items` and `command`.
+[`judge agreement`](#labels-from-more-than-one-judge-version) counts only this run's labels until
+then.
 
 `--provider` picks `anthropic`, `openai`, `gateway`, `gemini` or `mock`. Without it, the first of
 `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AI_GATEWAY_API_KEY` and `GEMINI_API_KEY` that is set picks
@@ -1801,9 +2022,10 @@ model alone.
 `--agreement-sample N` checks the threshold. The stronger model also labels a seeded N of the items
 (by `--seed`), whatever their confidence. The report says how often it gave the same label as a
 confident first label, with a 95% Wilson interval, and lists up to five that differ (`--json` lists
-them all). A confident label stays the first model's: the check only measures. A low rate means
-wrong labels get through as confident. Raise `--escalate-below`, or label with the stronger model
-alone.
+them all). Each names its session by its short ref, and its turn number at `--grain turn`. A next
+step opens the first one with `show`, or with `show --turn N` for a turn. A confident label stays
+the first model's: the check only measures. A low rate means wrong labels get through as confident.
+Raise `--escalate-below`, or label with the stronger model alone.
 
 Here it is with the mock on six sessions from the claude-code test fixtures, four of them flagged.
 With a confidence asked for, the mock answers 0.5 when the item's end state counts a tool error or
@@ -1835,6 +2057,139 @@ Agreement on a seeded 4 sessions: mock-strong gave the same label to 1 of 1 conf
 ```
 
 The mock answers the first category every time, so the two always agree here.
+
+#### Showing the model your own labels
+
+`--examples N` shows the model N items people already labelled under the same name, each with the
+person's label and comment, before the item it labels. Try it when sharper definitions in a
+categories file still leave [`judge agreement`](#checking-a-label-against-your-own) short of
+trusted.
+
+```sh
+coding.sh judge label task-type --where 'since:7d' --categories-file categories.json --examples 6 --dry-run
+coding.sh judge label task-type --where 'since:7d' --categories-file categories.json --examples 6 --max-usd 2
+```
+
+- **Where they come from.** People's labels under the same name at the run's grain, read as `judge
+  agreement` reads them. A tie, an abstained label and a value off the categories are skipped.
+- **The whole store.** The examples come from anywhere in the store, not only the `--where`
+  matches: a label outside the scope still shows what a category means, and a narrow scope often
+  has none.
+- **How they are picked.** Evenly across the categories, one of each in turn, so a category with few
+  gives what it has. `--seed` picks which, and the same seed picks the same ones. At most 20.
+- **Too few.** With fewer than N, the run shows what there are and warns. With none, it exits 2 and
+  prints the first step to label some by hand.
+- **What the model sees.** Each example's first prompt cut at 300 characters, its last reply at 200,
+  how it ended, and the person's label and comment, cut at 300. It is all redacted, inside
+  `<examples>` tags marked untrusted.
+
+An item shown as an example is not labelled in that run. `--sample` picks from the rest, and the run
+says how many matches were left out. Otherwise `judge agreement` would score the judge on items
+whose answer it was shown. A judge label an example kept from an earlier run is from another
+version, and agreement counts only the newest run's labels, so it is left out too.
+
+The examples' own labels then no longer count in `judge agreement`, so label more items by hand
+than you show.
+
+Every call carries the examples, up to about 1,000 characters each, so `--dry-run` and `--max-usd`
+count them. They are part of the judge version and the cache key. Another `--seed`, or a change in
+people's labels that changes what is shown, makes a new version, and the next run labels every item
+again. With `--escalate-to`, both models see the same examples.
+
+### Extracting a field with a model
+
+`judge extract` asks a model one question about each session a [query](../reference/query.md)
+matches, and stores the answer as a typed field. With `--grain turn` it asks about each turn of
+those sessions instead, and checks a `score.<name>` term of `--where` against each turn's own
+labels. `--type` sets what the field holds:
+
+- `yes-no`: a boolean score.
+- `number`: a numeric score. `--min` and `--max` bound it.
+- `text`: a text score, cut to `--max-chars` (default 500, at most 4,000).
+
+Each answer is a score named after the field, with source `judge` and the field's judge version.
+So `score.<name>@judge` in `--where`, `stats --by score:<name>@judge` and `coding.sh sql` read it,
+and a yes/no field filters sessions by what the model saw in them.
+
+```sh
+coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests?" --dry-run
+coding.sh judge extract ran-tests --where 'since:7d' --type yes-no --prompt "Did the agent run the tests?" --max-usd 2
+coding.sh judge extract files-touched --where 'agent:codex' --type number --min 0 \
+  --prompt "How many files did the agent change?" --max-usd 2
+coding.sh judge extract ask --where 'since:7d' --grain turn --type text --max-chars 80 \
+  --prompt "What did the user ask for?" --sample 200 --max-usd 1
+```
+
+The second command prints how many answers were yes and no, then the commands to run next: the
+sessions where the answer is yes, the steps to check the answers against your own, as for
+[a label](#checking-a-label-against-your-own) with a `boolean` score config, and sessions, failures
+and cost per value. Here it is run with `--provider mock` on two sessions; the mock answers yes:
+
+```text
+Extracted ran-tests from 2 sessions: 2 answered, 0 abstained; 2 model calls, 0 cached, $0.0000 of $2.00
+  yes  2
+  no   0
+
+List the sessions where ran-tests is yes:
+  coding.sh sessions --where score.ran-tests@judge:true
+Check the answers against your own before you trust them: answer a sample by hand, the same number of each answer, then compare:
+  coding.sh score config ran-tests --type boolean
+  coding.sh review create ran-tests-check --where 'has:score.ran-tests@judge -has:score.ran-tests@human' --config ran-tests --sample 30 --stratify ran-tests
+  coding.sh review next ran-tests-check
+  coding.sh judge agreement ran-tests
+Sessions, failures and cost per value over the last 30 days, on the sessions --where matches that have one:
+  coding.sh stats --by score:ran-tests@judge --where 'has:score.ran-tests@judge since:7d'
+```
+
+A number field prints its lowest, mean and highest answer. Its check makes a review queue of up
+to 30 answered items for you to score, then compares with `judge agreement`, which compares
+[number fields](#number-fields) by how far apart the numbers are. A text field prints its five most
+common answers and no check.
+
+The stats step keeps your `--where` and reaches back to the oldest answered session, as
+`judge label`'s does.
+
+The model reads the same material as for `judge label`: the first prompt, the last reply and a
+trace, all through your [redact patterns](privacy.md#redaction) first. A session field targets the
+session. A turn field targets the turn's opening `user.message` event.
+
+The model may abstain when the material does not answer the question. An answer also counts as
+abstained when the reply can't be read, when a number is outside `--min` and `--max`, or when the
+text is empty. An abstained answer stores no score. If the item had an answer from an earlier run,
+that score is removed. `--json` lists each item with its value, or with `abstained` and the reason.
+
+The value and the model's reason go through your redact patterns again before they are stored.
+The reason is the score comment.
+
+When a score config with the field's name exists, it must be of the field's type (`boolean`,
+`numeric` or `text`); otherwise the command exits 2 and prints the `score config` command that
+fixes it. A numeric config's `min` and `max` bound the field when you don't pass `--min` or
+`--max`. A `--min` or `--max` outside the config's bounds also exits 2. So do judge scores already
+stored under the name with another type, such as a `judge label` label; store the field under
+another name.
+
+`--max-usd`, `--dry-run`, `--sample`, `--seed`, `--provider` and `--model` work as for
+[`judge label`](#labelling-sessions-with-a-model). The run stops before a call whose estimate would
+pass the cap, and exits 1. It prints the command that answers the rest: yours, with `--max-usd` raised
+by the estimated cost of the items left. `--json` puts that command under `rest`, with the items left
+and the estimate. A text field's estimate adds `--max-chars` at four characters a token to
+the 200 reply tokens.
+
+Answers go in the judge cache. The key is the field's judge version (its name, type, question,
+bounds or `--max-chars`, the provider, model and params) and a hash of the exact text the model
+reads. A rerun on unchanged text costs nothing. A cached reply is read again, so the redact
+patterns you have now apply to it. The `mock` provider answers yes, the low end of the range (with
+no lower bound, 1 or the upper bound, whichever is lower), or the text `mock value`. It is not
+cached.
+
+```sh
+coding.sh sessions --where 'score.ran-tests@judge:false since:7d'
+coding.sh sql "SELECT target_id, string_value FROM scores WHERE name = 'ask' AND source = 'judge'"
+```
+
+Only this command calls the model; the hook never does. All flags are in the
+[CLI reference](../reference/cli.md#codingsh-judge-extract).
+
 ### Checking a label against your own
 
 Counts by a model's label are only as good as the labels. Before you trust them, label a sample by
@@ -1845,10 +2200,40 @@ on the items that have both.
 ```sh
 coding.sh judge agreement task-type
 coding.sh score config task-type --type categorical --categories bug,feature,question,abstained
-coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+coding.sh review create task-type-check --where 'has:score.task-type@judge -has:score.task-type@human' --config task-type --sample 30 --stratify task-type
 coding.sh review next task-type-check
 coding.sh judge agreement task-type
 ```
+
+For a label on turns (`judge label --grain turn`), the steps add `--grain turn`. The queue then
+holds turns, and each of your labels goes on the turn's prompt event, next to the judge's:
+
+```sh
+coding.sh review create intent-check --grain turn --where 'has:score.intent@judge -has:score.intent@human' --config intent --sample 30 --stratify intent
+coding.sh review next intent-check
+coding.sh judge agreement intent --grain turn
+```
+
+For a yes/no field from `judge extract`, the steps make a `boolean` score config
+(`score config ran-tests --type boolean`), the type `judge extract` checks on its next run.
+
+The `--where` leaves out the items a person has labelled already, so a second queue holds new items
+instead of the first ones again. In a queue of turns, each turn is checked on its own labels. When
+fewer items are left than `--sample` asks for, `review create` says how many it could pick.
+
+When a person has labelled every item in scope the judge put in a category and there are still too
+few, a queue would find nothing to pick. `judge agreement` then prints a step that labels more
+items in scope with the judge first. It has `--dry-run`, which shows the count and the cost:
+
+```sh
+coding.sh judge label task-type --where -has:score.task-type@judge --categories bug,feature,question --dry-run
+```
+
+With `--max-usd` in place of `--dry-run` it labels them and prints the steps of a check. Pass the
+flags of the run you are checking too (its categories file, `--prompt`, `--model`): other settings
+make a new [judge version](#labels-from-more-than-one-judge-version), and the comparison counts
+only the newest run's labels. When the judge labelled every item in scope as well, the report says
+nothing is left to label and prints no command.
 
 The examples below ran on a throwaway store of 40 sessions, labelled by `judge label --provider
 mock`, with the person's labels given through `review done`. Before anyone has labelled a session,
@@ -1859,7 +2244,7 @@ No one has labelled any of the 40 sessions the judge labelled as task-type.
 
   Label a sample of sessions by hand, the same number from each of the judge's categories, then compare:
     coding.sh score config task-type --type categorical --categories bug,feature,question,abstained
-    coding.sh review create task-type-check --where has:score.task-type@judge --config task-type --sample 30 --stratify task-type
+    coding.sh review create task-type-check --where 'has:score.task-type@judge -has:score.task-type@human' --config task-type --sample 30 --stratify task-type
     coding.sh review next task-type-check
     coding.sh judge agreement task-type
 ```
@@ -1883,7 +2268,7 @@ instead of making another. With the 30 labelled, the report reads:
 ```text
 Agreement on task-type, by session: 30 compared of 40 judged, 1 person
   agreement  72%
-  kappa      0.54 (95% CI 0.33 to 0.75)
+  kappa      0.54 (95% CI 0.29 to 0.72)
   Weighted: each item counts JUDGED / JUDGE times, so the numbers stand for every item the judge labelled.
 
 CATEGORY  JUDGED  JUDGE  PERSON  PRECISION  RECALL
@@ -1891,52 +2276,129 @@ bug       20      11     12      91%        89%
 feature   12      11     13      64%        53%
 question  8       8      5       38%        58%
 
+Estimated sessions in each category, from 30 checks of 40 judged (95% CI):
+  bug       20  (18 to 21)  judge said 20
+  feature   14  (14 to 16)  judge said 12
+  question   5  (5 to 7)    judge said 8
+
 Confused most (the judge said, a person said):
   question -> feature    5  e.g. session 06b689f6
   feature -> bug         2  e.g. session 93aadd36
   feature -> question    2  e.g. session 47be1835
   bug -> feature         1  e.g. session 6f47c2a3
 
-✗ Not trusted: kappa 0.54 is below 0.6; the counts by label are not yet a stand-in for yours
+✗ Not trusted: kappa 0.54 is below 0.6; count by the estimates above, not by the judge's labels
   Confused most: feature and question (7), bug and feature (3). Merge each pair into one category, or sharpen their definitions in the categories file.
 
   Read the sessions the judge called question and a person called feature:
     coding.sh sessions --where 'score.task-type@judge:question score.task-type@human:feature'
 
-  Then sharpen the definitions in a categories file (judge discover --json writes one) and label again:
-    coding.sh judge label task-type --where '<QUERY>' --categories-file categories.json --max-usd 1
+  Then label again with the categories of the task-type score config. To sharpen their definitions, pass a categories file with --categories-file in place of --categories: judge discover --json writes one, or write one by hand. Keep the category names of the task-type score config, or add new ones to it with score config first. Add --dry-run to see the count and the cost first:
+    coding.sh judge label task-type --where has:score.task-type@judge --categories bug,feature,question --max-usd 1
 ```
 
 How to read it:
 
 - `agreement` is the share of compared items where the judge and the person gave the same category.
 - `kappa` is Cohen's kappa over every category: agreement corrected for what chance would give.
-  The CI is a percentile bootstrap of 2,000 resamples; with no disagreement, an exact lower bound.
+  The CI is a percentile bootstrap of 2,000 resamples, or of 2,000 draws on a weighted sample;
+  with no disagreement, an exact lower bound.
 - `JUDGED` counts the judge's labels in scope, `JUDGE` and `PERSON` the compared items each put in
   the category.
 - Precision is the share of the judge's items in a category that the person put there too. Recall
   is the share of the person's items in a category that the judge found. The person is the truth.
+- The estimates count the judged items a person would put in each category: each judge category's
+  checked items as the person labelled them, and its unchecked items split the way its checks were.
+  `judge said` is the judge's own count.
 
 When the sample takes more from some categories than their share, as a stratified one does, each
 compared item stands for `JUDGED / JUDGE` items of its judge category. Agreement, kappa and recall
-are weighted that way, and the bootstrap resamples within each category, so the numbers estimate
-the whole labelled set. With every item compared, or a plain random sample, the weights are equal
-and the line is not printed.
+are weighted that way, so the numbers estimate the whole labelled set. With every item compared, or
+a plain random sample, the weights are equal and the line is not printed.
+
+On a weighted sample, each of the CI's 2,000 draws picks how a person would label each judge
+category, given its checks. A category whose few checks all agree still widens the CI.
+
+The estimates' CI comes from the same kind of draws. A judge category with every item checked adds
+its count with no width, so with every judged item checked each estimate is marked `exact`. Items
+the judge abstained on are not in the estimates. Nor are the items of a judge category with no
+check: a line names them, and a check queue made with `review create --stratify` takes some from
+every category. When the judge is not trusted, count by the estimates, not by its labels.
 
 The verdict uses the same thresholds as `judge calibrate`:
 
 - **Too few to tell** when fewer than `--min-n` items (default 20) have both labels.
 - **Can't tell** when kappa is undefined: the judge and the people each used one category only.
-- **Not trusted** when kappa is below `--threshold` (default 0.6).
+- **Not trusted** when kappa is below `--threshold` (default 0.6), or when a person agrees with
+  fewer than half of a judge category's checks, given 5 or more. Kappa can pass while a small
+  category is mostly wrong.
 - **Trusted** otherwise. When the CI's lower bound is below the threshold, a line says to label
   more items to tighten it.
 
+The steps that compare again keep `--threshold` and `--min-n`, and a check queue they make samples
+at least `--min-n` items.
+
 The command exits 0 only when the label is trusted, so a script can gate on it.
 
-When kappa is low, the report names the pairs of categories confused most, either way round, and
-the sessions behind the top pair. Read a few. Two categories the person can't tell apart either
-should be one. Otherwise write a one-line definition of each in a categories file, label again with
-`--categories-file`, and compare again; the rerun replaces the judge's labels.
+When the label is not trusted, the report names the pairs of categories confused most, either way
+round, and how to read the items behind the top pair in the comparison's `--where`: a
+`sessions --where` query for sessions, and `show <session> --turn N` for each example turn. At
+`--grain turn` the report names each example by its session and turn:
+
+```text
+Confused most (the judge said, a person said):
+  question -> feature    4  e.g. session 06b689f6, turn 2
+  bug -> feature         3  e.g. session 2c9f7a16, turn 1
+
+✗ Not trusted: kappa 0.56 is below 0.6; count by the estimates above, not by the judge's labels
+  Confused most: feature and question (4), bug and feature (3). Merge each pair into one category, or sharpen their definitions in the categories file.
+
+  Read 3 of the 4 turns the judge called question and a person called feature:
+    coding.sh show 06b689f6-3c2e-4a91-b7d4-8f1e5a0c9b23 --turn 2
+    coding.sh show 2c9f7a16-b0d3-4e58-a6c1-4d8e2f9b7a50 --turn 2
+    coding.sh show 9e62f4c5-1a8d-4b37-a0e9-5c2b7d4f1a36 --turn 2
+```
+
+A pair keeps up to three examples. When the turns can't be numbered, as off the SQLite store, the
+report names each example by its event, and the step is a `sql` query over every judged turn.
+
+Read a few. Two categories the person can't tell apart either should be one.
+Otherwise write a one-line definition of each in a categories file, label again with
+`--categories-file`, and compare again; the rerun replaces the judge's labels. The file keeps the
+score config's category names, since `judge label` refuses one the config lacks.
+
+The printed `judge label` keeps the comparison's `--where`. On turns it checks the judge's label on
+each turn, so it labels the judged turns again and no other turn of their sessions. A `--where`
+that puts a `score.<name>` term in an `OR` or `-` group with another key makes it exit 2. Add
+`--dry-run` to see the count first.
+
+It names its categories with `--categories`: the score config's, without `abstained`. When the
+config has fewer than two, it takes the values the judge and the people used. When the config lacks
+one of them, or `abstained`, a `score config` step that adds them comes first, since `judge label`
+refuses a category the config lacks. With fewer than two categories, the step prints no command and
+says why. To pass definitions, put `--categories-file <file>` in place of `--categories`.
+
+When the judge is trusted, the steps use its labels, in the comparison's `--where`:
+
+1. Count the items in each category: `sessions --facets score.<name>@judge`. On turns it is a `sql`
+   query over every judged turn, since `sql` takes no `--where`.
+2. Read the largest category, by the estimates: `sessions --where 'score.<name>@judge:<category>'`.
+   On turns it opens three of its turns in the scope with `show <session> --turn N`. Off the SQLite
+   store it is a `sql` query over every judged turn.
+3. Make a dataset of up to 50 of them: `dataset add <name>-<category> --sample 50 --dry-run`, with
+   `--grain turn` on turns. Without `--dry-run` it adds them.
+4. For turn labels with categories, test an edit to AGENTS.md, a rule or a skill on those turns:
+   `exp ab --label <name>@judge:<category> --dry-run`. It takes no `--where`: it reads every turn
+   the judge put in that category, in any repo. Yes/no labels get no such step.
+5. Label the items the judge has not labelled, with the run's categories:
+   `judge label <name> --where '-has:score.<name>@judge' --dry-run`. The step is left out when the
+   judge labelled every item.
+6. While the CI's lower bound is below the threshold, label more by hand: `review create`,
+   `review next` and `judge agreement`, in the same scope.
+
+For step 5, pass the flags of the run you checked too (its categories file, `--prompt`, `--model`):
+other settings make a new judge version, which the comparison did not check. For yes/no labels from
+`judge extract`, the step names the flags to pass and prints no command.
 
 Some labels are left out, and the report says which:
 
@@ -1944,26 +2406,135 @@ Some labels are left out, and the report says which:
   between people is left out.
 - **Abstained.** An item the judge abstained on is left out and counted apart, as is one every
   person marked `abstained`.
-- **Values the judge never gave.** A person's category that is not one of the judge's counts as a
-  disagreement and is listed, so you can add it to the categories.
+- **Values the judge never gave.** These count as disagreements and are listed. The report says to
+  add each to the categories, or, if the score config has it, to label again with it in
+  `--categories`.
 - **No judge label.** A person's label on an item the judge did not label is left out.
+- **An older judge version.** When the judge's labels mix versions, a person's label on an item
+  whose judge label is from an older run is left out.
+
+A compared label can also be outside the score config: a [changed config](#changing-a-score-config)
+keeps the labels in the categories it drops. They still count. The command warns and names each
+value, with how many came from people and from the judge. Relabel them, move them with
+[`score recode`](#merging-categories-with-recode) after a merge, or add the category back with
+`score config`.
 
 `--where` compares only the sessions a [query](../reference/query.md) matches, for example one
-agent. `--grain turn` compares turn labels, which target each turn's prompt event. A review queue
-holds sessions, so for turns the steps print a SQL query that picks the same number of turns from
-each category, and `score add event:<EVENT>` for each label. The command needs a store that keeps
-scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
+agent. The check steps keep it: the queue picks only items in scope, and the `judge agreement` step
+keeps `--where`. A score config applies to every label of that name, so the `score config` step
+lists every category the judge used in the store. `--grain turn` compares turn labels, which target
+each turn's prompt event. For turns the steps make a [queue of turns](#review-queues) with
+`review create --grain turn`, which takes the same number of turns from each category. The command
+needs a store that keeps scores (SQLite or memory); others exit 1 with `reason: unsupported_store`.
 
 `--json` prints the report: `judged`, `n`, `people`, `agreement`, `kappa` and `kappaCI`, one entry
-per category with `precision` and `recall`, the confusion pairs with up to three example ids each,
-`verdict` and `reasons`. Fields with nothing to report are left out: `weighted`, `outside`,
-`abstained`, `excluded` and `confused`. `next` holds the printed commands when there are any. All
-flags are in the [CLI reference](../reference/cli.md#codingsh-judge-agreement).
+per category with `precision`, `recall`, `estimate` and `estimateCI` (unrounded), the confusion
+pairs with up to three example ids each, `verdict` and `reasons`. Fields with nothing to report are
+left out: `weighted`, `outside`, `abstained`, `unchecked` (judged items in a judge category with no
+check), `excluded`, `confused`, `offConfig` (labels outside the score config) and `versions`.
+With `--by`, `by` names the split and `groups` holds a report for each version or month. `next`
+holds the printed commands when there are any. All flags are in the
+[CLI reference](../reference/cli.md#codingsh-judge-agreement).
 
 Over MCP, the `judge_agreement` tool returns the same report. It takes `name`, `where`, `grain`,
-`threshold` and `minN`, as the command takes its flags, and calls no model. An answer over 25,000
-characters keeps the most frequent confusion pairs that fit and counts the rest in
-`moreConfusions`. A store that keeps no scores is a tool error with `reason: unsupported_store`.
+`threshold`, `minN` and `tolerance`, as the command takes its flags, and calls no model. On a
+number field the report has `kind: "number"`. An answer over 25,000 characters keeps the most
+frequent confusion pairs that fit and counts the rest in `moreConfusions`. A store that keeps no
+scores is a tool error with `reason: unsupported_store`.
+
+#### Number fields
+
+A number field, from `judge extract --type number` or under a `numeric` score config, is compared by
+the difference between the numbers, not by kappa: 3 and 4 are close, 3 and 30 are not. `judge
+agreement` does this when the score config is numeric, or when every judge and person value in
+scope is a number. `--where` and `--grain` work as for a label.
+
+Each item pairs the judge's newest number with people's. When another tool also writes judge
+numbers, only the newest on an item counts. Each person's newest number counts, and several people
+on one item count as their mean. The report gives:
+
+- `n`: the items both scored, of `judged`.
+- The mean absolute difference, with a 95% CI: a percentile bootstrap of 2,000 resamples of the
+  items.
+- The mean difference, judge minus people. Above 0, the judge reads higher.
+- The share of items whose difference is at most the tolerance.
+
+`--tolerance` sets the largest difference that still counts as close. Without it, the tolerance is
+10% of the range of a numeric score config with a `--min` and a `--max`. Here 24 sessions have a
+judge number, a person scored 22 of them, and `--tolerance 1` is passed:
+
+```text
+files, by session: 22 compared of 24 judged, 1 person. The judge's number is 0.5 from people's on average (95% CI 0.273 to 0.727), and 0.227 higher than people's in the mean; 22 of 22 (100%) within 1.
+
+✓ Close: the CI's upper bound 0.727 is at or below the tolerance 1, on 22 sessions (at least 20)
+```
+
+The verdict:
+
+- **Too few to tell** when fewer than `--min-n` items (default 20) have both numbers. The steps
+  make the check queue, as `judge extract` prints it but of at least `--min-n` items, or go on
+  with an open one. The comparison step keeps `--min-n`.
+- **Close** when the CI's upper bound is at or below the tolerance.
+- **Not close** otherwise. The output lists the items where the numbers differ most, and the step
+  is `show` on the session where they differ most.
+- **No verdict** when there is no tolerance. The output says to pass `--tolerance`, and prints the
+  same list and `show` step.
+
+Unless the numbers are close, the report lists up to 20 items where they differ most, in the
+`--where` scope, the largest difference first. An item with no difference is not listed. The text
+prints the first 10 in a table: the session (and the event, for a turn field), the two numbers, and
+the difference, judge minus people. Read these items to see why the judge is off.
+
+With `--where`, the steps stay in its scope too: the check queue picks only the sessions it
+matches, and the comparison step keeps the same `--where`.
+
+The command exits 0 only when the numbers are close. `--threshold` and `--by` are for labels: on a
+number field they exit 2, as `--tolerance` does on a label. `--json` prints `kind: "number"`,
+`judged`, `n`, `people`, `meanAbsDiff` and `meanAbsDiffCI`, `meanDiff`, `tolerance`, `within`,
+`unchecked`, `minN`, `verdict`, `reasons`, `furthest` and `next`. `furthest` holds the listed
+items, each with `targetId`, `sessionId`, `judge`, `people` and `diff`. Fields with nothing to
+report are left out.
+
+#### Labels from more than one judge version
+
+A new prompt, new categories or another model is a new [judge version](#labelling-sessions-with-a-model).
+Label only some items with it, and the label mixes versions. Pooled, one kappa can hide a version
+that agrees with people and one that doesn't.
+
+When the judge's labels in scope come from more than one run of different versions, `judge
+agreement` warns and names each version with its count. The verdict, the report and the exit code
+then count only the newest run's labels. The newest run is the one whose labels have the most
+recent time: `judge label` stores every label of a run with the run's start time. A cascade
+(`--escalate-to`) stores two versions in one run, and they count together. A label stored without
+a version is a version of its own.
+
+An item the newest run did not label keeps its older label, and the comparison leaves it out. A run
+with `--examples` does this on purpose: the items it shows the model are not in the run, so they
+keep the label of an earlier run. When items in a run's own `--where` keep an older label, as after
+`--sample`, `judge label` warns and prints the command that labels them all with its version.
+
+This changes the verdict of a label that mixed versions before: it was the verdict on all of them
+pooled.
+
+`--by version` adds a report for each version, oldest first: the items judged and compared,
+agreement, kappa with its CI, and the verdict. `--by month` splits by the UTC month of the judge's
+label time instead. The verdict and the exit code stay the newest run's.
+
+Here a test model called all 30 sessions a feature. Then a model with a new prompt labelled the 12
+that are not crash sessions again, and a person labelled all 30. `judge agreement kind --by version
+--min-n 10` prints this, then the report on the newest run:
+
+```text
+! The judge's labels of kind come from 2 versions: label:kind@d3238c880d07 on 18 sessions, label:kind@854db6e5404d on 12 sessions (newest). Only the newest run's labels count toward the verdict. A run with --examples leaves the items it shows the model out of the run on purpose, so they keep an older label.
+Agreement on kind for each judge version, by session:
+VERSION                           JUDGED  COMPARED  AGREEMENT  KAPPA  CI            VERDICT
+label:kind@d3238c880d07           18      18        0%         0.00   0.00 to 0.00  not-trusted
+label:kind@854db6e5404d (newest)  12      12        100%       1.00   0.40 to 1.00  trusted
+  JUDGED counts the sessions whose judge label is in the row; COMPARED, those a person labelled too.
+```
+
+Without `--by`, the warning ends with a hint to add `--by version`, and the steps include that
+command.
 
 ## Judges
 
@@ -2665,8 +3236,11 @@ opened (listed is not enough). Exposure comes from each run's captured trace. Pe
 pass rate minus A's. An addition is KEEP when some task improved (G > 0), no task dropped by more
 than τ = 0.34 (D, one run in three), no task A solved on every run lost one, B won at least 2 runs
 net (k·N ≥ m, whole runs, so a one-run win doesn't count). When only the drop or
-the solved-task rule fails it is RECHECK with the command to re-run those tasks; a drop again kills
-it. Otherwise KILL with the failed gates. A removal is REJECT when it costs 2 runs net, drops a task
+the solved-task rule fails it is RECHECK with the command to re-run those tasks. That command keeps
+the run flags you gave (`--gateway`, `--trial-timeout`, `--retries`, `--stop-after-infra`,
+`--concurrency`, `--max-cost` or the cap `--budget` set, `--otel`, `--no-isolation`, the repair
+flags, `--repair-verdict` and `--item-gate`) and is quoted for your shell. A drop again kills it. Otherwise KILL with the failed
+gates. A removal is REJECT when it costs 2 runs net, drops a task
 by more than τ, or a task the item's arm solved every time loses a run; UNMEASURED ("keep") when the
 item never fired in the base runs, since a rare-situation rule looks like dead weight until its
 situation comes up. A removal that costs nothing is not yet ACCEPT: the gate also needs the agent to
@@ -3238,9 +3812,11 @@ its own.
 
 **Cost.** Before it runs, `--dry-run` prints the cases and an estimate: model calls, judge calls,
 input tokens and dollars. `--max-cost 2` refuses to start when the estimate is over $2, and stops
-the run if the spend passes it. A stopped or interrupted run keeps its finished trials, and
-`--resume` picks up the rest. Responses and verdicts are cached under the data directory, so a rerun
-with unchanged files makes no calls and costs nothing. Only an edited arm is asked again.
+the run if the spend passes it. When it refuses, it prints your command again with a `--limit` that
+$2 pays for at the estimate's average cost per case. A stopped or interrupted run keeps its
+finished trials, and `--resume` picks up the rest. Responses and verdicts are cached under the data
+directory, so a rerun with unchanged files makes no calls and costs nothing. Only an edited arm is
+asked again.
 `--no-cache` asks the model again anyway, and `--trials 3` asks each case three times.
 
 **Watch mode.** `coding.sh exp ab --watch` runs once, then reruns whenever B's files change and
@@ -3266,6 +3842,36 @@ and the cache hits.
 last commit that changed AGENTS.md or another instruction file, a rule or a skill (B, `git:HEAD`) against the version
 before it (A, `git:<commit>^`), and says so. `--a git:<rev> --b git:<rev>` compares any two
 commits, with or without `--dry-run`.
+
+### On the turns you labelled
+
+The built-in behaviors guess where the agent goes wrong. Once you have labelled turns yourself,
+`--label` tests the edit on those turns instead. Label them with the judge, as below, or in a
+[queue of turns](#review-queues), then run the A/B:
+
+```sh
+coding.sh judge label outcome --where 'since:30d' --grain turn --categories done,partial,stuck --max-usd 1
+coding.sh exp ab --label outcome:stuck --dry-run
+coding.sh exp ab --label outcome:stuck
+```
+
+The dry run's first line counts them: `9 decision points from 7 sessions labelled outcome:stuck`.
+
+`--label <name>@judge:<category>` takes only the turns the judge labelled. When
+[`judge agreement`](#checking-a-label-against-your-own) finds the judge's turn labels trusted, it
+prints this command for the largest category.
+
+`--label <name>[@<source>]:<category>` reads the label as `--where` reads
+`score.<name>[@<source>]:<category>`: with no `@human` or `@judge`, a label from either counts. As
+`judge agreement` does, it reads each turn's newest label per source, and per person for people's
+labels. Each labelled turn becomes one case, cut before the turn's first tool call or reply, however
+old the session is: `--since`, `--repo` and `--agent` narrow the sessions only when you pass them.
+The rubric names the label and the category, and quotes the person's comment when there is one,
+with secrets redacted. The cases count toward `--limit` (40), with no cap per session. `--json`
+adds `label`: the clause and the number of labelled turns and sessions.
+
+A label that is only on whole sessions gives no case: `exp ab` exits 2 and prints the command that
+labels those sessions' turns. `--label` does not go with `--anchor` or `--behavior`.
 
 ### Replaying on a subscription
 
@@ -3741,7 +4347,9 @@ Sessions of coding.sh's own eval runs are left out of the organic detectors. An 
 scratch directory, so it belongs to this repo by its task: a task that starts from this repo, or a
 task of a suite under this repo's `evals/`. `--repo all` takes every run. Patterns are ranked by
 sessions times wasted tool calls, then severity, then count, and their ids are stable across runs.
-Everything printed is redacted. `refine mine --json > mined.json` and then
+`--limit` (20) keeps the highest-ranked patterns. When it leaves some out, the closing note says
+`N of M patterns` with the command that shows all M, and `--json` has `supported`, the count
+before the cut. Everything printed is redacted. `refine mine --json > mined.json` and then
 `refine propose --mined mined.json` hands the patterns to the proposer.
 
 ### Reviewing formal proofs
@@ -3833,6 +4441,9 @@ $ coding.sh refine signals show 3fa1c2
   the model, so a rerun on unchanged sessions makes no call and leaves `signals.json` byte for byte
   the same. `--budget-tokens` stops starting new sessions past an estimated token count; the next
   run picks up the rest. Eval-run sessions are skipped unless `--include-runs`.
+- **Session cap.** `--max-sessions` (default 50) keeps the newest matching sessions, after any left
+  over the token budget. When it leaves some out, it says how many matched ("3 of 8 sessions"),
+  `--json` adds `matched`, and the next step raises the cap to cover them all.
 - **Named sessions.** `--session <id>` diagnoses exactly the sessions you name, by id, unique id
   prefix or `latest`, whatever the window, repo and agent. An id that matches no session is an
   error.

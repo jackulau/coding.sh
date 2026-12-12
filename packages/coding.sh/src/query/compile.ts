@@ -10,7 +10,7 @@
 // `sessions s`): every clause applies to the event or its session. Semantics
 // match src/query/match.ts, the scan fallback.
 import { ftsQuery } from "../store/common.ts";
-import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, pathPattern, QueryError, scoreBool, type Cmp, type KeyDef, type Node, type Value } from "./where.ts";
+import { globParts, HAS, INVARIANT_SCORE_PRED, IS, KEYS, levelOf, pathPattern, QueryError, scoreBool, unresolvedRef, type Cmp, type Ids, type KeyDef, type Node, type Value } from "./where.ts";
 
 export type Param = string | number;
 export interface Sql {
@@ -140,6 +140,11 @@ class Compiler {
     });
   }
 
+  /** The sessions a saved SQL query returned (`sql:<name>`): every id in one JSON parameter. */
+  ids(n: Ids): string {
+    return `s.id IN (SELECT value FROM json_each(${this.bind(JSON.stringify(n.ids))}))`;
+  }
+
   text(words: string[], level: "session" | "event", at: number): string {
     const q = ftsQuery(words.join(" "));
     if (!q) throw new QueryError("search text has no letters or digits", at, { reason: "bad_value", next: ["quote it as a key value instead, e.g. title:\"#42\""] });
@@ -166,6 +171,10 @@ class Compiler {
         return HAS[n.name]!.sql;
       case "is":
         return IS[n.name]!.sql;
+      case "ids":
+        return this.ids(n);
+      case "ref":
+        throw unresolvedRef(n);
     }
   }
 
@@ -188,6 +197,10 @@ class Compiler {
         return HAS[n.name]!.sql;
       case "is":
         return IS[n.name]!.sql;
+      case "ids":
+        return this.ids(n);
+      case "ref":
+        throw unresolvedRef(n);
       case "not":
         return levelOf(n.item) === "event" ? this.exists(n.item, true) : `NOT (${this.session(n.item, !negated)})`;
       case "or":

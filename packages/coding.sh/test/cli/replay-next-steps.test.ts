@@ -213,6 +213,16 @@ describe("replay and exp replay: what they print", () => {
     assert.ok(lines(r.stderr).includes(`    ${set}`), `expected "${set}" in:\n${r.stderr}`);
   });
 
+  it("over --max-cost: exp replay prints your command again with the --n the cap pays for, and sends nothing", async () => {
+    const before = up.seen.length;
+    const r = await cli(["exp", "replay", `${SESSION}#-1`, "--vary", "model=claude-haiku-4-5", "--n", "1", "--max-cost", "0.000001"], { ANTHROPIC_API_KEY: USER_KEY });
+    assert.equal(r.status, 1, r.stderr + r.stdout);
+    assert.equal(up.seen.length, before, "over the cap: no request");
+    assert.match(r.stderr, /is over --max-cost/);
+    const rerun = cliCommand(env, ["exp", "replay", `${SESSION}#-1`, "--vary", "model=claude-haiku-4-5", "--max-cost", "0.000001", "--n", "1"]);
+    assert.ok(lines(r.stderr).includes(`    ${rerun}`), `expected "${rerun}" in:\n${r.stderr}`);
+  });
+
   it("a session the proxy logged alone: replay says why it has no steps, and --fork stops before any call", async () => {
     const r = await cli(["replay", PROXY_ONLY]);
     assert.equal(r.status, 0, r.stderr);

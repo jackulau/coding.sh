@@ -64,7 +64,7 @@ function set(c: CommandContext): number {
   const place = repoFlag !== undefined ? parsePlace(repoFlag, c.cwd, userHome(c.env)) : undefined;
   const repo = place ? (place.path ?? place.name) : undefined;
   if (repoFlag !== undefined && !repo) throw new UsageError("--repo needs a path or a repo name", { reason: "invalid_argument" });
-  whereFlag(c); // a bad query fails now (exit 2), not at the first status
+  whereFlag(c, { refs: false }); // a bad query fails now (exit 2), not at the first status; a stored query names no view
   const where = str(c.flags.where)?.trim();
   const r = upsertBudget(load(c), { period, limitUsd: usdLimit, agent: agent || undefined, repo: repo || undefined, where: where || undefined });
   writeBudgets(r.budgets, c.env);

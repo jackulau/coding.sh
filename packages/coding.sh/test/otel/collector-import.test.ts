@@ -3,7 +3,8 @@
 // one document (errors go to stderr), a second run imports nothing, --dry-run writes nothing, and a
 // bad URL or bad credentials is an error with next steps. A run resumes at its own filter's cursor;
 // --from-start or a --since on the command line reads from --since again.
-// A run that stops part-way says how far it got, and the same command reads the rest.
+// A run that stops part-way says how far it got, and the same command reads the rest. Each command a
+// failed run prints is the command line as typed, quoted for the shell, without the URL's credentials.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync } from "node:fs";
@@ -13,6 +14,7 @@ import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { decodeTraceJson } from "../../src/otel/json.ts";
 import type { ClickHouseSpanRow } from "../../src/otel/clickhouse.ts";
+import { cliCommand, envLine, quoteArg } from "../../src/cli/next-steps.ts";
 import { chatRows, type StubClickHouse, stubClickHouse, toRows } from "./_clickhouse.ts";
 import { CLI as MAIN } from "../_cli.ts";
 
@@ -113,6 +115,8 @@ describe("coding.sh collector import", () => {
     assert.equal(doc.reason, "clickhouse_unauthorized");
     assert.match(doc.next.join(" "), /CLICKHOUSE_PASSWORD/);
     assert.ok(!r.stderr.includes("wrong"));
+    // One line sets the variables in the user's shell (`$env:` in PowerShell), then runs the import again.
+    assert.equal(doc.next.at(-1), [envLine(env, "CLICKHOUSE_USER", "<user>"), envLine(env, "CLICKHOUSE_PASSWORD", "<password>"), cliCommand(env, ["collector", "import", "--json", "--clickhouse", ch.url])].join("; "));
   });
 
   it("an unreachable URL: clickhouse_unreachable with a check to run", async () => {
@@ -126,7 +130,10 @@ describe("coding.sh collector import", () => {
   it("no --clickhouse: a usage error, exit 2", async () => {
     const r = await cli(["collector", "import", "--json"]);
     assert.equal(r.code, 2);
-    assert.equal(JSON.parse(r.stderr).reason, "missing_argument");
+    const doc = JSON.parse(r.stderr);
+    assert.equal(doc.reason, "missing_argument");
+    // Quoted: in zsh the `?` is a glob ("no matches found").
+    assert.equal(doc.next.at(-1), cliCommand(env, ["collector", "import", "--clickhouse", "http://127.0.0.1:8123/?database=otel"]));
   });
 });
 
@@ -214,8 +221,8 @@ describe("coding.sh collector import: a run that stops part-way", () => {
     const err = JSON.parse(first.stderr) as { reason: string; message: string; next: string[] };
     assert.equal(err.reason, "clickhouse_error");
     assert.match(err.message, /^The import stopped after 5000 spans \(1667 sessions stored\): Code: 241\..*MEMORY_LIMIT_EXCEEDED/);
-    // In PowerShell or cmd (no MSYSTEM or SHELL) the printed bin is codingsh.
-    assert.deepEqual(err.next.map((l) => l.replace(/^codingsh /, "coding.sh ")), ["Run it again to read the rest (nothing is stored twice):", `coding.sh collector import --clickhouse ${ch.url} --where 'ServiceName = '\\''chat-app'\\'''`]);
+    // The command line as typed, the URL last, quoted for the shell (codingsh in PowerShell or cmd: no MSYSTEM or SHELL).
+    assert.deepEqual(err.next, ["Run it again to read the rest (nothing is stored twice):", cliCommand(env, ["collector", "import", "--where", where, "--json", "--clickhouse", ch.url])]);
     const partial = await totals();
     assert.equal(partial.sessions, 1667, "every stored span is in a session");
 
@@ -228,5 +235,78 @@ describe("coding.sh collector import: a run that stops part-way", () => {
     const whole = await totals();
     assert.equal(whole.sessions, 1667, "one session per trace");
     assert.ok(Math.abs(whole.costUsd / partial.costUsd - 5001 / 5000) < 1e-9, "the last span's cost is in its session");
+  });
+});
+
+// Regression: the steps a failed import printed left the URL unquoted and dropped the flags. With
+// `--clickhouse http://.../?database=otel&max_execution_time=60`, the --dry-run step pasted into sh
+// started a second, real import of the default table in the background (the `&`), and a 404 or
+// another error dropped --table, --where and --since.
+describe("coding.sh collector import: the steps a failed run prints", () => {
+  const where = "ServiceName = 'chat-app'";
+  const secret = ["s3", "cret"].join("");
+  let status = 500;
+  const failure = async (args: string[]) => {
+    const r = await cli(args);
+    assert.equal(r.code, 1, r.stderr);
+    assert.equal(r.stdout, "");
+    return JSON.parse(r.stderr) as { reason: string; next: string[] };
+  };
+
+  before(async () => {
+    tmpHome();
+    // Every spans SELECT fails with ClickHouse's exception: not one a new try would fix.
+    ch = await stubClickHouse({ rows: () => [], mode: () => "map", fault: () => status });
+  });
+  after(async () => {
+    await ch.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  });
+
+  it("another error: the --dry-run step quotes the URL and keeps --table, --where and --since", async () => {
+    const url = `${ch.url}?database=otel&max_execution_time=60`;
+    // --clickhouse last, where the step names it, so the step is the command line as typed and --dry-run.
+    const argv = ["collector", "import", "--table", "otel.otel_traces", "--since", "2d", "--where", where, "--json", "--clickhouse", url];
+    const err = await failure(argv);
+    assert.equal(err.reason, "clickhouse_error");
+    const step = err.next.at(-1)!;
+    assert.equal(step, cliCommand(env, [...argv, "--dry-run"]));
+    assert.notEqual(quoteArg(url, env), url, "the URL needs quotes in sh, zsh and PowerShell");
+    assert.ok(step.includes(` --clickhouse ${quoteArg(url, env)} `), step);
+    for (const flag of ["--table otel.otel_traces", "--since 2d", `--where ${quoteArg(where, env)}`]) assert.ok(step.includes(flag), `${flag} in ${step}`);
+    // A run that had --dry-run already gets it once.
+    const dryArgv = [...argv.slice(0, -2), "--dry-run", "--clickhouse", url];
+    const dry = await failure(dryArgv);
+    assert.equal(dry.next.at(-1), cliCommand(env, dryArgv));
+  });
+
+  it("no such table: the step names otel.otel_traces and keeps --where and --since", async () => {
+    status = 404;
+    try {
+      const url = `${ch.url}?database=otel&max_execution_time=60`;
+      const err = await failure(["collector", "import", "--clickhouse", url, "--table", "agent_spans", "--since", "2d", "--where", where, "--json"]);
+      assert.equal(err.reason, "not_found");
+      assert.equal(err.next.at(-1), cliCommand(env, ["collector", "import", "--since", "2d", "--where", where, "--json", "--clickhouse", url, "--table", "otel.otel_traces"]));
+    } finally {
+      status = 500;
+    }
+  });
+
+  it("never prints the user and password the URL carries, in its userinfo or its query", async () => {
+    const url = `${ch.url.replace("//", `//otel:${secret}@`)}?database=otel&user=otel&password=${secret}`;
+    const err = await failure(["collector", "import", "--clickhouse", url, "--json"]);
+    assert.equal(err.reason, "clickhouse_error");
+    assert.equal(err.next.at(-1), cliCommand(env, ["collector", "import", "--json", "--clickhouse", `${ch.url}?database=otel`, "--dry-run"]));
+    status = 404;
+    try {
+      for (const args of [["--json"], []]) {
+        const r = await cli(["collector", "import", `--clickhouse=${url}`, ...args]);
+        assert.equal(r.code, 1, r.stderr);
+        assert.ok(!(r.stdout + r.stderr).includes(secret), r.stderr);
+        assert.match(r.stderr, /otel\.otel_traces/);
+      }
+    } finally {
+      status = 500;
+    }
   });
 });

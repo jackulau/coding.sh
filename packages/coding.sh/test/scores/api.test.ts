@@ -238,5 +238,19 @@ for (const [kind, open] of [
       const again = await post("/api/scores", { id: theirs, sessionId: "s2", name: "nice", value: 2 }, { "x-by": "dave" });
       assert.equal(again.status, 200, "its own default id may be given");
     });
+
+    it("a config that drops categories labels use says how many are left in each (stranded)", async () => {
+      const config = (categories: string[]) => post("/api/score-configs", { name: "mode", dataType: "categorical", categories });
+      assert.equal((await config(["flaky", "slow", "ok"])).status, 201);
+      assert.equal((await post("/api/scores", { sessionId: "s1", name: "mode", value: "flaky" })).status, 201);
+      assert.equal((await post("/api/scores", { sessionId: "s2", name: "mode", value: "flaky", source: "judge" })).status, 201);
+      const wider = await config(["flaky", "slow", "ok", "docs"]);
+      assert.equal(wider.status, 200);
+      assert.equal("stranded" in wider.json(), false, "nothing dropped, no field");
+      const dropped = await config(["ok", "docs"]);
+      assert.equal(dropped.status, 200);
+      assert.deepEqual({ ...dropped.json(), ts: 0 }, { id: "mode", name: "mode", dataType: "categorical", categories: ["ok", "docs"], ts: 0, stranded: [{ category: "flaky", count: 2, sources: { judge: 1, api: 1 } }] });
+      assert.equal("stranded" in (await get("/api/score-configs")).json().items.find((c: { id: string }) => c.id === "mode"), false, "the stored config has no field");
+    });
   });
 }

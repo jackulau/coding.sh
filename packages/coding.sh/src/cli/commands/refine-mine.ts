@@ -10,6 +10,7 @@ import { taskJsonId } from "../../eval/task.ts";
 import { formatFindings, mineFindings, type MinSupport } from "../../refine/mine.ts";
 import { parseSince, positiveInt, suggest, UsageError } from "../args.ts";
 import { list, str, withContext } from "../common.ts";
+import { rerunWith, widerSince } from "../next-steps.ts";
 import { plural } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { gitRoot } from "./exp-ab.ts";
@@ -44,8 +45,31 @@ export async function suiteTaskIds(repo: string): Promise<Set<string>> {
   return ids;
 }
 
+/**
+ * This command from its flags: what the printed steps rerun when it runs in-process, with no
+ * command line (c.argv). From main() the steps rerun the command line as given.
+ */
+function mineArgs(c: CommandContext): string[] {
+  const args = ["refine", "mine"];
+  for (const flag of ["since", "repo", "min-support"]) {
+    const v = str(c.flags[flag]);
+    if (v !== undefined) args.push(`--${flag}`, v);
+  }
+  const limit = c.flags.limit;
+  if (typeof limit === "number" || typeof limit === "string") args.push("--limit", String(limit));
+  for (const v of list(c.flags.agent)) args.push("--agent", v);
+  return args;
+}
+
+/** A --min-support under `min`: at most 2 sessions on 1 day, or 1,1 when `min` is 2,1 or lower already. */
+export function lowerBar(min: MinSupport): string {
+  return min.sessions > 2 || min.days > 1 ? `${Math.min(min.sessions, 2)},1` : "1,1";
+}
+
 export async function refineMine(c: CommandContext): Promise<number> {
   const { out } = c;
+  // The steps rerun this command as typed: the next run then keeps the window, the repo, the agents, the bar and the limit.
+  const fallback = mineArgs(c);
   const since = parseSince(str(c.flags.since) ?? "30d");
   const repoFlag = str(c.flags.repo);
   const repo = repoFlag === "all" ? undefined : repoFlag ? resolve(c.cwd, repoFlag) : (gitRoot(c.cwd) ?? c.cwd);
@@ -55,7 +79,7 @@ export async function refineMine(c: CommandContext): Promise<number> {
   return withContext(c, async (ctx) => {
     const r = await mineFindings({ index: ctx.index, since, ...(repo ? { repo, repoTaskIds: await suiteTaskIds(repo) } : {}), ...(agents.length ? { agents } : {}), minSupport, limit });
     if (out.json) {
-      out.data({ since: new Date(since).toISOString(), repo: repo ?? "all", analyzed: r.analyzed, evalRuns: r.evalRuns, minSupport: r.minSupport, belowSupport: r.belowSupport, findings: r.findings, agentsSeen: r.agentsSeen });
+      out.data({ since: new Date(since).toISOString(), repo: repo ?? "all", analyzed: r.analyzed, evalRuns: r.evalRuns, minSupport: r.minSupport, belowSupport: r.belowSupport, supported: r.supported, findings: r.findings, agentsSeen: r.agentsSeen });
       return 0;
     }
     const read = `${plural(r.analyzed, "session")}${r.evalRuns ? ` and ${plural(r.evalRuns, "eval run")}` : ""}`;
@@ -64,18 +88,24 @@ export async function refineMine(c: CommandContext): Promise<number> {
       const total = r.agentsSeen.reduce((n, a) => n + a.sessions, 0);
       out.note(`No session of ${agents.join(", ")} since ${new Date(since).toISOString().slice(0, 10)}${repo ? ` under ${repo}` : ""}: the ${plural(total, "session")} ${total === 1 ? "is" : "are"} ${seen}`);
       const names = r.agentsSeen.map((a) => a.agent);
-      out.next("Mine the sessions of an agent seen here", `coding.sh refine mine --agent ${suggest(agents[0]!, names) ?? names[0]}`);
+      out.next("Mine the sessions of an agent seen here", rerunWith(c, fallback, "agent", suggest(agents[0]!, names) ?? names[0]!));
       return 0;
     }
     if (!r.findings.length) {
       out.note(`No pattern seen in ${r.minSupport.sessions}+ sessions over ${r.minSupport.days}+ days (${read} since ${new Date(since).toISOString().slice(0, 10)}${repo ? ` under ${repo}` : ""}; ${plural(r.belowSupport, "pattern")} below that)`);
-      if (r.analyzed || r.evalRuns) out.next("Lower the bar to see rarer patterns", "coding.sh refine mine --min-support 2,1");
-      else out.next("Look further back, or in every repo", "coding.sh refine mine --since 90d --repo all");
+      // A 1,1 bar has nothing below it, so a step to lower the bar always names a lower one.
+      if (r.belowSupport > 0) out.next(`Lower the bar to see rarer patterns (${r.belowSupport} below yours)`, rerunWith(c, fallback, "min-support", lowerBar(r.minSupport)));
+      else {
+        out.next("Look further back", rerunWith(c, fallback, "since", widerSince(since)));
+        if (repo) out.next("Or look in every repo", rerunWith(c, fallback, "repo", "all"));
+      }
       return 0;
     }
     for (const l of formatFindings(r.findings)) out.print(l);
-    out.note(`${plural(r.findings.length, "pattern")} in ${read} since ${new Date(since).toISOString().slice(0, 10)}${r.belowSupport ? `; ${plural(r.belowSupport, "pattern")} below ${r.minSupport.sessions} sessions over ${r.minSupport.days} days` : ""}`);
+    const cut = r.findings.length < r.supported;
+    out.note(`${cut ? `${r.findings.length} of ${plural(r.supported, "pattern")}` : plural(r.findings.length, "pattern")} in ${read} since ${new Date(since).toISOString().slice(0, 10)}${r.belowSupport ? `; ${plural(r.belowSupport, "pattern")} below ${r.minSupport.sessions} sessions over ${r.minSupport.days} days` : ""}`);
     out.next("Write an edit for the top patterns", "coding.sh refine propose");
+    if (cut) out.next(`See all ${r.supported}`, rerunWith(c, fallback, "limit", String(r.supported), { short: "n" }));
     return 0;
   });
 }

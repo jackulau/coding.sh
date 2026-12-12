@@ -91,6 +91,26 @@ describe("errorSignatureFindings and mineFindings", () => {
     assert.equal(loose.findings.filter((f) => f.kind === "error-signature").length, 1);
   });
 
+  it("limit keeps the top patterns and supported counts every pattern before the cut", async () => {
+    const mk = (n: number, day: number) => ({
+      id: `l${n}`,
+      day,
+      steps: [
+        ...opening,
+        ...tscFail(`l${n}-x`, `src/a.ts(${n * 7},2): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.`),
+        ...tscFail(`l${n}-y`, `src/b.ts(${n + 3},1): error TS2304: Cannot find name 'widget'.`),
+      ] as Step[],
+    });
+    const index = await indexOf([mk(1, 0), mk(2, 0), mk(3, 1)]);
+    const all = await mineFindings({ index });
+    assert.deepEqual(all.findings.map((f) => f.kind), ["error-signature", "error-signature"]);
+    assert.equal(all.supported, 2);
+    const one = await mineFindings({ index, limit: 1 });
+    assert.equal(one.findings.length, 1);
+    assert.equal(one.supported, 2);
+    assert.equal(one.findings[0]!.id, all.findings[0]!.id, "the cut keeps the top-ranked pattern");
+  });
+
   it("redacts a secret in an error line", async () => {
     const key = ["sk-ant-api03-", "A".repeat(40)].join("");
     const mk = (n: number) => ({ id: `k${n}`, day: n, steps: [...opening, ...tscFail(`k${n}-x`, `Error: request failed with key ${key}`)] as Step[] });

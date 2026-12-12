@@ -7,10 +7,12 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
-import type { IndexStore, ReviewItem } from "../../src/core/types.ts";
+import type { IndexStore, ReviewItem, Score } from "../../src/core/types.ts";
 import { reviewCliError } from "../../src/cli/commands/review.ts";
 import { CliError } from "../../src/cli/output.ts";
-import { allocate, completeItem, completeItemMulti, createQueue, listQueues, NO_REVIEW, nextItem, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
+import { agreement, readLabels } from "../../src/judge/agreement.ts";
+import type { Session } from "../../src/schema/index.ts";
+import { allocate, completeItem, completeItemMulti, createQueue, getItem, listQueues, NO_REVIEW, nextItem, PROMPT_CHARS, type QueueTurn, queueStatus, ReviewError, reviewStore, sample, skipItem } from "../../src/scores/review.ts";
 import { addScore, addScoreConfig, listScores } from "../../src/scores/scores.ts";
 import { mulberry32 } from "../../src/stats/prng.ts";
 import { FsBlobStore } from "../../src/store/fs-blobs.ts";
@@ -18,7 +20,8 @@ import { MemoryBlobStore, MemoryIndexStore } from "../../src/store/memory.ts";
 import { SqliteIndexStore } from "../../src/store/sqlite.ts";
 import { createViewerHandler, startViewer, type Viewer } from "../../src/viewer/server.ts";
 import { tmpEnv, type TmpEnv } from "../adapters/_helpers.ts";
-import { cli, ok, seed, session, T0 } from "../query/_seed.ts";
+import { shellWords } from "../cli/_cmd.ts";
+import { cli, event, ok, seed, session, T0 } from "../query/_seed.ts";
 
 /** Three codex sessions (one flagged), one gemini session, and one codex subagent. */
 const SESSIONS = [
@@ -161,7 +164,7 @@ describe("createQueue, nextItem, completeItem, skipItem", () => {
     const first = await nextItem(index, "q");
     assert.deepEqual(
       { item: first?.item, sessionId: first?.sessionId, title: first?.title, agent: first?.agent, values: first?.values, command: first?.command, pending: first?.pending },
-      { item: 1, sessionId: "c3", title: "write docs", agent: "codex", values: "1..5", command: "coding.sh review done q 1 <1..5>", pending: 3 },
+      { item: 1, sessionId: "c3", title: "write docs", agent: "codex", values: "1..5", command: "coding.sh review done q 1 '<1..5>'", pending: 3 },
     );
     await assert.rejects(completeItem(index, "q", 1, 9, humanWrite(index)), { name: "ScoreError", message: "value 9 is above stars's maximum 5" });
     assert.equal((await queueStatus(index, "q")).done, 0);
@@ -247,7 +250,7 @@ describe("review on the CLI and /api/review on the local ui", () => {
     const empty = await fetch(`http://127.0.0.1:${viewer.port}/api/review/p/next`, { headers: { authorization: `Bearer ${viewer.token}`, connection: "close" } });
     assert.equal(empty.status, 204);
     assert.equal(await empty.text(), "");
-    assert.deepEqual(JSON.parse(ok(["review", "status", "p", "--json"]).stdout), { queue: "p", config: "correct", done: 2, skipped: 1, total: 3 });
+    assert.deepEqual(JSON.parse(ok(["review", "status", "p", "--json"], { SHELL: "/bin/sh", npm_command: undefined }).stdout), { queue: "p", config: "correct", done: 2, skipped: 1, total: 3, next: ["coding.sh review done p 1 '<true|false>'"] });
     assert.equal((await http("GET", "/api/review/nope")).status, 404);
     assert.equal((await http("GET", "/api/review/nope/next")).status, 404);
     assert.equal((await http("GET", "/api/review/p/9")).status, 405, "an item answers POST only");
@@ -259,7 +262,7 @@ describe("review on the CLI and /api/review on the local ui", () => {
     ok(["review", "create", "cli", "--where", "agent:codex", "--config", "correct", "--sample", "2"]);
     const next = ok(["review", "next", "cli"]);
     assert.match(next.stdout, /Item 1 of cli \(2 pending items\)/);
-    assert.match(next.stderr + next.stdout, /(?:coding\.sh|codingsh) review done cli 1 <true\|false>/);
+    assert.match(next.stderr + next.stdout, /(?:coding\.sh|codingsh) review done cli 1 (?:'<true\|false>'|"<true\|false>")/);
     const bad = cli(["review", "done", "cli", "1", "maybe"]);
     assert.equal(bad.status, 2, bad.stderr);
     assert.match(bad.stderr, /true or false/);
@@ -271,7 +274,7 @@ describe("review on the CLI and /api/review on the local ui", () => {
     ok(["review", "skip", "cli", "2"]);
     assert.equal(JSON.parse(ok(["review", "next", "cli", "--json"]).stdout).next, null);
     assert.match(ok(["review", "next", "cli"]).stderr + ok(["review", "next", "cli"]).stdout, /is done: no pending items/);
-    assert.deepEqual(JSON.parse(ok(["review", "status", "cli", "--json"]).stdout), { queue: "cli", config: "correct", done: 1, skipped: 1, total: 2 });
+    assert.deepEqual(JSON.parse(ok(["review", "status", "cli", "--json"], { SHELL: "/bin/sh", npm_command: undefined }).stdout), { queue: "cli", config: "correct", done: 1, skipped: 1, total: 2, next: ["coding.sh review done cli 2 '<true|false>'"] });
   });
 
   test("create refuses a bad query (2), an unknown config (1, naming the configs) and a taken name (1)", () => {
@@ -292,17 +295,257 @@ describe("review on the CLI and /api/review on the local ui", () => {
     assert.equal(n.status, 2, n.stderr);
   });
 
+  test("--sample above the matches: a line says how many of those asked for could be picked, and --json adds the number asked for", () => {
+    const short = ok(["review", "create", "short", "--where", "agent:codex", "--config", "correct", "--sample", "5"]);
+    assert.match(short.stderr, /Made review queue short: 3 sessions, scored with correct\n {2}Only 3 sessions of the 5 --sample asked for could be picked\n/);
+    const made = JSON.parse(ok(["review", "create", "short-json", "--where", "agent:codex", "--config", "correct", "--sample", "5", "--json"]).stdout);
+    assert.deepEqual([made.total, made.matched, made.sample], [3, 3, 5]);
+    // Enough matches, or no --sample: no line, and no sample in --json.
+    assert.doesNotMatch(ok(["review", "create", "enough", "--where", "agent:codex", "--config", "correct", "--sample", "3"]).stderr, /could be picked/);
+    const every = JSON.parse(ok(["review", "create", "every", "--where", "agent:codex", "--config", "correct", "--json"]).stdout);
+    assert.deepEqual(Object.keys(every), ["queue", "total", "matched"]);
+  });
+
   test("printed commands run in the user's shell: the item's command in --json, and the query that matched nothing", () => {
     // PowerShell and cmd set no MSYSTEM or SHELL; there the CLI is codingsh, and a query takes double quotes.
     const ps = { MSYSTEM: undefined, SHELL: undefined };
     const win = process.platform === "win32";
     const bin = win ? "codingsh" : "coding.sh";
+    // The placeholder is quoted: a shell reads | < > in it. cmd keeps single quotes, so there it takes double ones.
+    const placeholder = win ? '"<true|false>"' : "'<true|false>'";
     ok(["review", "create", "ps", "--where", "agent:codex", "--config", "correct"]);
-    assert.equal(JSON.parse(ok(["review", "next", "ps", "--json"], ps).stdout).next.command, `${bin} review done ps 1 <true|false>`);
-    assert.equal(JSON.parse(ok(["review", "skip", "ps", "1", "--json"], ps).stdout).next.command, `${bin} review done ps 2 <true|false>`);
+    assert.equal(JSON.parse(ok(["review", "next", "ps", "--json"], ps).stdout).next.command, `${bin} review done ps 1 ${placeholder}`);
+    assert.equal(JSON.parse(ok(["review", "skip", "ps", "1", "--json"], ps).stdout).next.command, `${bin} review done ps 2 ${placeholder}`);
     const none = cli(["review", "create", "none", "--where", "agent:nobody is:flagged", "--config", "correct"], ps);
     assert.equal(none.status, 1, none.stderr);
     assert.match(none.stderr, new RegExp(`^\\s*${bin.replace(".", "\\.")} sessions --where ${win ? '"agent:nobody is:flagged"' : "'agent:nobody is:flagged'"}$`, "m"));
+  });
+});
+
+describe("a finished review queue names what to do with its labels, and each step runs as printed", () => {
+  let env: TmpEnv;
+  // sh quoting, whatever the platform, so shellWords reads the printed line back.
+  const SH = { SHELL: "/bin/sh", MSYSTEM: undefined, npm_command: undefined };
+  /** The printed commands that start with `coding.sh <what>`. */
+  const printed = (stderr: string, what: string) => stderr.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith(`coding.sh ${what} `));
+  const runs = (cmd: string) => ok(shellWords(cmd).slice(1), SH);
+  // 22 sessions a person and the judge both labelled, besides c1..c3, for judge agreement's 20 pairs.
+  const MORE = Array.from({ length: 22 }, (_, i) => session(`k${String(i + 1).padStart(2, "0")}`, { startedAt: T0 + 10_000 + i * 1000 }));
+  const kindOf = (id: string) => (["c1", "c3"].includes(id) || Number(id.slice(1)) % 2 ? "bug" : "feature");
+  // Two sessions of two turns each, for a queue of turns.
+  const TURNS = ["t1", "t2"].map((id, i) => session(id, { agent: "opencode", startedAt: T0 + 50_000 + i * 1000, stats: { events: 4, turns: 2, toolCalls: 0, toolErrors: 0, filesChanged: 0, usage: { inputTokens: 100, outputTokens: 20, costUsd: 0.01 } } }));
+  const TURN_EVENTS = ["t1", "t2"].flatMap((id) => [1, 2, 3, 4].map((n) => event(id, n, n % 2 ? { agent: "opencode", payload: { text: `${id} asks ${n}` } } : { agent: "opencode", kind: "assistant.message", payload: { text: "done" } })));
+
+  before(async () => {
+    env = tmpEnv();
+    await seed(env.dataHome, { sessions: [...SESSIONS, ...MORE, ...TURNS], events: TURN_EVENTS });
+  });
+  after(() => env.restore());
+
+  /** Scores every item of a queue by hand with `value`, the last one with SH; that last run. */
+  const finish = (queue: string, value: (targetId: string) => string) => {
+    for (;;) {
+      const it = JSON.parse(ok(["review", "next", queue, "--json"]).stdout).next;
+      assert.ok(it, `${queue} has a pending item`);
+      const r = ok(["review", "done", queue, String(it.item), value(it.targetId)], SH);
+      if (it.pending === 1) return r;
+    }
+  };
+
+  test("text: judge discover --notes groups the notes, from the last done, next and status", () => {
+    ok(["score", "config", "note", "--type", "text"]);
+    ok(["review", "create", "notes", "--where", "agent:codex", "--config", "note"]);
+    const last = finish("notes", (id) => `went wrong on ${id}`);
+    const cmd = "coding.sh judge discover note-category --notes note --where agent:codex --dry-run";
+    assert.deepEqual(printed(last.stderr, "judge"), [cmd]);
+    assert.match(last.stderr, /Review queue notes is done\n\n {2}Group the notes in note into categories for judge label/);
+    const dry = runs(cmd);
+    assert.match(dry.stdout + dry.stderr, /3 notes|3 sessions/);
+    const next = ok(["review", "next", "notes"], SH);
+    assert.deepEqual(printed(next.stderr, "judge"), [cmd]);
+    assert.doesNotMatch(next.stderr, /See its counts/);
+    assert.deepEqual(printed(ok(["review", "status", "notes"], SH).stderr, "judge"), [cmd]);
+    assert.deepEqual(JSON.parse(ok(["review", "status", "notes", "--json"], SH).stdout).next, [cmd]);
+  });
+
+  test("categorical with the judge's labels on its items: judge agreement, which exits 0 on these", async () => {
+    ok(["score", "config", "kind", "--type", "categorical", "--categories", "bug,feature,abstained"]);
+    const index = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
+    try {
+      for (const s of [...SESSIONS.slice(0, 3), ...MORE]) {
+        const body = { target: "session", targetId: s.id, name: "kind", dataType: "categorical", value: kindOf(s.id) };
+        await addScore(index, { ...body, source: "judge" }, { by: "judge", source: "judge", now: T0 });
+        if (s.id.startsWith("k")) await addScore(index, body, { by: "alice", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+    ok(["review", "create", "kinds", "--where", "agent:codex", "--config", "kind"]);
+    const last = finish("kinds", kindOf);
+    assert.deepEqual(printed(last.stderr, "judge"), ["coding.sh judge agreement kind"]);
+    assert.match(runs("coding.sh judge agreement kind").stdout, /Trusted: kappa 1\.00/);
+  });
+
+  test("categorical without the judge's labels: add abstained, then judge label with people's labels as --examples, a dry run", () => {
+    ok(["score", "config", "area", "--type", "categorical", "--categories", "parser,flags,docs"]);
+    ok(["review", "create", "areas", "--where", "agent:codex", "--config", "area"]);
+    const area: Record<string, string> = { c1: "parser", c2: "flags", c3: "docs" };
+    const last = finish("areas", (id) => area[id]!);
+    const steps = [...printed(last.stderr, "score config"), ...printed(last.stderr, "judge")];
+    assert.deepEqual(steps, [
+      "coding.sh score config area --type categorical --categories parser,flags,docs,abstained",
+      "coding.sh judge label area --where agent:codex --categories parser,flags,docs --examples 2 --dry-run",
+    ]);
+    assert.match(last.stderr, /First add abstained/);
+    for (const cmd of steps) runs(cmd);
+    // With abstained in the config, the step is judge label alone.
+    assert.deepEqual(JSON.parse(ok(["review", "status", "areas", "--json"], SH).stdout).next, [steps[1]]);
+  });
+
+  test("a queue of turns: judge label --grain turn, which runs", () => {
+    ok(["score", "config", "step", "--type", "categorical", "--categories", "ask,fix,abstained"]);
+    ok(["review", "create", "steps", "--grain", "turn", "--where", "agent:opencode", "--config", "step"]);
+    const last = finish("steps", (id) => (id.endsWith("-e1") ? "ask" : "fix"));
+    const cmd = "coding.sh judge label step --where agent:opencode --grain turn --categories ask,fix --examples 3 --dry-run";
+    assert.deepEqual(printed(last.stderr, "judge"), [cmd]);
+    runs(cmd);
+  });
+
+  /** The session reference `review next` prints for its item. */
+  const refOf = (stdout: string) => {
+    const ref = /^ {2}session {2}(\S+)$/m.exec(stdout)?.[1];
+    assert.ok(ref, stdout);
+    return ref;
+  };
+  /** The prompts of a TURNS session other than `prompt`. */
+  const otherPrompts = (sessionId: string, prompt: string) => [1, 3].map((n) => `${sessionId} asks ${n}`).filter((p) => p !== prompt);
+
+  test("a queue of turns: review next reads the turn with show --turn, --json names it in read, and it lists that turn alone", () => {
+    ok(["score", "config", "readable", "--type", "boolean"]);
+    ok(["review", "create", "reads", "--grain", "turn", "--where", "agent:opencode", "--config", "readable"]);
+    const text = ok(["review", "next", "reads"], SH);
+    const it = JSON.parse(ok(["review", "next", "reads", "--json"], SH).stdout).next;
+    assert.equal(typeof it.turn, "number", JSON.stringify(it));
+    const cmd = `coding.sh show ${refOf(text.stdout)} --turn ${it.turn}`;
+    assert.deepEqual(printed(text.stderr, "show"), [cmd]);
+    assert.match(text.stderr, /Read the turn:\n/);
+    assert.equal(it.read, cmd);
+    const shownTurn = runs(cmd).stdout;
+    assert.ok(shownTurn.includes(it.prompt), shownTurn);
+    for (const other of otherPrompts(it.sessionId, it.prompt)) assert.ok(!shownTurn.includes(other), `${other} in\n${shownTurn}`);
+  });
+
+  test("a queue of sessions: read is show <session>, with no --turn", () => {
+    ok(["review", "create", "read-sessions", "--where", "agent:codex", "--config", "readable"]);
+    const text = ok(["review", "next", "read-sessions"], SH);
+    const cmd = `coding.sh show ${refOf(text.stdout)}`;
+    assert.deepEqual(printed(text.stderr, "show"), [cmd]);
+    assert.equal(JSON.parse(ok(["review", "next", "read-sessions", "--json"], SH).stdout).next.read, cmd);
+  });
+
+  test("review skip --json names the read of the next turn", () => {
+    ok(["review", "create", "read-skips", "--grain", "turn", "--where", "agent:opencode", "--config", "readable"]);
+    const after = JSON.parse(ok(["review", "skip", "read-skips", "1", "--json"], SH).stdout).next;
+    assert.equal(after.item, 2);
+    assert.equal(typeof after.turn, "number", JSON.stringify(after));
+    const text = ok(["review", "next", "read-skips"], SH);
+    assert.equal(after.read, `coding.sh show ${refOf(text.stdout)} --turn ${after.turn}`);
+    assert.deepEqual(printed(text.stderr, "show"), [after.read]);
+    const shownTurn = runs(after.read).stdout;
+    assert.ok(shownTurn.includes(after.prompt), shownTurn);
+    for (const other of otherPrompts(after.sessionId, after.prompt)) assert.ok(!shownTurn.includes(other), `${other} in\n${shownTurn}`);
+  });
+
+  test("boolean with a description and no judge labels: judge extract asks it, a dry run; without one, no step", () => {
+    ok(["score", "config", "passed", "--type", "boolean", "--description", "Did the tests pass?"]);
+    ok(["review", "create", "passes", "--where", "agent:codex", "--config", "passed"]);
+    const last = finish("passes", () => "true");
+    const cmd = "coding.sh judge extract passed --where agent:codex --type yes-no --prompt 'Did the tests pass?' --dry-run";
+    assert.deepEqual(printed(last.stderr, "judge"), [cmd]);
+    runs(cmd);
+    ok(["score", "config", "plain", "--type", "boolean"]);
+    ok(["review", "create", "plains", "--where", "agent:codex", "--config", "plain", "--sample", "1"]);
+    const bare = finish("plains", () => "false");
+    assert.deepEqual(printed(bare.stderr, "judge"), []);
+    assert.match(ok(["review", "next", "plains"]).stderr, /See its counts/);
+    assert.deepEqual(Object.keys(JSON.parse(ok(["review", "status", "plains", "--json"]).stdout)), ["queue", "config", "done", "skipped", "total"]);
+  });
+
+  test("skipped items: how many, and the review done that scores the first, which runs once its value is filled in", () => {
+    ok(["review", "create", "skips", "--where", "agent:codex", "--config", "plain"]);
+    ok(["review", "skip", "skips", "1"]);
+    ok(["review", "done", "skips", "2", "true"]);
+    const last = ok(["review", "skip", "skips", "3"], SH);
+    assert.match(last.stderr, /Review queue skips is done\n\n {2}2 skipped\. Score item 1:\n {4}coding\.sh review done skips 1 '<true\|false>'\n/);
+    assert.deepEqual(shellWords(printed(last.stderr, "review done")[0]!), ["coding.sh", "review", "done", "skips", "1", "<true|false>"]);
+    ok(["review", "done", "skips", "1", "false"]);
+    assert.deepEqual(JSON.parse(ok(["review", "status", "skips", "--json"], SH).stdout).next, ["coding.sh review done skips 3 '<true|false>'"]);
+    assert.match(ok(["review", "status", "skips"], SH).stderr, /1 skipped\. Score item 3:/);
+  });
+
+  test("a queue of two configs: a step for each config that has one, from the last done", () => {
+    ok(["review", "create", "both", "--where", "agent:codex", "--config", "note,area", "--sample", "1"]);
+    const it = JSON.parse(ok(["review", "next", "both", "--json"]).stdout).next;
+    const last = ok(["review", "done", "both", String(it.item), "note=slow", "area=docs"], SH);
+    assert.deepEqual(printed(last.stderr, "judge"), [
+      "coding.sh judge discover note-category --notes note --where agent:codex --dry-run",
+      "coding.sh judge label area --where agent:codex --categories parser,flags,docs --dry-run",
+    ]);
+  });
+
+  /** Writes the judge's numbers for `name`, and with `person` a person's too, through addScore. */
+  const judgeNumbers = async (name: string, rows: { target: "session" | "event"; targetId: string; value: number; person?: boolean }[]) => {
+    const index = await SqliteIndexStore.open(join(env.dataHome, "index.db"));
+    try {
+      for (const r of rows) {
+        const body = { target: r.target, targetId: r.targetId, name, dataType: "numeric", value: r.value };
+        await addScore(index, { ...body, source: "judge" }, { by: "judge", source: "judge", now: T0 });
+        if (r.person) await addScore(index, body, { by: "alice", source: "human", now: T0 });
+      }
+    } finally {
+      await index.close();
+    }
+  };
+
+  test("numeric with the judge's numbers on its items: judge agreement, which exits 0 with a number report", async () => {
+    ok(["score", "config", "effort", "--type", "numeric", "--min", "1", "--max", "5"]);
+    const effortOf = (id: string) => (kindOf(id) === "bug" ? 2 : 4);
+    await judgeNumbers("effort", [...SESSIONS.slice(0, 3), ...MORE].map((s) => ({ target: "session", targetId: s.id, value: effortOf(s.id), person: s.id.startsWith("k") })));
+    ok(["review", "create", "efforts", "--where", "agent:codex", "--config", "effort"]);
+    const last = finish("efforts", (id) => String(effortOf(id)));
+    const cmd = "coding.sh judge agreement effort";
+    assert.deepEqual(printed(last.stderr, "judge"), [cmd]);
+    assert.match(last.stderr, /Check the judge's effort numbers against yours/);
+    assert.deepEqual(printed(ok(["review", "next", "efforts"], SH).stderr, "judge"), [cmd]);
+    assert.deepEqual(JSON.parse(ok(["review", "status", "efforts", "--json"], SH).stdout).next, [cmd]);
+    assert.match(runs(cmd).stdout, /Close: /);
+    const report = JSON.parse(runs(`${cmd} --json`).stdout);
+    assert.deepEqual([report.kind, report.grain, report.n, report.verdict], ["number", "session", 25, "close"]);
+  });
+
+  test("numeric without the judge's numbers on its items: no step, though the judge scored other sessions", async () => {
+    ok(["score", "config", "size", "--type", "numeric", "--min", "1", "--max", "5"]);
+    await judgeNumbers("size", [{ target: "session", targetId: "k01", value: 3, person: true }]);
+    ok(["review", "create", "sizes", "--where", "agent:codex", "--config", "size"]);
+    const last = finish("sizes", () => "3");
+    assert.deepEqual(printed(last.stderr, "judge"), []);
+    assert.doesNotMatch(last.stderr, /judge agreement/);
+    assert.deepEqual(Object.keys(JSON.parse(ok(["review", "status", "sizes", "--json"]).stdout)), ["queue", "config", "done", "skipped", "total"]);
+  });
+
+  test("a numeric queue of turns the judge scored: judge agreement --grain turn, which reads the turns' numbers", async () => {
+    ok(["score", "config", "turn-size", "--type", "numeric", "--min", "0", "--max", "10"]);
+    await judgeNumbers("turn-size", ["t1-e1", "t1-e3", "t2-e1", "t2-e3"].map((id) => ({ target: "event", targetId: id, value: 5 })));
+    ok(["review", "create", "turn-sizes", "--grain", "turn", "--where", "agent:opencode", "--config", "turn-size"]);
+    const last = finish("turn-sizes", () => "5");
+    const cmd = "coding.sh judge agreement turn-size --grain turn";
+    assert.deepEqual(printed(last.stderr, "judge"), [cmd]);
+    assert.deepEqual(JSON.parse(ok(["review", "status", "turn-sizes", "--json"], SH).stdout).next, [cmd]);
+    // Four turns are fewer than a verdict needs, so it exits 1, with a report on all four.
+    const r = cli(shellWords(`${cmd} --json`).slice(1), SH);
+    assert.equal(r.status, 1, r.stderr);
+    const report = JSON.parse(r.stdout);
+    assert.deepEqual([report.kind, report.grain, report.judged, report.n, report.verdict], ["number", "turn", 4, 4, "too-few"]);
   });
 });
 
@@ -428,7 +671,7 @@ describe("multi-score review queues (store, core, CLI, and /api/review)", () => 
 
         const first = await nextItem(index, "audit");
         assert.deepEqual(first?.configs, [{ name: "correct", values: "true|false" }, { name: "stars", values: "1..5" }]);
-        assert.equal(first?.command, "coding.sh review done audit 1 correct=<true|false> stars=<1..5>");
+        assert.equal(first?.command, "coding.sh review done audit 1 'correct=<true|false>' 'stars=<1..5>'");
 
         // Scalar completeItem refuses a multi-config queue.
         await assert.rejects(completeItem(index, "audit", 1, true, humanWrite(index)), (e: unknown) => e instanceof ReviewError && e.reason === "bad_value");
@@ -473,7 +716,7 @@ describe("multi-score review queues (store, core, CLI, and /api/review)", () => 
       assert.match(ok(["review", "status", "multi"]).stdout, /\(configs correct, stars\)/);
 
       const nextOut = ok(["review", "next", "multi"]);
-      assert.match(nextOut.stderr + nextOut.stdout, /(?:coding\.sh|codingsh) review done multi 1 correct=<true\|false> stars=<1\.\.5>/);
+      assert.match(nextOut.stderr + nextOut.stdout, /(?:coding\.sh|codingsh) review done multi 1 (?:'correct=<true\|false>' 'stars=<1\.\.5>'|"correct=<true\|false>" "stars=<1\.\.5>")/);
 
       // Invalid second score exits 2 and writes neither score.
       const badCli = cli(["review", "done", "multi", "1", "correct=true", "stars=99"]);
@@ -605,7 +848,208 @@ describe("review create --stratify: the sample split across the judge's categori
     await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", stratify: "kind" }), is("bad_value", /stratify needs sample/));
     await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 5, stratify: "kind" }), is("no_match", /None of the 1 sessions "agent:claude-code" matches has a judge label "kind" other than "abstained"/));
     await addScore(index, { target: "event", targetId: "s1-e1", name: "kind", dataType: "categorical", value: "bug", source: "judge" }, { by: "judge", source: "judge", now: T0 });
-    await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 5, stratify: "kind" }), is("no_match", /"kind" labels turns, and a review queue holds sessions/));
+    await assert.rejects(createQueue(index, { name: "q", where: "agent:claude-code", config: "kind", sample: 5, stratify: "kind" }), is("no_match", /"kind" labels turns, and this queue holds sessions: make a queue of turns with --grain turn/));
     assert.deepEqual(await reviewStore(index).listReviewQueues(), [], "a refused queue is not made");
+  });
+});
+
+describe("review create --grain turn: a queue of single turns, each scored on its prompt", () => {
+  // u1..u6, newest last, each with two turns: u<i>-e1 and u<i>-e3 are prompts, e2 and e4 replies.
+  // The judge says the first turn of each is a bug, the second a feature in u1-u3 and a question in u4-u6.
+  const ids = ["u1", "u2", "u3", "u4", "u5", "u6"];
+  const LONG = "why does it ".repeat(60);
+  const judgeOf = (prompt: string) => (prompt.endsWith("-e1") ? "bug" : ["u1", "u2", "u3"].includes(prompt.split("-")[0]!) ? "feature" : "question");
+  /** The turns view, as review create reads it on a SQLite file: here, each user.message opens the next turn. */
+  const turnsOf = (index: IndexStore) => async (sessions: readonly Session[]): Promise<QueueTurn[]> => {
+    const out: QueueTurn[] = [];
+    for (const s of sessions) {
+      let n = 0;
+      for (const e of await index.listEvents(s.id, {})) if (e.kind === "user.message") out.push({ sessionId: s.id, turn: ++n, promptId: e.id });
+    }
+    return out;
+  };
+  async function seedTurns(index: IndexStore): Promise<IndexStore> {
+    for (const [i, id] of ids.entries()) {
+      await index.upsertSession(session(id, { startedAt: T0 + i * 1000 }));
+      await index.putEvents([1, 2, 3, 4].map((n) => event(id, n, n % 2 ? { payload: { text: id === "u6" && n === 1 ? LONG : `${id} asks ${n}` } } : { kind: "assistant.message", payload: { text: "done" } })));
+    }
+    await addScoreConfig(index, { name: "kind", dataType: "categorical", categories: ["bug", "feature", "question", "abstained"] }, T0);
+    for (const id of ids) {
+      for (const n of [1, 3]) {
+        const prompt = `${id}-e${n}`;
+        await addScore(index, { target: "event", targetId: prompt, name: "kind", dataType: "categorical", value: judgeOf(prompt), source: "judge" }, { by: "judge", source: "judge", now: T0 });
+      }
+    }
+    return index;
+  }
+  const is = (reason: string, re: RegExp) => (e: unknown) => e instanceof ReviewError && e.reason === reason && re.test(e.message);
+
+  for (const [kind, open] of [["sqlite", () => SqliteIndexStore.open(":memory:")], ["memory", async () => new MemoryIndexStore()]] as const) {
+    test(`${kind}: the items are the turns' prompt events; a score term checks each turn's own label; a session names no item`, async () => {
+      const index = await seedTurns(await open());
+      try {
+        const turns = turnsOf(index);
+        const all = await createQueue(index, { name: "all", where: "agent:claude-code", config: "kind", grain: "turn", turns });
+        assert.equal(all.matched, 12);
+        const newestFirst = [...ids].reverse();
+        assert.deepEqual(all.items.map((i) => [i.id, i.target, i.targetId, i.sessionId]), newestFirst.flatMap((id, k) => [[2 * k + 1, "event", `${id}-e1`, id], [2 * k + 2, "event", `${id}-e3`, id]]));
+
+        // score.kind:feature keeps the second turn of u1-u3, not the whole session.
+        const feat = await createQueue(index, { name: "feat", where: "agent:claude-code score.kind:feature", config: "kind", grain: "turn", turns });
+        assert.deepEqual(feat.items.map((i) => i.targetId), ["u3-e3", "u2-e3", "u1-e3"]);
+        assert.equal(feat.matched, 3);
+        await assert.rejects(createQueue(index, { name: "none", where: "score.kind:nope", config: "kind", grain: "turn", turns }), is("no_match", /nothing to review/));
+        await assert.rejects(createQueue(index, { name: "bare", where: "agent:claude-code", config: "kind", grain: "turn" }), is("bad_value", /a queue of turns reads the turns view/));
+
+        // An item by its number or its prompt's event id; a session holds two turns, so it names neither.
+        assert.equal((await getItem(index, all.queue, 3)).targetId, "u5-e1");
+        assert.equal((await getItem(index, all.queue, "u5-e3")).id, 4);
+        await assert.rejects(getItem(index, all.queue, "u5"), is("bad_value", /Review queue all holds turns, and a session can have several: name the item by its number or by its prompt's event id; this session's turns are items 3, 4$/));
+        assert.equal((await getItem(index, (await createQueue(index, { name: "ses", where: "agent:claude-code", config: "kind" })).queue, "u5")).targetId, "u5", "a queue of sessions still takes one");
+
+        // next: the turn's number (from the turns view), its prompt clipped, and where its event is.
+        const first = await nextItem(index, "all", { turnOf: async (sid, pid) => (await turns([(await index.getSession(sid))!])).find((t) => t.promptId === pid)?.turn });
+        assert.equal(first?.sessionId, "u6");
+        assert.equal(first?.turn, 1);
+        assert.equal(first?.prompt, `${LONG.slice(0, PROMPT_CHARS - 1)}…`);
+        assert.equal(first?.eventOffset, 0);
+        await skipItem(index, "all", 1);
+        const second = await nextItem(index, "all");
+        assert.deepEqual([second?.turn, second?.prompt, second?.eventOffset], [undefined, "u6 asks 3", 2], "without turnOf there is no number");
+      } finally {
+        await index.close();
+      }
+    });
+  }
+
+  test("--stratify spreads the sample over the turns' labels; done writes a score on the prompt that judge agreement pairs", async () => {
+    const index = await seedTurns(await SqliteIndexStore.open(":memory:"));
+    try {
+      const turns = turnsOf(index);
+      const r = await createQueue(index, { name: "check", where: "has:score.kind@judge", config: "kind", grain: "turn", turns, sample: 6, stratify: "kind", random: mulberry32(3) });
+      assert.equal(r.matched, 12);
+      assert.deepEqual(r.strata, { label: "kind", categories: { bug: { matched: 6, picked: 2 }, feature: { matched: 3, picked: 2 }, question: { matched: 3, picked: 2 } } });
+      const counts: Record<string, number> = {};
+      for (const it of r.items) counts[judgeOf(it.targetId)] = (counts[judgeOf(it.targetId)] ?? 0) + 1;
+      assert.deepEqual(counts, { bug: 2, feature: 2, question: 2 });
+
+      // A person agrees on every turn but the questions, which they call features.
+      for (let it = await nextItem(index, "check"); it; it = await nextItem(index, "check")) {
+        const prompt = r.items.find((x) => x.id === it!.item)!.targetId;
+        const judge = judgeOf(prompt);
+        const { score } = await completeItem(index, "check", it.item, judge === "question" ? "feature" : judge, humanWrite(index));
+        assert.deepEqual([score.target, score.targetId, score.sessionId, score.source], ["event", prompt, prompt.split("-")[0], "human"]);
+      }
+      const { judge, human } = await readLabels(index, { name: "kind", grain: "turn" });
+      const rep = agreement(judge, human, { name: "kind", grain: "turn", minN: 1 });
+      assert.deepEqual([rep.judged, rep.n, rep.people], [12, 6, 1]);
+      assert.deepEqual(rep.confusions.map((c) => [c.judge, c.human, c.count]), [["question", "feature", 2]]);
+      assert.deepEqual((await readLabels(index, { name: "kind", grain: "session" })).human, [], "the labels are on the turns, not their sessions");
+
+      // A label on sessions stratifies a queue of sessions, not of turns.
+      await addScoreConfig(index, { name: "topic", dataType: "categorical", categories: ["ui", "db"] }, T0);
+      await addScore(index, { target: "session", targetId: "u1", name: "topic", dataType: "categorical", value: "ui", source: "judge" }, { by: "judge", source: "judge", now: T0 });
+      await assert.rejects(createQueue(index, { name: "topic", where: "agent:claude-code", config: "kind", grain: "turn", turns, sample: 2, stratify: "topic" }), is("no_match", /"topic" labels sessions, and this queue holds turns: leave out --grain turn/));
+      await assert.rejects(createQueue(index, { name: "topic", where: "agent:claude-code", config: "kind", grain: "turn", turns, stratify: "topic" }), is("bad_value", /how many turns to pick/));
+    } finally {
+      await index.close();
+    }
+  });
+});
+
+describe("review next shows the reviewer's own earlier notes on the item, and no one else's", () => {
+  let env: TmpEnv;
+  // sh quoting, whatever the platform; ana runs the commands.
+  const ANA = { CODING_SH_USER: "ana", SHELL: "/bin/sh", MSYSTEM: undefined, npm_command: undefined };
+  // Split so a secret scanner does not read it as a real token.
+  const TOKEN = ["ghp_", "0123456789abcdefghijABCDEFGHIJ012345"].join("");
+  const MIN = 60_000;
+  /** A score `min` minutes after T0: by ana, from a person, unless `o` says otherwise. */
+  const score = (id: string, targetId: string, name: string, min: number, o: Partial<Score> = {}): Score => ({
+    id,
+    target: "session",
+    targetId,
+    sessionId: targetId,
+    name,
+    dataType: "text",
+    value: "",
+    source: "human",
+    by: "ana",
+    ts: T0 + min * MIN,
+    ...o,
+  });
+  // Two sessions of two turns each, for a queue of turns: t<i>-e1 and t<i>-e3 open the turns.
+  const TURNS = ["t1", "t2"].map((id, i) => session(id, { agent: "opencode", startedAt: T0 + 50_000 + i * 1000, stats: { events: 4, turns: 2, toolCalls: 0, toolErrors: 0, filesChanged: 0 } }));
+  const TURN_EVENTS = ["t1", "t2"].flatMap((id) => [1, 2, 3, 4].map((n) => event(id, n, n % 2 ? { agent: "opencode", payload: { text: `${id} asks ${n}` } } : { agent: "opencode", kind: "assistant.message", payload: { text: "done" } })));
+  const SCORES: Score[] = [
+    // c3, item 1 of the queue of sessions: ana's two notes, a text score and a comment on a number.
+    score("a1", "c3", "why", 1, { value: "ran no tests" }),
+    score("a2", "c3", "stars", 3, { dataType: "numeric", value: 2, comment: "forgot the flag" }),
+    // Not shown: another person's note, a judge's (even under ana's name), the queue's own label,
+    // a score with no note, and a note on one of the session's events.
+    score("b1", "c3", "why", 5, { value: "bo saw this", by: "bo" }),
+    score("j1", "c3", "why", 6, { value: "the judge says", source: "judge" }),
+    score("l1", "c3", "correct", 7, { dataType: "boolean", value: false, comment: "the label being collected" }),
+    score("s1", "c3", "speed", 8, { dataType: "numeric", value: 4 }),
+    score("e1", "c3-e1", "why", 9, { target: "event", value: "a note on an event" }),
+    // c2, item 2: five notes by ana, the newest with a token in it.
+    ...[1, 2, 3, 4].map((n) => score(`c2-${n}`, "c2", "why", n, { value: `note ${n}` })),
+    score("c2-5", "c2", "why", 5, { value: `pasted ${TOKEN} by mistake` }),
+    // c1, item 3: none by ana.
+    score("c1-b", "c1", "why", 1, { value: "only bo", by: "bo" }),
+    // The turn t2-e1: ana's note on it shows; hers on its session and on the next turn do not.
+    score("t1", "t2-e1", "why", 1, { target: "event", sessionId: "t2", value: "the first turn" }),
+    score("t2", "t2", "why", 2, { value: "the whole session" }),
+    score("t3", "t2-e3", "why", 3, { target: "event", sessionId: "t2", value: "the second turn" }),
+  ];
+
+  before(async () => {
+    env = tmpEnv();
+    await seed(env.dataHome, { sessions: [...SESSIONS, ...TURNS], events: TURN_EVENTS, scores: SCORES });
+    ok(["score", "config", "correct", "--type", "boolean"]);
+  });
+  after(() => env.restore());
+
+  test("a queue of sessions: newest first in text and --json, at most three and how many more, redacted; none, no block", () => {
+    ok(["review", "create", "q", "--where", "agent:codex", "--config", "correct"]);
+    const first = ok(["review", "next", "q"], ANA);
+    assert.match(first.stdout, /^Item 1 of q .*\n(?: {2}\S.*\n)* {2}Your earlier notes\n {4}stars \([^)]+\): forgot the flag\n {4}why \([^)]+\): ran no tests\n$/);
+    assert.doesNotMatch(first.stdout, /bo saw this|the judge says|the label being collected|a note on an event|more:/);
+    const json = JSON.parse(ok(["review", "next", "q", "--json"], ANA).stdout).next;
+    assert.deepEqual(json.notes, [
+      { score: "stars", note: "forgot the flag", ts: T0 + 3 * MIN },
+      { score: "why", note: "ran no tests", ts: T0 + MIN },
+    ]);
+    assert.equal("moreNotes" in json, false);
+    // bo sees their own note on it, and not ana's.
+    assert.deepEqual(JSON.parse(ok(["review", "next", "q", "--json"], { CODING_SH_USER: "bo" }).stdout).next.notes, [{ score: "why", note: "bo saw this", ts: T0 + 5 * MIN }]);
+
+    // skip and done print the next item with its notes too: five on c2, three shown, the token redacted.
+    const skipped = JSON.parse(ok(["review", "skip", "q", "1", "--json"], ANA).stdout).next;
+    assert.equal(skipped.item, 2);
+    assert.deepEqual(skipped.notes.map((n: { note: string }) => n.note), [`pasted [redacted:github-token] by mistake`, "note 4", "note 3"]);
+    assert.equal(skipped.moreNotes, 2);
+    const second = ok(["review", "next", "q"], ANA);
+    assert.match(second.stdout, / {2}Your earlier notes\n {4}why \([^)]+\): pasted \[redacted:github-token\] by mistake\n {4}why \([^)]+\): note 4\n {4}why \([^)]+\): note 3\n {4}2 more: coding\.sh score list --target c2 --source human --json\n$/);
+    assert.equal(second.stdout.includes(TOKEN), false);
+    assert.equal(JSON.stringify(skipped).includes(TOKEN), false);
+
+    // c1 has no note by ana: no block, and no notes in --json.
+    const done = JSON.parse(ok(["review", "done", "q", "2", "true", "--json"], ANA).stdout).next;
+    assert.equal(done.item, 3);
+    assert.equal("notes" in done, false);
+    assert.equal("moreNotes" in done, false);
+    assert.doesNotMatch(ok(["review", "next", "q"], ANA).stdout, /earlier notes/);
+    assert.deepEqual(Object.keys(JSON.parse(ok(["review", "next", "q", "--json"], ANA).stdout).next).filter((k) => /notes/i.test(k)), []);
+  });
+
+  test("a queue of turns: the notes on the turn's prompt event, not on its session or another turn", () => {
+    ok(["review", "create", "turns", "--grain", "turn", "--where", "agent:opencode", "--config", "correct"]);
+    const json = JSON.parse(ok(["review", "next", "turns", "--json"], ANA).stdout).next;
+    assert.deepEqual([json.target, json.targetId], ["event", "t2-e1"]);
+    assert.deepEqual(json.notes, [{ score: "why", note: "the first turn", ts: T0 + MIN }]);
+    const text = ok(["review", "next", "turns"], ANA).stdout;
+    assert.match(text, / {2}Your earlier notes\n {4}why \([^)]+\): the first turn\n$/);
+    assert.doesNotMatch(text, /the whole session|the second turn/);
   });
 });

@@ -200,6 +200,18 @@ describe("eval init + eval run: skill", () => {
     assert.equal(cli(["eval", "init", "--skill", ".claude/skills/pdf", "--force-all"]).status, 0);
     assert.doesNotMatch(readFileSync(toml, "utf8"), /merge these two PDFs/);
   });
+  it("quotes a skill path with a space in the draft step, so it runs as printed", () => {
+    mkdirSync(join(proj, ".claude", "skills", "pdf tools"), { recursive: true });
+    writeFileSync(join(proj, ".claude", "skills", "pdf tools", "SKILL.md"), "---\nname: pdftools\ndescription: Split and rotate PDF pages\n---\nUse qpdf.\n");
+    const init = cli(["eval", "init", "--skill", ".claude/skills/pdf tools", "--json"]);
+    assert.equal(init.status, 0, init.stderr);
+    // The suite is named after the skill dir.
+    assert.equal((JSON.parse(init.stdout) as { name: string }).name, "pdf-tools");
+    const run = cli(["eval", "run", "pdf-tools", "--yes"]);
+    assert.equal(run.status, 1, run.stderr);
+    const step = cliCommand(env, ["eval", "init", "pdf-tools", "--skill", ".claude/skills/pdf tools", "--draft", "--force"]);
+    assert.ok(run.stderr.includes(step), run.stderr);
+  });
 });
 
 describe("eval init: no source", () => {
@@ -215,6 +227,45 @@ describe("eval init: no source", () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /no failed or flagged sessions/);
   });
+  // The step lists what eval init drafts from, further back and in the same place, and runs as printed.
+  const failure = (r: ReturnType<typeof cli>) => JSON.parse(r.stderr.trim().split("\n").at(-1)!) as { message: string; askUser?: true; next: string[] };
+  it("with nothing to draft, the next step is eval candidates --flagged further back, in the same --repo", () => {
+    const other = join(root, "other");
+    mkdirSync(other, { recursive: true });
+    const r = cli(["eval", "init", "--sessions", "--since", "30d", "--repo", other, "--json"]);
+    assert.equal(r.status, 1, r.stderr);
+    const e = failure(r);
+    assert.match(e.message, /\(.*eval candidates --flagged lists them\)/);
+    const step = ["eval", "candidates", "--flagged", "--since", "90d", "--repo", other];
+    assert.deepEqual(e.next, ["Look further back:", cliCommand(env, step)]);
+    assert.equal(cli([...step, "--json"]).status, 0, "eval candidates takes the step's flags");
+    const here = failure(cli(["eval", "init", "--sessions", "--json"]));
+    assert.deepEqual(here.next, ["Look further back, or in every repo:", cliCommand(env, ["eval", "candidates", "--flagged", "--since", "90d", "--repo", "all"])]);
+  });
+  it("with --where and nothing to draft, the next step is sessions with the query as typed", () => {
+    const e = failure(cli(["eval", "init", "--where", "agent:codex", "--since", "100d", "--json"]));
+    assert.match(e.message, /no matching sessions/);
+    assert.doesNotMatch(e.message, /lists them/);
+    const step = ["sessions", "--where", "agent:codex", "--since", "200d"];
+    assert.deepEqual(e.next, ["Look further back, or in every repo:", cliCommand(env, step)]);
+    assert.equal(cli([...step, "--json"]).status, 0, "sessions takes the step's flags");
+    const other = join(root, "other");
+    const scoped = failure(cli(["eval", "init", "--where", "agent:codex", "--repo", other, "--json"]));
+    assert.deepEqual(scoped.next, ["Look further back:", cliCommand(env, ["sessions", "--where", "agent:codex", "--since", "90d", "--repo", other])]);
+  });
+  it("an error other than nothing to draft gets no step to list sessions", () => {
+    const kept = join(proj, "evals", "kept");
+    mkdirSync(kept, { recursive: true });
+    try {
+      writeFileSync(join(kept, "suite.json"), "{}\n");
+      const e = failure(cli(["eval", "init", "kept", "--sessions", "--json"]));
+      assert.match(e.message, /evals\/kept already exists/);
+      assert.equal(e.askUser, true);
+      assert.ok(!e.next.some((l) => /sessions|candidates|further back/.test(l)), e.next.join("\n"));
+    } finally {
+      rmSync(kept, { recursive: true, force: true });
+    }
+  });
   it("eval run points at eval init when there are no suites", () => {
     const empty = join(root, "empty");
     mkdirSync(empty);
@@ -222,6 +273,18 @@ describe("eval init: no source", () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /No suites in/);
     assert.match(r.stderr, /(?:coding\.sh|codingsh) eval init/);
+  });
+  it("eval run's step for a tasks suite with no tasks quotes the suite name", () => {
+    const dir = join(proj, "evals", "no-tasks");
+    mkdirSync(dir, { recursive: true });
+    try {
+      writeFileSync(join(dir, "suite.json"), JSON.stringify({ name: "my tasks", tasks: "tasks" }) + "\n");
+      const r = cli(["eval", "run", "evals/no-tasks", "--json"]);
+      assert.equal(r.status, 1, r.stderr);
+      assert.deepEqual(failure(r).next, ["Draft tasks from failed sessions:", cliCommand(env, ["eval", "init", "my tasks", "--sessions"])]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

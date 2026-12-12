@@ -21,20 +21,40 @@
 // confidence under the threshold or none at all; both models are asked for one. The
 // stored score's judge version is the version of the model that gave the label.
 // --max-usd caps all passes together. --agreement-sample <N> also sends a seeded N of
-// the items to the stronger model, confident or not, and reports how often the two agree.
+// the items to the stronger model, confident or not, and reports how often the two agree. It
+// names each item they disagree on by its session's short ref (and turn number at --grain
+// turn), and a next step opens the first with `show` (`show --turn` for a turn).
+//
+// --examples <N> shows the model N items people already labelled under the name (anywhere in
+// the store, at the run's grain), picked evenly across the categories with --seed, each with
+// the person's label and comment. Those items are left out of the run, before --sample picks:
+// judge agreement compares the newest run's labels only, so it never scores the judge on an
+// item it was shown with its answer. In a cascade both models see the same examples.
+//
+// Every label a run gives is stored with the run's start time, unchanged ones too: judge
+// agreement counts the newest run's labels only, and a cascade's two versions as one run.
+//
+// After a run it counts the items in scope (the sessions or turns --where matches, before
+// --sample) whose judge label has another version than this run's, and prints the command
+// that labels them again: this one without --sample.
 import { resolve } from "node:path";
 import type { Context } from "../../core/context.ts";
 import { createRedactor } from "../../core/redact.ts";
 import { pricesFor } from "../../core/pricing.ts";
+import { localDate } from "../../core/outline.ts";
 import { isEmptySession } from "../../core/sessions.ts";
+import { printedRefs } from "../../core/session-ref.ts";
 import { readTextFile } from "../../core/text-file.ts";
-import type { AgentEvent, Session, SessionFilter } from "../../core/types.ts";
+import type { AgentEvent, Score, Session, SessionFilter } from "../../core/types.ts";
 import { turnEvents } from "../../datasets/dataset.ts";
 import { providerFromSpec, type LlmProviderSpec } from "../../graders/index.ts";
 import { mockProvider } from "../../graders/mock.ts";
+import { peopleLabels } from "../../judge/agreement.ts";
 import { FileJudgeCache, type CachedVerdict } from "../../judge/cache.ts";
 import {
   ABSTAINED,
+  exampleBlock,
+  examplesSystem,
   inputHash,
   isUnsure,
   LABEL_CONFIDENCE_SYSTEM,
@@ -43,10 +63,13 @@ import {
   labelSchema,
   labelVersion,
   parseLabel,
+  pickExamples,
   REPLY_TOKENS,
   sampleItems,
   sessionEndState,
   turnEndState,
+  type Examples,
+  type LabelExample,
   type LabelItem,
   type LabelQuestion,
   type ParsedLabel,
@@ -55,14 +78,17 @@ import { estimator, KEY_ENV, metered, providerKind, type CallEstimator } from ".
 import type { ChatProvider, ChatRequest } from "../../judge/providers.ts";
 import { findSessions } from "../../query/run.ts";
 import { runSql, SqlFailed, SqlTimeout } from "../../query/sql.ts";
-import { parseWhere, scopesSubagents, scoreClauseText } from "../../query/where.ts";
-import { addScore, hasScores, listScoreConfigs, NAME_RE } from "../../scores/scores.ts";
+import { resolveWhereRefs } from "../../query/refs.ts";
+import { andQuery, parseWhere, printWhere, scopesSubagents, scoreClauseText, splitTurnTerms, turnPicks, type Node } from "../../query/where.ts";
+import { categoriesCommand } from "../../scores/cli.ts";
+import { labelledTurns } from "../../scores/review.ts";
+import { addScore, hasScores, listScoreConfigs, listScores, NAME_RE } from "../../scores/scores.ts";
 import { wilson } from "../../stats/interval.ts";
 import { fileUrlPath, parseStoreUrl } from "../../store/factory.ts";
 import { positiveInt, UsageError } from "../args.ts";
 import { autoIngest, list, num, queryCliError, readIngest, str, withContext } from "../common.ts";
-import { cliCommand, envLine, envRef } from "../next-steps.ts";
-import { checkCommands, checkQueue, openQueue, type CheckPlan } from "./judge-agreement.ts";
+import { cliCommand, envLine, envRef, rerunWith } from "../next-steps.ts";
+import { checkCommands, checkQueue, checkSampleSize, openQueue, type CheckPlan } from "./judge-agreement.ts";
 import { CliError, plural, usd } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 
@@ -83,6 +109,8 @@ export const DEFAULT_ESCALATE_BELOW = 0.8;
 export const ASSUMED_ESCALATION_SHARE = 0.25;
 /** Disagreements the text report lists. */
 const SHOWN_DISAGREEMENTS = 5;
+/** The most --examples takes: each one goes in every call. */
+export const MAX_EXAMPLES = 20;
 
 export interface LabelDeps {
   /** The model to call instead of the one --provider and --model pick (tests). */
@@ -113,6 +141,8 @@ interface Plan extends ItemsPlan {
   escalateBelow: number;
   /** --agreement-sample: how many items both models label, whatever the confidence. */
   agreementSample?: number;
+  /** --examples: how many items people labelled the model sees with each item. */
+  examples?: number;
 }
 
 /** The flags judge label and judge discover share, checked before the store opens. */
@@ -169,10 +199,13 @@ async function readPlan(c: CommandContext): Promise<Plan> {
     throw new UsageError(`${below !== undefined ? "--escalate-below" : "--agreement-sample"} needs --escalate-to <MODEL>: the stronger model unsure labels go on to`, { reason: "missing_argument" });
   }
   if (below !== undefined && !(below >= 0 && below <= 1)) throw new UsageError(`--escalate-below must be a confidence from 0 to 1, got ${JSON.stringify(c.flags["escalate-below"])}`, { reason: "invalid_argument" });
+  const examples = positiveInt(c.flags.examples, "examples");
+  if (examples !== undefined && examples > MAX_EXAMPLES) throw new UsageError(`--examples is at most ${MAX_EXAMPLES}, got ${examples}: each example goes in every call`, { reason: "invalid_argument" });
   const plan: Plan = { ...items, categories, escalateBelow: below ?? DEFAULT_ESCALATE_BELOW };
   if (Object.keys(read.definitions).length) plan.definitions = read.definitions;
   if (escalateTo !== undefined) plan.escalateTo = escalateTo;
   if (agreementSample !== undefined) plan.agreementSample = agreementSample;
+  if (examples !== undefined) plan.examples = examples;
   return plan;
 }
 
@@ -186,7 +219,10 @@ async function readCategoriesFile(path: string, shown: string): Promise<{ catego
   try {
     text = await readTextFile(path);
   } catch (e) {
-    throw bad(`can't read it (${(e as NodeJS.ErrnoException).code ?? String(e)})`);
+    const code = (e as NodeJS.ErrnoException).code;
+    // No such file: say how to make one.
+    const make = code === "ENOENT" ? `. Make one with judge discover <NAME> --where '<QUERY>' --json > ${shown}, or write a JSON list of names or of {"name", "definition"} objects` : "";
+    throw bad(`can't read it (${code ?? String(e)})${make}`);
   }
   if (text.length > MAX_CATEGORIES_FILE) throw bad(`it is over ${MAX_CATEGORIES_FILE / 1024} KiB`);
   let doc: unknown;
@@ -281,6 +317,8 @@ interface Disagreement {
   first: string;
   firstConfidence?: number;
   second: string;
+  /** At --grain turn: the turn's number in its session, as `show --turn` takes it. */
+  turn?: number;
 }
 
 /**
@@ -327,21 +365,47 @@ export interface ItemRef {
 }
 
 /**
- * The items a query names: each top-level session it matches (subagents too when the query
- * asks for them), or with --grain turn each turn of those that opens with a prompt. Throws
- * not_found when there are none. `matched` counts them all; `refs` is the seeded sample of
- * `sample` of them, or all of them without one.
+ * Each turn of `sessions` that opens with a prompt, in session order, as items on its prompt
+ * event (turnPrompts). `judge label --grain turn` and `review create --grain turn` both read it.
  */
-export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number }> {
+export async function turnRefs(ctx: Context, sessions: readonly Session[], cmd: string): Promise<ItemRef[]> {
+  const prompts = await turnPrompts(ctx, sessions, cmd);
+  return sessions.flatMap((s) => {
+    const turns = prompts.get(s.id) ?? [];
+    return turns.map((t, i) => {
+      const r: ItemRef = { target: "event", targetId: t.promptId, session: s, turn: t.turn };
+      const next = turns[i + 1];
+      if (next) r.nextPromptId = next.promptId;
+      return r;
+    });
+  });
+}
+
+/**
+ * The items a query names: each top-level session it matches (subagents too when the query
+ * asks for them), or with --grain turn each turn of those that opens with a prompt. At turn grain
+ * the query's score.<name> terms are checked against each turn's own labels (splitTurnTerms), and
+ * a top-level sql:<name> that returns prompt_event_id keeps only its turns (turnPicks), as review
+ * create --grain turn does. Throws not_found when there are none. `all` is every one and
+ * `matched` counts them; `refs` is the seeded sample of `sample` of them, or all of them without one.
+ */
+export async function findItems(c: Pick<CommandContext, "action" | "env">, ctx: Context, plan: ItemsPlan, now: () => number, sample = plan.sample): Promise<{ refs: ItemRef[]; matched: number; all: ItemRef[] }> {
   const cmd = `judge ${c.action ?? "label"}`;
-  const verb = c.action === "discover" ? "sample" : "label";
+  const verb = c.action === "discover" ? "sample" : c.action === "extract" ? "extract from" : "label";
   let found: Session[];
+  let picks: ReturnType<typeof turnPicks>;
+  let labelTerms: Node | undefined;
   try {
-    const q = parseWhere(plan.where, { now: now() });
+    const at = now();
+    const q = await resolveWhereRefs(ctx.index, parseWhere(plan.where, { now: at }), { now: at });
+    picks = turnPicks(q.root);
+    // Turns: the score.<name> terms are checked against each turn's labels, the rest pick the sessions.
+    const split = plan.grain === "turn" ? splitTurnTerms(q.root) : undefined;
+    labelTerms = split?.turn;
     const filter: SessionFilter = scopesSubagents(q.root) ? {} : { parentSessionId: null };
     const findOpts: { filter: SessionFilter; limit?: number } = { filter };
     if (q.limit !== undefined) findOpts.limit = q.limit;
-    found = (await findSessions(ctx.index, q, findOpts)).sessions.filter((s) => !isEmptySession(s));
+    found = (await findSessions(ctx.index, split ? { ...q, root: split.session } : q, findOpts)).sessions.filter((s) => !isEmptySession(s));
   } catch (e) {
     throw queryCliError(e, plan.where);
   }
@@ -350,21 +414,74 @@ export async function findItems(c: CommandContext, ctx: Context, plan: ItemsPlan
   let refs: ItemRef[];
   if (plan.grain === "session") refs = found.map((s) => ({ target: "session", targetId: s.id, session: s }));
   else {
-    const prompts = await turnPrompts(ctx, found, cmd);
-    refs = found.flatMap((s) => {
-      const turns = prompts.get(s.id) ?? [];
-      return turns.map((t, i) => {
-        const r: ItemRef = { target: "event", targetId: t.promptId, session: s, turn: t.turn };
-        const next = turns[i + 1];
-        if (next) r.nextPromptId = next.promptId;
-        return r;
-      });
-    });
+    refs = await turnRefs(ctx, found, cmd);
     if (!refs.length) throw new CliError(`The ${plural(found.length, "session")} ${JSON.stringify(plan.where)} matches have no turn that opens with a prompt`, { reason: "not_found", next: ["Use whole sessions instead (leave out --grain turn)"] });
+    if (labelTerms) {
+      const n = refs.length;
+      refs = await labelledTurns(ctx.index, labelTerms, refs, (r) => ({ session: r.session, promptId: r.targetId }));
+      if (!refs.length) throw new CliError(`None of the ${plural(n, "turn")} of the sessions ${JSON.stringify(plan.where)} matches has the labels it asks for: there is nothing to ${verb}`, { reason: "not_found" });
+    }
+    if (picks) {
+      const n = refs.length;
+      refs = refs.filter((r) => picks.ids.has(r.targetId));
+      if (!refs.length) throw new CliError(`None of the ${plural(n, "turn")} of the sessions ${JSON.stringify(plan.where)} matches is in the prompt_event_id column of ${picks.from.join(" and ")}`, { reason: "not_found", next: ["See the turns it returns:", cliCommand(c.env, ["sql", "--run", picks.from[0]!.slice("sql:".length)])] });
+    }
   }
-  const matched = refs.length;
+  const all = refs;
   if (sample !== undefined) refs = sampleItems(refs, sample, plan.seed);
-  return { refs, matched };
+  return { refs, matched: all.length, all };
+}
+
+/**
+ * How many of `items` have a judge label named `name` (the newest, as judge agreement reads it)
+ * with a version not in `versions`: a label from another run, older than this one.
+ */
+async function olderLabels(ctx: Context, name: string, grain: "session" | "turn", items: readonly ItemRef[], versions: ReadonlySet<string>): Promise<number> {
+  const newest = new Map<string, Score>();
+  for (const s of await listScores(ctx.index, { name, source: "judge", target: grain === "session" ? "session" : "event" })) {
+    const prev = newest.get(s.targetId);
+    if (!prev || s.ts > prev.ts || (s.ts === prev.ts && s.id > prev.id)) newest.set(s.targetId, s);
+  }
+  let n = 0;
+  for (const ref of items) {
+    const s = newest.get(ref.targetId);
+    if (s && !(s.judgeVersion !== undefined && versions.has(s.judgeVersion))) n++;
+  }
+  return n;
+}
+
+/**
+ * This judge label command's arguments, from its flags. `every` leaves out --sample (and
+ * --agreement-sample, which picks from it), so the command labels every item in scope; --seed
+ * then stays only with --examples, whose picks (and so the version) it decides.
+ */
+function labelArgs(c: CommandContext, plan: Plan, every = false): string[] {
+  const args = ["judge", "label", plan.name, "--where", plan.where];
+  if (plan.grain === "turn") args.push("--grain", "turn");
+  const file = str(c.flags["categories-file"]);
+  if (file !== undefined) args.push("--categories-file", file);
+  else args.push("--categories", plan.categories.join(","));
+  if (plan.prompt) args.push("--prompt", plan.prompt);
+  for (const flag of ["provider", "model"]) {
+    const v = str(c.flags[flag]);
+    if (v !== undefined) args.push(`--${flag}`, v);
+  }
+  if (plan.escalateTo !== undefined) {
+    args.push("--escalate-to", plan.escalateTo);
+    if (c.flags["escalate-below"] !== undefined) args.push("--escalate-below", String(plan.escalateBelow));
+    if (!every && plan.agreementSample !== undefined) args.push("--agreement-sample", String(plan.agreementSample));
+  }
+  if (plan.examples !== undefined) args.push("--examples", String(plan.examples));
+  if (!every && plan.sample !== undefined) args.push("--sample", String(plan.sample));
+  const seeded = plan.examples !== undefined || (!every && (plan.sample !== undefined || plan.agreementSample !== undefined));
+  if (seeded && plan.seed !== 0) args.push("--seed", String(plan.seed));
+  args.push("--max-usd", String(plan.maxUsd));
+  return args;
+}
+
+/** This judge label command without --sample: it labels every item in scope (labelArgs). */
+function relabelCommand(c: CommandContext, plan: Plan): string {
+  return cliCommand(c.env, labelArgs(c, plan, true));
 }
 
 /** The item with its events: the whole session, or the turn's slice from its prompt to the next turn's. */
@@ -380,12 +497,129 @@ export function itemOf(ref: ItemRef, events: readonly AgentEvent[]): LabelItem {
   return item;
 }
 
+/** An item a person labelled, ready to be an example. */
+interface ExampleRef {
+  ref: ItemRef;
+  targetId: string;
+  value: string;
+  comment?: string;
+}
+
+/**
+ * The items --examples picks from: each one people labelled `plan.name` at the run's grain,
+ * anywhere in the store, with the label judge agreement reads (peopleLabels) when it is one
+ * of the categories. An item whose session is gone or empty, or an event that opens no turn,
+ * is left out.
+ */
+async function examplePool(ctx: Context, plan: Plan): Promise<ExampleRef[]> {
+  const human = await listScores(ctx.index, { name: plan.name, source: "human", target: plan.grain === "session" ? "session" : "event" });
+  const voted = [...peopleLabels(human)].filter(([, v]) => plan.categories.includes(v.value));
+  const sessions = new Map<string, Session>();
+  for (const [id, v] of voted) {
+    const sid = plan.grain === "session" ? id : v.sessionId;
+    if (sid === undefined || sessions.has(sid)) continue;
+    const s = await ctx.index.getSession(sid);
+    if (s && !isEmptySession(s)) sessions.set(sid, s);
+  }
+  const refs = plan.grain === "session" ? [...sessions.values()].map((s): ItemRef => ({ target: "session", targetId: s.id, session: s })) : await turnRefs(ctx, [...sessions.values()], "judge label");
+  const byId = new Map(refs.map((r) => [r.targetId, r]));
+  const pool: ExampleRef[] = [];
+  for (const [id, v] of voted) {
+    const ref = byId.get(id);
+    if (!ref) continue;
+    const x: ExampleRef = { ref, targetId: id, value: v.value };
+    if (v.comment) x.comment = v.comment;
+    pool.push(x);
+  }
+  return pool;
+}
+
+/**
+ * The steps that get a person's labels to show as examples, and a line that names them all (an
+ * error prints one command: the first). With the judge's labels at this grain, the check judge
+ * label prints after a run (checkCommands, before its comparison): a queue stratified by the
+ * judge's label. Without them, a queue of a sample of the run's own scope.
+ */
+async function exampleSteps(c: CommandContext, ctx: Context, plan: Plan, config: boolean): Promise<{ label: string; steps: string[] }> {
+  const target = plan.grain === "session" ? "session" : "event";
+  const p: CheckPlan = { name: plan.name, grain: plan.grain, categories: plan.categories, config, queue: await checkQueue(ctx.index, plan.name) };
+  const open = await openQueue(ctx.index, plan.name, plan.grain);
+  if (open !== undefined) p.open = open;
+  const what = plan.grain === "session" ? "session" : "turn";
+  const route: string[] = [];
+  if (!config) route.push(`add the score config ${plan.name}`);
+  if (open === undefined) route.push(`create the review queue ${p.queue}`);
+  route.push(`label ${open === undefined ? "its" : `the open queue ${open}'s`} ${what}s with review next ${open ?? p.queue}`);
+  const label = `Label some ${what}s by hand, then run this again: ${route.join(", then ")}. ${route.length > 1 ? "The first step" : "The step"}:`;
+  if ((await listScores(ctx.index, { name: plan.name, source: "judge", target })).length) return { label, steps: checkCommands(c.env, p).slice(0, -1) };
+  const steps: string[] = [];
+  if (!config) steps.push(cliCommand(c.env, ["score", "config", plan.name, "--type", "categorical", "--categories", [...plan.categories, ABSTAINED].join(",")]));
+  if (open === undefined) {
+    const create = ["review", "create", p.queue];
+    if (plan.grain === "turn") create.push("--grain", "turn");
+    create.push("--where", plan.where, "--config", plan.name, "--sample", String(checkSampleSize(plan.categories.length)));
+    steps.push(cliCommand(c.env, create));
+  }
+  steps.push(cliCommand(c.env, ["review", "next", open ?? p.queue]));
+  return { label, steps };
+}
+
 /** The SQL that counts the label by model, joined through sessions (or turns, then sessions). */
 export function byModelSql(name: string, grain: "session" | "turn"): string {
   const pred = `s.name = '${name}' AND s.source = 'judge'`;
   return grain === "session"
     ? `SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN sessions ON sessions.id = s.target_id WHERE s.target = 'session' AND ${pred} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2`
     : `SELECT sessions.model, s.string_value AS label, count(*) AS n FROM scores s JOIN turns t ON t.prompt_event_id = s.target_id JOIN sessions ON sessions.id = t.session_id WHERE s.target = 'event' AND ${pred} GROUP BY 1, 2 ORDER BY 1, 3 DESC, 2`;
+}
+
+const DAY_MS = 86_400_000;
+/** The window stats reads without --since (its default, 30d). */
+const STATS_DAYS = 30;
+/** Past this many days back, the stats step counts by week. */
+const WEEKLY_DAYS = 60;
+
+/** When the oldest session of the items in `stored` (by target id) started; undefined when none is. */
+export function oldestStart(refs: readonly ItemRef[], stored: ReadonlySet<string>): number | undefined {
+  let oldest: number | undefined;
+  for (const r of refs) if (stored.has(r.targetId) && (oldest === undefined || r.session.startedAt < oldest)) oldest = r.session.startedAt;
+  return oldest;
+}
+
+/**
+ * The stats step after judge label or judge extract stored judge scores named `name`: sessions,
+ * failures and cost per value, on the sessions with such a score that the run's --where matches
+ * (has:score.<name>@judge AND-joined to its terms; with --grain turn, the terms that picked the
+ * sessions). A term of --where that reads this score (any source but human) is left out, since the
+ * run changed what it matches: -has:score.<name>@judge matches none of the sessions it labelled.
+ * stats reads no sort: or limit:, so they are left out too, and a --where that reaches subagents
+ * adds --all, so each counts as a session of its own. When the oldest session the run scored
+ * (`oldest`) started before stats' default 30 days, --since names its local day; past 60 days,
+ * --per week keeps the table to one row a week.
+ */
+export function statsStep(env: NodeJS.ProcessEnv, p: Pick<ItemsPlan, "name" | "grain" | "where">, oldest: number | undefined, now: number, noun: "label" | "value"): { label: string; commands: string[] } {
+  const reads = (n: Node): boolean => {
+    if (n.t === "cmp") return n.score?.name === p.name && n.score.source !== "human";
+    if (n.t === "not") return reads(n.item);
+    return n.t === "and" || n.t === "or" ? n.items.some(reads) : false;
+  };
+  const { root } = parseWhere(p.where, { now });
+  const terms = p.grain === "turn" ? splitTurnTerms(root).session : root;
+  const kept = !terms ? [] : (terms.t === "and" ? terms.items : [terms]).filter((n) => !reads(n));
+  const judged: Node = { t: "cmp", key: "score", op: ":", values: [], at: 0, score: { name: p.name, source: "judge" } };
+  const scope = printWhere(andQuery({ root: judged }, kept.length > 1 ? { t: "and", items: kept } : kept[0]));
+  const args = ["stats", "--by", `score:${p.name}@judge`, "--where", scope];
+  let window = ` over the last ${STATS_DAYS} days`;
+  if (oldest !== undefined && oldest < now - STATS_DAYS * DAY_MS) {
+    const day = localDate(oldest);
+    args.push("--since", day);
+    window = ` since ${day}`;
+    if (oldest < now - WEEKLY_DAYS * DAY_MS) {
+      args.push("--per", "week");
+      window += ", by week";
+    }
+  }
+  if (scopesSubagents(root)) args.push("--all");
+  return { label: `Sessions, failures and cost per ${noun}${window}, on the sessions --where matches that have one:`, commands: [cliCommand(env, args)] };
 }
 
 export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<number> {
@@ -406,13 +640,50 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           config.dataType !== "categorical"
             ? `The score config ${plan.name} is ${config.dataType}; labels are categorical`
             : `The score config ${plan.name} does not allow ${missing.map((x) => JSON.stringify(x)).join(", ")}; its categories are ${config.categories?.join(", ")}`,
-          { reason: "invalid_value", next: ["Store the labels under another name, or change the config to allow them:", cliCommand(env, ["score", "config", plan.name, "--type", "categorical", "--categories", [...plan.categories, ABSTAINED].join(",")])], exitCode: 2 },
+          // The config's categories stay, so no label in one is left out.
+          { reason: "invalid_value", next: ["Store the labels under another name, or change the config to allow them:", categoriesCommand(env, config, [...new Set([...(config.categories ?? []), ...plan.categories, ABSTAINED])])], exitCode: 2 },
         );
       }
     }
 
     const what = plan.grain === "session" ? "session" : "turn";
-    const { refs, matched } = await findItems(c, ctx, plan, now);
+    // With --examples, --sample picks once the examples are left out.
+    const found = await findItems(c, ctx, plan, now, plan.examples === undefined ? plan.sample : undefined);
+    const { matched } = found;
+    let { refs, all } = found;
+    const redactor = createRedactor({ redact: ctx.config.capture.redact, patterns: ctx.config.capture.redactPatterns, env });
+    let shown: { picked: ExampleRef[]; available: number; leftOut: number; block: Examples } | undefined;
+    if (plan.examples !== undefined) {
+      const pool = await examplePool(ctx, plan);
+      if (!pool.length) {
+        // An error prints one step; every step is in --json's data.steps.
+        const { label: route, steps } = await exampleSteps(c, ctx, plan, config !== undefined);
+        throw new CliError(`--examples shows the model ${what}s people labelled as ${plan.name}, and no ${what} has a person's ${plan.name} label in ${plan.categories.join(", ")}`, {
+          reason: "not_found",
+          exitCode: 2,
+          next: [route, steps[0]!],
+          data: { steps },
+        });
+      }
+      const picked = pickExamples(pool, plan.examples, plan.seed, plan.categories);
+      const ids = new Set(picked.map((x) => x.targetId));
+      // An example is not labelled in this run: judge agreement would score the judge on an answer it was shown.
+      all = all.filter((r) => !ids.has(r.targetId));
+      if (!all.length) throw new CliError(`Every ${what} ${JSON.stringify(plan.where)} matches is one of the examples, so none is left to label`, { reason: "not_found", next: ["Widen --where, or show fewer examples with a smaller --examples"] });
+      refs = plan.sample !== undefined ? sampleItems(all, plan.sample, plan.seed) : all;
+      const examples: LabelExample[] = [];
+      for (const x of picked) {
+        const ex: LabelExample = { item: itemOf(x.ref, await ctx.index.listEvents(x.ref.session.id)), value: x.value };
+        if (x.comment) ex.comment = x.comment;
+        examples.push(ex);
+      }
+      shown = { picked, available: pool.length, leftOut: matched - all.length, block: exampleBlock(examples, redactor) };
+      const mix = plan.categories.map((k) => [k, picked.filter((x) => x.value === k).length] as const).filter(([, n]) => n > 0);
+      if (picked.length < plan.examples) out.warn(`--examples ${plan.examples}: only ${plural(picked.length, what)} ${picked.length === 1 ? "has" : "have"} a person's ${plan.name} label in one of the categories, so the model sees ${picked.length}`);
+      out.note(`The model sees ${plural(picked.length, "example")} people labelled (${mix.map(([k, n]) => `${k} ${n}`).join(", ")}) with each ${what}. ${shown.leftOut} of the ${plural(matched, what)} --where matches ${shown.leftOut === 1 ? "is an example" : "are examples"}, left out of the run.`);
+    }
+    // Every label this run gives is stored with this time: judge agreement reads the labels with the newest time as the newest run's.
+    const started = now();
 
     const q: LabelQuestion = { name: plan.name, categories: plan.categories };
     if (plan.prompt) q.prompt = plan.prompt;
@@ -420,10 +691,11 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     // A cascade with a threshold asks both models for a confidence. With --escalate-below 0 it asks for
     // none, so the first pass has the version (and the cached verdicts) of a run without --escalate-to.
     const askConfidence = strong !== undefined && plan.escalateBelow > 0;
-    const system = askConfidence ? LABEL_CONFIDENCE_SYSTEM : LABEL_SYSTEM;
+    const plainSystem = askConfidence ? LABEL_CONFIDENCE_SYSTEM : LABEL_SYSTEM;
+    // With examples both models of a cascade see them: the same system text and prompt, each in its version.
+    const system = shown ? examplesSystem(plainSystem) : plainSystem;
     const schema = labelSchema(plan.categories, askConfidence);
-    const version = labelVersion(q, base, system);
-    const redactor = createRedactor({ redact: ctx.config.capture.redact, patterns: ctx.config.capture.redactPatterns, env });
+    const version = labelVersion(q, base, system, shown?.block);
     // The mock answers instantly and for free: its verdicts never go in the shared cache.
     const cache = base.name !== "mock" ? new FileJudgeCache(ctx.paths.judgeCache) : undefined;
     const prices = pricesFor(ctx.config.pricing);
@@ -433,7 +705,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     const provider = metered(base, prices, charge);
     const est = estimator(base, prices, REPLY_TOKENS);
     // Each model's labels have a version of their own: the cache keeps their verdicts apart, and the stored score says which model gave it.
-    const cascade = strong ? { provider: strong, model: metered(strong, prices, charge), est: estimator(strong, prices, REPLY_TOKENS), version: labelVersion(q, strong, system) } : undefined;
+    const cascade = strong ? { provider: strong, model: metered(strong, prices, charge), est: estimator(strong, prices, REPLY_TOKENS), version: labelVersion(q, strong, system, shown?.block) } : undefined;
     const checkSet = cascade && plan.agreementSample !== undefined ? new Set(sampleItems(refs, plan.agreementSample, plan.seed)) : undefined;
 
     const counts = new Map<string, number>([...plan.categories, ABSTAINED].map((x) => [x, 0]));
@@ -441,6 +713,9 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     const escalation = tally();
     const check = tally();
     let left = 0;
+    // What the rest would cost: each call an item left unlabelled, or an agreement check skipped, still
+    // needs, as estimated when it didn't fit.
+    let leftUsd = 0;
     let stopped = false;
     let unsure = 0;
     let unsureAbstained = 0;
@@ -456,7 +731,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       new CliError(`Canceled after ${plural(labelled.length, what)} ${labelled.length === 1 ? "was" : "were"} labelled; their scores are stored`, {
         reason: "canceled",
         exitCode: 130,
-        next: ["Run the same command again to label the rest (labels already made are cached and cost nothing)"],
+        next: ["Run the same command again to label the rest (labels already made are cached and cost nothing):", cliCommand(c.env, c.argv ?? labelArgs(c, plan))],
       });
     // Whether a call of this cost fits under --max-usd. Once one doesn't, the run makes no more calls.
     const fits = (cost: number): boolean => {
@@ -500,7 +775,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       if (c.signal?.aborted) break;
       if (eventsOf?.id !== ref.session.id) eventsOf = { id: ref.session.id, events: await ctx.index.listEvents(ref.session.id) };
       const item = itemOf(ref, eventsOf.events);
-      const user = labelPrompt(q, item, redactor);
+      const user = labelPrompt(q, item, redactor, shown?.block);
       const chars = system.length + user.length;
       const hash = inputHash(system, user);
       const checked = checkSet?.has(ref) === true;
@@ -528,8 +803,10 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       }
       let firstLabel = hit;
       if (!firstLabel) {
-        if (!fits(est.cost(chars))) {
+        const cost = est.cost(chars);
+        if (!fits(cost)) {
           left++;
+          leftUsd += cost;
           continue;
         }
         firstLabel = await ask(provider, est, version, user, hash, first, "label model");
@@ -541,10 +818,12 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         unsure++;
         if (firstLabel.abstained) unsureAbstained++;
         let second = await fromCache(cascade.version, hash);
+        const cost = cascade.est.cost(chars);
         if (second) escalation.cached++;
-        else if (!fits(cascade.est.cost(chars))) {
+        else if (!fits(cost)) {
           // Its first label is cached; a rerun with a higher --max-usd sends it on.
           left++;
+          leftUsd += cost;
           continue;
         } else second = await ask(cascade.model, cascade.est, cascade.version, user, hash, escalation, `escalation model ${cascade.provider.model}`);
         if (checked) {
@@ -558,7 +837,11 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
       } else if (cascade && checked) {
         let second = await fromCache(cascade.version, hash);
         if (second) check.cached++;
-        else if (fits(cascade.est.cost(chars))) second = await ask(cascade.model, cascade.est, cascade.version, user, hash, check, `escalation model ${cascade.provider.model}`);
+        else {
+          const cost = cascade.est.cost(chars);
+          if (fits(cost)) second = await ask(cascade.model, cascade.est, cascade.version, user, hash, check, `escalation model ${cascade.provider.model}`);
+          else leftUsd += cost;
+        }
         if (!second) agreement.skipped++;
         else {
           agreement.confident++;
@@ -566,11 +849,13 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           else {
             const d: Disagreement = { target: item.target, targetId: item.targetId, sessionId: item.sessionId, first: firstLabel.value, second: second.value };
             if (firstLabel.confidence !== undefined) d.firstConfidence = firstLabel.confidence;
+            if (item.turn !== undefined) d.turn = item.turn;
             disagreements.push(d);
           }
         }
       }
-      await addScore(ctx.index, { target: item.target, targetId: item.targetId, name: plan.name, dataType: "categorical", value: final.value, source: "judge", judgeVersion: finalVersion, comment: redactor.string(final.reason).slice(0, 4000) }, { by: "judge", source: "judge", now: now() });
+      const body = { target: item.target, targetId: item.targetId, name: plan.name, dataType: "categorical", value: final.value, source: "judge", judgeVersion: finalVersion, comment: redactor.string(final.reason).slice(0, 4000) };
+      await addScore(ctx.index, { ...body, ts: started }, { by: "judge", source: "judge", now: started });
       counts.set(final.value, (counts.get(final.value) ?? 0) + 1);
       const row: Labelled = { target: item.target, targetId: item.targetId, sessionId: item.sessionId, value: final.value };
       if (cascade) {
@@ -582,7 +867,16 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
     if (c.signal?.aborted) throw canceled();
 
     const items = refs.length;
-    const sampleNote = plan.sample !== undefined && items < matched ? ` (a seeded sample of ${matched}, seed ${plan.seed})` : "";
+    // With --examples the sample is of the items that are not examples.
+    const sampleNote = plan.sample !== undefined && items < all.length ? ` (a seeded sample of ${all.length}, seed ${plan.seed})` : "";
+    const examplesData = shown && {
+      asked: plan.examples,
+      shown: shown.picked.length,
+      available: shown.available,
+      leftOut: shown.leftOut,
+      seed: plan.seed,
+      items: shown.picked.map((x) => ({ target: x.ref.target, targetId: x.targetId, sessionId: x.ref.session.id, value: x.value })),
+    };
     // What labelling every item with the stronger model alone would cost: an estimate, from what its calls cost so far.
     const allStrongUsd = cascade ? itemChars.reduce((n, ch) => n + cascade.est.cost(ch), 0) : 0;
     if (plan.dryRun) {
@@ -605,6 +899,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           };
           if (checkSet) data.agreement = { sample: plan.agreementSample, seed: plan.seed, items: checkSet.size, expectedCalls: check.expected, estimatedUsd: check.estimated };
         }
+        if (examplesData) data.examples = examplesData;
         out.data(data);
       } else {
         out.print(`${plural(items, what)} to label as ${plan.name}${sampleNote}: ${first.cached} cached, ${plural(first.calls, "call")} to ${base.model}, estimated ${usd(first.estimated)}`);
@@ -624,7 +919,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
 
     const abstained = counts.get(ABSTAINED) ?? 0;
     // A check already under way (a review queue for this label with items left) goes on; otherwise a new one.
-    const open = plan.grain === "session" ? await openQueue(ctx.index, plan.name) : undefined;
+    const open = await openQueue(ctx.index, plan.name, plan.grain);
     const checkPlan: CheckPlan = { name: plan.name, grain: plan.grain, categories: plan.categories, config: config !== undefined, queue: await checkQueue(ctx.index, plan.name) };
     if (open !== undefined) checkPlan.open = open;
     const steps: { label: string; commands: string[] }[] = [
@@ -634,11 +929,30 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         commands: checkCommands(env, checkPlan),
       },
     ];
+    // The sessions of the items the two models disagree on: the text names each by its short ref
+    // (the ids are read only then), and the step opens the first by the ref a list prints.
+    const disagreed = await printedRefs(ctx.index, { short: out.json ? [] : disagreements.slice(0, SHOWN_DISAGREEMENTS).map((d) => d.sessionId), whole: disagreements.slice(0, 1).map((d) => d.sessionId) });
+    const firstOff = disagreements[0];
+    if (firstOff) {
+      const turn = firstOff.turn !== undefined ? ["--turn", String(firstOff.turn)] : [];
+      steps.push({ label: `Read the first ${what} the two models disagree on:`, commands: [cliCommand(env, ["show", disagreed.whole(firstOff.sessionId), ...turn])] });
+    }
     // The most common category as a --where clause: the sessions with it, or with a turn that has it.
     const top = [...counts].filter(([k, n]) => k !== ABSTAINED && n > 0).sort((a, b) => b[1] - a[1])[0]?.[0];
     if (top !== undefined) steps.push({ label: `List the sessions ${plan.grain === "turn" ? "with a turn " : ""}labelled ${top}:`, commands: [cliCommand(env, ["sessions", "--where", scoreClauseText(plan.name, top, "judge")])] });
-    steps.push({ label: "Sessions, failures and cost per label over the last 30 days:", commands: [cliCommand(env, ["stats", "--by", `score:${plan.name}@judge`])] });
+    steps.push(statsStep(env, plan, oldestStart(refs, new Set(labelled.map((x) => x.targetId))), now(), "label"));
+    // Items in scope still labelled by another run: judge agreement counts only the newest run's labels.
+    const older = await olderLabels(ctx, plan.name, plan.grain, all, new Set(cascade ? [version, cascade.version] : [version]));
+    const relabel = older ? relabelCommand(c, plan) : undefined;
+    // A run --max-usd stopped: the command that labels the rest, the user's own with the cap raised
+    // by what the rest should cost. Labels already made are cached, so they cost nothing on it.
+    let rest: { items: number; estimatedUsd: number; maxUsd: number; command: string } | undefined;
+    if (stopped) {
+      const cap = Math.ceil((plan.maxUsd! + leftUsd) * 100) / 100;
+      rest = { items: left, estimatedUsd: leftUsd, maxUsd: cap, command: rerunWith(c, labelArgs(c, plan), "max-usd", cap.toFixed(2)) };
+    }
     const next = steps.flatMap((st) => st.commands);
+    if (rest) next.unshift(rest.command);
     const agreed = wilson(agreement.confidentAgree, agreement.confident);
     if (out.json) {
       const data: Record<string, unknown> = {
@@ -659,6 +973,7 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
         stopped,
         left,
       };
+      if (rest) data.rest = rest;
       if (cascade) {
         data.escalation = {
           provider: cascade.provider.name,
@@ -690,6 +1005,8 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
           };
         }
       }
+      if (examplesData) data.examples = examplesData;
+      if (relabel !== undefined) data.olderVersion = { items: older, command: relabel };
       data.scores = labelled;
       data.next = next;
       out.data(data);
@@ -713,13 +1030,21 @@ export async function label(c: CommandContext, deps: LabelDeps = {}): Promise<nu
               : `Agreement on a seeded ${plural(checkSet.size, what)}: no confident first label was checked`,
           );
           if (agreement.unsure) out.print(`  and to ${agreement.unsureAgree} of the ${agreement.unsure} unsure ones it relabelled`);
-          for (const d of disagreements.slice(0, SHOWN_DISAGREEMENTS)) out.print(`  ${d.target === "session" ? d.targetId : `${d.sessionId} ${d.targetId}`}: ${d.first}${d.firstConfidence !== undefined ? ` (${d.firstConfidence})` : ""}, ${m} says ${d.second}`);
+          for (const d of disagreements.slice(0, SHOWN_DISAGREEMENTS)) out.print(`  ${disagreed.short(d.sessionId)}${d.target === "session" ? "" : d.turn !== undefined ? `, turn ${d.turn}` : ` ${d.targetId}`}: ${d.first}${d.firstConfidence !== undefined ? ` (${d.firstConfidence})` : ""}, ${m} says ${d.second}`);
           if (disagreements.length > SHOWN_DISAGREEMENTS) out.print(`  and ${disagreements.length - SHOWN_DISAGREEMENTS} more (--json lists them all)`);
           if (agreement.skipped) out.note(`${plural(agreement.skipped, what)} of the agreement sample went unchecked: the check would have passed --max-usd.`);
         }
       }
-      if (stopped) out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${plural(left, what)} ${left === 1 ? "was" : "were"} left unlabelled. Raise --max-usd and run again; labels already made are cached.`);
+      if (rest) {
+        const held = left ? `${plural(left, what)} ${left === 1 ? "was" : "were"} left unlabelled` : `${plural(agreement.skipped, "agreement check")} ${agreement.skipped === 1 ? "was" : "were"} skipped`;
+        out.warn(`Stopped at --max-usd ${usd(plan.maxUsd)}: the next call would pass it, so ${held} (about ${usd(rest.estimatedUsd)} more). Labels already made are cached.`);
+      }
       if (abstained) out.note(`${plural(abstained, what)} got "${ABSTAINED}": the model's answer was not one of the categories (the score comment says what it said).`);
+      if (relabel !== undefined) {
+        out.warn(`${plural(older, what)} in scope still ${older === 1 ? "has" : "have"} a ${plan.name} label from an older judge version; judge agreement counts only this run's. Label ${older === 1 ? "it" : "them"} again with this version:`);
+        out.note(`  ${out.style(relabel, "cyan", "err")}`);
+      }
+      if (rest) out.next("Label the rest", rest.command);
       if (labelled.length) {
         out.print("");
         for (const st of steps) {

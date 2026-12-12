@@ -19,7 +19,7 @@ import { abCommand, findChanges, findIssues, headlessAfter, modelProvider, NEEDS
 import { CLI_PLAN, isCliProvider } from "../../judge/subscription.ts";
 import { parseSince, positiveInt, UsageError } from "../args.ts";
 import { autoIngest, list, oneLine, pendingField, readIngest, str, withContext } from "../common.ts";
-import { quoteArg, windowsShell } from "../next-steps.ts";
+import { cliCommand, evalInitSince, quoteArg, rerunWith, windowsShell } from "../next-steps.ts";
 import { ago, clean, CliError, localTime, plural, type Output } from "../output.ts";
 import type { CommandContext } from "../types.ts";
 import { captureSetUp, START_NEW_SESSION } from "../first-session.ts";
@@ -54,7 +54,7 @@ async function options(c: CommandContext, defaultSince: string, defaultLimit: nu
   } catch {
     throw new UsageError(`--since must be a duration like 7d or 12h, or a date: got ${JSON.stringify(sinceText)}`, { reason: "invalid_argument" });
   }
-  const agents = list(c.flags.agent).flatMap((x) => x.split(",")).map((x) => x.trim()).filter(Boolean);
+  const agents = agentsOf(c);
   const limit = positiveInt(c.flags.limit, "limit") ?? defaultLimit;
   const headless = c.flags.headless === true;
   // A bare name ("coding.sh") with no folder of that name here names a captured repo, as it does
@@ -65,6 +65,27 @@ async function options(c: CommandContext, defaultSince: string, defaultLimit: nu
   }
   const place = repo ? pathPlace(repo) : undefined;
   return { root: repoFlag && repoFlag !== "all" ? ((await repoRoot(repo!).catch(() => undefined)) ?? repo) : root, repo, place: place?.repo ? place : undefined, sinceText, since, agents, limit, headless };
+}
+
+/** --agent, repeated or a comma list, as one list. */
+const agentsOf = (c: CommandContext): string[] => list(c.flags.agent).flatMap((x) => x.split(",")).map((x) => x.trim()).filter(Boolean);
+
+/**
+ * The flags given that pick the sessions improve ranks, in a fixed order: --since and --repo as
+ * given, --agent as one comma list, --headless. The improve fix, improve check and improve
+ * commands it prints add them, so a printed `improve fix N` ranks the same sessions and fixes the
+ * issue shown, not the Nth over 14 days of this repo. --limit and --fresh change no ranking.
+ */
+function scopeArgs(c: CommandContext): string[] {
+  const args: string[] = [];
+  const since = str(c.flags.since);
+  if (since !== undefined) args.push("--since", since);
+  const agents = agentsOf(c);
+  if (agents.length) args.push("--agent", agents.join(","));
+  const repo = str(c.flags.repo);
+  if (repo !== undefined) args.push("--repo", repo);
+  if (c.flags.headless === true) args.push("--headless");
+  return args;
 }
 
 /**
@@ -119,9 +140,12 @@ const asIs: Cmd = (line) => line;
 type Ref = (id: string) => string;
 const idAsIs: Ref = (id) => id;
 
-function issueJson(i: Issue, n: number, provider: ModelProvider | undefined, cmd: Cmd, ref: Ref) {
+/** How a step prints an improve command from its words after `improve` (stepsFor). */
+type Improve = (words: readonly string[]) => string;
+
+function issueJson(i: Issue, n: number, provider: ModelProvider | undefined, cmd: Cmd, ref: Ref, improve: Improve) {
   const { sessionIds: _ids, ...rest } = i;
-  return { rank: n, ...rest, next: stepsFor(i, n, { provider, ref }).map((s) => ({ ...s, command: cmd(s.command) })) };
+  return { rank: n, ...rest, next: stepsFor(i, n, { provider, ref, improve }).map((s) => ({ ...s, command: cmd(s.command) })) };
 }
 
 /** A group's counts, with every flagged session (id, ISO start, title, flags). */
@@ -222,10 +246,13 @@ async function report(c: CommandContext): Promise<number> {
     const cmd: Cmd = (line) => out.command(line);
     // A command names a session by a reference that opens it when pasted: a full id can need quoting, or be `latest`.
     const ref = top.length ? await shortener(ctx.index) : idAsIs;
+    // The improve commands printed rank the sessions this one did. cliCommand, not cmd: Output.command leaves a line that ends in `.` (--repo .) as it is.
+    const given = scopeArgs(c);
+    const improve: Improve = (words) => cliCommand(c.env, ["improve", ...words, ...given]);
     if (out.json) {
       out.data({
         scope: { repo: o.place?.repo ?? o.repo ?? null, since: new Date(o.since).toISOString(), agents: o.agents, sessions: sessions.length, subagents: children || undefined, notRead: notRead || undefined, headlessLeftOut: headlessLeftOut || undefined },
-        issues: top.map((i, k) => issueJson(i, k + 1, provider, cmd, ref)),
+        issues: top.map((i, k) => issueJson(i, k + 1, provider, cmd, ref, improve)),
         more: Math.max(0, issues.length - top.length),
         changes: changes.map((e) => changeJson(e, cmd)),
         ...pendingField(backlog),
@@ -235,7 +262,7 @@ async function report(c: CommandContext): Promise<number> {
     const leftOut = headlessLeftOut ? `; ${plural(headlessLeftOut, "headless session")} left out (--headless)` : "";
     if (!sessions.length) {
       out.note(`No sessions in ${where(o)} since ${o.sinceText}${leftOut}`);
-      if (o.repo) out.next("Look in every repo", `coding.sh improve --repo all --since ${o.sinceText}`);
+      if (o.repo) out.next("Look in every repo", rerunWith(c, ["improve", ...given], "repo", "all"));
       else if (captureSetUp(c.env)) out.next(`${START_NEW_SESSION}. Then check capture`, "coding.sh doctor");
       else out.next("Capture your agents' sessions first", "coding.sh init");
       return 0;
@@ -259,10 +286,10 @@ async function report(c: CommandContext): Promise<number> {
         out.print("   Fix, costliest cause first:");
         for (const k of i.causes) out.print(`     ${k.cause} (${k.usd ? `$${k.usd.toFixed(2)}, ` : ""}${plural(k.breaks, "break")}): ${k.fix}`);
       } else if (!i.quietSince) out.print(`   Fix: ${i.fix}${i.rule ? ` Add: "${i.rule}"` : ""}`);
-      for (const s of stepsFor(i, n, { provider, ref })) out.print(`   ${out.style("→", "faint")} ${s.label}: ${out.style(cmd(s.command), "cyan")}`);
+      for (const s of stepsFor(i, n, { provider, ref, improve })) out.print(`   ${out.style("→", "faint")} ${s.label}: ${out.style(cmd(s.command), "cyan")}`);
       out.print("");
     });
-    if (issues.length > top.length) out.print(`${plural(issues.length - top.length, "more issue")}: ${cmd(`coding.sh improve --limit ${issues.length}`)}\n`);
+    if (issues.length > top.length) out.print(`${plural(issues.length - top.length, "more issue")}: ${rerunWith(c, ["improve", ...given], "limit", String(issues.length), { short: "n" })}\n`);
     if (changes.length) {
       out.print(out.style("Did your last changes help?", "bold"));
       for (const e of changes) printChange(c, e);
@@ -272,10 +299,18 @@ async function report(c: CommandContext): Promise<number> {
       out.print("  No commits changed AGENTS.md or another instructions file, a rule or a skill in the last 30 days.");
       out.print("");
     }
-    if (top[0]?.quietSince) out.next("Nothing new since your last change; see whether it helped", "coding.sh improve check");
-    else if (top[0]?.rule) out.next("Start with the first one", `coding.sh improve fix 1`);
+    if (top[0]?.quietSince) out.next("Nothing new since your last change; see whether it helped", improve(["check"]));
+    else if (top[0]?.rule) out.next("Start with the first one", improve(["fix", "1"]));
     else if (top[0]?.examples[0]) out.next("Start with the first one", `coding.sh show ${ref(top[0].examples[0].sessionId)}`);
-    if (top.length) out.note(`Turn these sessions into an eval you can rerun: ${cmd("coding.sh eval init --sessions")}`);
+    if (top.length) {
+      // The sessions this one read: --since as a duration eval init takes, --repo as improve resolved it (a bare name is
+      // the repo byName found). eval init's --agent is the agent that runs the suite, not a filter, so the agents stay out.
+      const evalScope: string[] = [];
+      if (str(c.flags.since) !== undefined) evalScope.push("--since", evalInitSince(o.sinceText, o.since, Date.now()));
+      if (str(c.flags.repo) !== undefined) evalScope.push("--repo", o.repo ?? "all");
+      // cmd names the bin for the platform Output prints for; cliCommand quotes the arguments.
+      out.note(`Turn the flagged sessions it read into an eval you can rerun: ${cmd(cliCommand(c.env, ["eval", "init", "--sessions", ...evalScope]))}`);
+    }
     return 0;
   });
 }
@@ -297,7 +332,9 @@ async function fix(c: CommandContext): Promise<number> {
     const issues = await findIssues(ctx.index, sessions, { repoRoot: root, ...(testCommand ? { testCommand } : {}) });
     const n = /^\d+$/.test(ref) ? Number(ref) : issues.findIndex((i) => i.id === ref) + 1;
     const issue = n >= 1 ? issues[n - 1] : undefined;
-    if (!issue) throw new CliError(`No issue ${JSON.stringify(ref)} in ${plural(issues.length, "issue")} since ${o.sinceText}`, { reason: "not_found", next: ["List them:", `coding.sh improve --since ${o.sinceText}`] });
+    // The commands printed rank the sessions this one did.
+    const given = scopeArgs(c);
+    if (!issue) throw new CliError(`No issue ${JSON.stringify(ref)} in ${plural(issues.length, "issue")} since ${o.sinceText}`, { reason: "not_found", next: ["List them:", cliCommand(c.env, ["improve", ...given])] });
     if (!issue.rule) {
       const ex = issue.examples[0];
       throw new CliError(`Issue ${n} (${issue.title}) has no line that fixes it: ${issue.fix}`, {
@@ -323,7 +360,7 @@ async function fix(c: CommandContext): Promise<number> {
       const doc: Record<string, unknown> = { issue: { rank: n, id: issue.id, title: issue.title }, file: relative(root, abs) || target, line: issue.rule };
       // The earlier wording the line replaces, when the file had one.
       if (replaced) doc.replaced = replaced;
-      out.data({ ...doc, changed: !present && !dryRun, alreadyPresent: present, dryRun, ...(test ? { test: out.command(test) } : {}), check: out.command("coding.sh improve check") });
+      out.data({ ...doc, changed: !present && !dryRun, alreadyPresent: present, dryRun, ...(test ? { test: out.command(test) } : {}), check: cliCommand(c.env, ["improve", "check", ...given]) });
       return 0;
     }
     if (present) {
@@ -350,7 +387,7 @@ async function fix(c: CommandContext): Promise<number> {
         out.note("Without any of them: commit it and let new sessions tell you.");
       }
     }
-    for (const [label, command] of commitSteps(target, `${target}: ${issue.title.toLowerCase()}`, c.env)) out.next(label, command);
+    for (const [label, command] of commitSteps(target, `${target}: ${issue.title.toLowerCase()}`, c.env, process.platform, cliCommand(c.env, ["improve", "check", ...given]))) out.next(label, command);
     return 0;
   });
 }
@@ -359,12 +396,13 @@ async function fix(c: CommandContext): Promise<number> {
  * The next steps after improve fix: stage the file, commit it, check new sessions against it. git
  * add comes first: `git commit <path>` refuses a file fix just created (untracked). One `&&` line
  * for sh; PowerShell 5.1 and cmd (windowsShell) get one command per step, each argument quoted
- * for them (quoteArg), since PowerShell 5.1 has no `&&`.
+ * for them (quoteArg), since PowerShell 5.1 has no `&&`. `check`: the improve check to run, which
+ * improve fix gives the --since, --agent, --repo and --headless it was given (scopeArgs), so it
+ * reads the sessions improve fix ranked.
  */
-export function commitSteps(target: string, message: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): [label: string, command: string][] {
+export function commitSteps(target: string, message: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, check = "coding.sh improve check"): [label: string, command: string][] {
   const add = `git add ${quoteArg(target, env, platform)}`;
   const commit = `git commit -m ${quoteArg(message, env, platform)}`;
-  const check = "coding.sh improve check";
   if (!windowsShell(env, platform)) return [["Keep it: commit, then check new sessions against it", `${add} && ${commit} && ${check}`]];
   return [["Keep it: stage the file", add], ["Commit it", commit], ["Then check new sessions against it", check]];
 }

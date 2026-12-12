@@ -1077,7 +1077,7 @@
     {
       "rule": "conditional-empty-spread",
       "path": "packages/coding.sh/src/cli/commands/refine-diagnose.ts",
-      "max": 14,
+      "max": 13,
       "reason": "baseline 2026-11-09: existing code, do not add more"
     },
     {

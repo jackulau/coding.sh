@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Context } from "../core/context.ts";
-import type { Session } from "../core/types.ts";
+import type { IndexStore, Session } from "../core/types.ts";
 import { failureFlags } from "../core/sessions.ts";
 import { createRedactor } from "../core/redact.ts";
 import { loadReplay, snapshotBaseline, type Replay } from "../core/replay.ts";
@@ -46,6 +46,7 @@ import { sessionDigest } from "./digest.ts";
 import { facetCounts, scoreFacetRef, searchWhere } from "../query/run.ts";
 import { andQuery, FACET_KEYS, parseWhere, QueryError, QueryUnsupported, scopesSubagents, timeBounds, type Node, type Query } from "../query/where.ts";
 import { viewQuery, ViewError } from "../query/views.ts";
+import { resolveWhereRefs } from "../query/refs.ts";
 import { fitAnswer, pageIndex, pageRange, pageStep } from "./replay-page.ts";
 import { toolText, ToolError, type ToolDef } from "./protocol.ts";
 import { judgeTools } from "../judge/mcp.ts";
@@ -199,10 +200,12 @@ export async function fitPage(limit: number, render: (n: number) => Obj | Promis
 
 /**
  * eval init's errors name its CLI flags; over MCP they name eval_init's arguments,
- * so the calling agent can fix its call. Flags with no argument stay as they are.
+ * so the calling agent can fix its call, and the command that lists the sessions it drafts from
+ * names the eval_candidates tool. Flags with no argument stay as they are.
  */
 export function initErrorArgs(msg: string): string {
   return msg
+    .replace(/coding\.sh eval candidates --flagged/g, "eval_candidates with `flagged: true`")
     .replace(/--command '<cmd>'/g, "`command`")
     .replace(/--url <URL>/g, "`url`")
     .replace(/--skill <DIR>/g, "`skill`")
@@ -262,12 +265,12 @@ function cursorArg(a: Obj): number {
   return Number(c);
 }
 
-/** The `where` argument, parsed; a bad query is a tool error naming where it broke. */
-function whereArg(a: Obj, now: number): Query | undefined {
+/** The `where` argument, parsed, with each view:<name> and sql:<name> in it resolved; a bad query is a tool error naming where it broke. */
+async function whereArg(a: Obj, now: number, index: IndexStore): Promise<Query | undefined> {
   const raw = strArg(a, "where");
   if (raw === undefined) return undefined;
   try {
-    return parseWhere(raw, { now });
+    return await resolveWhereRefs(index, parseWhere(raw, { now }), { now });
   } catch (e) {
     throw queryToolError(e);
   }
@@ -833,9 +836,9 @@ function toolDefs(): PagedTool[] {
       annotations: READ,
       async run(a, c) {
         const ctx = await c.store();
-        const typed = whereArg(a, c.now());
+        const typed = await whereArg(a, c.now(), ctx.index);
         const viewName = strArg(a, "view");
-        const where = viewName === undefined ? typed : await viewQuery(ctx.index, viewName, typed, { now: c.now() }).then((r) => r.query, (e) => Promise.reject(viewToolError(e)));
+        const where = viewName === undefined ? typed : await viewQuery(ctx.index, viewName, typed, { now: c.now() }).then((r) => resolveWhereRefs(ctx.index, r.query, { now: c.now() })).catch((e) => Promise.reject(viewToolError(e)));
         // A where that names id:, parent:, is:root or is:child picks subagents itself, as the CLI's --where does.
         const q = query(a, c, { topLevel: a.includeSubagents !== true && !scopesSubagents(where?.root) });
         const flag = strArg(a, "flag");
@@ -1015,7 +1018,7 @@ function toolDefs(): PagedTool[] {
         const project = strArg(a, "project");
         // agent picks sessions by the session's agent or host, as sessions_list and `coding.sh search --agent` do:
         // a Claude Code session hosted by T3 Code matches claude-code and t3code.
-        const userWhere = whereArg(a, c.now());
+        const userWhere = await whereArg(a, c.now(), ctx.index);
         const where = agent ? agentWhere(agent, userWhere) : userWhere;
         const opts = { limit: offset + limit + 1, ...(project ? { project } : {}) };
         const text = strArg(a, "query") ?? "";
@@ -1046,7 +1049,7 @@ function toolDefs(): PagedTool[] {
       name: "sql",
       title: "Run SQL",
       description:
-        "One read-only SELECT or WITH on the SQLite index: sessions, events and the views session_state, turns, steps, llm_calls, tool_calls, file_changes, tests, subagents. schema: true lists columns and join keys. For questions the other tools don't answer.",
+        "One read-only SELECT or WITH on the SQLite index: sessions, events and the views session_state, turns, steps, llm_calls, tool_calls, file_changes, tests, subagents, exp_runs. schema: true lists columns and join keys. When no other tool answers.",
       inputSchema: input({
         query: { type: "string", description: "One SELECT or WITH statement." },
         schema: { type: "boolean", description: "List tables, views, columns and join keys instead." },
@@ -1204,7 +1207,7 @@ function toolDefs(): PagedTool[] {
       async run(a, c) {
         const ctx = await c.store();
         const q = query(a, c, { sinceDefault: "7d", topLevel: false });
-        const where = whereArg(a, c.now());
+        const where = await whereArg(a, c.now(), ctx.index);
         if (where) q.query = where;
         const r = await usage(ctx.index, q, (strArg(a, "groupBy") ?? "day") as UsageGroup, numArg(a, "limit", 31), { baseline: a.baseline === true }).catch((e) => Promise.reject(queryToolError(e)));
         const ignored = ignoredDirectives(where, "usage orders its groups and topSessions itself, and the limit argument sets the groups");
@@ -1475,7 +1478,7 @@ function toolDefs(): PagedTool[] {
       name: "eval_candidates",
       title: "Rank sessions as eval tasks",
       description:
-        "Rank this repo's recent sessions as repo-replay eval tasks: failure flags, pushback and a guessable verifier score up; subagents, eval runs and sessions with no git start, prompt or edits are rejected.",
+        "Rank recent sessions as repo-replay eval tasks: failure flags, pushback and a guessable verifier score up; rejects subagents, eval runs and sessions with no git start, prompt or edits.",
       inputSchema: input({
         since: { type: "string", description: "30m, 12h, 7d or 2w back. Default 14d." },
         limit: LIMIT(10, 50),
@@ -1483,7 +1486,8 @@ function toolDefs(): PagedTool[] {
         flagged: { type: "boolean", description: "Only failed or flagged sessions (what eval_init drafts from)." },
         includeRejected: { type: "boolean", description: "Also list rejected sessions." },
       }),
-      // rejected and rejectedBy (a count per reject reason) cover every considered session, not just the page.
+      // rejected and rejectedBy (a count per reject reason) cover every considered session, not just the page. Considered
+      // is at most the newest 200 in the window; matched, present only when there were more, counts every one.
       outputSchema: out(
         {
           candidates: arr(out({ sessionId: S, eligible: B, reject: S, score: N, reasons: arr(S), verifierGuess: S }, ["sessionId", "eligible", "score"])),
@@ -1491,6 +1495,7 @@ function toolDefs(): PagedTool[] {
           eligible: N,
           rejected: N,
           rejectedBy: { type: "object" },
+          matched: N,
           next: S,
         },
         ["candidates", "considered", "eligible"],
@@ -1499,7 +1504,7 @@ function toolDefs(): PagedTool[] {
       async run(a, c) {
         const ctx = await c.store();
         const { rankSessions, CANDIDATE_REJECTS } = await import("../eval/candidates.ts");
-        const { recentSessions, DEFAULT_SINCE_MS } = await import("../eval/init.ts");
+        const { recentPool, DEFAULT_SINCE_MS } = await import("../eval/init.ts");
         const { repoRoot } = await import("../core/git.ts");
         const { resolve } = await import("node:path");
         const sinceArg = strArg(a, "since");
@@ -1513,9 +1518,9 @@ function toolDefs(): PagedTool[] {
         const dir = repo === "all" ? undefined : repo ? resolve(c.cwd, repo) : root;
         const group = dir ? pathPlace(dir).repo : undefined;
         const pool = group
-          ? await recentSessions({ root, since, sessionsRepo: "all" }, ctx.index, now, a.flagged === true, { root: placeNode({ path: group, repo: group }) })
-          : await recentSessions({ root, since, ...(repo ? { sessionsRepo: repo === "all" ? "all" : resolve(c.cwd, repo) } : {}) }, ctx.index, now, a.flagged === true);
-        const ranked = await rankSessions(ctx.index, pool, { now });
+          ? await recentPool({ root, since, sessionsRepo: "all" }, ctx.index, now, a.flagged === true, { root: placeNode({ path: group, repo: group }) })
+          : await recentPool({ root, since, ...(repo ? { sessionsRepo: repo === "all" ? "all" : resolve(c.cwd, repo) } : {}) }, ctx.index, now, a.flagged === true);
+        const ranked = await rankSessions(ctx.index, pool.sessions, { now });
         const eligible = ranked.filter((x) => x.eligible);
         const limit = numArg(a, "limit", 10);
         const shown = [...eligible.slice(0, limit), ...(a.includeRejected === true ? ranked.filter((x) => !x.eligible).slice(0, limit) : [])];
@@ -1525,7 +1530,7 @@ function toolDefs(): PagedTool[] {
           const n = ranked.filter((x) => x.reject === r).length;
           if (n) rejectedBy[r] = n;
         }
-        return {
+        const doc: Record<string, unknown> = {
           candidates: shown.map((x) => ({ ...x, title: clip(x.title, 100), startedAt: iso(x.startedAt) })),
           considered: ranked.length,
           eligible: eligible.length,
@@ -1534,6 +1539,8 @@ function toolDefs(): PagedTool[] {
           rejectedBy,
           ...(eligible.length ? { next: "eval_init with source: sessions and these sessionIds builds a suite from them (ask the user first)" } : {}),
         };
+        if (pool.matched > pool.sessions.length) doc.matched = pool.matched;
+        return doc;
       },
     },
     {

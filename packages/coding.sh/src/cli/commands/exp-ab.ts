@@ -17,7 +17,7 @@ import type { Context } from "../../core/context.ts";
 import type { AgentId, RunResult } from "../../core/types.ts";
 import { FileEvalStore } from "../../datasets/store.ts";
 import type { Case, CaseRun, Dataset, Grader } from "../../datasets/types.ts";
-import { BUILTIN_ANCHORS, buildDecisionDataset, caseSession, loadAnchor, type Anchor, type DecisionDataset } from "../../eval/decision.ts";
+import { BUILTIN_ANCHORS, buildDecisionDataset, caseSession, labelAnchor, loadAnchor, parseLabel, type Anchor, type DecisionDataset, type LabelClause, type LabelledTurns } from "../../eval/decision.ts";
 import type { AbResult } from "../../experiments/ab.ts";
 import type { Job } from "../../jobs/store.ts";
 import type { GateOpts } from "../../stats/tests.ts";
@@ -31,10 +31,12 @@ import { itemGate, singleItemChange } from "../../runner/gate-item.ts";
 import { itemGateLine } from "../../runner/experiment.ts";
 import { checkProtected, type ProtectCheck } from "../../refine/protect.ts";
 import { gateHeadline } from "../../stats/gate.ts";
+import { printWhere } from "../../query/where.ts";
+import { hasScores, listScoreConfigs } from "../../scores/scores.ts";
 import { parseSince, positiveInt, suggest, UsageError } from "../args.ts";
 import { autoIngest, gateFlags, jsonArg, list, num, readIngest, str } from "../common.ts";
 import { infraStopNote, resumeField, resumeNote, trialTimeout } from "../jobs.ts";
-import { cliCommand, envLine } from "../next-steps.ts";
+import { cliCommand, envLine, replaceFlag, rerunWith, widerSince } from "../next-steps.ts";
 import { infraKinds, infraKindsText } from "../../jobs/retry.ts";
 import { protectJson, protectOptions, protectOverrides, rejectionLines } from "../protect.ts";
 import { CliError, plural } from "../output.ts";
@@ -44,6 +46,7 @@ import { cancelledWarning, runArms } from "./exp.ts";
 /** The spec file's fields; flags override them. */
 export interface AbSpec {
   behavior?: string | string[];
+  label?: string;
   anchor?: string | string[];
   since?: string;
   agent?: string | string[];
@@ -65,6 +68,11 @@ export interface AbOptions {
   anchorFiles: string[];
   since: number;
   sinceText: string;
+  /**
+   * --label: the turns labelled this way, whatever their age, in place of the anchors. `since` is
+   * set only when --since was given: then, as --repo and --agent, it narrows them.
+   */
+  label?: { clause: LabelClause; since?: number };
   agents: string[];
   /** Only sessions under this directory; undefined: every repo. */
   repo: string | undefined;
@@ -325,8 +333,10 @@ export function abOptions(c: CommandContext, root: string | undefined, spec: AbS
   const f = c.flags;
   const behaviors = list(f.behavior).length ? asList(list(f.behavior)) : asList(spec.behavior);
   const anchorFiles = list(f.anchor).length ? list(f.anchor) : asList(spec.anchor);
-  const sinceText = str(f.since) ?? spec.since ?? "14d";
+  const sinceGiven = str(f.since) ?? spec.since;
+  const sinceText = sinceGiven ?? "14d";
   const repoFlag = str(f.repo) ?? spec.repo;
+  const label = readLabel(str(f.label) ?? spec.label, behaviors, anchorFiles, sinceGiven);
   const askedName = str(f.provider) ?? spec.provider;
   if (askedName !== undefined && !AB_PROVIDERS.includes(askedName)) throw new UsageError(`--provider must be one of ${AB_PROVIDERS.join(", ")}`, { reason: "invalid_argument" });
   const gemini = askedName === "gemini";
@@ -343,7 +353,8 @@ export function abOptions(c: CommandContext, root: string | undefined, spec: AbS
     since: parseSince(sinceText),
     sinceText,
     agents: agentsFor,
-    repo: repoFlag === "all" ? undefined : repoFlag ? resolve(c.cwd, repoFlag) : (root ?? c.cwd),
+    // A label is on turns of any repo: only --repo narrows them.
+    repo: repoFlag === "all" ? undefined : repoFlag ? resolve(c.cwd, repoFlag) : label ? undefined : (root ?? c.cwd),
     limit: positiveInt(f.limit, "limit") ?? spec.limit ?? 40,
     provider,
     trials: positiveInt(f.trials, "trials") ?? spec.trials ?? 1,
@@ -360,6 +371,7 @@ export function abOptions(c: CommandContext, root: string | undefined, spec: AbS
   const judgeModel = str(f["judge-model"]) ?? spec.judgeModel;
   const baseURL = str(f["base-url"]) ?? spec.baseURL ?? (gemini ? GEMINI_API_BASE : undefined);
   if (gemini) o.apiKeyEnv = "GEMINI_API_KEY";
+  if (label) o.label = label;
   if (a !== undefined) o.a = a;
   if (b !== undefined) o.b = b;
   if (model) o.model = model;
@@ -370,6 +382,73 @@ export function abOptions(c: CommandContext, root: string | undefined, spec: AbS
   if (o.watch && o.dryRun) throw new UsageError("--watch and --dry-run don't go together", { reason: "invalid_argument" });
   if (o.watch && c.out.json) throw new UsageError("--watch prints a line per run; it does not combine with --json", { reason: "invalid_argument" });
   return o;
+}
+
+/** --label checked and parsed; it picks the cases itself, so it takes no --anchor or --behavior. */
+function readLabel(text: string | undefined, behaviors: readonly string[], anchorFiles: readonly string[], since: string | undefined): AbOptions["label"] {
+  if (text === undefined) return undefined;
+  if (anchorFiles.length) throw new UsageError("--label and --anchor don't go together: --label cuts before the turns you labelled, an anchor finds its own decision points", { reason: "invalid_argument" });
+  if (behaviors.length) throw new UsageError("--label and --behavior don't go together: --label cuts before the turns you labelled, a behavior finds its own decision points", { reason: "invalid_argument" });
+  let clause: LabelClause;
+  try {
+    clause = parseLabel(text);
+  } catch (e) {
+    throw new UsageError(`--label ${text}: ${e instanceof Error ? e.message : String(e)}`, { reason: "invalid_argument", suggestion: "--label outcome:stuck" });
+  }
+  const label: NonNullable<AbOptions["label"]> = { clause };
+  if (since !== undefined) label.since = parseSince(since);
+  return label;
+}
+
+/** The where clause for these sessions: `id:a,b`, quoted where an id needs it. */
+const idsWhere = (ids: readonly string[]): string =>
+  printWhere({ root: { t: "cmp", key: "id", op: ":", values: ids.map((raw) => ({ raw, quoted: !/^[\w.-]+$/.test(raw), kind: "eq" as const })), at: 0 } });
+
+/**
+ * The step that labels turns of the sessions `where` matches with `label`'s name: a turn review
+ * queue when a score config of that name exists and people's labels count, else judge label at
+ * turn grain with the categories of the config or of the stored labels (--dry-run: the count and
+ * the cost first).
+ */
+async function labelTurnsStep(c: CommandContext, ctx: Context, label: LabelClause, values: readonly string[], where: string): Promise<[string, string]> {
+  const config = hasScores(ctx.index) ? (await listScoreConfigs(ctx.index)).find((x) => x.name === label.name) : undefined;
+  if (config && label.source !== "judge") {
+    const queue = `${label.name.replace(/[^\w.-]+/g, "-").slice(0, 57) || "label"}-turns`;
+    return ["Label their turns in a review queue:", cliCommand(c.env, ["review", "create", queue, "--grain", "turn", "--where", where, "--config", label.name])];
+  }
+  const named = label.cmp.values.filter((v) => v.kind === "eq").map((v) => v.raw);
+  const cats = new Set([...(config?.categories ?? values), ...named].filter((x) => x !== "abstained" && !x.includes(",")));
+  if (cats.size < 2) cats.add("other");
+  return [
+    "Have the judge label their turns (--dry-run shows the count and the cost first):",
+    cliCommand(c.env, ["judge", "label", label.name, "--grain", "turn", "--where", where, "--categories", [...cats].join(","), "--dry-run"]),
+  ];
+}
+
+/**
+ * The turns --label names (labelAnchor). None is a CliError (exit 2): a label only on whole
+ * sessions prints the step that labels their turns; no such label at all, how to make some.
+ */
+export async function findLabelledTurns(c: CommandContext, o: AbOptions, ctx: Context): Promise<LabelledTurns> {
+  const label = o.label!.clause;
+  const found = await labelAnchor(ctx.index, label);
+  if (found.turns) return found;
+  if (found.sessionOnly.length) {
+    const n = found.sessionOnly.length;
+    const shown = found.sessionOnly.slice(0, 20);
+    throw new CliError(`${label.text} is on ${plural(n, "whole session")} and on no turn: exp ab --label cuts before the turns you labelled${n > shown.length ? ` (the step below takes the ${shown.length} most recently labelled)` : ""}`, {
+      reason: "session_labels_only",
+      exitCode: 2,
+      next: await labelTurnsStep(c, ctx, label, found.values, idsWhere(shown)),
+      data: { sessions: n },
+    });
+  }
+  const seen = found.values.length > 8 ? `${found.values.slice(0, 8).join(", ")}, …` : found.values.join(", ");
+  throw new CliError(`No turn is labelled ${label.text}${seen ? ` (the ${label.name} labels say ${seen})` : ""}`, {
+    reason: "no_cases",
+    exitCode: 2,
+    next: await labelTurnsStep(c, ctx, label, found.values, `since:${o.sinceText}`),
+  });
 }
 
 export async function pickAnchors(o: AbOptions, cwd: string): Promise<Anchor[]> {
@@ -660,17 +739,22 @@ export interface MinedCases {
 
 /**
  * Ingest what is pending, mine the decision points and store the dataset.
- * No decision points is a CliError (exit 2) naming a wider window; `command`
- * is the command its hint suggests rerunning.
+ * No decision points is a CliError (exit 2) naming the command as typed with a
+ * wider window; run in-process with no command line, `fallback` stands in for
+ * it. With `labelled` (--label) it reads exactly the labelled sessions, every
+ * labelled turn of each.
  */
-export async function mineDecisionPoints(c: CommandContext, o: AbOptions, ctx: Context, store: FileEvalStore, anchors: readonly Anchor[], command: string): Promise<MinedCases> {
+export async function mineDecisionPoints(c: CommandContext, o: AbOptions, ctx: Context, store: FileEvalStore, anchors: readonly Anchor[], fallback: readonly string[], labelled?: LabelledTurns): Promise<MinedCases> {
   await autoIngest(ctx, readIngest(c));
   const repoKey = o.repo ? (basename(o.repo).toLowerCase().replace(/[^a-z0-9._-]+/g, "-") || "repo") : "all";
+  // --label reads the labelled sessions, every labelled turn of each, and --since only when given.
+  const scan: { since?: number; sessionIds?: string[]; perSessionMax?: number } = labelled ? { sessionIds: labelled.sessionIds, perSessionMax: o.limit } : { since: o.since };
+  if (labelled && o.label?.since !== undefined) scan.since = o.label.since;
   const mined = await buildDecisionDataset({
     index: ctx.index,
     blobs: ctx.blobs,
     anchors,
-    since: o.since,
+    ...scan,
     ...(o.agents.length ? { agents: o.agents } : {}),
     ...(o.repo ? { repo: o.repo } : {}),
     limit: o.limit,
@@ -681,13 +765,29 @@ export async function mineDecisionPoints(c: CommandContext, o: AbOptions, ctx: C
     const x = mined.perAnchor[a.id]!;
     return [a.id, `${x.kept} case${x.kept === 1 ? "" : "s"} from ${plural(x.sessions, "session")}${x.found > x.kept ? ` (${x.found} found)` : ""}`] as [string, string];
   });
+  if (!cases.length && labelled && o.label) {
+    const why = new Map<string, number>();
+    for (const d of mined.dropped) why.set(d.reason, (why.get(d.reason) ?? 0) + 1);
+    const narrowed = [o.label.since !== undefined ? `since ${o.sinceText}` : "", o.repo ? `under ${o.repo}` : "", o.agents.length ? `of ${o.agents.join(", ")}` : ""].filter(Boolean).join(", ");
+    const details = [...counts];
+    if (why.size) details.push(["dropped", [...why].map(([r, n]) => `${n} ${r}`).join(", ")]);
+    throw new CliError(`No decision points in the ${plural(labelled.turns, "turn")} labelled ${o.label.clause.text}${narrowed ? ` (sessions ${narrowed})` : ""}`, {
+      reason: "no_cases",
+      exitCode: 2,
+      details,
+      next: ["See the labelled sessions:", cliCommand(c.env, ["sessions", "--where", printWhere({ root: o.label.clause.cmp })])],
+      data: { perAnchor: mined.perAnchor, dropped: mined.dropped.length },
+    });
+  }
   if (!cases.length) {
-    const widen = o.sinceText === "30d" ? "--since 90d" : "--since 30d";
+    // Your command again, twice as far back (at least 90 days) and in every repo, so it keeps --b, --agent and the rest.
+    let again = replaceFlag(c.argv ?? fallback, "since", widerSince(o.since));
+    if (o.repo) again = replaceFlag(again, "repo", "all");
     throw new CliError(`No decision points in sessions since ${o.sinceText}${o.repo ? ` under ${o.repo}` : ""}`, {
       reason: "no_cases",
       exitCode: 2,
       details: counts,
-      next: ["Look further back, or in every repo:", `${command} ${widen}${o.repo ? " --repo all" : ""}`],
+      next: ["Look further back, or in every repo:", cliCommand(c.env, again)],
       data: { perAnchor: mined.perAnchor, dropped: mined.dropped.length },
     });
   }
@@ -825,7 +925,10 @@ export async function expAb(c: CommandContext, store: FileEvalStore, ctx: Contex
   const root = gitRoot(c.cwd);
   const o = await options(c, root);
   const repoRoot = root ?? c.cwd;
-  const anchors = await pickAnchors(o, c.cwd);
+  // --label: the labelled turns are the decision points, in place of the anchors.
+  const labelled = o.label ? await findLabelledTurns(c, o, ctx) : undefined;
+  const anchors = labelled ? [labelled.anchor] : await pickAnchors(o, c.cwd);
+  const labelJson = labelled && o.label ? { label: { clause: o.label.clause.text, turns: labelled.turns, sessions: labelled.sessionIds.length } } : {};
   // Resolve the arms before mining: a bad path should fail fast.
   let [armA, armB, armsNote] = await resolveArms(o, c, repoRoot, root !== undefined, ctx);
   if (o.watch) watchDirs(armB);
@@ -840,7 +943,7 @@ export async function expAb(c: CommandContext, store: FileEvalStore, ctx: Contex
   let guard = protectFor(armB);
   if (!out.json) warnProtected(c, guard);
 
-  const { mined, dataset, cases, caseMap, counts } = await mineDecisionPoints(c, o, ctx, store, anchors, "coding.sh exp ab");
+  const { mined, dataset, cases, caseMap, counts } = await mineDecisionPoints(c, o, ctx, store, anchors, ["exp", "ab"], labelled);
   const caseAgents = cases.map((x) => (x.input as Partial<FrozenPrefix> | undefined)?.agent);
   const unloaded = unloadedEdits(armA.files, armB.files, caseAgents);
   if (unloaded.none) {
@@ -865,10 +968,11 @@ export async function expAb(c: CommandContext, store: FileEvalStore, ctx: Contex
   if (o.dryRun) {
     const est = estimatePair(setup, armA, armB, cases);
     if (out.json) {
-      out.data({ dryRun: true, dataset: { id: dataset.id, version: dataset.version, cases: cases.length }, perAnchor: mined.perAnchor, dropped: mined.dropped, arms: { a: armA.label, b: armB.label }, provider: setup.provider, model, estimate: { ...est, ...(isCliProvider(setup.provider) ? { apiEquivalent: true } : {}) }, protected: protectJson(guard) });
+      out.data({ dryRun: true, dataset: { id: dataset.id, version: dataset.version, cases: cases.length }, ...labelJson, perAnchor: mined.perAnchor, dropped: mined.dropped, arms: { a: armA.label, b: armB.label }, provider: setup.provider, model, estimate: { ...est, ...(isCliProvider(setup.provider) ? { apiEquivalent: true } : {}) }, protected: protectJson(guard) });
       return 0;
     }
-    out.print(`${plural(cases.length, "decision point")} from ${plural(mined.sessions, "session")} since ${o.sinceText}`);
+    const from = o.label ? `labelled ${o.label.clause.text}${o.label.since !== undefined ? ` since ${o.sinceText}` : ""}` : `since ${o.sinceText}`;
+    out.print(`${plural(cases.length, "decision point")} from ${plural(mined.sessions, "session")} ${from}`);
     for (const [id, v] of counts) out.print(`  ${id}: ${v}`);
     out.print(`A ${armA.label} (${plural(armA.files.length, "file")}) vs B ${armB.label} (${plural(armB.files.length, "file")}), ${model}${isCliProvider(setup.provider) ? ` through ${setup.provider}` : ""}`);
     out.print(
@@ -882,7 +986,8 @@ export async function expAb(c: CommandContext, store: FileEvalStore, ctx: Contex
     if (o.maxCost !== undefined && est.usd !== undefined && est.usd > o.maxCost) {
       throw new CliError(`Estimated cost ${money(est.usd)} is over --max-cost ${money(o.maxCost)} (${est.uncached} uncached calls)`, {
         reason: "over_budget",
-        next: ["Run fewer cases, or raise the cap:", `coding.sh exp ab --limit ${Math.max(1, Math.floor((cases.length * o.maxCost) / est.usd))}`],
+        // Your command again with the --limit the cap pays for, so it keeps --label, --max-cost and the rest.
+        next: ["Run fewer cases (or raise --max-cost):", rerunWith(c, ["exp", "ab"], "limit", String(Math.max(1, Math.floor((cases.length * o.maxCost) / est.usd))), { short: "n" })],
       });
     }
     // Every uncached case would fail on the missing key and the run would read "not enough evidence": stop before it.
@@ -948,6 +1053,7 @@ export async function expAb(c: CommandContext, store: FileEvalStore, ctx: Contex
     if (out.json) {
       out.data({
         dataset: { id: dataset.id, version: dataset.version, cases: cases.length, sessions: mined.sessions },
+        ...labelJson,
         arms: { a: { label: armA.label, files: armA.files.map((f) => f.path) }, b: { label: armB.label, files: armB.files.map((f) => f.path) } },
         provider: setup.provider,
         model,

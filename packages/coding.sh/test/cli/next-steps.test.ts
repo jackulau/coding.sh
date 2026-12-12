@@ -11,7 +11,7 @@ import { UsageError } from "../../src/cli/args.ts";
 import * as init from "../../src/cli/commands/init.ts";
 import * as uninstall from "../../src/cli/commands/uninstall.ts";
 import { checkFailed, reinstallCommand, runUpdate, type UpdateDeps } from "../../src/cli/commands/update.ts";
-import { cliCommand, codeSpansForShell, nextStepBin, quoteArg, rerunWithYes, runCommand } from "../../src/cli/next-steps.ts";
+import { cliCommand, codeSpansForShell, evalInitSince, nextStepBin, quoteArg, replaceFlag, rerunWith, rerunWithYes, runCommand } from "../../src/cli/next-steps.ts";
 import { CliError } from "../../src/cli/output.ts";
 import type { CommandModule } from "../../src/cli/types.ts";
 import { resolveWindowsCommand } from "../../src/core/spawn.ts";
@@ -187,6 +187,36 @@ describe("an argument in a printed command", () => {
     assert.equal(rerunWithYes(c, [], "win32"), 'codingsh compare --store "C:\\my store" a --yes');
     assert.equal(rerunWithYes(c, [], "linux"), "coding.sh compare --store 'C:\\my store' a --yes");
   });
+
+  test("a rerun with a new value for one flag drops each value given and keeps every other flag", () => {
+    const env = {};
+    const rerun = (argv: string[] | undefined, fallback = ["exp", "ab"]) => rerunWith({ argv, env }, fallback, "limit", "3", { short: "n", platform: "linux" });
+    const want = (...args: string[]) => cliCommand(env, args, "linux");
+    assert.equal(
+      rerun(["exp", "ab", "--label", "outcome:stuck", "--limit", "40", "--max-cost", "2", "--json"]),
+      want("exp", "ab", "--label", "outcome:stuck", "--max-cost", "2", "--json", "--limit", "3"),
+    );
+    assert.equal(rerun(["exp", "ab", "--limit=40", "--trials", "3", "--limit-x", "1"]), want("exp", "ab", "--trials", "3", "--limit-x", "1", "--limit", "3"));
+    // Every value given, in either form: the parser keeps the last, the rerun none of them.
+    assert.equal(rerun(["--store", "s", "exp", "ab", "-n", "40", "--limit", "20", "-n=10", "--since", "30d"]), want("--store", "s", "exp", "ab", "--since", "30d", "--limit", "3"));
+    // After `--` an argument is not this command's flag: the new one goes before it.
+    assert.equal(rerun(["run", "--limit", "5", "--", "agent", "--limit", "9"]), want("run", "--limit", "3", "--", "agent", "--limit", "9"));
+    // Run in-process with no command line: the fallback.
+    assert.equal(rerun(undefined), want("exp", "ab", "--limit", "3"));
+    assert.equal(rerun(undefined, ["exp", "ab", "--limit", "40"]), want("exp", "ab", "--limit", "3"));
+    // Without a short name, `-n` is some other flag's.
+    assert.equal(rerunWith({ argv: ["x", "-n", "4", "--limit", "5"], env }, [], "limit", "3", { platform: "linux" }), want("x", "-n", "4", "--limit", "3"));
+    // Quoted for the user's shell, like every printed command.
+    assert.equal(rerunWith({ argv: ["exp", "ab", "--label", "a b"], env }, [], "limit", "2", { platform: "win32" }), 'codingsh exp ab --label "a b" --limit 2');
+  });
+
+  test("replaceFlag sets one flag in an argument list and chains for a second", () => {
+    const argv = ["exp", "ab", "--since=14d", "--b", "x.md", "--", "a"];
+    const once = replaceFlag(argv, "since", "90d");
+    assert.deepEqual(once, ["exp", "ab", "--b", "x.md", "--since", "90d", "--", "a"]);
+    assert.deepEqual(replaceFlag(once, "repo", "all"), ["exp", "ab", "--b", "x.md", "--since", "90d", "--repo", "all", "--", "a"]);
+    assert.deepEqual(argv, ["exp", "ab", "--since=14d", "--b", "x.md", "--", "a"], "the input stays as it was");
+  });
 });
 
 describe("a printed command, run as printed", () => {
@@ -234,4 +264,17 @@ describe("a printed command, run as printed", () => {
       assert.deepEqual(run(sh.name, line), { shim: sh.shim, argv: sh.args });
     });
   }
+});
+
+describe("the --since an eval init step names", () => {
+  const DAY = 86_400_000;
+  const now = Date.UTC(2026, 11, 8, 12);
+  test("a duration stays as given", () => {
+    assert.equal(evalInitSince("30d", now - 30 * DAY, now), "30d");
+    assert.equal(evalInitSince("12h", now - 12 * 3_600_000, now), "12h");
+  });
+
+  test("a date, which eval init does not take, becomes the days back to it, rounded up", () => {
+    assert.equal(evalInitSince("2026-11-01", now - 37.5 * DAY, now), "38d");
+  });
 });

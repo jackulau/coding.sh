@@ -17,8 +17,9 @@ import { wakeIngest } from "../../core/context.ts";
 import { CACHE_BASELINE_NOTE } from "../../core/cache-baselines.ts";
 import { rejectFlagTypos } from "../../query/flag-typos.ts";
 import { parseSinceWhen, positiveInt, UsageError } from "../args.ts";
-import { agentScope, agentsFlag, agentsWithoutSessions, autoIngest, rejectAgentTypos, emptyStateNext, queryCliError, scanCap, stoppedAfter, str, timeWindow, whereFlag, windowJson, windowNote, withContext, pendingField, readIngest } from "../common.ts";
+import { agentScope, agentsFlag, agentsWithoutSessions, autoIngest, rejectAgentTypos, emptyStateNext, queryCliError, resolveWhere, scanCap, stoppedAfter, str, timeWindow, whereFlag, windowJson, windowNote, withContext, pendingField, readIngest } from "../common.ts";
 import { Output, bytes, duration, plural, usd } from "../output.ts";
+import { rerunWith, widerSince } from "../next-steps.ts";
 import type { CommandContext } from "../types.ts";
 import type { IndexStore } from "../../core/types.ts";
 import type { Session } from "../../schema/index.ts";
@@ -36,11 +37,12 @@ const ratio = (g: Row): string => (g.cacheReadWriteRatio === undefined ? "-" : `
  * captured token count or the per-call-priced extra the breaks cost; there is
  * no blended-rate "savings" guess. Guidance names only what the numbers show.
  */
-function renderCache(out: Output, by: string, r: { groups: Row[]; total: Row }): void {
+function renderCache(out: Output, by: string, r: { groups: Row[]; total: Row; moreGroups?: number }): void {
   out.table(
     [by.toUpperCase(), "SESSIONS", "CACHED", "READ", "WRITE", "R:W", "BREAKS", "WASTE"],
     r.groups.map((g) => [g.key, String(g.sessions), pct(g.cacheReadShare), fmt(g.cacheReadTokens), fmt(g.cacheWriteTokens), ratio(g), g.cacheBreaks ? String(g.cacheBreaks) : "-", g.cacheBreakUsd ? `~${usd(g.cacheBreakUsd)}` : "-"]),
   );
+  cutNote(out, by, r);
   out.note("CACHED = cache reads / all prompt tokens (higher is better). R:W = cache-read tokens per cache-write token; below 1:1 you wrote more cache than you read back. WASTE = extra USD the breaks cost over reading from cache (estimated).");
   const t = r.total;
   const split = costSplitNote(t);
@@ -129,6 +131,52 @@ export const vsPublished = (g: Row): string => {
 const estimated = (g: Row): boolean => g.estimatedCostUsd !== undefined;
 const costCell = (g: Row): string => (g.costUsd === undefined ? "-" : `${g.costPartial ? "≥" : ""}${estimated(g) ? "~" : ""}${usd(g.costUsd)}`);
 
+/** A table's rows and how many --limit left out (moreGroups, absent when none). */
+interface Cut {
+  groups: unknown[];
+  moreGroups?: number;
+}
+/** What one row of a --by group is: a day, a model, an MCP server and so on. */
+const groupNoun = (by: string): string => (by in ATTRIBUTED_NOUN ? ATTRIBUTED_NOUN[by as AttributedGroup] : by === "agent-model" ? "agent-model pair" : by);
+
+/** `20 of 28 days (--limit 20)` under a table --limit cut short; nothing when it holds every row. */
+function cutNote(out: Output, by: string, r: Cut): void {
+  if (!r.moreGroups) return;
+  const shown = r.groups.length;
+  out.note(`${shown} of ${plural(shown + r.moreGroups, groupNoun(by))} (--limit ${shown})`);
+}
+
+/** The last step under a table --limit cut short: the same command with a --limit that holds every row. */
+function seeAll(c: CommandContext, by: string, r: Cut): void {
+  if (!r.moreGroups) return;
+  const all = r.groups.length + r.moreGroups;
+  c.out.next(`See all ${all}`, rerunWith(c, ["usage", "--by", by], "limit", String(all), { short: "n" }));
+}
+
+/**
+ * This command from its flags: what the empty state's step reruns in-process, with no command line
+ * (c.argv). From main() it reruns the command line as given. --since is left out: the step sets it.
+ * --by goes in only when typed.
+ */
+function usageArgs(c: CommandContext): string[] {
+  const args = ["usage"];
+  const by = str(c.flags.by);
+  if (by !== undefined) args.push("--by", by);
+  for (const a of agentsFlag(c)) args.push("--agent", a);
+  for (const f of ["repo", "where"]) {
+    const v = str(c.flags[f]);
+    if (v !== undefined) args.push(`--${f}`, v);
+  }
+  const limit = c.flags.limit;
+  if (typeof limit === "number" || typeof limit === "string") args.push("--limit", String(limit));
+  if (c.flags.cache === true) args.push("--cache");
+  if (c.flags.baseline === true) args.push("--baseline");
+  return args;
+}
+
+/** The empty state's step: further back than the window given (widerSince), with the same filters. */
+const widen = (c: CommandContext, since: number) => ({ label: "Widen the window", command: rerunWith(c, usageArgs(c), "since", widerSince(since)) });
+
 export async function run(c: CommandContext): Promise<number> {
   const { out } = c;
   const { usage, USAGE_GROUPS, TOTALS_SCAN_CAP } = await import("../../mcp/data.ts");
@@ -139,23 +187,24 @@ export async function run(c: CommandContext): Promise<number> {
   const since = sinceWhen.ms;
   const limit = positiveInt(c.flags.limit, "limit") ?? 20;
   const agents = agentsFlag(c);
-  const userWhere = whereFlag(c);
-  const { agent, where } = agentScope(agents, userWhere);
+  const typedWhere = whereFlag(c);
   // --repo reads a path or a repo name as sessions --repo and a repo budget do.
   const repo = str(c.flags.repo);
   if (repo !== undefined && !repo.trim()) throw new UsageError("--repo needs a path or a repo name", { reason: "invalid_argument" });
   const place = repo !== undefined ? parsePlace(repo, c.cwd, userHome(c.env)) : undefined;
-  // Nothing matched: an --agent or flag: value typed wrong is named, as `sessions` does.
-  const rejectTypos = async (index: Parameters<typeof rejectAgentTypos>[0]) => {
-    await rejectAgentTypos(index, agents);
-    await rejectFlagTypos(index, undefined, userWhere);
-  };
-  const window = timeWindow({ since: sinceWhen }, where);
   const baseline = c.flags.baseline === true;
   if (baseline && by !== "agent" && by !== "agent-model") throw new UsageError("--baseline compares agents: use it with --by agent or --by agent-model", { reason: "invalid_argument" });
   if (baseline && c.flags.cache === true) throw new UsageError("--baseline adds a column to the main table; drop --cache", { reason: "invalid_argument" });
   if (attributed && c.flags.cache === true) throw new UsageError(`--cache reads each session's prompt-cache tokens and does not split them by ${ATTRIBUTED_NOUN[by as AttributedGroup]}: use --cache with --by agent, model, agent-model, day or repo`, { reason: "invalid_argument" });
   return withContext(c, async (ctx) => {
+    const userWhere = await resolveWhere(ctx, typedWhere, str(c.flags.where));
+    const { agent, where } = agentScope(agents, userWhere);
+    // Nothing matched: an --agent or flag: value typed wrong is named, as `sessions` does.
+    const rejectTypos = async (index: Parameters<typeof rejectAgentTypos>[0]) => {
+      await rejectAgentTypos(index, agents);
+      await rejectFlagTypos(index, undefined, userWhere);
+    };
+    const window = timeWindow({ since: sinceWhen }, where);
     const backlog = await autoIngest(ctx, readIngest(c));
     // Between its stretches the pass ingests what hooks and reads leave waiting, as the read above would (not into a store named by --store).
     const repriced = c.flags.reprice === true ? await repriceStored(ctx.index, ctx.config.pricing, { force: true, onWake: ctx.storeOverridden ? undefined : wakeIngest(ctx) }) : undefined;
@@ -176,11 +225,12 @@ export async function run(c: CommandContext): Promise<number> {
       windowNote(out, window);
       if (!r.groups.length) {
         out.note(ATTRIBUTED_EMPTY[by as AttributedGroup]);
-        await emptyStateNext(out, c.env, ctx.index, { label: "Widen the window", command: `coding.sh usage --by ${by} --since 90d` });
+        await emptyStateNext(out, c.env, ctx.index, widen(c, since));
         return 0;
       }
       renderAttributed(out, by as AttributedGroup, r);
       if (r.window.truncated) out.warn(stoppedAfter(cap));
+      seeAll(c, by, r);
       return 0;
     }
     const q: ScanQuery = { since, topLevel: false, ...(agent ? { agent } : {}), ...(where ? { query: where } : {}) };
@@ -188,6 +238,7 @@ export async function run(c: CommandContext): Promise<number> {
     const r = (await usage(ctx.index, q, by as (typeof USAGE_GROUPS)[number], limit, { cap, baseline }).catch((e) => Promise.reject(queryCliError(e)))) as {
       window: { truncated?: boolean; [k: string]: unknown };
       groups: Row[];
+      moreGroups?: number;
       total: Row;
       notes?: string[];
       unpricedModels?: Record<string, number>;
@@ -203,12 +254,13 @@ export async function run(c: CommandContext): Promise<number> {
       // An --agent with no session at all emptied it, not the window: point at every agent's usage instead.
       const noneAtAll = agents.length > 0 && (await agentsWithoutSessions(ctx.index, agents)).length === agents.length;
       out.note(noneAtAll ? `No sessions from ${agents.join(", ")} in the store` : "No sessions in this window");
-      await emptyStateNext(out, c.env, ctx.index, noneAtAll ? { label: "See every agent's usage", command: "coding.sh usage" } : { label: "Widen the window", command: "coding.sh usage --since 90d" });
+      await emptyStateNext(out, c.env, ctx.index, noneAtAll ? { label: "See every agent's usage", command: "coding.sh usage" } : widen(c, since));
       return 0;
     }
     if (c.flags.cache === true) {
       renderCache(out, by, r);
       if (r.window.truncated) out.warn(stoppedAfter(cap));
+      seeAll(c, by, r);
       return 0;
     }
     const cost = r.groups.some((g) => g.costUsd !== undefined);
@@ -216,6 +268,7 @@ export async function run(c: CommandContext): Promise<number> {
       [by.toUpperCase(), "SESSIONS", "TURNS", "TOKENS", "OUTPUT", "TOK/TURN", baseline ? "CACHE HIT" : "CACHE READ", ...(baseline ? ["VS PUBLISHED"] : []), ...(cost ? ["COST"] : [])],
       r.groups.map((g) => [g.key, String(g.sessions), String(g.turns), fmt(g.totalTokens), fmt(g.outputTokens), fmt(g.tokensPerTurn), pct(g.cacheReadShare), ...(baseline ? [vsPublished(g)] : []), ...(cost ? [costCell(g)] : [])]),
     );
+    cutNote(out, by, r);
     out.note(`TURNS = user turns (top-level sessions). TOK/TURN = top-level sessions' input + output + cache-write tokens per turn; subagents' tokens and cache reads are left out. ${baseline ? "CACHE HIT = the prompt-cache hit rate, " : "CACHE READ = "}cache reads / all prompt tokens. SESSIONS and TOKENS count subagents.`);
     if (baseline) out.note(CACHE_BASELINE_NOTE);
     if (r.groups.some(estimated)) out.note("~ = includes cost estimated from tokens × list price (no reported cost).");
@@ -233,6 +286,7 @@ export async function run(c: CommandContext): Promise<number> {
       out.note(`No price for ${named}${unpriced.length > 5 ? ` +${unpriced.length - 5} more` : ""}: add [prices."<model>"] with input and output in USD per 1M tokens to config.toml (coding.sh config path prints where)`);
     }
     if (r.window.truncated) out.warn(stoppedAfter(cap));
+    seeAll(c, by, r);
     return 0;
   }, { create: false });
 }
@@ -268,6 +322,8 @@ interface AttributedResult {
   total: Record<string, unknown>;
   /** --by skill: a session with two skills is in both rows. */
   rowsOverlap?: true;
+  /** The rows past --limit, only when it left some out. */
+  moreGroups?: number;
 }
 
 const r4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -405,7 +461,9 @@ export async function attributedUsage(index: IndexStore, q: ScanQuery, by: Attri
       if (a.priced && a.unpriced) Object.assign(out, { costPartial: true, unpricedCalls: a.unpriced });
       return out;
     };
-    return { window: truncated ? { truncated } : {}, ...head, groups: finish([...groups].map(([key, a]) => ({ key, ...row(a) }))), total: row(total) };
+    const result: AttributedResult = { window: truncated ? { truncated } : {}, ...head, groups: finish([...groups].map(([key, a]) => ({ key, ...row(a) }))), total: row(total) };
+    if (groups.size > limit) result.moreGroups = groups.size - limit;
+    return result;
   }
   const total = sessionAcc();
   const groups = new Map<string, SessionAcc>();
@@ -430,6 +488,7 @@ export async function attributedUsage(index: IndexStore, q: ScanQuery, by: Attri
   const rows = finish([...groups].map(([key, a]) => ({ key, ...sessionRow(a, by === "subagent") })));
   const result: AttributedResult = { window, ...head, groups: rows, total: sessionRow(total, by === "subagent") };
   if (by === "skill") result.rowsOverlap = true;
+  if (groups.size > limit) result.moreGroups = groups.size - limit;
   return result;
 }
 
@@ -468,6 +527,7 @@ function renderAttributed(out: Output, by: AttributedGroup, r: AttributedResult)
       }),
     );
   }
+  cutNote(out, by, r);
   out.note(r.attribution);
   const t = r.total;
   if (by === "skill") out.note(`All ${plural(t.sessions as number, "session")} in the window: ${fmt(t.totalTokens as number)} tokens${t.costUsd !== undefined ? `, ${cell(t)}` : ""}.`);
