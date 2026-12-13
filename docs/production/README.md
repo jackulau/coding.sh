@@ -88,6 +88,7 @@ pass the key once.
 | Fly.io | SQLite on a volume, or Postgres | [fly.md](fly.md) |
 | Railway | Railway Postgres | [railway.md](railway.md) |
 | Render | Render Postgres, Deploy button | [render.md](render.md) |
+| Floo | Floo managed Postgres, deployed by your agent over MCP | [floo.md](floo.md) |
 | Vercel Functions | Postgres; the ingest routes as a Function with `createFetchHandler()` | [serverless.md](serverless.md) |
 
 ## Send traces
