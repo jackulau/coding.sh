@@ -182,6 +182,7 @@ grouped by area, with links to the docs for the details.
 - **Workflows.** When more than 3 runs fail to import, `workflows list` says how many more failed and points to `workflows import`, which lists them all. `--json` returns every failure as `errors`. Before, the rest were dropped without a word. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/guides/workflows.md#capture-and-measure-a-run))
 - **CLI.** The `collector import` and `dataset mine` help examples quote the ClickHouse URL and `'quality>=0.8'`. Pasted as printed, the `dataset mine` example sent its output to a file named `=0.8` and failed, and zsh stopped at the `?` in the URL. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/reference/cli.md#codingsh-dataset-mine))
 - **Capture.** One process at a time reads T3 Code's store, and one at a time copies a SQLite store; a run that finds one busy reads nothing and the next import catches up. Every `ingest` first removes store copies that killed runs left in the temp directory, so concurrent session-end ingests no longer pile up GB-sized copies. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/ADAPTERS.md#host-apps-t3-code))
+- **Sessions.** Fast OpenCode tools no longer show up as stalled when the finish hook reaches the recorder before the start hook. ([docs](https://github.com/jackulau/coding.sh/blob/main/docs/ADAPTERS.md))
 
 ## [0.1.8] - 2026-11-28
 

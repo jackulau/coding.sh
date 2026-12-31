@@ -322,6 +322,9 @@ order.
   `chatgpt-account-id`, and the proxy forwards it to the ChatGPT backend. Verified by
   `scripts/e2e/proxy-capture.mjs`.
 - **OpenCode 2.0** broke git-ai's and Entire's plugins. Pin the plugin to the V2 API and detect the version.
+- **OpenCode tool timing.** Both plugin versions record the start and finish before launching each
+  hook process. Older recordings use the spool timestamps. A finish recorded before its matching
+  start still counts as one completed call for stall detection.
 - **OpenCode:** when it finds a database schema it cannot migrate, OpenCode renames the file to
   `opencode.db.schema-mismatch-<ms>` and starts over. Until it writes a new `opencode.db`, backfill
   reads the newest of those files, and `doctor` says so. A database with no session tables

@@ -113,15 +113,16 @@ export const CodingSh = async ({ directory }) => {
   const base = (sid) => ({ cwd, api: 1, sessionID: sid, parentSessionID: parents.get(sid) });
   return {
     "tool.execute.before": async (input, output) => {
-      starts.set(input.callID, Date.now());
+      const at = Date.now();
+      starts.set(input.callID, at);
       args.set(input.callID, output && output.args);
-      forward("tool.execute.before", { ...base(input.sessionID), tool: input.tool, id: input.callID, input: output && output.args });
+      forward("tool.execute.before", { at, ...base(input.sessionID), tool: input.tool, id: input.callID, input: output && output.args });
     },
     "tool.execute.after": async (input, output) => {
-      const t0 = starts.get(input.callID), a = args.get(input.callID);
+      const at = Date.now(), startedAt = starts.get(input.callID), a = args.get(input.callID);
       starts.delete(input.callID); args.delete(input.callID);
       const o = output || {};
-      forward("tool.execute.after", { ...base(input.sessionID), tool: input.tool, id: input.callID, input: a, status: o.metadata && o.metadata.error ? "error" : "completed", result: { output: o.output, title: o.title, metadata: o.metadata }, durationMs: t0 ? Date.now() - t0 : undefined });
+      forward("tool.execute.after", { at, startedAt, ...base(input.sessionID), tool: input.tool, id: input.callID, input: a, status: o.metadata && o.metadata.error ? "error" : "completed", result: { output: o.output, title: o.title, metadata: o.metadata }, durationMs: startedAt === undefined ? undefined : Math.max(0, at - startedAt) });
     },
     event: async ({ event }) => {
       const p = (event && event.properties) || {};
@@ -192,13 +193,14 @@ export default define({
     const at = (ev) => (typeof ev.created === "number" ? ev.created : Date.now());
     try {
       await ctx.tool.hook("execute.before", (e) => {
-        starts.set(e.id, Date.now());
-        forward("tool.execute.before", { ...base(e.sessionID), tool: e.tool, id: e.id, messageID: e.messageID, agent: e.agent, input: e.input });
+        const at = Date.now();
+        starts.set(e.id, at);
+        forward("tool.execute.before", { at, ...base(e.sessionID), tool: e.tool, id: e.id, messageID: e.messageID, agent: e.agent, input: e.input });
       });
       await ctx.tool.hook("execute.after", (e) => {
-        const t0 = starts.get(e.id);
+        const at = Date.now(), startedAt = starts.get(e.id);
         starts.delete(e.id);
-        forward("tool.execute.after", { ...base(e.sessionID), tool: e.tool, id: e.id, messageID: e.messageID, agent: e.agent, input: e.input, status: e.status, result: e.result, error: e.error && (e.error.message || String(e.error)), durationMs: t0 ? Date.now() - t0 : undefined });
+        forward("tool.execute.after", { at, startedAt, ...base(e.sessionID), tool: e.tool, id: e.id, messageID: e.messageID, agent: e.agent, input: e.input, status: e.status, result: e.result, error: e.error && (e.error.message || String(e.error)), durationMs: startedAt === undefined ? undefined : Math.max(0, at - startedAt) });
       });
     } catch {}
     const ac = new AbortController();
@@ -291,7 +293,11 @@ export async function normalizeOpencodeLine(line: SpoolLine, ctx: NormalizeConte
   const data = obj(raw.data);
   const sessionId = str(raw.sessionID) ?? str(data.sessionID) ?? `ppid-${line.ppid ?? line.pid}`;
   const parentSid = str(raw.parentSessionID);
-  const em = new Emitter(ctx, { agent: OPENCODE_AGENT, sessionId, ts: line.ts, cwd: str(raw.cwd) ?? line.cwd, runId: line.runId, subagentId: parentSid ? sessionId : undefined }, ["hook", ...lineKey(line, ctx), event]);
+  // The two hook processes can boot in reverse order. Older plugins only sent the spool time.
+  const toolHook = event === "tool.execute.before" || event === "tool.execute.after";
+  const at = toolHook ? dateMs(num(raw.at)) ?? line.ts : line.ts;
+  const ts = event === "tool.execute.after" ? Math.max(at, dateMs(num(raw.startedAt)) ?? at) : at;
+  const em = new Emitter(ctx, { agent: OPENCODE_AGENT, sessionId, ts, cwd: str(raw.cwd) ?? line.cwd, runId: line.runId, subagentId: parentSid ? sessionId : undefined }, ["hook", ...lineKey(line, ctx), event]);
   const durationMs = num(raw.durationMs);
   const subagentEnd = (ok: boolean, status?: string) => {
     if (!parentSid) return;
@@ -755,7 +761,8 @@ export const opencode: Adapter = {
   //    and a step's created. A step's durationMs whose start falls out of that range is left out.
   // 9 (0.1.8): a token count in a message's, step's or session's usage that is not a whole number from 0 to 2^53 - 1 reads as missing,
   //    so the output sum (output plus reasoning) skips it instead of carrying it.
-  parseVersion: 9,
+  // 10: use plugin timestamps for tool calls and the events derived from their results.
+  parseVersion: 10,
 
   async detect() {
     const r = await detectAgent({

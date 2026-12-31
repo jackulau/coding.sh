@@ -24,6 +24,20 @@ async function normalizeAll(rel: string) {
 }
 
 describe("opencode normalize", () => {
+  it("timestamps an edit and its file change at the hooks, even if the after process boots first", async () => {
+    const { ctx } = testCtx();
+    const lines = loadSpool("opencode/v2.spool.jsonl");
+    const edit = lines.filter((l) => (l.raw as Record<string, unknown>).id === "call_2");
+    const before = edit[0]!, after = edit[1]!;
+    const start = await opencode.normalize({ ...before, ts: T0 + 45, raw: { ...before.raw as object, at: T0 } }, ctx);
+    assert.equal(start[0]!.ts, T0);
+    for (const at of [T0 + 2, T0 - 1]) {
+      const result = await opencode.normalize({ ...after, ts: T0 + 44, raw: { ...after.raw as object, at, startedAt: T0, durationMs: 2 } }, ctx);
+      const ts = Math.max(at, T0);
+      assert.deepEqual(result.map((e) => [e.kind, e.ts]), [["tool.end", ts], ["file.change", ts]]);
+    }
+  });
+
   it("v2 plugin events → golden (tools, llm.call, child session, turn.end)", async () => {
     const events = await normalizeAll("opencode/v2.spool.jsonl");
     assertGolden("opencode/golden/v2.golden.json", summarize(events));
@@ -236,6 +250,11 @@ describe("opencode plugin", () => {
       assert.equal(byEvent["tool.execute.after"].payload.cwd, "/work/demo");
       assert.equal(byEvent["tool.execute.after"].payload.api, api);
       assert.equal(typeof byEvent["tool.execute.after"].payload.durationMs, "number");
+      const start = byEvent["tool.execute.before"].payload;
+      const end = byEvent["tool.execute.after"].payload;
+      assert.equal(typeof start.at, "number");
+      assert.equal(end.startedAt, start.at);
+      assert.equal(end.at - start.at, end.durationMs);
       if (api === 1) assert.deepEqual(byEvent["tool.execute.after"].payload.input, { command: "ls" }, "v1 carries args from before → after");
       else assert.equal(byEvent["session.step.ended"].payload.durationMs, 900, "v2 computes step latency from started/ended");
     });
