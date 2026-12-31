@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { before, describe, it } from "node:test";
 import { deserialize, serialize } from "node:v8";
 import { DERAIL_THRESHOLDS, derailsOf, derailState, detectDerails, foldDerails, LATE_END_CALLS, progressMetrics, type DerailState } from "../../src/core/derail.ts";
-import { buildSession } from "../../src/core/sessions.ts";
+import { buildSession, byTime } from "../../src/core/sessions.ts";
 import { HOST_AGENT_PROMPT, HOST_MARK_SLACK_MS } from "../../src/core/waiting.ts";
 import { createGrader } from "../../src/graders/index.ts";
 import type { AgentEvent, EventKind, Usage } from "../../src/schema/index.ts";
@@ -267,6 +267,44 @@ describe("derail detection", () => {
   });
 
   describe("stalled", () => {
+    for (const skew of [0, 1]) {
+      it(`counts a completed OpenCode call once when its end arrives ${skew} ms before its start`, () => {
+        reset();
+        const tool = { tool: "edit", toolUseId: "fast" };
+        const end = ev("tool.end", { ...tool, ok: true, durationMs: 2 }, { agent: "opencode" });
+        const change = ev("file.change", { ...tool, path: "a.ts" }, { agent: "opencode", gap: 0 });
+        const start = ev("tool.start", tool, { agent: "opencode", gap: skew });
+        const later = ev("assistant.message", {}, { gap: 160 * MIN });
+        const events = [end, change, start, later];
+        assert.equal(buildSession(events).flags.includes("stalled"), false);
+
+        // Incremental ingest can see the end in an earlier batch, even for a tie.
+        const first = derailState();
+        foldDerails(first, end, 0);
+        const state: DerailState = deserialize(serialize(first));
+        events.slice(1).forEach((e, i) => foldDerails(state, e, i + 1));
+        assert.deepEqual(derailsOf(state), []);
+        assert.equal(state.calls, 1);
+        assert.equal(state.open.size, 0);
+      });
+    }
+
+    it("moves only the matching start ahead of tied results", () => {
+      reset();
+      const other = ev("tool.end", { toolUseId: "other" });
+      const end = ev("tool.end", { toolUseId: "fast" }, { gap: 0 });
+      const change = ev("file.change", { toolUseId: "fast" }, { gap: 0 });
+      const start = ev("tool.start", { toolUseId: "fast" }, { gap: 0 });
+      assert.deepEqual(byTime([other, change, end, start]), [other, start, change, end]);
+    });
+
+    it("does not hide an unfinished call with the same id in another thread", () => {
+      reset();
+      const end = ev("tool.end", { toolUseId: "shared", ok: true }, { subagentId: "child" });
+      const start = ev("tool.start", { toolUseId: "shared", tool: "read" });
+      assert.deepEqual(flags([end, start, ev("assistant.message", {}, { gap: 20 * MIN })]), ["stalled"]);
+    });
+
     it("flags a tool that sat 15+ minutes with nothing else happening and then failed or never ended", () => {
       reset();
       const hung = [ev("user.message", { text: "run e2e" }), ...call("Bash", { command: "npm run e2e" }, { ok: false, ms: 22 * MIN })];

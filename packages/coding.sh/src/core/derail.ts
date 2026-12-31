@@ -238,6 +238,8 @@ export interface DerailState {
   streams: Map<string, number>;
   /** Calls still waiting for their end, by subagent + toolUseId; null: judged unfinished, its late end is dropped. */
   open: Map<string, Call | null>;
+  /** Unmatched ends already counted as calls. Consume each once if its start arrives late. */
+  earlyEnds: Set<string>;
   /** Calls and main-agent events in order, from the oldest call not yet settled. */
   queue: (Call | Ev)[];
   loop: Map<string, LoopStream>;
@@ -389,6 +391,7 @@ export function derailState(): DerailState {
     calls: 0,
     streams: new Map(),
     open: new Map(),
+    earlyEnds: new Set(),
     queue: [],
     loop: new Map(),
     fail: new Map(),
@@ -410,11 +413,16 @@ export function derailState(): DerailState {
  * state in between) gives exactly what folding them all at once gives.
  */
 export function foldDerails(s: DerailState, e: AgentEvent, index: number, t: DerailThresholds = DERAIL_THRESHOLDS): void {
-  stallStep(s.stall, e, index, t);
+  const tool = (e.kind === "tool.start" || e.kind === "tool.end") && e.payload.wrapper !== true;
+  const id = tool ? str(e.payload.toolUseId) : undefined;
+  const key = id ? `${e.subagentId ?? ""}\u0000${id}` : undefined;
+  const lateStart = e.kind === "tool.start" && key !== undefined && s.earlyEnds.delete(key);
+  stallStep(s.stall, e, index, t, lateStart ? undefined : key);
   thrashStep(s.thrash, e, index, t);
   if (e.kind === "file.change") s.anyFileChange = true;
-  if ((e.kind === "tool.start" || e.kind === "tool.end") && e.payload.wrapper !== true) joinCall(s, e, index, foldFailure(s.failures, e));
-  else if (!e.subagentId) {
+  if (tool) {
+    if (!lateStart) joinCall(s, e, index, foldFailure(s.failures, e), key);
+  } else if (!e.subagentId) {
     const ev = npEvent(e);
     if (ev) s.queue.push(ev);
   }
@@ -461,9 +469,7 @@ export function detectDerails(sorted: readonly AgentEvent[], t: DerailThresholds
 
 // ---------------------------------------------------------------- calls
 
-function joinCall(s: DerailState, e: AgentEvent, index: number, failure: ToolFailure | undefined): void {
-  const id = str(e.payload.toolUseId);
-  const key = id ? `${e.subagentId ?? ""}\u0000${id}` : undefined;
+function joinCall(s: DerailState, e: AgentEvent, index: number, failure: ToolFailure | undefined, key: string | undefined): void {
   const tool = str(e.payload.tool) ?? "?";
   const input = e.payload.input;
   if (e.kind === "tool.start") {
@@ -497,6 +503,10 @@ function joinCall(s: DerailState, e: AgentEvent, index: number, failure: ToolFai
     return;
   }
   // An end with no start (a lost hook line): a call of its own, here.
+  if (key) {
+    s.earlyEnds.add(key);
+    if (s.earlyEnds.size > LATE_END_CALLS.all) s.earlyEnds.delete(s.earlyEnds.values().next().value!);
+  }
   const o = newCall(s, e, index, tool, input, `${tool}\u0000${stable(input)}`);
   o.ok = ok;
   o.out = out;
@@ -739,7 +749,7 @@ function npStep(p: NoProgress, x: Ev | undefined, c: Call | undefined, t: Derail
 
 // ---------------------------------------------------------------- stalled
 
-function stallStep(st: Stall, e: AgentEvent, index: number, t: DerailThresholds): void {
+function stallStep(st: Stall, e: AgentEvent, index: number, t: DerailThresholds, key: string | undefined): void {
   if (e.kind === "notification" && e.payload.type === AGENT_PROMPT_MARK) return;
   const prev = st.prev;
   st.prev = { kind: e.kind, ts: e.ts };
@@ -750,9 +760,7 @@ function stallStep(st: Stall, e: AgentEvent, index: number, t: DerailThresholds)
       st.suspects.set(key, { ts: o.ts, eventId: o.id, index: o.index, endTs: e.ts, detail: o.detail });
     }
   }
-  const id = str(e.payload.toolUseId);
-  if (!id || e.payload.wrapper === true) return;
-  const key = `${e.subagentId ?? ""}\u0000${id}`;
+  if (!key) return;
   if (e.kind === "tool.start") {
     const tool = str(e.payload.tool) ?? "a tool";
     const cmd = commandOf(e.payload.input);
